@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_config.h"
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
@@ -390,6 +391,10 @@ private:
     std::vector<int> dirty_fds_;
 };
 
+// [AF:ADMIT] last line of a request that ended without a full reply. The engine's messages need no escaping.
+std::string af_error_line(const nc::GenerationStats& stats) { return "{\"error\":\"" + stats.error + "\"}\n"; }
+// [/AF]
+
 void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock_path) {
     std::signal(SIGPIPE, SIG_IGN);
     unlink(sock_path.c_str());
@@ -531,6 +536,13 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         return async_writer.enqueue(conn, tmp, static_cast<size_t>(n), false);
                     };
                     creq.on_done = [&async_writer, conn, forced](const nc::GenerationStats& stats) {
+                        // [AF:ADMIT]
+                        if (!stats.error.empty()) {
+                            const std::string e = af_error_line(stats);
+                            async_writer.enqueue(conn, e.data(), e.size(), true);
+                            return;
+                        }
+                        // [/AF]
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")
@@ -557,6 +569,13 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         return send_all(cli, msg);
                     };
                     creq.on_done = [cli, forced](const nc::GenerationStats& stats) {
+                        // [AF:ADMIT]
+                        if (!stats.error.empty()) {
+                            send_all(cli, af_error_line(stats));
+                            close(cli);
+                            return;
+                        }
+                        // [/AF]
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")

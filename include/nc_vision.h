@@ -1,9 +1,12 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "nc_types.h"
@@ -26,7 +29,10 @@ struct VisionConfig {
     int image_token_id      = 10;
     int image_break_id      = 12;
     int image_end_id        = 13;
+    int af_mlp_split        = 6000;  // [AF:MEM] patches above which the MLP runs in two parts, fixed upstream [/AF]
 };
+
+class AfVisionStreamer; // [AF:AF_VISION_RESIDENCY] [/AF]
 
 struct VisionLayerWeights {
     __nv_bfloat16* attn_norm = nullptr; // [2048]
@@ -48,6 +54,7 @@ struct VisionWeights {
     LinearWeight patch_merger;          // [2048, 8192] BF16
     LinearWeight adapter_w_in;          // [3072, 2048] BF16
     LinearWeight adapter_w_out;         // [3072, 3072] BF16
+    std::shared_ptr<AfVisionStreamer> af_stream; // [AF:AF_VISION_RESIDENCY] set when the layers come from disk [/AF]
 };
 
 // Encoded image descriptor passed into engine prefill
@@ -132,12 +139,16 @@ void launch_embed_wide_init_mm(
     cudaStream_t stream);
 
 // Run full Pixtral ViT + pre_mm_norm + PatchMerger + VisionLanguageAdapter for 1 image -> [N_merged, 3072]
-void run_pixtral_vision_encode(
+// [AF:MEM] Returns an empty string, or why the image was not encoded. Upstream: void, any error ends the process.
+std::string run_pixtral_vision_encode(
     cublasLtHandle_t lt_handle,
     const VisionWeights& vw,
     const ImageInput& img,
     __nv_bfloat16* d_out_embeds, // Caller allocates [(H/28)*(W/28), 3072]
     cudaStream_t stream);
+void     af_vision_use_block(void* base, uint64_t bytes);  // AF_VISION_ARENA_ALIAS: work buffers inside the scratch arena
+uint64_t vision_work_buffer_bytes();                       // work buffers of its own that the tower holds now
+// [/AF]
 
 // Round 9 W1B: Sublayer-resumable Pixtral Vision Cursor (reuses disjoint g_vis_arena, 0 MiB extra scratch!)
 // Executes one bounded sublayer quantum (~10-30 ms at 1540px) per step() call so active decode streams
@@ -151,6 +162,7 @@ struct VisionEncodeCursor {
     int N_m          = 0;
     int layer_idx    = 0;
     int sub_stage    = 0; // 0=init, 1=attn(qkv+rope+flash), 2=wo+mlp_h0(or full), 3=mlp_h1, 4=finalize
+    std::string af_error; // [AF:MEM] not empty: finished without a result [/AF]
 };
 
 // Advance one sublayer quantum of Pixtral Vision encoding; returns true when the image is completely encoded!

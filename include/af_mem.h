@@ -3,6 +3,7 @@
 
 #include "af_knobs.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 
@@ -19,5 +20,8 @@ inline bool nc_env_on(const char* name, bool def) {
     const char* e = std::getenv(name);
     return e ? std::atoi(e) != 0 : def;
 }
+
+// MemAvailable of /proc/meminfo in bytes, 0 when it cannot be read.
+uint64_t af_mem_available();
 
 } // namespace nc

@@ -12,7 +12,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "af_scratch_arena.h" // [AF:MEM] [/AF]
+#include "af_mem.h"           // [AF:MEM]
+#include "af_scratch_arena.h" // [/AF]
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -36,6 +37,7 @@ struct GenerationStats {
     int copy_len_acc[4]      = {0, 0, 0, 0};
     double prefill_ms        = 0.0;
     double decode_ms         = 0.0;
+    std::string error;       // [AF:ADMIT] why a request ended without a full reply, empty if it did not [/AF]
     double prefill_tok_s() const {
         int uncached = prompt_tokens - cached_tokens;
         int eff = (uncached > 0) ? uncached : prompt_tokens;
@@ -222,6 +224,11 @@ private:
     // May a RUNTIME switch that needs `feature` (AF_AR_EARLY, AF_AR_PAUSE) be used now? Always without the arena
     bool        af_arena_allows(uint32_t feature) const { return !af_sa_on_ || (af_sa_.features() & feature) == feature; }
     size_t      af_vision_work_bytes() const;               // work buffers of the largest image, 0 without a tower on this rank
+    // vision tower, src/af/mem_vision.cu
+    void        af_vision_bind();
+    bool        af_vision_worker(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+    bool        af_vision_reply();
+    void        af_request_start();
     AfPhase     af_mixer_phase(bool gdp, bool precomputed, bool before_attention, bool moe_block) const;
     void        af_phase(AfPhase ph, int rows) { if (af_dbg_ != 0) af_phase_enter(ph, rows); }
     void        af_phase_enter(AfPhase ph, int rows);
@@ -709,7 +716,8 @@ private:
     bool af_sa_on_    = false;                   // the arena holds the buffers of af_arena.def
     int  af_dbg_      = 0;                       // debug modes, 0 = af_phase() does nothing
     int  af_dbg_phase_ = -1;                     // phase entered last, -1 = unknown
-    uint64_t af_dbg_steps_[AF_PHASE_COUNT] = {}; // [/AF]
+    uint64_t af_dbg_steps_[AF_PHASE_COUNT] = {};
+    std::string af_vision_error_;               // why encode_vision_image() returned false [/AF]
 };
 
 } // namespace nc

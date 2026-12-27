@@ -101,7 +101,7 @@ bool NemoChonkEngine::af_arena_begin() {
     af_dbg_ = (poison ? DBG_POISON : 0) | (canary && mode != 0 ? DBG_CANARY : 0);
     if (canary && mode == 0) std::printf("[af-arena] AF_SCRATCH_CANARY needs AF_SCRATCH_ARENA, ignored.\n");
     af_sa_on_ = mode != 0;
-    const bool     vision = af_opt("AF_VISION_ARENA_ALIAS", 0) != 0 && af_vision_work_bytes() != 0;
+    const bool     vision = af(AF_VISION_ARENA_ALIAS) != 0 && af_vision_work_bytes() != 0;
     const uint32_t feat   = mode == 0 ? 0 : af_arena_features(mode, af_opt("AF_KV_SPLIT", 0), af_opt("AF_MOE_EARLY", 0) != 0,
                                                               af_opt("AF_TP2_SEQ_TRUNK", 0) != 0, af_opt("AF_PREFILL_YIELD", 0) != 0, vision);
     af_sa_.configure(weights_.rt.max_batch_tokens, feat, (af_dbg_ & DBG_CANARY) ? AF_ARENA_GUARD : 0);
@@ -220,7 +220,5 @@ std::string NemoChonkEngine::af_phase_counts() const {
     for (int i = 0; i < AF_PHASE_COUNT; ++i) if (af_dbg_steps_[i] != 0) s += std::string(s.empty() ? "" : " ") + af_arena_phase(i).name + "=" + std::to_string(af_dbg_steps_[i]);
     return s;
 }
-
-size_t NemoChonkEngine::af_vision_work_bytes() const { return 0; }
 
 } // namespace nc

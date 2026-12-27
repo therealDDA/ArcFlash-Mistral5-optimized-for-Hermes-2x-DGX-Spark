@@ -745,7 +745,8 @@ void NemoChonkEngine::allocate_scratchpads() {
             alloc(static_cast<size_t>(scratch_.vision_img_idx_cap) * sizeof(int)));
     }
 
-    af_arena_commit(alloc); // [AF:AF_SCRATCH_ARENA] [/AF]
+    af_arena_commit(alloc); // [AF:AF_SCRATCH_ARENA]
+    af_vision_bind();       // [/AF]
     std::printf("[engine] Allocated reusable scratchpads (max_batch=%d, max_slots=%zu): %.2f MiB\n",
                 B, slots_.size(), scratch_.total_bytes / (1024.0 * 1024.0));
 }
@@ -847,6 +848,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         } wire{};
         if (tp_.rank() == 1) {
             wire.loaded = has_vision_ ? 1 : 0;
+            if (has_vision_ && af(AF_VISION_STATUS) != 0) wire.loaded |= 2; // [AF:AF_VISION_STATUS] rank 0 must expect the same protocol [/AF]
             if (has_vision_) wire.cfg = vision_cfg_;
             if (!tp_.send_to_master(&wire, sizeof(wire))) {
                 std::fprintf(stderr, "[engine] Failed to send Vision probe from rank 1.\n");
@@ -857,6 +859,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
                 std::fprintf(stderr, "[engine] Failed to recv Vision probe from rank 1.\n");
                 return false;
             }
+            // [AF:AF_VISION_STATUS]
+            if (!has_vision_ && wire.loaded != 0 && ((wire.loaded & 2) != 0) != (af(AF_VISION_STATUS) != 0)) {
+                std::fprintf(stderr, "[engine] AF_VISION_STATUS differs between the ranks, both need the same settings.\n");
+                return false;
+            }
+            // [/AF]
             if (!has_vision_ && wire.loaded != 0) {
                 has_vision_    = true;
                 remote_vision_ = true;
@@ -10373,6 +10381,7 @@ void NemoChonkEngine::tp_sync_slot_table(int slot_idx, int from_page, cudaStream
 }
 
 void NemoChonkEngine::reset_slot_state(int slot_idx) {
+    af_request_start(); // [AF:MEM] [/AF]
     slots_[slot_idx].reset(main_stream_);
     if (tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
@@ -10541,14 +10550,15 @@ void NemoChonkEngine::flush_gdp_pending(int slot_idx) {
 
 bool NemoChonkEngine::encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream) {
     if (!has_vision_) return false;
+    af_vision_error_.clear(); // [AF:MEM] [/AF]
     const auto& vc = vision_cfg_;
     const int n_m = ((img.height / vc.patch_size) / vc.spatial_merge_size) *
                     ((img.width  / vc.patch_size) / vc.spatial_merge_size);
     if (n_m <= 0) return true;
     if (!remote_vision_) {
         if (!weights_.vision || !weights_.vision->loaded) return false;
-        run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_dst, stream);
-        return true;
+        af_vision_error_ = run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_dst, stream); // [AF:MEM] result ignored upstream
+        return af_vision_error_.empty(); // [/AF]
     }
     const size_t rgb_bytes = img.rgb_chw.size() * sizeof(float);
     const size_t emb_bytes = static_cast<size_t>(n_m) * weights_.cfg.dim * sizeof(__nv_bfloat16);
@@ -10560,11 +10570,14 @@ bool NemoChonkEngine::encode_vision_image(const ImageInput& img, __nv_bfloat16* 
     hdr.payload_bytes = static_cast<uint32_t>(rgb_bytes);
     if (!tp_.send_cmd(hdr, img.rgb_chw.data())) {
         std::fprintf(stderr, "[engine] Remote VISION_ENCODE send failed (%dx%d).\n", img.height, img.width);
+        if (af(AF_VISION_STATUS) != 0) af_vision_error_ = "rank 1 cannot be reached"; // [AF:AF_VISION_STATUS] [/AF]
         return false;
     }
+    if (!af_vision_reply()) return false; // [AF:AF_VISION_STATUS] [/AF]
     std::vector<__nv_bfloat16> h_emb(static_cast<size_t>(n_m) * weights_.cfg.dim);
     if (!tp_.recv_from_worker(1, h_emb.data(), emb_bytes)) {
         std::fprintf(stderr, "[engine] Remote VISION_ENCODE recv failed (%zu B).\n", emb_bytes);
+        if (af(AF_VISION_STATUS) != 0) af_vision_error_ = "connection to rank 1 lost"; // [AF:AF_VISION_STATUS] [/AF]
         return false;
     }
     NC_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_emb.data(), emb_bytes, cudaMemcpyHostToDevice, stream));
@@ -10617,6 +10630,14 @@ GenerationStats NemoChonkEngine::generate(
                     img,
                     d_all_img_embeds + static_cast<size_t>(offset) * weights_.cfg.dim,
                     main_stream_);
+                // [AF:AF_VISION_STATUS] never answer a prompt with an image that was not encoded
+                if (!af_vision_error_.empty()) {
+                    std::fprintf(stderr, "[engine] Image not encoded: %s\n", af_vision_error_.c_str());
+                    cudaFree(d_all_img_embeds);
+                    stats.error = "vision: " + af_vision_error_;
+                    return stats;
+                }
+                // [/AF]
                 offset += n_m;
             }
             std::vector<int> h_img_idx(prompt_ids.size(), -1);
@@ -12296,6 +12317,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                     cow_slot_last_page_if_shared(chosen_slot, best_len, main_stream_);
                     tp_sync_slot_table(chosen_slot, 0, main_stream_);
+                    af_request_start(); // [AF:MEM] [/AF]
 
                     st.restore_checkpoint(gp, sess->d_prev_chunk_h, weights_.cfg.dim, main_stream_);
                     if (tp_.active() && tp_.is_master()) {
@@ -12646,6 +12668,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     bool img_done = remote_vision_
                         ? encode_vision_image(img, dst, main_stream_)
                         : step_pixtral_vision_encode(lt_handle_, *weights_.vision, img, dst, vis_cursor.cur, main_stream_);
+                    // [AF:MEM] a request whose image cannot be encoded ends with an error
+                    if (const std::string why = remote_vision_ ? af_vision_error_ : vis_cursor.cur.af_error; !why.empty()) {
+                        std::fprintf(stderr, "[engine] Request ended, image not encoded: %s\n", why.c_str());
+                        sess.stats.error = "vision: " + why;
+                        finish_session(vis_cursor.slot_id);
+                        vis_cursor = {};
+                        break;
+                    }
+                    // [/AF]
                     if (img_done) {
                         vis_cursor.embed_offset += n_m;
                         vis_cursor.img_list_pos++;
@@ -15352,6 +15383,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
 
         switch (op) {
             case TpOp::RESET_SLOT: {
+                af_request_start(); // [AF:MEM] [/AF]
                 int s = hdr.a;
                 if (s >= 0 && s < static_cast<int>(slots_.size())) {
                     slots_[s].reset(main_stream_);
@@ -15394,6 +15426,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 break;
             }
             case TpOp::RESTORE_PREFIX: {
+                af_request_start(); // [AF:MEM] [/AF]
                 int s = hdr.a;
                 int gidx = hdr.b;
                 int blen = hdr.c;
@@ -15773,6 +15806,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 break;
             }
             case TpOp::VISION_ENCODE: {
+                if (af_vision_worker(hdr, payload)) break; // [AF:AF_VISION_STATUS] [/AF]
                 ImageInput img{};
                 img.height = hdr.a;
                 img.width  = hdr.b;
