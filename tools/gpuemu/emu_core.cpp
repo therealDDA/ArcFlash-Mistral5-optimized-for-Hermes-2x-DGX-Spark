@@ -126,6 +126,18 @@ static void arena_init() {
 }
 bool in_arena(const void* p) { return (u64)p - (u64)emu_arena < ARENA; }
 
+// Junk for new device memory. Large buffers map a file of junk copy-on-write, so they cost host memory only where they are
+// written: an engine allocates several times what a small test touches.
+static void fill_poison(u8* p, size_t n) {
+    constexpr size_t CH = 16u << 20; static int fd = -2; static const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (n < (1u << 20)) { memset(p, POISON_DEV, n); return; }
+    if (fd == -2) { fd = memfd_create("gpuemu-junk", MFD_CLOEXEC); std::string b(CH, (char)POISON_DEV); if (fd >= 0 && write(fd, b.data(), CH) != (ssize_t)CH) { close(fd); fd = -1; } }
+    n = (n + pg - 1) & ~(pg - 1);                   // the rest of the last page belongs to no other buffer
+    for (size_t o = 0; o < n; o += CH) {
+        size_t m = std::min(CH, n - o);
+        if (fd < 0 || mmap(p + o, m, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, fd, 0) == MAP_FAILED) memset(p + o, POISON_DEV, m);
+    }
+}
 void* dev_alloc(size_t n, bool poison, const char* what) {
     if (n == 0) n = 1;
     std::lock_guard<std::mutex> l(g_mem_mu);
@@ -143,7 +155,7 @@ void* dev_alloc(size_t n, bool poison, const char* what) {
         memset(f, 8, rest >> 3); if (rest & 7) f[rest >> 3] = rest & 7;
     }
     u8* p = emu_arena + off;
-    if (poison && opt.poison && n <= (256u << 20)) memset(p, POISON_DEV, n);
+    if (poison && opt.poison) fill_poison(p, n);
     g_allocs[(u64)p] = {(u64)p, n, what, true}; g_live += n;
     return p;
 }
