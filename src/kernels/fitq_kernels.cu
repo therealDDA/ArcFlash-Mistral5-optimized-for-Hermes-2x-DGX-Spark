@@ -9308,7 +9308,7 @@ void launch_moe_fitq2_latent(
             const bool use_m64_w1_ldsm = (g_fitq_moe_m64_w1_ldsm_ovr >= 0) ? (g_fitq_moe_m64_w1_ldsm_ovr != 0) : env_m64_w1_ldsm;
             const bool use_m64_w2_ldsm = (g_fitq_moe_m64_w2_ldsm_ovr >= 0) ? (g_fitq_moe_m64_w2_ldsm_ovr != 0) : env_m64_w2_ldsm;
             dim3 g_w1(H >> 7, max_c128);
-            // [AF:AF_MOE_M128] [AF:AF_MOE_EPI_FAST]
+            // [AF:AF_MOE_M128] [AF:AF_MOE_EPI_FAST] [AF:AF_MOE_CHASE]
             static_assert(sizeof(FitqChunkMeta) == sizeof(AfMoeChunk) && offsetof(FitqChunkMeta, pad) == offsetof(AfMoeChunk, pad));
             const AfMoeArgs af_args{
                 ws.a8_q, ws.a8_scale, gather_idx_scratch, gather_wt_scratch,
@@ -9316,7 +9316,11 @@ void launch_moe_fitq2_latent(
                 experts.fitq_w1_streams, experts.fitq_w1_srow, experts.fitq_w1_sign_out, experts.fitq_w2_sign_in,
                 experts.fitq_w2_streams, experts.fitq_w2_srow, inter_i8, ws.d_inter_scale,
                 reinterpret_cast<uint8_t*>(o_grouped_scratch), H, L, clamp_scale, g_fitq_moe_m64_l2_mode, max_c128};
-            if (af128) {
+            // d_chunks serves T <= 16 only, so it is free here
+            const AfMoeChase af_chase = af_moe_chase_plan(af128, total_slots, max_c128, ws.d_chunks, FITQ_MOE_MAX_CHUNKS * sizeof(FitqChunkMeta));
+            if (af_chase) {
+                af_launch_moe_chase(af_args, af_chase, stream); // W1 and W2
+            } else if (af128) {
                 af_launch_moe_w1_m128(af_args, af128.w1, stream);
             } else if (m64 && use_m64_w1_ldsm && af(AF_MOE_EPI_FAST) != 0) {
                 af_launch_moe_w1_m64(af_args, stream);
@@ -9366,8 +9370,8 @@ void launch_moe_fitq2_latent(
             if (use_og) {
                 if (m64 && g_fitq_moe_og10 && ((L & 127) == 0)) {
                     uint8_t* og10_buf = reinterpret_cast<uint8_t*>(o_grouped_scratch);
-                    if (af128) { // [AF:AF_MOE_M128]
-                        af_launch_moe_w2_og10_m128(af_args, af128.w2, stream);
+                    if (af128) { // [AF:AF_MOE_M128] [AF:AF_MOE_CHASE]
+                        if (!af_chase) af_launch_moe_w2_og10_m128(af_args, af128.w2, stream);
                     } else if (use_m64_w2_ldsm) { // [/AF]
                         fitq_moe_w2_a8_imma_prefill_m64_og10_1x8_ldsm_kernel<<<g_w2, 256, FITQ_MOE_M64_LDSM_SMEM_BYTES, stream>>>(
                             inter_i8, ws.d_inter_scale, ws.d_chunks128, ws.d_num_chunks128,

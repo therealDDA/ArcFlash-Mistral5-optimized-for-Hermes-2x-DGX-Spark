@@ -1,5 +1,5 @@
 #pragma once
-// Tile shapes, K loop and epilogue shared by the ArcFlash expert kernels (moe_tiles.cu).
+// Tile shapes, K loop and epilogue shared by the ArcFlash expert kernels (moe_tiles.cu, moe_chase.cu).
 
 #include "af_moe.cuh"
 #include "moe_prims.cuh"
@@ -88,7 +88,9 @@ __device__ __forceinline__ void mma_block(float (&acc)[NT][NM][4], const Frag<NT
 // Where the rows of a tile come from.
 //   TOKENS  W1: row i is source row gather_tok[start + i] of a_q, scales in a_sc[row][K / 128]
 //   SLOTS   W2: row i is row start + i of a_q, scales in a_sc[row][K / 128]
-enum class Rows { TOKENS, SLOTS };
+//   RING    W2 of the chained launch: like SLOTS, but a_sc is the slot's own [K / 128][M] table, read with cp.async.cg so that no
+//           scale of an earlier user of the slot can come out of L1
+enum class Rows { TOKENS, SLOTS, RING };
 
 // Runs the whole K loop of tile blk of expert eid and leaves the unscaled products in acc.
 template <class S, Rows SRC, bool I2F_MAGIC>
@@ -138,7 +140,9 @@ __device__ __forceinline__ void run_k_loop(
                 cp16(&pipe.a[st][row][col ^ (row0 & 7)], reinterpret_cast<const uint4*>(a_q) + off);
             }
         }
-        if (tid < cnt) {
+        if constexpr (SRC == Rows::RING) {
+            if (tid < M / 4 && (tid << 2) < cnt) cp16(&pipe.asc[st][tid << 2], a_sc + (kb * M + (tid << 2)));
+        } else if (tid < cnt) {
             const uint32_t sc_row = W1 ? (static_cast<uint32_t>(pipe.tok[tid]) >> 3) : static_cast<uint32_t>(start + tid) * static_cast<uint32_t>(n_kb);
             cp4(&pipe.asc[st][tid], a_sc + (sc_row + static_cast<uint32_t>(kb)));
         }

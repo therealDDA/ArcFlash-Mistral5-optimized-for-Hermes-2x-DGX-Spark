@@ -52,4 +52,16 @@ void af_launch_moe_w2_og10_m128(const AfMoeArgs& a, int mode, cudaStream_t strea
 // AF_MOE_EPI_FAST: W1 on upstream's 64 row chunk list with the cheaper decoder and epilogue.
 void af_launch_moe_w1_m64(const AfMoeArgs& a, cudaStream_t stream);
 
+// AF_MOE_CHASE: W1 and W2 in one launch with a ring of chunk slots between them, see src/af/moe_chase.cu. The ring uses the first
+// ring x 128 slots of inter_q and inter_sc, their final content is undefined.
+struct AfMoeChase {
+    int mode = 0;                    // tile mode as in AfMoeM128Plan, 0 = off
+    int lag = 0, ring = 0;           // chunks, 0 <= lag < ring
+    int quota = 0;                   // tiles per block
+    uint32_t* state = nullptr;       // device scratch, cleared by the launch
+    explicit operator bool() const { return mode != 0; }
+};
+AfMoeChase af_moe_chase_plan(const AfMoeM128Plan& tiles, int total_slots, int max_chunks, void* state, size_t state_bytes);
+void af_launch_moe_chase(const AfMoeArgs& a, const AfMoeChase& c, cudaStream_t stream);
+
 } // namespace nc

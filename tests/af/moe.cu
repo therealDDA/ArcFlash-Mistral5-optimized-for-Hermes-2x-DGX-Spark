@@ -1,7 +1,9 @@
-// GPU tests for the ArcFlash routed expert kernels (AF_MOE_M128, AF_MOE_EPI_FAST, AF_MOE_CHUNK_BOUND, AF_LMHEAD_M32).
+// GPU tests for the ArcFlash routed expert kernels (AF_MOE_M128, AF_MOE_EPI_FAST, AF_MOE_CHUNK_BOUND, AF_MOE_CHASE, AF_LMHEAD_M32).
 // Every case runs the upstream path first and requires the same bytes from the knob under test.
 //
-//   moe [suite...]   suites: tiles full lowt nan range lmhead (default: these), big
+//   moe [suite...]   suites: tiles full lowt nan range lmhead chase chasefull (default: these), big, deadlock
+//
+// deadlock starts the chained launch with lag == ring on purpose and must hang on the emulator with EMU_RESIDENCY of 4 or less.
 
 #include "af_knobs.h"
 #include "af_moe.cuh"
@@ -58,7 +60,7 @@ struct Rng {
     }
 };
 
-struct Knobs { int m128 = 0, w1 = -1, w2 = -1, min_t = 17, epi = 0, bound = 0; std::string name; };
+struct Knobs { int m128 = 0, w1 = -1, w2 = -1, min_t = 17, epi = 0, bound = 0, chase = 0, lag = 4, ring = 8; std::string name; };
 void set_knobs(const Knobs& k) {
     af_set(AfKnob::AF_MOE_M128, k.m128);
     af_set(AfKnob::AF_MOE_M128_W1, k.w1);
@@ -66,6 +68,9 @@ void set_knobs(const Knobs& k) {
     af_set(AfKnob::AF_MOE_M128_MIN_T, k.min_t);
     af_set(AfKnob::AF_MOE_EPI_FAST, k.epi);
     af_set(AfKnob::AF_MOE_CHUNK_BOUND, k.bound);
+    af_set(AfKnob::AF_MOE_CHASE, k.chase);
+    af_set(AfKnob::AF_MOE_CHASE_LAG, k.lag);
+    af_set(AfKnob::AF_MOE_CHASE_RING, k.ring);
 }
 const Knobs kOff{};
 Knobs knobs(const std::string& name, int m128, int w1 = -1, int w2 = -1, int epi = 0, int bound = 0) {
@@ -187,10 +192,26 @@ void compare(const std::string& name, Moe& m, const Experts& e, const std::vecto
     int i = 0;
     for (const auto& k : ks) {
         const Result got = m.run(e, k, clamp, (i++ & 1) != 0);
+        if (k.chase != 0) {
+            // W1 output beyond the ring would mean that the separate launches ran
+            const auto rest = host(reinterpret_cast<uint8_t*>(m.inter), static_cast<size_t>(m.S) * m.H);
+            size_t touched = 0;
+            for (size_t j = static_cast<size_t>(k.ring) * 128 * m.H; j < rest.size(); ++j) touched += rest[j] != 0x5A;
+            const size_t d2 = differ(ref.og10, got.og10), d3 = differ(ref.latent, got.latent);
+            check(name + " " + k.name, d2 + d3 + touched == 0, "differ og10 " + std::to_string(d2) + " latent " + std::to_string(d3) + " outside the ring " + std::to_string(touched));
+            continue;
+        }
         const size_t d1 = differ(ref.inter, got.inter), d2 = differ(ref.og10, got.og10), d3 = differ(ref.latent, got.latent);
         check(name + " " + k.name, d1 + d2 + d3 == 0, "differ int8 " + std::to_string(d1) + " og10 " + std::to_string(d2) + " latent " + std::to_string(d3));
     }
     set_knobs(kOff);
+}
+
+Knobs chase(int m128, int quota, int lag, int ring) {
+    Knobs k;
+    k.name = std::string(m128 == 2 ? "8w2t" : "4w2t") + " chase quota " + std::to_string(quota) + " lag " + std::to_string(lag) + " ring " + std::to_string(ring);
+    k.m128 = m128; k.chase = quota; k.lag = lag; k.ring = ring;
+    return k;
 }
 
 const std::vector<Knobs> kAll = {
@@ -377,8 +398,78 @@ void suite_big() {
         std::vector<int32_t> ids(static_cast<size_t>(T) * 10);
         for (auto& i : ids) i = pick(r.g);
         Moe m(r, ids, T, H, L);
-        compare("T" + std::to_string(T), m, e, {kAll[0], kAll[6], kAll[4]});
+        compare("T" + std::to_string(T), m, e, {kAll[0], kAll[6], kAll[4], chase(2, 8, 4, 8)});
     }
+}
+
+std::vector<int> skewed_counts(Rng& r, int E, int max) {
+    std::vector<int> c(E);
+    for (auto& v : c) v = r.g() % 4 == 0 ? static_cast<int>(r.g() % 9) : static_cast<int>(r.g() % static_cast<unsigned>(max));
+    c[1] = 0; c[2] = 129; c[3] = 127; c[4] = max;
+    return c;
+}
+
+// The chained launch: ring and lag extremes, one to unlimited tiles per block, many ring turns.
+void suite_chase() {
+    Rng r(18);
+    for (const auto& s : {std::pair<int, int>{256, 256}, {1024, 512}}) {
+        int T;
+        const int E = s.first == 256 ? 48 : 20;
+        const auto ids = ids_from_counts(r, skewed_counts(r, E, 330), T);
+        Experts e(r, E, s.first, s.second);
+        Moe m(r, ids, T, s.first, s.second);
+        const std::string name = "H" + std::to_string(s.first) + " L" + std::to_string(s.second) + " T" + std::to_string(T);
+        compare(name, m, e, {chase(2, 1, 4, 8), chase(1, 1, 4, 8), chase(2, 3, 1, 2), chase(1, 1024, 0, 1), chase(2, 1024, 7, 8), chase(1, 5, 2, 3)});
+    }
+    // NaN and infinity travel through the ring as through the full buffer; H = 384 has 128 column tiles only
+    int T;
+    const auto ids = ids_from_counts(r, skewed_counts(r, 24, 200), T);
+    Experts e(r, 24, 384, 256);
+    Moe m(r, ids, T, 384, 256, true);
+    compare("NaN and Inf", m, e, {chase(1, 2, 1, 3)});
+    // knob logic
+    set_knobs(chase(2, 4, 63, 8));
+    uint32_t dummy;
+    const AfMoeM128Plan tiles = af_moe_m128_plan(4096, 3584, 1536);
+    const AfMoeChase p = af_moe_chase_plan(tiles, 40960, 832, &dummy, 8192 * 16);
+    check("chase plan: lag is limited to ring - 1", p.mode == 2 && p.lag == 7 && p.ring == 8 && p.quota == 4);
+    check("chase plan: off without room for the ring", !af_moe_chase_plan(tiles, 1023, 832, &dummy, 8192 * 16) && !af_moe_chase_plan(tiles, 40960, 8192, &dummy, 65535));
+    check("chase plan: off without 128 row tiles", !af_moe_chase_plan(AfMoeM128Plan{}, 40960, 832, &dummy, 8192 * 16));
+    set_knobs(kOff);
+}
+
+void suite_chasefull() {
+    Rng r(19);
+    int T;
+    const auto ids = ids_from_counts(r, {1, 130, 0, 63, 300, 17, 128}, T);
+    Experts e(r, 7, 3584, 1536);
+    Moe m(r, ids, T, 3584, 1536);
+    compare("H3584 L1536 T" + std::to_string(T), m, e, {chase(2, 8, 1, 3), chase(1, 1, 2, 4)}, 16.0f);
+}
+
+void suite_deadlock() {
+    Rng r(20);
+    const int H = 1024, L = 256, E = 24;
+    int T;
+    const auto ids = ids_from_counts(r, std::vector<int>(E, 100), T);
+    Experts e(r, E, H, L);
+    Moe m(r, ids, T, H, L);
+    m.stream = shared_stream();
+    m.run(e, kOff, 6.0f, true);                     // leaves the grouping in gidx and the scratch buffers in a valid state
+    std::vector<AfMoeChunk> ch;
+    for (int i = 0; i < E; ++i) ch.push_back({i, i * 100, 100, 3});
+    AfMoeArgs a{};
+    a.x_q = reinterpret_cast<uint32_t*>(dev_zero<uint8_t>(static_cast<size_t>(T) * L)); a.x_sc = dev_zero<float>(static_cast<size_t>(T) * (L / 128));
+    a.gather_tok = m.gidx; a.gather_wt = m.gwt; a.chunks = dev(ch); a.num_chunks = dev(std::vector<int32_t>{E});
+    a.w1_streams = e.w.fitq_w1_streams; a.w1_srow = e.w.fitq_w1_srow; a.w1_sign_out = e.w.fitq_w1_sign_out; a.w2_sign_in = e.w.fitq_w2_sign_in;
+    a.w2_streams = e.w.fitq_w2_streams; a.w2_srow = e.w.fitq_w2_srow;
+    a.inter_q = reinterpret_cast<uint32_t*>(m.inter); a.inter_sc = dev_zero<float>(static_cast<size_t>(m.S) * (H / 128));
+    a.og10 = reinterpret_cast<uint8_t*>(m.og); a.H = H; a.L = L; a.clamp_scale = 6.0f; a.l2_mode = 1; a.grid_chunks = E;
+    AfMoeChase c;
+    c.mode = 2; c.lag = 3; c.ring = 3; c.quota = 1; c.state = dev_zero<uint32_t>(4096);
+    af_launch_moe_chase(a, c, shared_stream());
+    NC_CUDA_CHECK(cudaStreamSynchronize(shared_stream()));
+    check("lag == ring finished although it should not", false);
 }
 
 void suite_lmhead() {
@@ -425,7 +516,8 @@ void suite_lmhead() {
 int main(int argc, char** argv) {
     struct Suite { const char* name; void (*fn)(); bool by_default; };
     const Suite suites[] = {{"tiles", suite_tiles, true}, {"full", suite_full, true}, {"lowt", suite_lowt, true}, {"nan", suite_nan, true},
-                            {"range", suite_range, true}, {"lmhead", suite_lmhead, true}, {"big", suite_big, false}};
+                            {"range", suite_range, true}, {"lmhead", suite_lmhead, true}, {"chase", suite_chase, true},
+                            {"chasefull", suite_chasefull, true}, {"big", suite_big, false}, {"deadlock", suite_deadlock, false}};
     bool big = false;
     for (int i = 1; i < argc; ++i) big |= std::strcmp(argv[i], "big") == 0;
     if (big) set_fitq_ws_max_rows(32768);
