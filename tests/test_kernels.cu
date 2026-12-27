@@ -27,6 +27,8 @@ namespace {
 
 int g_failed = 0;
 
+static bool g_bench = true;  // --no-bench clears it: skips every microbenchmark block, checks stay
+
 void check_pass(const char* name, bool ok, double metric, const char* unit = "max_err") {
     if (ok) {
         std::printf("  [PASS] %-46s (%s = %.6g)\n", name, unit, metric);
@@ -316,6 +318,7 @@ void test_quant_gemm(cublasLtHandle_t lt, cudaStream_t stream) {
 
     // Live bandwidth microbenchmark on M=1 decode (BF16 vs MXFP8 vs MXFP4)
     auto bench_gemv = [&](const LinearWeight& W, const char* tag) {
+        if (!g_bench) return;
         for (int i = 0; i < 5; ++i) launch_linear(lt, d_X, W, d_Y_bf16, d_scratch, 32ULL * 1024 * 1024, 1, false, stream);
         NC_CUDA_CHECK(cudaStreamSynchronize(stream));
         auto t0 = std::chrono::steady_clock::now();
@@ -428,6 +431,7 @@ void test_moe_mxfp4(cudaStream_t stream) {
     check_pass("Fused MXFP4 Latent MoE (768<->4096, top-10)", cos_sim > 0.94, cos_sim, "cosine_vs_bf16");
 
     // Microbenchmark T=1 (10 experts) on live GPU
+    if (g_bench) {
     auto t0 = std::chrono::steady_clock::now();
     constexpr int ITERS = 40;
     for (int i = 0; i < ITERS; ++i) {
@@ -438,6 +442,7 @@ void test_moe_mxfp4(cudaStream_t stream) {
     double expert_bytes = 10.0 * (2.0 * 4096 * 768 * 17.0 / 32.0);
     std::printf("  [BENCH] T=1 MoE MXFP4 (10 active experts, 1 layer): %.3f ms  (eff. %.1f GB/s)\n",
                 ms, expert_bytes / (ms * 1e6));
+    }
 
     // Also test Grouped Tensor Core MoE Prefill (T=32) parity against GEMV path!
     const int TP = 32;
@@ -741,6 +746,7 @@ void test_gdp_rank3(cudaStream_t stream) {
     }
 
     // Microbenchmark T=1 and T=4 fused Rank-3 Householder kernel
+    if (g_bench) {
     auto t0 = std::chrono::steady_clock::now();
     constexpr int ITERS = 200;
     for (int i = 0; i < ITERS; ++i) {
@@ -755,6 +761,7 @@ void test_gdp_rank3(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     double ms4 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / ITERS;
     std::printf("  [BENCH] Fused Rank-3 Householder GDP (1 layer): T=1 %.3f ms | T=4 verify+snap %.3f ms\n", ms1, ms4);
+    }
 
     cudaFree(d_qg); cudaFree(d_cw); cudaFree(d_cst); cudaFree(d_csnap); cudaFree(d_conv);
     cudaFree(d_db); cudaFree(d_al); cudaFree(d_dt); cudaFree(d_on); cudaFree(d_ao);
@@ -1343,6 +1350,7 @@ void test_tc_moe_multitile_and_small_n_gemv(cublasLtHandle_t lt, cudaStream_t st
                cos_tc > 0.99999 && norm_max_err < 0.05, cos_tc, "cosine");
 
     // Benchmark 1-layer Direct TC MXFP4 MoE prefill (T=160 -> ~1,600 expert slots!)
+    if (g_bench) {
     cudaEvent_t ev0, ev1;
     NC_CUDA_CHECK(cudaEventCreate(&ev0));
     NC_CUDA_CHECK(cudaEventCreate(&ev1));
@@ -1358,6 +1366,7 @@ void test_tc_moe_multitile_and_small_n_gemv(cublasLtHandle_t lt, cudaStream_t st
     std::printf("  [BENCH] Direct TC MXFP4 MoE Prefill (T=%d, E=%d): %.3f ms/layer\n", T, E, ms_tc / 5.0f);
 
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    }
     cudaFree(d_w1_bf16); cudaFree(d_w2_bf16); cudaFree(d_w1_q); cudaFree(d_w1_s);
     cudaFree(d_w2_q); cudaFree(d_w2_s); cudaFree(d_x); cudaFree(d_inter);
     cudaFree(d_out_tc); cudaFree(d_out_ref); cudaFree(d_xg); cudaFree(d_og);
@@ -1827,7 +1836,7 @@ void test_p01_p02_block_verify_and_pca(cudaStream_t stream) {
     }
 
     // 4. Microbenchmark P0.1 Parallel Block Verify (V=262144, R=3 & R=12) + P0.2 Fused PCA-64 (V=262144, B_d=1 & 4)
-    {
+    if (g_bench) {
         const int V = 262144, D = 3072, R_PCA = 64;
         float* d_logits = nullptr;
         NC_CUDA_CHECK(cudaMalloc(&d_logits, 12ULL * V * sizeof(float)));
@@ -2176,7 +2185,7 @@ void test_round2_decode_and_smqa(cudaStream_t stream) {
     }
 
     // 3. R2 PCA-128 V=262K Microbenchmark (B=1, B=4; K=2048, 4096)
-    {
+    if (g_bench) {
         const int V = 262144, D = 3072, R_PCA = 128;
         __nv_bfloat16 *d_h, *d_Vr;
         uint8_t *d_Ur8, *d_lm_q, *d_lm_s;
@@ -2336,6 +2345,7 @@ void test_round2_decode_and_smqa(cudaStream_t stream) {
         }
 
         // Realistic 1-layer T=4096, E=512, top-10 Routed MoE prefill benchmark (1.71 GB weights, exact live shape!)
+        if (!g_bench) return;
         const int T = 4096, E = 512, H = 4096, L = 768, TOP_K = 10;
         const int total_slots = T * TOP_K;
         MoeRoutedWeights exp{};
@@ -2724,6 +2734,7 @@ void test_round3_prefill_and_decode(cublasLtHandle_t lt, cudaStream_t stream) {
         NC_CUDA_CHECK(cudaMemset(db_db,  0x3C, static_cast<size_t>(Tb) * 96 * 2));
         cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
         auto bench_gdp = [&](const char* lbl, bool use_8w, bool use_col) {
+            if (!g_bench) return;
             launch_gdp_householder3_wy_explicit(db_qkv, db_db, d_alog, d_dt, d_ssm_new, db_out, Tb, use_8w, use_col, stream);
             NC_CUDA_CHECK(cudaStreamSynchronize(stream));
             cudaEventRecord(e0, stream);
@@ -2976,6 +2987,7 @@ void test_round4_gdp_and_moe(cudaStream_t stream) {
         NC_CUDA_CHECK(cudaMemset(db_db,  0x3C, static_cast<size_t>(Tb) * 96 * 2));
         cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
         auto bench_v4 = [&](const char* lbl, int inv_m, bool vec_io, int ubar_m) {
+            if (!g_bench) return;
             cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
             cudaCtxResetPersistingL2Cache();
             launch_gdp_householder3_wy_v4_explicit(db_qkv, db_db, d_alog, d_dt, d_ssm_new, db_out, Tb, inv_m, vec_io, ubar_m, stream);
@@ -3097,6 +3109,7 @@ void test_round4_gdp_and_moe(cudaStream_t stream) {
         // P0..P4 Ablation Microbenchmarks (T=4096, 1L -> 28L!)
         cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
         auto bench_moe = [&](const char* lbl, bool qmma, bool pair_epi, bool compact, int h_rows, bool pl2) {
+            if (!g_bench) return;
             cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
             cudaCtxResetPersistingL2Cache();
             launch_moe_mxfp4_prefill_v4_explicit(
@@ -3132,7 +3145,7 @@ void test_round4_gdp_and_moe(cudaStream_t stream) {
         bench_moe("TrB P4 Pair H=3840 PL2",    true,  true,  true,  3840, true);
 
         // Critical GB10 Interference Check: cuBLAS BF16 at PL2_lim = 0, 14, 16 MiB
-        {
+        if (g_bench) {
             const int M = 4096, N = 18432, K = 3072;
             __nv_bfloat16 *d_A, *d_W, *d_Y;
             NC_CUDA_CHECK(cudaMalloc(&d_A, static_cast<size_t>(M) * K * 2));
@@ -3448,6 +3461,7 @@ void test_round5_kernels(cudaStream_t stream) {
 
     // Microbenchmark T=4096 (32L equivalent): Unfused vs Fused (M4 no-PL2 and M8+PL2)
     auto bench_fn = [&](const char* label, auto fn) {
+        if (!g_bench) return;
         for (int i = 0; i < 3; ++i) fn();
         NC_CUDA_CHECK(cudaStreamSynchronize(stream));
         cudaEvent_t e0, e1;
@@ -8028,6 +8042,7 @@ void test_flash_r5_seq_prefill_parity(cublasLtHandle_t lt, cudaStream_t stream) 
         for (size_t i = 0; i < o2_ref.size(); ++i) if (o2_ref[i] != o2_tst[i]) bit_diffs++;
 
         // Microbenchmark 128-row macro latency (DO_READ2=1 and DO_READ2=0) vs standalone 512-row wide_write_dual_read_rmsnorm
+        if (g_bench) {
         cudaEvent_t e0, e1;
         NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
         for (int w = 0; w < 5; ++w) {
@@ -8058,6 +8073,7 @@ void test_flash_r5_seq_prefill_parity(cublasLtHandle_t lt, cudaStream_t stream) 
 
         std::printf("  [Bench 39B P7A 128-row macro] fused_single=%.1f us, fused_dual=%.1f us vs standalone_512r_wide=%.1f us\n",
                     ms_single * 20.0f, ms_dual * 20.0f, ms_wide512 * 20.0f);
+        }
         check_pass("Flash R5 39B: P7A Fused RS-Reduce+WideResidual+DualRMSNorm bit-exact parity (0 bit diffs)",
                    bit_diffs == 0, static_cast<double>(bit_diffs), "bit_diffs");
 
@@ -8450,6 +8466,7 @@ void test_flash_r5_decode_roofline(cublasLtHandle_t lt, cudaStream_t stream) {
                bit_diffs == 0, static_cast<double>(bit_diffs), "bit_diffs");
 
     // Cold-L2 microbenchmark: separate (gate + down) vs fused dual at M=4 and M=8 (x 36 layers)
+    if (g_bench) {
     cudaEvent_t e0, e1;
     NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
     for (int M : {4, 8, 16}) {
@@ -8476,11 +8493,12 @@ void test_flash_r5_decode_roofline(cublasLtHandle_t lt, cudaStream_t stream) {
                     M, sep_ms * 50.0f, fus_ms * 50.0f, 36.0f * (fus_ms - sep_ms) / 20.0f);
     }
     cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
     cudaFree(d_x); cudaFree(d_wg); cudaFree(d_wd);
     cudaFree(d_yg_ref); cudaFree(d_yg_tst); cudaFree(d_yd_ref); cudaFree(d_yd_tst);
 
     // 41C. Cold-L2 shared.w1 [1792x5632] MXFP8 TC v2 BN=8 vs BN=16 microbench
-    {
+    if (g_bench) {
         constexpr int N_SH = 1792;
         uint8_t *d_w8 = nullptr, *d_s8 = nullptr;
         __nv_bfloat16 *d_xs = nullptr, *d_ys = nullptr;
@@ -13562,7 +13580,7 @@ static void test_fitq2_round27_kernels(cudaStream_t stream) {
 }
 
 // --suites a,b*  runs only the suites whose name (without the "test_" prefix) matches one of the comma separated
-// fnmatch patterns, --list prints the names, --no-bench skips the optional microbenchmarks. Default: everything.
+// fnmatch patterns, --list prints the names, --no-bench skips the microbenchmarks. Default: everything.
 static const char* g_suites = nullptr;
 static bool g_list = false;
 
@@ -13573,7 +13591,8 @@ static bool suite_enabled(const char* fn) {
     std::string pats(g_suites);
     for (size_t p = 0; p <= pats.size();) {
         size_t c = std::min(pats.find(',', p), pats.size());
-        if (fnmatch(pats.substr(p, c - p).c_str(), name, 0) == 0) return true;
+        const std::string pat = pats.substr(p, c - p);
+        if (fnmatch(pat.c_str(), name, 0) == 0 || fnmatch(pat.c_str(), fn, 0) == 0) return true;
         p = c + 1;
     }
     return false;
@@ -13596,7 +13615,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-r10") only_r10 = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
-        if (std::string(argv[i]) == "--no-bench") run_bench = false;
+        if (std::string(argv[i]) == "--no-bench") run_bench = g_bench = false;
         if (std::string(argv[i]) == "--suites" && i + 1 < argc) g_suites = argv[i + 1];
         if (std::string(argv[i]) == "--list") g_list = true;
     }
