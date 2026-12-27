@@ -25,6 +25,7 @@ AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differ
 // --- decode ---
 AF_KNOB(AF_TP2_RECV_SPIN, BOOT, SAME_BITS, 0, 0, 0, 1, "TP=2: the worker spins on the command socket instead of sleeping (falls back to blocking after 200 ms)")
 AF_KNOB(AF_PAIR_CAP_FIX, BOOT, FIX, 0, 1, 0, 1, "TP=2: room for 32768 target logits in the distributed verifier instead of 16384 (dropped ones used stale values)")
+AF_KNOB(AF_DRAFT_SYNC_FIX, GRAPH, FIX, 0, 1, 0, 1, "TP=2: barrier in the two draft samplers before warp 0 overwrites the candidate count and the norm that the other warps read")
 AF_KNOB(AF_DRAFT_CAL_ALL, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: calibrated draft temperature and min_p cap on the chain, step and v5 draft paths too")
 AF_KNOB(AF_ALLOC_TP2_CAL, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: use AF_ALLOC_DENSE_US and AF_ALLOC_EXP_US in the host depth allocator")
 AF_KNOB(AF_ALLOC_DENSE_US, RUNTIME, DECODE_NUM, 20000, 20000, 0, 200000, "depth allocator: fixed cost of one trunk pass in us (AF_ALLOC_TP2_CAL)")
