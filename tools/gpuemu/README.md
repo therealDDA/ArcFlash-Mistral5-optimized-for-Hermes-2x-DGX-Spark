@@ -19,7 +19,7 @@ tools/gpuemu/run.sh -t tests/af/my_test.cu -- --flag   # your own program with i
 EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand EMU_STREAMS=rand EMU_SEED=7 tools/gpuemu/run.sh -s fitq2_round20_kernels
 ```
 
-`run.sh -h` lists its options. All `EMU_*` and `NC_*` variables of the calling shell are passed into the container. On a shared machine
+`run.sh -h` lists its options. All `EMU_*`, `NC_*` and `AF_*` variables of the calling shell are passed into the container. On a shared machine
 wrap the call in `slot.sh emu 2`. Files go to `build/emu` (choose another directory with `-b`): objects, one log per suite in `log/`,
 translated kernels in `cache/` (named by the hash of PTX, translator and options, safe to delete), and in `manifest/` the list of kernels
 each program used, so that the next run compiles them in parallel at start.
@@ -38,7 +38,8 @@ run_ranks(2, [](int rank, int world, nc::RdmaMesh& mesh, cudaStream_t s) {
 });
 ```
 
-Each rank is a host thread with its own emulated GPU. `src/rdma_mesh.cpp` runs unmodified, proxy thread and start-up self tests included.
+Each rank is a host thread with its own emulated GPU. A test that needs a real process per rank, because it kills one or wants the TCP
+control channel, forks before the first CUDA call: `tests/af/rdma_fault.cu` does that. `src/rdma_mesh.cpp` runs unmodified, proxy thread and start-up self tests included.
 Only libibverbs underneath is replaced: writes are bounds checked against the registered regions, ordering holds within a queue pair and
 not between queue pairs, payloads are read when the write is delivered, and send slots return only through polled completions. Host tests
 of an engine helper without a kernel do not need the emulator.
@@ -67,6 +68,8 @@ and `rand` if it touches streams or events, `EMU_WIRE_US=200` if it communicates
 | `EMU_RACE` | 0 | 1: report shared memory races between threads without a barrier in between (slower) |
 | `EMU_HANG_SEC` | 120 | report a hang, with the position of each waiting thread, after this time without progress |
 | `EMU_WIRE_US`, `EMU_HCAS` | 0, 2 | random delay per RDMA write in microseconds, number of rails |
+| `EMU_RETRY_MS` | 600 | time until a write to a dead peer, queue pair or link completes with "transport retry counter exceeded". The queue pair is then in the error state and flushes everything else, as on hardware |
+| `EMU_RDMA_FAULT` | | faults in the RDMA writes of this process: `drop@S[/R]`, `delay@S=MS`, `err@S[/R]`, `cut@S[=MS]`, comma separated. `S` is the sequence number of the collective, `R` the rail, `r<N>:` in front limits one to emulated device N. See the head of `emu_verbs.cpp`; `gpuemu_rdma_fault(spec)` adds more at run time |
 | `EMU_DEVICES`, `EMU_MEM_GB` | 1, 119.7 | what the program sees (`run_ranks` raises the device count itself) |
 | `EMU_ATS` | 0 | 1: kernels may dereference plain host pointers, as on GB10. Such accesses are not bounds checked |
 | `EMU_JIT_JOBS` | 4 (`run.sh`: 2) | parallel kernel compilations |
@@ -123,4 +126,4 @@ add the missing `__syncwarp()` if they fail there.
 - Caches, cache hints, prefetch, persisting L2 and priorities have no effect.
 - Not supported (hard error): `.func` definitions (inline them), textures and surfaces, dynamic allocation in kernels, add with carry,
   `cudaDeviceGetAttribute` values other than those in `emu_cuda.cpp`, RDMA operations other than write, verbs parent domains (the mesh falls back
-  to a normal protection domain). Several processes as ranks go through `process_vm_writev`; that path has not been tested.
+  to a normal protection domain). Ranks that are separate processes write into each other with `process_vm_writev`.
