@@ -22,5 +22,12 @@
 // --- foundation ---
 AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differs from its off value at startup")
 
+// --- moe ---
+AF_KNOB(AF_MOE_M128, RUNTIME, SAME_BITS, 0, 0, 0, 2, "routed expert tiles: 0 upstream M64 kernels, 1 128 rows x N128 (4 warps, 2 CTAs per SM), 2 128 rows x N256 (8 warps, 1 CTA per SM)")
+AF_KNOB(AF_MOE_M128_W1, RUNTIME, SAME_BITS, -1, -1, -1, 2, "tile mode of the first expert matrix while AF_MOE_M128 is on: 1 or 2, -1 and 0 follow AF_MOE_M128")
+AF_KNOB(AF_MOE_M128_W2, RUNTIME, SAME_BITS, -1, -1, -1, 2, "tile mode of the second expert matrix while AF_MOE_M128 is on: 1 or 2, -1 and 0 follow AF_MOE_M128")
+AF_KNOB(AF_MOE_M128_MIN_T, GRAPH, SAME_BITS, 256, 256, 17, 1048576, "smallest row count that uses AF_MOE_M128; decode batches stay on their upstream path at the default")
+AF_KNOB(AF_MOE_EPI_FAST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "cheaper decoder and epilogue in the 64 row tiles of the first expert matrix (batches that AF_MOE_M128 does not take)")
+
 #undef AF_KNOB
 #undef AF_SKNOB
