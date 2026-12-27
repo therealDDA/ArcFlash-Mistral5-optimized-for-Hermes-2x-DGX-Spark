@@ -18,7 +18,7 @@ if [[ "${1:-}" != --inside ]]; then
     if [[ "$(uname -s)-$(uname -m)" == Linux-aarch64 ]] && command -v nvcc >/dev/null; then exec "$0" --inside "$@"; fi
     vars=(); while IFS= read -r v; do vars+=("$v=${!v}"); done < <(compgen -e | grep -E '^(EMU|NC)_' || true)
     # The image prints a licence banner first; drop everything up to the marker.
-    "$DEV" "$ROOT" env ${vars[@]+"${vars[@]}"} tools/gpuemu/run.sh --inside "$@" 2>&1 | awk 'on; /^gpuemu:begin$/ { on = 1 }'
+    "$DEV" "$ROOT" env ${vars[@]+"${vars[@]}"} tools/gpuemu/run.sh --inside "$@" 2>&1 | awk 'on { print; fflush() } /^gpuemu:begin$/ { on = 1 }'
     exit "${PIPESTATUS[0]}"
 fi
 shift; echo gpuemu:begin
@@ -34,17 +34,17 @@ export EMU_HOME="$ROOT/tools/gpuemu" EMU_CACHE="${EMU_CACHE:-$ROOT/$B/cache}" EM
 BIN="$B/$(basename "${TEST%.*}")"; mkdir -p "$B/log" "$B/manifest"
 if [[ -z $SUITES ]]; then
     export EMU_MANIFEST="${EMU_MANIFEST:-$ROOT/$B/manifest/$(basename "$BIN")}"
-    rc=0; timeout "$LIMIT" "$BIN" "$@" || rc=$?; [[ $rc -eq 124 ]] && echo "time limit of $LIMIT s"; exit "$rc"
+    rc=0; timeout "$LIMIT" stdbuf -oL "$BIN" "$@" || rc=$?; [[ $rc -eq 124 ]] && echo "time limit of $LIMIT s"; exit "$rc"
 fi
 one() {
     local s=$1 log="$B/log/$1.txt" t0 rc=0; t0=$(date +%s); shift
-    EMU_MANIFEST="$ROOT/$B/manifest/$s" timeout "$LIMIT" "$BIN" $BENCH --suites "$s" "$@" > "$log" 2>&1 || rc=$?
+    EMU_MANIFEST="$ROOT/$B/manifest/$s" timeout "$LIMIT" stdbuf -oL "$BIN" $BENCH --suites "$s" "$@" > "$log" 2>&1 || rc=$?
     local ok=PASS; [[ $rc -ne 0 ]] && ok=FAIL; [[ $rc -eq 124 ]] && ok=TIME
     printf '%-4s %-36s %4ds  pass %-3s fail %-3s checker errors %-3s warnings %s\n' "$ok" "$s" "$(($(date +%s) - t0))" "$(grep -c '\[PASS\]' "$log")" "$(grep -c '\[FAIL\]' "$log")" "$(grep -c '^\[gpuemu\] ERROR' "$log")" "$(grep -c '^\[gpuemu\] warning' "$log")"
     [[ $rc -eq 0 ]] || { grep -E -A2 '\[FAIL\]|^\[gpuemu\] (ERROR|fatal|signal)' "$log" | cut -c1-400 | head -12 | sed 's/^/     /'; return 1; }
 }
 export -f one; export B BIN ROOT LIMIT BENCH
 mapfile -t LIST < <("$BIN" --list 2>/dev/null | grep -E '^[a-z0-9_]+$'); SEL=(); IFS=, read -ra PATS <<< "$SUITES"
-for s in "${LIST[@]}"; do for p in "${PATS[@]}"; do [[ $s == $p ]] && { SEL+=("$s"); break; }; done; done
+for s in "${LIST[@]}"; do for p in "${PATS[@]}"; do [[ $s == ${p#test_} ]] && { SEL+=("$s"); break; }; done; done
 [[ ${#SEL[@]} -gt 0 ]] || { echo "no suite matches $SUITES"; printf '  %s\n' "${LIST[@]}"; exit 2; }
 printf '%s\n' "${SEL[@]}" | xargs -P "$P" -I{} bash -c 'one "$@"' _ {} "$@" && echo "all ${#SEL[@]} suites passed" || { echo "some suites failed, logs in $B/log"; exit 1; }
