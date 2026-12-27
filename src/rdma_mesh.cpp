@@ -1,14 +1,22 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_rdma.h"
+
+#include "af_cpu.h"
+#include "af_knobs.h"
+#include "af_rdma_guard.h"
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <mutex>
 #include <pthread.h>
 #include <sched.h>
 #include <string>
@@ -175,6 +183,12 @@ struct SlabLayout {
     size_t data_off(int slot, int rank) const {
         return (static_cast<size_t>(slot) * RDMA_MAX_RANKS + static_cast<size_t>(rank)) * cap;
     }
+    // [AF:AF_PEER_WATCH] question and answer words of the proxies, one cache line per peer, at the end of the unused bytes
+    // below rs_tx_base. The first 512 unused bytes stay free.
+    size_t probe_off(int sender, bool reply) const {
+        return rs_tx_base - (reply ? 1ULL : 2ULL) * RDMA_MAX_RANKS * 64ULL + static_cast<size_t>(sender) * 64ULL;
+    }
+    // [/AF]
     size_t rs_tx_off(int bank, int peer) const {
         return rs_tx_base + (static_cast<size_t>(bank) * RDMA_MAX_RANKS + static_cast<size_t>(peer)) * cap;
     }
@@ -273,6 +287,29 @@ std::vector<std::string> parse_hca_list_env() {
     }
     return out;
 }
+
+// [AF:AF_PEER_WATCH]
+static_assert(sizeof(RdmaGuard::Post) == offsetof(RdmaFlag, pad) && offsetof(RdmaFlag, seq) == 0 &&
+              offsetof(RdmaFlag, nbytes) == offsetof(RdmaGuard::Post, nbytes) && offsetof(RdmaFlag, op) == offsetof(RdmaGuard::Post, op),
+              "RdmaGuard::Post must match RdmaFlag");
+static_assert(RDMA_SLOTS == RdmaGuard::SLOTS && RDMA_MAX_RANKS == RdmaGuard::RANKS && RDMA_MAX_RAILS == RdmaGuard::RAILS &&
+              RDMA_OP_MASK == 0xFFu && RDMA_OP_ALLREDUCE == 0 && RDMA_OP_RS == 5 && RDMA_FLAG_FORCE_1RAIL == 0x100u,
+              "src/af/af_rdma_guard.cpp repeats these values");
+
+RdmaGuard::Limits guard_limits(bool self_test) {
+    RdmaGuard::Limits l;
+    l.silent_ms = af(AF_RDMA_SILENT_MS);
+    l.stall_ms  = af(AF_RDMA_STALL_MS);
+    const int64_t st = af(AF_RDMA_SELFTEST_MS);
+    if (self_test && st > 0) {
+        l.stall_ms  = st;
+        l.silent_ms = l.silent_ms > 0 ? std::min(l.silent_ms, st) : st;
+    }
+    // Ask once a second, more often only when a limit is short (tests)
+    for (int64_t v : {l.silent_ms, l.stall_ms}) if (v > 0) l.probe_ms = std::min(l.probe_ms, std::max<int64_t>(10, v / 10));
+    return l;
+}
+// [/AF]
 #endif
 
 } // namespace
@@ -290,7 +327,48 @@ struct RdmaMesh::Impl {
     std::atomic<bool> stop{false};
     std::thread       proxy_thread;
 
+    // [AF:AF_PEER_WATCH]
+    bool              guard_on = false;
+    RdmaGuard         guard;                    // proxy thread only
+    std::atomic<bool> bad{false};               // the mesh has failed; the proxy leaves its loop through `stop`
+    std::atomic<bool> release{false};           // arrival flags may be faked now
+    std::atomic<bool> leave{false};             // shutdown(): the proxy thread must end
+    std::atomic<bool> live{false};              // the self tests are over
+    std::mutex        fail_mu;
+    std::string       fail_why;
+    std::function<void(const std::string&)> on_fail;
+
+    // Reports to the owner, or lets the self tests fail when there is none yet. Any thread.
+    void fail(const std::string& why) {
+        std::function<void(const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> l(fail_mu);
+            if (bad.load(std::memory_order_relaxed)) return;
+            fail_why = why;
+            cb       = on_fail;
+            bad.store(true, std::memory_order_release);
+            if (!cb) release.store(true, std::memory_order_release);
+        }
+        stop.store(true, std::memory_order_release);
+        if (cb) cb(why);
+    }
+    // [/AF]
+
 #ifdef NC_HAVE_IBVERBS
+    // [AF:AF_PEER_WATCH] replaces std::abort() after a verbs error. Upstream's behaviour when the watch is off.
+    __attribute__((cold, noinline, format(printf, 2, 3))) void fatal(const char* fmt, ...) {
+        if (leave.load(std::memory_order_acquire) && guard_on) return;       // the peer has closed its queue pairs before us
+        char b[256];
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(b, sizeof(b), fmt, ap);
+        va_end(ap);
+        if (!bad.load(std::memory_order_acquire)) std::fprintf(stderr, "[rdma] Rank %d %s\n", rank, b);
+        if (!guard_on) std::abort();
+        fail(b);
+    }
+    // [/AF]
+
     RailState rails[RDMA_MAX_RAILS]{};
     uint32_t  signaled_pending[RDMA_MAX_RAILS]{};
     uint64_t  rs_sig_seq[2]{0ULL, 0ULL};
@@ -343,8 +421,8 @@ struct RdmaMesh::Impl {
         ibv_wc wc[32];
         int n = ibv_poll_cq(rails[r].cq, 32, wc);
         if (n < 0) {
-            std::fprintf(stderr, "[rdma] Rank %d rail %d ibv_poll_cq error (%d)\n", rank, r, n);
-            std::abort();
+            fatal("rail %d ibv_poll_cq error (%d)", r, n);
+            return;
         }
         if (n > 0) {
             signaled_pending[r] = (static_cast<uint32_t>(n) >= signaled_pending[r])
@@ -352,9 +430,8 @@ struct RdmaMesh::Impl {
         }
         for (int i = 0; i < n; ++i) {
             if (wc[i].status != IBV_WC_SUCCESS) {
-                std::fprintf(stderr, "[rdma] Rank %d rail %d WC error: %s (%d)\n",
-                             rank, r, ibv_wc_status_str(wc[i].status), static_cast<int>(wc[i].status));
-                std::abort();
+                fatal("rail %d WC error: %s (%d)", r, ibv_wc_status_str(wc[i].status), static_cast<int>(wc[i].status));
+                return;
             }
             if ((wc[i].wr_id >> 63) != 0ULL) {
                 uint64_t sq = wc[i].wr_id & ~(1ULL << 63);
@@ -408,20 +485,106 @@ struct RdmaMesh::Impl {
             int e = ibv_post_send(rs.qp[peer], cur, &bad);
             if (e == 0) break;
             if (e != ENOMEM) {
-                std::fprintf(stderr, "[rdma] Rank %d rail %d peer %d ibv_post_send failed: %s\n",
-                             rank, r, peer, std::strerror(e));
-                std::abort();
+                fatal("rail %d peer %d ibv_post_send failed: %s", r, peer, std::strerror(e));
+                return;
             }
             if (stop.load(std::memory_order_acquire) || ++retries > 1000000u) {
-                std::fprintf(stderr, "[rdma] Rank %d rail %d peer %d ibv_post_send SQ stuck\n", rank, r, peer);
-                std::abort();
+                fatal("rail %d peer %d ibv_post_send SQ stuck", r, peer);
+                return;
             }
             poll_cq(r);
             cur = bad;
         }
     }
 
-    void proxy_loop() {
+    // [AF:AF_PEER_WATCH]
+    void init_guard() {
+        guard_on = af(AF_PEER_WATCH) != 0;
+        RdmaGuard::View v;
+        v.world = world; v.rank = rank; v.rails = num_rails; v.dual_rail_bytes = dev.dual_rail_bytes;
+        uint8_t* base = static_cast<uint8_t*>(slab.ptr);
+        for (int s = 0; s < RDMA_SLOTS; ++s) {
+            v.post[s] = reinterpret_cast<const RdmaGuard::Post*>(dev.post[s]);
+            for (int p = 0; p < RDMA_MAX_RANKS; ++p)
+                for (int r = 0; r < RDMA_MAX_RAILS; ++r) v.wait[s][p][r] = &dev.wait[s][p][r]->seq;
+        }
+        for (int b = 0; b < 2; ++b) v.tx_done[b] = dev.rs_tx_done[b];
+        for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
+            v.probe[p] = reinterpret_cast<uint64_t*>(base + layout.probe_off(p, false));
+            v.reply[p] = reinterpret_cast<uint64_t*>(base + layout.probe_off(p, true));
+        }
+        guard.init(v, guard_limits(true));
+    }
+
+    // One inline word to a peer, always signaled, so that a dead link shows up as a failed completion.
+    bool post_word(int r, int peer, uint64_t word, uint64_t remote_off) {
+        RailState& rs = rails[r];
+        ibv_sge sg{};
+        sg.addr   = reinterpret_cast<uint64_t>(&word);
+        sg.length = sizeof(word);
+        ibv_send_wr wr{}, *wbad = nullptr;
+        wr.opcode              = IBV_WR_RDMA_WRITE;
+        wr.sg_list             = &sg;
+        wr.num_sge             = 1;
+        wr.send_flags          = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+        wr.wr.rdma.rkey        = rs.peer_rkey[peer];
+        wr.wr.rdma.remote_addr = rs.peer_base[peer] + remote_off;
+        if (ibv_post_send(rs.qp[peer], &wr, &wbad) != 0) return false;       // full queue: the next completion tells why
+        rs.unsignaled[peer] = 0u;
+        signaled_pending[r]++;
+        return true;
+    }
+
+    // Called every 16384 polls once the proxy has had no doorbell for 65536 polls (about 0.1 ms).
+    __attribute__((cold, noinline)) void guard_tick(std::chrono::steady_clock::time_point now, uint64_t next_seq) {
+        // Upstream polls only while a signaled write is pending, 1 in 64, so the errors of all others went unread.
+        for (int r = 0; r < num_rails; ++r) poll_cq(r);
+        if (bad.load(std::memory_order_acquire)) return;
+        if (live.exchange(false, std::memory_order_acq_rel)) guard.set_limits(guard_limits(false), next_seq - 1);
+        const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        const RdmaGuard::Verdict v = guard.tick(ms, next_seq, [this](int peer, int rail, bool is_reply, uint64_t word) {
+            return post_word(rail, peer, word, layout.probe_off(rank, is_reply));
+        });
+        if (v == RdmaGuard::Verdict::OK) return;
+        fatal("%s: %s", v == RdmaGuard::Verdict::LOST ? "a message of the peer never arrived"
+                      : v == RdmaGuard::Verdict::SILENT ? "the peer does not answer" : "the peer makes no progress",
+              guard.status(ms).c_str());
+    }
+
+    // The proxy ends up here when the peer is lost. Closing the queue pairs first keeps late data out and shows the peer an
+    // error. The faked flags let every kernel run to its end on stale data, see RdmaGuard::release.
+    void ghost_loop(uint64_t next_seq) {
+        for (int r = 0; r < num_rails; ++r) {
+            for (int p = 0; p < world; ++p) {
+                ibv_qp_attr at{};
+                at.qp_state = IBV_QPS_ERR;
+                if (rails[r].qp[p]) ibv_modify_qp(rails[r].qp[p], &at, IBV_QP_STATE);
+            }
+        }
+        while (!release.load(std::memory_order_acquire) && !leave.load(std::memory_order_acquire)) usleep(100);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!leave.load(std::memory_order_acquire)) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            next_seq = guard.follow(next_seq);
+            guard.release(next_seq, (ms % 25) >= 20);
+            usleep(20);
+        }
+    }
+
+    void proxy_main() {
+        if (af(AF_RDMA_MLOCK) != 0) {
+            int refused = 0;
+            const size_t n = af_lock_hot_pages({{this, sizeof(*this)}}, &refused);
+            std::printf("[af] Rank %d RDMA proxy on %s, %.1f MiB of its code and data locked%s\n", rank,
+                        af_describe_cpu(af_proxy_cpu()).c_str(), static_cast<double>(n) / 1048576.0,
+                        refused ? " (some pages refused, check ulimit -l)" : "");
+        }
+        const uint64_t next_seq = proxy_loop();
+        if (guard_on && (bad.load(std::memory_order_acquire) || release.load(std::memory_order_acquire))) ghost_loop(next_seq);
+    }
+    // [/AF]
+
+    uint64_t proxy_loop() {
         int pin_cpu = 5;
         if (const char* e = std::getenv("NC_RDMA_PROXY_CPU")) pin_cpu = std::atoi(e);
         if (pin_cpu >= 0) {
@@ -467,6 +630,7 @@ struct RdmaMesh::Impl {
                         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_active).count() > 500) {
                             usleep(50);
                         }
+                        if (guard_on && (idle_polls & 15u) == 0u) guard_tick(now, next_seq); // [AF:AF_PEER_WATCH] idle only
                     }
                 }
                 continue;
@@ -608,6 +772,7 @@ struct RdmaMesh::Impl {
             }
             ++next_seq;
         }
+        return next_seq;
     }
 #endif
 };
@@ -618,11 +783,33 @@ RdmaMesh::~RdmaMesh() { shutdown(); }
 bool RdmaMesh::active() const { return impl_ && impl_->active; }
 const RdmaDevChannel& RdmaMesh::dev() const { return impl_->dev; }
 
+// [AF:AF_PEER_WATCH]
+void RdmaMesh::arm(std::function<void(const std::string&)> on_fail) {
+    std::string why;
+    {
+        std::lock_guard<std::mutex> l(impl_->fail_mu);
+        impl_->on_fail = std::move(on_fail);
+        if (!impl_->bad.load(std::memory_order_relaxed)) {
+            impl_->live.store(true, std::memory_order_release);
+            return;
+        }
+        why = impl_->fail_why;
+    }
+    impl_->on_fail(why);                                 // failed after the last vote of init()
+}
+void RdmaMesh::release_gpu() {
+    impl_->release.store(true, std::memory_order_release);
+    impl_->stop.store(true, std::memory_order_release);
+}
+bool RdmaMesh::failed() const { return impl_->bad.load(std::memory_order_acquire); }
+// [/AF]
+
 void RdmaMesh::shutdown() {
     if (!impl_) return;
     // Drain GPU work before tearing down proxy & MRs so no in-flight GPU kernel hangs on RDMA flags.
     if (impl_->proxy_thread.joinable()) {
         cudaDeviceSynchronize();
+        impl_->leave.store(true, std::memory_order_release); // [AF:AF_PEER_WATCH]
         impl_->stop.store(true, std::memory_order_release);
         impl_->proxy_thread.join();
     }
@@ -949,7 +1136,8 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
 
     // State 5: Start CPU RDMA proxy thread & barrier before running self-tests
     impl_->stop.store(false, std::memory_order_release);
-    impl_->proxy_thread = std::thread([this]() { impl_->proxy_loop(); });
+    impl_->init_guard(); // [AF:AF_PEER_WATCH]
+    impl_->proxy_thread = std::thread([this]() { impl_->proxy_main(); });
     if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, true)) {
         shutdown();
         return false;
@@ -1300,13 +1488,16 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (h3) Round 7 Bet B: Sequence-Parallel DSA Top-K AllGather (uint16_t & int32_t modes, unequal tails + -1 sentinels)
-        if (test_ok && world == 4) {
+        const bool dsa2 = (world == 2) && af(AF_RDMA_SELFTEST_DSA2) != 0; // [AF:AF_RDMA_SELFTEST_DSA2] odd row counts, uneven tails
+        if (test_ok && (world == 4 || dsa2)) {
             constexpr int TOPK_T = 2048;
             for (int mode = 0; mode < 2 && test_ok; ++mode) {
                 const bool use_u16 = (mode == 0);
-                const int T_sp = use_u16 ? 2500 : 1200; // tests full 2048 group + unequal tail (and multi-wave for i32!)
+                const int T_sp = (use_u16 ? 2500 : 1200) + (dsa2 ? 1 : 0); // tests full 2048 group + unequal tail (and multi-wave for i32!)
                 std::vector<int> seg_offs, seg_lens;
                 std::vector<DsaSpRound> rounds;
+                if (dsa2) build_dsa_sp_plan_tp2(T_sp, rank, use_u16, seg_offs, seg_lens, rounds); // [AF:AF_RDMA_SELFTEST_DSA2]
+                else
                 build_dsa_sp_plan(T_sp, rank, use_u16, seg_offs, seg_lens, rounds);
                 int32_t* d_tk = nullptr;
                 if (cudaMalloc(&d_tk, static_cast<size_t>(T_sp) * TOPK_T * sizeof(int32_t)) != cudaSuccess) {
@@ -1464,7 +1655,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     }
 
     // Unanimous vote BEFORE running latency probe or activating RDMA!
-    if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, test_ok)) {
+    if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, test_ok && !impl_->bad.load())) { // [AF:AF_PEER_WATCH]
         if (d_in)   cudaFree(d_in);
         if (d_out)  cudaFree(d_out);
         if (d_gin)  cudaFree(d_gin);

@@ -286,6 +286,18 @@ static void test_guard() {
     a.do_post(64, 0);
     int64_t t = run(170500, 400000, V::STALLED);
     CHECK(t >= 350500 && t < 351600);
+    // The self tests took two collectives. After that the peer loads weights for an hour before its first one: no failure.
+    // Once it has posted, the limit counts again.
+    a = Side(); b = Side(); a.init(0, 2); b.init(1, 2);
+    for (int s = 1; s <= 2; ++s) { a.do_post(64, 0); b.do_post(64, 0); a.wait[s][1][0] = b.wait[s][0][0] = static_cast<uint64_t>(s); }
+    a.g.set_limits({}, 2); b.g.set_limits({}, 2);
+    a.do_post(64, 0);
+    CHECK(run(0, 3600000, V::STALLED) == -1);
+    b.do_post(64, 0); a.wait[3][1][0] = b.wait[3][0][0] = 3;
+    CHECK(run(3600000, 3601000, V::STALLED) == -1);
+    a.do_post(64, 0);
+    t = run(3601000, 4000000, V::STALLED);
+    CHECK(t >= 3781000 && t < 3782100);
     // stall_ms = 0: a live peer may take for ever
     a = Side(); b = Side(); a.init(0, 2, {1000, 30000, 0}); b.init(1, 2);
     a.do_post(64, 0);

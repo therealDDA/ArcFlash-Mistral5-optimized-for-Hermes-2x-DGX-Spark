@@ -1,3 +1,7 @@
+// Modified for ArcFlash (2026), see NOTICE.
+#include "af_cpu.h"
+#include "af_knobs.h"
+#include "af_peer.h"
 #include "nc_config.h"
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
@@ -206,6 +210,7 @@ public:
         c->buf.reserve(4096);
         {
             std::lock_guard<std::mutex> lk(map_mu_);
+            if (failed_) c->dead.store(true, std::memory_order_release); // [AF:AF_PEER_WATCH]
             conns_[fd] = c;
             pending_add_.push_back(c);
         }
@@ -244,7 +249,29 @@ public:
         return !c->dead.load(std::memory_order_acquire);
     }
 
+    // [AF:AF_PEER_WATCH] The other rank is lost. Every open request gets one last line, and enqueue() refuses all further
+    // tokens because the connection counts as dead: the GPU is about to produce meaningless ones.
+    void fail_all(const std::string& line) {
+        std::vector<std::shared_ptr<Conn>> open;
+        {
+            std::lock_guard<std::mutex> lk(map_mu_);
+            failed_ = true;
+            for (auto& kv : conns_) open.push_back(kv.second);
+        }
+        for (auto& c : open) {
+            std::lock_guard<std::mutex> lk(c->mu);
+            if (c->fd < 0 || c->eof_after_flush || c->dead.load(std::memory_order_acquire)) continue; // answered already
+            c->dead.store(true, std::memory_order_release);
+            c->buf.append(line);
+            ssize_t n = send(c->fd, c->buf.data() + c->off, c->buf.size() - c->off, MSG_NOSIGNAL | MSG_DONTWAIT);
+            (void)n;
+        }
+    }
+    // [/AF]
+
 private:
+    bool failed_ = false; // [AF:AF_PEER_WATCH] guarded by map_mu_
+
     void wake() {
         if (wake_fd_ >= 0) {
             uint64_t one = 1;
@@ -425,6 +452,11 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     }();
     AsyncIpcWriter async_writer;
     const bool use_async = env_async_ipc && async_writer.ok();
+    // [AF:AF_PEER_WATCH]
+    nc::PeerWatch::get().on_failure([&async_writer](const std::string&) {
+        async_writer.fail_all("{\"error\":\"the engine lost its other rank and has to be started again\"}\n");
+    });
+    // [/AF]
     std::printf("[daemon] IPC writer mode: %s\n", use_async ? "nonblocking epoll async" : "legacy blocking");
     std::fflush(stdout);
 
@@ -553,10 +585,12 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     };
                 } else {
                     creq.on_token = [cli](int tok) -> bool {
+                        if (nc::af_peer_failed()) return false; // [AF:AF_PEER_WATCH] this writer is off by default
                         std::string msg = "{\"token\":" + std::to_string(tok) + "}\n";
                         return send_all(cli, msg);
                     };
                     creq.on_done = [cli, forced](const nc::GenerationStats& stats) {
+                        if (nc::af_peer_failed()) return; // [AF:AF_PEER_WATCH]
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")
@@ -675,6 +709,14 @@ int main(int argc, char** argv) {
     }
 
     sp.greedy = (sp.temperature <= 1e-6f);
+
+    // [AF:AF_RDMA_CPU_FENCE] before the first thread exists, because threads inherit the mask of their creator
+    if (rt.tp_world > 1 && af(AF_RDMA_CPU_FENCE) != 0) {
+        const int cpu = nc::af_proxy_cpu();
+        const bool ok = nc::af_cpu_fence(cpu);
+        std::printf("[af] %s %s for the RDMA proxy.\n", ok ? "Reserved" : "Could not reserve", nc::af_describe_cpu(cpu).c_str());
+    }
+    // [/AF]
 
     nc::NemoChonkEngine engine;
     if (!engine.init(rt)) {

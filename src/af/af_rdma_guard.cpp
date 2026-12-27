@@ -86,7 +86,8 @@ RdmaGuard::Verdict RdmaGuard::tick(int64_t now, uint64_t next_seq, const Send& s
     // A flag on the other rail can still be on its way: RC repeats a lost packet for up to about 4 s before it gives up.
     if (posted_ms_ >= 0 && now - posted_ms_ >= 10 * lim_.probe_ms) return Verdict::LOST;
     if (lim_.silent_ms > 0 && now - heard_ms_ >= lim_.silent_ms) return Verdict::SILENT;
-    if (lim_.stall_ms > 0 && waited >= lim_.stall_ms) return Verdict::STALLED;
+    const bool started = floor_ == 0 || peer_posted_ > floor_;
+    if (lim_.stall_ms > 0 && waited >= lim_.stall_ms && started) return Verdict::STALLED;
     return Verdict::OK;
 }
 

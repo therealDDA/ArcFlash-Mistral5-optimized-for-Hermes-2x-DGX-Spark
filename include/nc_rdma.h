@@ -1,10 +1,13 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace nc {
@@ -91,6 +94,12 @@ public:
     bool active() const;
     const RdmaDevChannel& dev() const;
     size_t max_bytes() const { return RDMA_SLOT_CAP; }
+
+    // [AF:AF_PEER_WATCH] failure path (include/af_peer.h). Until arm() is called a failure only makes the self tests fail.
+    void arm(std::function<void(const std::string& why)> on_fail); // on_fail runs on the proxy thread, once
+    void release_gpu();   // the proxy stops sending and plays the missing peer, so that no kernel waits for ever
+    bool failed() const;
+    // [/AF]
 
 private:
     struct Impl;

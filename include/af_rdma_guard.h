@@ -8,7 +8,7 @@
 // NIC. That separates four cases:
 //   * the probe itself fails            the link or the peer process is gone; the completion queue reports it within seconds
 //   * the peer has posted this message  it was lost or its rails do not match ours: LOST
-//   * the peer has not posted it yet    a slow peer: wait, up to stall_ms
+//   * the peer has not posted it yet    a slow peer: wait, up to stall_ms. Without limit before its first collective
 //   * no answer at all                  the peer process is stopped or its proxy died: SILENT after silent_ms
 
 #include <cstdint>
@@ -45,7 +45,9 @@ public:
     using Send = std::function<bool(int peer, int rail, bool is_reply, uint64_t word)>;
 
     void init(const View& v, const Limits& l);
-    void set_limits(const Limits& l) { lim_ = l; stall_seq_ = 0; }
+    // The self tests are over and `posted` collectives have run. From now on STALLED needs a peer that has posted at least one
+    // more: until then it may still be loading weights, which has no useful upper limit.
+    void set_limits(const Limits& l, uint64_t posted) { lim_ = l; stall_seq_ = 0; floor_ = posted; }
 
     // next_seq is the collective whose doorbell the proxy waits for, so next_seq - 1 was the last one posted.
     Verdict tick(int64_t now_ms, uint64_t next_seq, const Send& send);
@@ -68,7 +70,7 @@ private:
     View     v_;
     Limits   lim_;
     uint64_t answered_[RANKS]{};
-    uint64_t stall_seq_ = 0, reply_seen_ = 0, peer_posted_ = 0;
+    uint64_t stall_seq_ = 0, reply_seen_ = 0, peer_posted_ = 0, floor_ = 0;
     uint32_t ask_id_ = 0, first_id_ = 0;
     int      peer_ = -1, rail_ = -1;
     int64_t  since_ms_ = 0, asked_ms_ = 0, heard_ms_ = 0, posted_ms_ = -1;
