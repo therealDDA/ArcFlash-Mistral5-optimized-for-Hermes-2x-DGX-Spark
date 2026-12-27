@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "af_upload_ring.h"
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -432,6 +434,9 @@ private:
                                const __nv_bfloat16* d_last_hidden, bool mtp_valid,
                                bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream);
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
+    // [AF:ORDERED_UPLOAD] host to device copy in main_stream_ order. upstream_async picks the upstream call for knob value 0.
+    void af_upload(void* d_dst, const void* h_src, size_t bytes, bool upstream_async = true);
+    // [/AF]
 
     DeviceProfile device_;
     TpCommunicator tp_;
@@ -442,6 +447,7 @@ private:
     std::vector<SequenceState> slots_;
     bool paged_kv_enabled_ = false;
     KvPagePool kv_pool_;
+    AfUploadRing af_ring_; // [AF:ORDERED_UPLOAD] used by the thread that issues the GPU work [/AF]
     std::vector<PrefixCheckpoint> global_prefixes_;
     bool mtp_cache_only_graph_enabled_ = true;
     bool tp4_trunk_graph_enabled_      = false;

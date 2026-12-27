@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -20,6 +21,8 @@
     } while (0)
 
 namespace nc {
+
+class AfUploadRing; // [AF:ORDERED_UPLOAD] include/af_upload_ring.h [/AF]
 
 // Exact FP8 Sparse MQA KV Cache row layout (matching Mistral5 sparse_mqa_fp8_cache.py):
 //   bytes [0..255]   : K quantized to FP8 E4M3 (256 elements)
@@ -301,6 +304,7 @@ struct KvPagePool {
     int       max_slots      = 0;
     int       table_stride   = 0; // (max_seq_len + 255) / 256 (e.g. 4096 for 1M ctx)
     size_t    total_bytes    = 0;
+    AfUploadRing* af_ring    = nullptr; // [AF:ORDERED_UPLOAD] ordered table uploads, owned by the engine [/AF]
 
     std::vector<uint32_t> refcount;
     std::vector<uint32_t> free_list;
