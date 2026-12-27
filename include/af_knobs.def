@@ -22,5 +22,8 @@
 // --- foundation ---
 AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differs from its off value at startup")
 
+// --- trunk ---
+AF_KNOB(AF_GDP_PIPE2, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill: run the GDP prep kernel of the next macro next to the scan of the current one")
+
 #undef AF_KNOB
 #undef AF_SKNOB
