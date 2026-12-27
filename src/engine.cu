@@ -1,6 +1,7 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
-#include "af_knobs.h" // [AF] [/AF]
+#include "af_img_window.h" // [AF]
+#include "af_knobs.h" // [/AF]
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
@@ -11983,6 +11984,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int total_new_img_tokens        = 0;
         int vision_cached_boundary      = 0;
         bool vision_pending             = false;
+        AfImgWindow af_win;             // [AF:AF_IMG_EMBED_WINDOW] [/AF]
 
         ~ActiveSession() {
             if (owns_img_embeds && d_all_img_embeds) cudaFree(d_all_img_embeds);
@@ -12134,6 +12136,37 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     };
 
     int prefill_rr = 0;
+
+    // [AF:AF_IMG_EMBED_WINDOW] buffers for the image rows that one chunk can touch, instead of all images of the prompt
+    auto af_window_open = [&](int s) -> bool {
+        auto& sess = *active[s];
+        const auto& vc = vision_cfg_;
+        std::vector<int> tokens;
+        for (size_t k : sess.uncached_img_indices) {
+            const auto& img = sess.req.images[k];
+            tokens.push_back(((img.height / vc.patch_size) / vc.spatial_merge_size) * ((img.width / vc.patch_size) / vc.spatial_merge_size));
+        }
+        sess.af_win.start(sess.req.prompt_ids, sess.vision_cached_boundary, vc.image_token_id, tokens, weights_.rt.max_batch_tokens);
+        void *emb = nullptr, *idx = nullptr;
+        const size_t idx_bytes = sess.req.prompt_ids.size() * sizeof(int);
+        if (cudaMalloc(&emb, static_cast<size_t>(sess.af_win.capacity()) * weights_.cfg.dim * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&idx, idx_bytes) != cudaSuccess) {
+            if (emb) cudaFree(emb);
+            sess.af_win = {};
+            return false;
+        }
+        NC_CUDA_CHECK(cudaMemsetAsync(idx, 0xFF, idx_bytes, main_stream_));  // -1: text
+        sess.d_all_img_embeds     = static_cast<__nv_bfloat16*>(emb);
+        sess.d_img_embed_idx_full = static_cast<int*>(idx);
+        sess.owns_img_embeds = sess.owns_img_idx = true;
+        return true;
+    };
+    auto af_window_row = [&](ActiveSession& sess) -> int {
+        const int64_t off = sess.af_win.place(sess.prefill_pos);
+        if (off < 0) throw std::runtime_error("[vision] image window has no room");  // excluded by its capacity
+        return static_cast<int>(off);
+    };
+    // [/AF]
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
         // 1. Admit pending requests into free slots with Mistral Hybrid Prefix Affinity!
@@ -12644,6 +12677,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const bool can_run_adm = (cnt_decoding == 0) || (adm_credit_ms >= 0.0);
         bool ran_adm_quantum = false;
 
+        // [AF:AF_IMG_EMBED_WINDOW] the next chunk of a prompt needs images that are not encoded yet
+        for (int s = 0; s < num_slots; ++s) {
+            if (active[s] && !active[s]->prefill_done && active[s]->af_win.needs(active[s]->prefill_pos)) active[s]->vision_pending = true;
+        }
+        // [/AF]
         // 2.0 Resumable VisionCursor (0 MiB extra scratch, sublayer-yielding under active decode!)
         if (can_run_adm && has_vision_) {
             if (vis_cursor.active && (!active[vis_cursor.slot_id] || !active[vis_cursor.slot_id]->vision_pending)) {
@@ -12654,6 +12692,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     int s = (prefill_rr + k) % num_slots;
                     if (active[s] && !active[s]->prefill_done && active[s]->vision_pending) {
                         auto& sess = *active[s];
+                        // [AF:AF_IMG_EMBED_WINDOW]
+                        if (sess.d_all_img_embeds == nullptr && af(AF_IMG_EMBED_WINDOW) != 0 && !af_window_open(s)) {
+                            sess.stats.error = "vision: no memory for the image embeddings";
+                            finish_session(s);
+                            break;
+                        }
+                        // [/AF]
                         if (sess.d_all_img_embeds == nullptr) {
                             if (vision_slab_owner_slot < 0 && scratch_.vision_embed_slab != nullptr &&
                                 sess.total_new_img_tokens <= scratch_.vision_embed_cap) {
@@ -12671,6 +12716,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         vis_cursor.img_list_pos = 0;
                         vis_cursor.embed_offset = 0;
                         vis_cursor.cur          = {};
+                        // [AF:AF_IMG_EMBED_WINDOW]
+                        if (sess.af_win.on()) {
+                            vis_cursor.img_list_pos = static_cast<size_t>(sess.af_win.next_image());
+                            vis_cursor.embed_offset = af_window_row(sess);
+                        }
+                        // [/AF]
                         break;
                     }
                 }
@@ -12698,6 +12749,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         break;
                     }
                     // [/AF]
+                    // [AF:AF_IMG_EMBED_WINDOW]
+                    if (img_done && sess.af_win.on()) {
+                        int first = 0;
+                        std::vector<int> idx;
+                        sess.af_win.placed(vis_cursor.embed_offset, first, idx);
+                        if (!idx.empty()) NC_CUDA_CHECK(cudaMemcpyAsync(sess.d_img_embed_idx_full + first, idx.data(), idx.size() * sizeof(int), cudaMemcpyHostToDevice, main_stream_));
+                        if (sess.af_win.needs(sess.prefill_pos)) {
+                            vis_cursor.img_list_pos++;
+                            vis_cursor.embed_offset = af_window_row(sess);
+                            vis_cursor.cur          = {};
+                        } else {
+                            sess.vision_pending = false;
+                            vis_cursor = {};
+                        }
+                    } else // [/AF]
                     if (img_done) {
                         vis_cursor.embed_offset += n_m;
                         vis_cursor.img_list_pos++;
