@@ -1,4 +1,7 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
+#include "af_knobs.h" // [AF]
+#include "af_trunk.h" // [AF]
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
@@ -1822,10 +1825,15 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
         // 2. Partition T_long into causal-balanced contiguous <=512-row segments (1/TP DSA compute/rank).
         const bool use_u16 = (start_pos + T <= 65535);
+        // [AF:DSA_AG_PACK] [AF:DSA_AG_STREAM] positions of 65535 and more: send them as 16 + b bits (512-row rounds, which pack
+        // implies), and gather every round behind the scoring of the next one instead of all rounds after the last one
+        const bool af_pack   = !use_u16 && tp_.world() == 2 && af(AF_DSA_AG_PACK) != 0 && af_dsa_high_bits(int64_t(start_pos) + T) >= 0;
+        const bool af_stream = !use_u16 && tp_.world() == 2 && (af_pack || af(AF_DSA_AG_STREAM) != 0);
+        // [/AF]
         std::vector<int> seg_offs, seg_lens;
         std::vector<DsaSpRound> sp_rounds;
         if (tp_.world() == 2) {
-            build_dsa_sp_plan_tp2(T_long, tp_.rank(), use_u16, seg_offs, seg_lens, sp_rounds);
+            build_dsa_sp_plan_tp2(T_long, tp_.rank(), use_u16 || af_pack, seg_offs, seg_lens, sp_rounds); // [AF:DSA_AG_PACK]
         } else {
             build_dsa_sp_plan(T_long, tp_.rank(), use_u16, seg_offs, seg_lens, sp_rounds);
         }
@@ -1852,7 +1860,7 @@ void NemoChonkEngine::run_sparse_mqa_layer(
         // 3. Stream-pipeline per-round DSA scoring (main_stream_) with packed uint16_t AG (rdma_stream_)!
         //    Rounds 0..N-2 AG hide 100% behind scoring of rounds 1..N-1 (even on 16K Chunk 2 where t_short==0!),
         //    and the final round hides behind kv_write + dense_bq8_h8. Preserves rdma_done_ev_ on shortcut_allgather.
-        if (use_u16) {
+        if (use_u16 || af_stream) { // [AF:DSA_AG_STREAM]
             int own_off = 0;
             const int my_r = tp_.rank();
             for (size_t ri = 0; ri < sp_rounds.size(); ++ri) {
@@ -1877,10 +1885,15 @@ void NemoChonkEngine::run_sparse_mqa_layer(
                 }
                 NC_CUDA_CHECK(cudaEventRecord(dsa_local_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, dsa_local_ready_ev_, 0));
+                if (af_pack) launch_af_dsa_topk_allgather_packed( // [AF:DSA_AG_PACK]
+                    tp_.rdma_dev(),
+                    scratch_.idx_topk + static_cast<size_t>(t_short) * dsa_topk,
+                    dsa_topk, sp_rounds[ri], int64_t(start_pos) + T, rdma_stream_);
+                else // [/AF]
                 launch_rdma_dsa_topk_allgather(
                     tp_.rdma_dev(),
                     scratch_.idx_topk + static_cast<size_t>(t_short) * dsa_topk,
-                    dsa_topk, &sp_rounds[ri], 1, true, rdma_stream_);
+                    dsa_topk, &sp_rounds[ri], 1, use_u16, rdma_stream_); // [AF:DSA_AG_STREAM] was true
             }
             NC_CUDA_CHECK(cudaEventRecord(dsa_ag_done_ev_, rdma_stream_));
         } else {
