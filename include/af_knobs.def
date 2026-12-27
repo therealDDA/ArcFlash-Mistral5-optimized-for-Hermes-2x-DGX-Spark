@@ -29,6 +29,9 @@ AF_KNOB(AF_DSA_AG_STREAM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill past 64K: gat
 AF_KNOB(AF_DSA_AG_PACK, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill past 64K: send DSA top-k positions with 17 to 24 bits, implies AF_DSA_AG_STREAM")
 AF_KNOB(AF_GDP_PIPE2, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill: run the GDP prep kernel of the next macro next to the scan of the current one")
 AF_KNOB(AF_BALANCED_CHUNKS, RUNTIME, PREFILL_NUM, 0, 0, 0, 1, "idle prefill: equal chunks instead of full chunks and a short last one (TP=2)")
+// --- e2e ---
+AF_KNOB(AF_TINY_MODEL, BOOT, SAME_BITS, 0, 0, 0, 1, "tests only: accept a checkpoint with Flash dimensions and any number of blocks as a Flash model (tools/tinymodel)")
+AF_SKNOB(AF_E2E_TAP, BOOT, "", "tests only: file that receives the final hidden state of every committed row (include/af_tap.h)")
 
 #undef AF_KNOB
 #undef AF_SKNOB
