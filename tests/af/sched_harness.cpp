@@ -1,0 +1,738 @@
+// Scheduler tests on a toy model (see toy_engine.h and sched.mk).
+//
+//   sched_harness                 every case, first with its fix switched off, then with it on
+//   sched_harness -k name         only cases whose name contains `name`
+//   sched_harness --one name      one case in this process, knobs and EMU_STREAMS from the environment
+//
+// Each case runs in a process of its own. With the fix off the case has to fail in the way the table says. A case that passes with
+// the fix off would prove nothing, so that is an error too.
+#include "toy_engine.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#define private public
+#include "nc_engine.h"
+#undef private
+
+using namespace nc;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// test bench
+// ---------------------------------------------------------------------------------------------------------------------
+static int g_fails = 0;
+#define CHECK(c, ...) do { if (!(c)) { ++g_fails; std::printf("  FAIL line %d: %s  ", __LINE__, #c); std::printf(" " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+struct Reply {
+    std::vector<int> toks;
+    GenerationStats st;
+    bool done = false;
+    long t_submit = 0, t_first = 0, t_done = 0;  // toy.work
+};
+struct Ask {
+    std::vector<int> prompt;
+    int max_tokens = 24;
+    bool greedy = false;
+    std::vector<ToyImage> images;
+    ToyThink think;
+    std::vector<int> stop = {2};
+    std::vector<int> prediction;
+    int suffix = 0;
+    std::function<bool()> cancelled;
+};
+
+struct Bench {
+    std::unique_ptr<NemoChonkEngine> e = std::make_unique<NemoChonkEngine>();
+    std::atomic<bool> stop{false};
+    std::thread sched;
+    std::mutex m;
+    std::condition_variable cv;
+    explicit Bench(int slots, int max_seq = 16384, int max_batch = 4096) {
+        RuntimeConfig rt;
+        rt.max_slots = slots;
+        rt.max_seq_len = max_seq;
+        rt.max_batch_tokens = max_batch;
+        rt.mtp_steps = 4;
+        e->init(rt);
+    }
+    void start() { sched = std::thread([this] { cudaSetDevice(0); e->run_concurrent_scheduler(stop); }); }
+    ConcurrentRequest request(const Ask& a, std::shared_ptr<Reply> r) {
+        ConcurrentRequest q;
+        q.prompt_ids = a.prompt;
+        q.prediction_ids = a.prediction;
+        q.params.max_tokens = a.max_tokens;
+        q.params.greedy = a.greedy;
+        q.params.temperature = a.greedy ? 0.0f : 1.0f;
+        q.params.stop_token_ids = a.stop;
+        q.cache_before_suffix = a.suffix;
+        q.cancelled = a.cancelled;
+        q.think_budget.init(a.think.budget, a.think.open, a.think.close, a.think.inside);
+        for (const auto& im : a.images) { ImageInput i; i.height = im.height; i.width = im.width; i.rgb_chw = im.rgb; q.images.push_back(i); }
+        q.on_token = [r](int t) { if (r->toks.empty()) r->t_first = toy.work; r->toks.push_back(t); return true; };
+        q.on_done = [this, r](const GenerationStats& s) {
+            std::lock_guard<std::mutex> l(m);
+            r->st = s; r->t_done = toy.work; r->done = true;
+            cv.notify_all();
+        };
+        return q;
+    }
+    std::shared_ptr<Reply> submit(const Ask& a) {
+        auto r = std::make_shared<Reply>();
+        r->t_submit = toy.work;
+        e->enqueue_request(request(a, r));
+        return r;
+    }
+    bool wait(const std::vector<std::shared_ptr<Reply>>& rs, double seconds = 60) {
+        std::unique_lock<std::mutex> l(m);
+        const bool ok = cv.wait_for(l, std::chrono::duration<double>(seconds), [&] { for (auto& r : rs) if (!r->done) return false; return true; });
+        if (!ok) {
+            std::printf("  HANG: not every request finished within %.0f s\n", seconds);
+            std::fflush(stdout);
+            std::_Exit(4);
+        }
+        return ok;
+    }
+    void finish(bool check_prefixes = true) {
+        stop = true;
+        { std::lock_guard<std::mutex> l(e->queue_mu_); e->queue_cv_.notify_all(); }
+        sched.join();
+        cudaSetDevice(0);
+        toy_shutdown(*e);
+        CHECK(e->kv_pool_.verify_invariants());
+        std::vector<uint32_t> refs(e->kv_pool_.page_capacity, 0);
+        for (const auto& gp : e->global_prefixes_) for (uint32_t p : gp.pages) ++refs[p];
+        for (const auto& sp : e->kv_pool_.slot_pages) for (uint32_t p : sp) ++refs[p];
+        CHECK(refs == e->kv_pool_.refcount, "page reference counts do not match their owners");
+        if (check_prefixes) CHECK(toy_check_prefixes(*e) == 0, "a stored prefix is wrong");
+        CHECK(toy.kv_bad == 0, "%ld KV rows of another position", toy.kv_bad.load());
+        CHECK(toy.kv_oob == 0, "%ld KV rows outside the slot's pages", toy.kv_oob.load());
+        CHECK(toy.mtp_bad == 0, "%ld wrong drafter rows", toy.mtp_bad.load());
+        CHECK(toy.hidden_bad == 0, "%ld drafter starts from another position", toy.hidden_bad.load());
+        CHECK(toy.rank_diff == 0, "%ld steps differ between the ranks", toy.rank_diff.load());
+    }
+    // may_end_early: the pool may run out, so the reply can be a beginning of the right one or an error
+    void expect(const Ask& a, const Reply& r, bool may_end_early = false) {
+        auto want = toy_oracle(a.prompt, a.max_tokens, a.images, a.think, a.stop);
+        if (may_end_early && r.toks.size() < want.size()) want.resize(r.toks.size());
+        else CHECK(r.st.error.empty(), "%s", r.st.error.c_str());
+        size_t i = 0;
+        while (i < want.size() && i < r.toks.size() && want[i] == r.toks[i]) ++i;
+        CHECK(want == r.toks, "reply to a prompt of %zu tokens: %zu tokens, expected %zu, first difference at %zu", a.prompt.size(),
+              r.toks.size(), want.size(), i);
+    }
+};
+
+static std::vector<int> text(int seed, int n) {
+    std::mt19937 rng(seed);
+    std::vector<int> v(n);
+    for (int& t : v) t = toy_word(static_cast<int>(rng() % 800));
+    return v;
+}
+static std::vector<int> operator+(std::vector<int> a, const std::vector<int>& b) { a.insert(a.end(), b.begin(), b.end()); return a; }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// cases
+// ---------------------------------------------------------------------------------------------------------------------
+struct Case {
+    const char* name;
+    const char* off;      // environment that switches the fix off
+    const char* env;      // environment of both runs
+    const char* defect;   // what the off run shows
+    std::function<void()> run;
+};
+static std::vector<Case>& cases();
+
+// Eight prompts, four slots, everything mixed: the whole scheduler has to give the same text as the sequential model.
+static void mixed_load() {
+    Bench b(4);
+    std::vector<Ask> asks;
+    std::mt19937 rng(5);
+    const std::vector<int> shared = text(1000, 3000);
+    for (int i = 0; i < 16; ++i) {
+        Ask a;
+        const int kind = i % 4;
+        a.prompt = kind == 0 ? text(i, 1 + rng() % 200) : kind == 1 ? shared + text(i, 1 + rng() % 600) : text(i, 300 + rng() % 7000);
+        a.max_tokens = 1 + rng() % 90;
+        a.greedy = i % 5 == 0;
+        asks.push_back(a);
+    }
+    b.start();
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (size_t i = 0; i < asks.size(); ++i) {
+        rs.push_back(b.submit(asks[i]));
+        if (i % 5 == 4) b.wait({rs[i - 2]});
+    }
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    std::printf("  fused steps %ld, eager steps %ld\n", toy.fused_steps.load(), toy.eager_steps.load());
+    CHECK(toy.fused_steps > 0 && toy.eager_steps > 0);
+}
+
+// Upstream issue 38: two prompts are prefilled chunk by chunk in turn, and nothing waits between the chunks.
+static void issue38() {
+    Bench b(4);
+    std::vector<Ask> asks(4);
+    for (int i = 0; i < 4; ++i) { asks[i].prompt = text(50 + i, 3600 + 700 * i); asks[i].max_tokens = 8; }
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (int i = 0; i < 4; ++i) b.expect(asks[i], *rs[i]);
+}
+
+// Greedy lanes whose drafts are all accepted need catch-up rows for the drafter in every step.
+static void catchup_upload() {
+    Bench b(8);
+    std::vector<Ask> asks(8);
+    for (int i = 0; i < 8; ++i) { asks[i].prompt = text(80 + i, 40 + i); asks[i].max_tokens = 200; asks[i].greedy = i % 2 == 0; asks[i].stop = {-1}; }
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+}
+
+// A pool that is too small for the load, without the admission check. Growth fails in the middle, and must leave no trace.
+static void tight_pool() {
+    Bench b(4);
+    std::vector<Ask> asks;
+    std::mt19937 rng(9);
+    for (int i = 0; i < 12; ++i) {
+        Ask a;
+        a.prompt = text(200 + i, 200 + rng() % 5000);
+        a.max_tokens = 20 + rng() % 400;
+        a.greedy = i % 3 == 0;
+        a.stop = {-1};
+        asks.push_back(a);
+    }
+    b.start();
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (size_t i = 0; i < asks.size(); ++i) {
+        rs.push_back(b.submit(asks[i]));
+        if (i >= 6) b.wait({rs[i - 6]});
+    }
+    b.wait(rs);
+    b.finish();
+    int whole = 0;
+    for (size_t i = 0; i < asks.size(); ++i) {
+        b.expect(asks[i], *rs[i], true);
+        whole += static_cast<int>(rs[i]->toks.size()) == asks[i].max_tokens;
+    }
+    std::printf("  %d of %zu replies are complete\n", whole, asks.size());
+    CHECK(whole >= 6);
+}
+
+// Replies that outgrow the pool while they are decoded. The lane without a page must not write.
+static void decode_without_pages() {
+    Bench b(4);
+    std::vector<Ask> asks(4);
+    for (int i = 0; i < 4; ++i) { asks[i].prompt = text(300 + i, 700); asks[i].max_tokens = 2500; asks[i].stop = {-1}; }
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs);
+    b.finish();
+    int whole = 0;
+    for (int i = 0; i < 4; ++i) { b.expect(asks[i], *rs[i], true); whole += rs[i]->toks.size() == 2500; }
+    std::printf("  %d of 4 replies are complete\n", whole);
+    CHECK(whole >= 1);
+}
+
+// The matched prefix owns the whole pool, and the copy of its last page needs one more.
+static void restore_evicts_source() {
+    Bench b(2);
+    Ask first;
+    first.prompt = text(400, 3700);
+    first.max_tokens = 250;
+    first.stop = {-1};
+    b.start();
+    auto r1 = b.submit(first);
+    b.wait({r1});
+    Ask next;
+    next.prompt = first.prompt + std::vector<int>(r1->toks.begin(), r1->toks.end() - 1) + text(401, 20);
+    next.max_tokens = 20;
+    auto r2 = b.submit(next);
+    b.wait({r2});
+    b.finish();
+    b.expect(first, *r1);
+    b.expect(next, *r2);
+}
+
+// A prompt that has to wait for pages must not cost the stored prefixes that cannot help it.
+static void exhaustion_keeps_prefixes() {
+    Bench b(3);
+    Ask sys, big, again;
+    sys.prompt = text(500, 1000);
+    sys.max_tokens = 1;
+    Ask hold;                                     // keeps the pages of sys.prompt and most of the pool
+    hold.prompt = sys.prompt + text(501, 5000);
+    hold.max_tokens = 700;
+    hold.stop = {-1};
+    big.prompt = text(502, 7000);
+    big.max_tokens = 4;
+    again.prompt = sys.prompt + text(503, 100);
+    again.max_tokens = 4;
+    b.start();
+    auto r0 = b.submit(sys);
+    b.wait({r0});
+    auto r1 = b.submit(hold);
+    while (r1->t_first == 0) std::this_thread::yield();
+    auto r2 = b.submit(big);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto r3 = b.submit(again);
+    b.wait({r1, r2, r3});
+    b.finish();
+    b.expect(hold, *r1);
+    b.expect(again, *r3);
+    CHECK(r3->st.cached_tokens >= 1000, "only %d tokens of a stored prefix were found", r3->st.cached_tokens);
+}
+
+// More prompts than the pool can hold at once.
+static void over_admission() {
+    Bench b(4);
+    std::vector<Ask> asks(6);
+    for (int i = 0; i < 6; ++i) { asks[i].prompt = text(600 + i, 7000); asks[i].max_tokens = 12; }
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs, 20);
+    b.finish();
+    for (int i = 0; i < 6; ++i) b.expect(asks[i], *rs[i]);
+}
+
+// Prompts that can never run end with an error instead of blocking the server.
+static void impossible_prompts() {
+    Bench b(2);
+    Ask window, pool, ok;
+    window.prompt = text(700, 16383);
+    pool.prompt = text(701, 9000);
+    ok.prompt = text(702, 500);
+    b.start();
+    auto r1 = b.submit(window), r2 = b.submit(pool), r3 = b.submit(ok);
+    b.wait({r1, r2, r3}, 20);
+    b.finish();
+    b.expect(ok, *r3);
+    CHECK(r1->toks.empty() && r1->st.error.rfind("context_length_exceeded", 0) == 0, "%s", r1->st.error.c_str());
+    CHECK(r2->toks.empty() && r2->st.error.rfind("context_exceeds_pool", 0) == 0, "%s", r2->st.error.c_str());
+}
+
+// The user edits the last message: everything up to the last [INST] has to be found again.
+static void turn_checkpoint() {
+    Bench b(2);
+    const std::vector<int> head = text(800, 3000) + std::vector<int>{3};
+    Ask a, c;
+    a.prompt = head + text(801, 300);
+    c.prompt = head + text(802, 280);
+    b.start();
+    auto r1 = b.submit(a);
+    b.wait({r1});
+    auto r2 = b.submit(c);
+    b.wait({r2});
+    b.finish();
+    b.expect(a, *r1);
+    b.expect(c, *r2);
+    CHECK(r2->st.cached_tokens == 3001, "found %d tokens, expected 3001", r2->st.cached_tokens);
+}
+
+// A direct answer ends its prompt with two tokens that the next turn does not contain.
+static void transient_suffix() {
+    Bench b(2);
+    const std::vector<int> suffix = {34, 35};
+    std::vector<int> hist = text(810, 2000);
+    b.start();
+    int cached = 0;
+    for (int turn = 0; turn < 4; ++turn) {
+        Ask a;
+        a.prompt = hist + suffix;
+        a.suffix = 2;
+        a.max_tokens = 30;
+        a.stop = {-1};
+        auto r = b.submit(a);
+        b.wait({r});
+        b.expect(a, *r);
+        if (turn > 0) CHECK(r->st.cached_tokens == cached, "turn %d found %d tokens, expected %d", turn, r->st.cached_tokens, cached);
+        cached = static_cast<int>(hist.size());
+        hist = hist + r->toks + text(820 + turn, 150);
+    }
+    b.finish();
+}
+
+// Follow-ups have to draft from the first step, whatever the last step of the reply before looked like.
+static void stopped_reply_drafts() {
+    Bench b(2);
+    b.start();
+    int followups = 0;
+    for (int i = 0; i < 12; ++i) {
+        Ask a, c;
+        a.prompt = text(900 + i, 100);
+        a.max_tokens = 5 + i;
+        a.greedy = i % 2 == 0;
+        a.stop = {-1};
+        auto r = b.submit(a);
+        b.wait({r});
+        c.prompt = a.prompt + r->toks + text(950 + i, 50);
+        c.max_tokens = 40;
+        c.stop = {-1};
+        auto r2 = b.submit(c);
+        b.wait({r2});
+        b.expect(a, *r);
+        b.expect(c, *r2);
+        CHECK(r2->st.cached_tokens >= static_cast<int>(a.prompt.size() + r->toks.size()) - 1, "found %d", r2->st.cached_tokens);
+        CHECK(r2->st.mtp_drafted > 0, "the follow-up to a reply of %d tokens did not draft", a.max_tokens);
+        ++followups;
+    }
+    b.finish();
+    CHECK(followups == 12);
+}
+
+// Two images whose floats differ only in the signs of two odd pixels have the same 64-bit hash.
+static void image_hash() {
+    Bench b(2);
+    ToyImage x;
+    x.height = x.width = 56;
+    x.rgb.resize(3 * 56 * 56);
+    for (size_t i = 0; i < x.rgb.size(); ++i) x.rgb[i] = 0.25f + static_cast<float>(i % 97) / 200.0f;
+    ToyImage y = x;
+    y.rgb[101] = -y.rgb[101];
+    y.rgb[2001] = -y.rgb[2001];
+    const std::vector<int> head = text(1000, 300), img(4, TOY_IMG), tail = text(1001, 60);
+    Ask a, c;
+    a.prompt = c.prompt = head + img + tail;
+    a.images = {x};
+    c.images = {y};
+    b.start();
+    auto r1 = b.submit(a);
+    b.wait({r1});
+    auto r2 = b.submit(c);
+    b.wait({r2});
+    auto r3 = b.submit(a);
+    b.wait({r3});
+    b.finish();
+    b.expect(a, *r1);
+    b.expect(c, *r2);
+    b.expect(a, *r3);
+    CHECK(r2->st.cached_tokens < 304, "the second image was taken for the first one");
+    CHECK(r3->st.cached_tokens >= 304, "a repeated image was not found, %d tokens cached", r3->st.cached_tokens);
+}
+
+// A client that leaves during a long prefill.
+static void cancel_prefill() {
+    Bench b(2);
+    Ask a;
+    a.prompt = text(1100, 15000);
+    const long quit_at = 5000L * toy_blocks();
+    a.cancelled = [quit_at] { return toy.prefill_rows.load() > quit_at; };
+    b.start();
+    auto r1 = b.submit(a);
+    b.wait({r1});
+    const long done = toy.prefill_rows.load();
+    CHECK(done <= 9000L * toy_blocks(), "%ld rows were computed after the client had left at %ld", done / toy_blocks(), quit_at / toy_blocks());
+    CHECK(r1->toks.empty());
+    a.cancelled = nullptr;
+    auto r2 = b.submit(a);
+    b.wait({r2});
+    b.finish();
+    b.expect(a, *r2);
+    CHECK(r2->st.cached_tokens >= 4096, "the finished chunks were lost, %d tokens cached", r2->st.cached_tokens);
+}
+
+// The thinking budget closes the reasoning in the middle of an accepted draft.
+static void think_budget() {
+    Bench b(3);
+    std::vector<Ask> asks;
+    for (int i = 0; i < 12; ++i) {
+        Ask a;
+        a.prompt = text(1200 + i, 60);
+        a.max_tokens = 80;
+        a.greedy = i % 2 == 0;
+        a.stop = {-1};
+        a.think.budget = 6 + i;
+        a.think.open = 34;
+        a.think.close = 35;
+        a.think.inside = true;
+        asks.push_back(a);
+    }
+    std::vector<std::shared_ptr<Reply>> rs;
+    b.start();
+    for (auto& a : asks) { rs.push_back(b.submit(a)); if (rs.size() % 3 == 0) b.wait(rs); }
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+}
+
+// With AF_PREFILL_ORDER a short prompt does not wait for the chunks of a long one in turn.
+static void prefill_order() {
+    Bench b(4);
+    std::vector<Ask> asks(4);
+    for (int i = 0; i < 4; ++i) { asks[i].prompt = text(1300 + i, i == 3 ? 1500 : 12000 + 500 * i); asks[i].max_tokens = 4; }
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (int i = 0; i < 4; ++i) b.expect(asks[i], *rs[i]);
+    const long limit = 1600L * toy_blocks();
+    CHECK(rs[3]->t_first <= limit, "the short prompt got its first token after %ld rows of work", rs[3]->t_first / toy_blocks());
+    long sum = 0;
+    for (int i = 0; i < 3; ++i) sum += rs[i]->t_first / toy_blocks();
+    std::printf("  mean rows of work before the first token of a long prompt: %ld\n", sum / 3);
+}
+
+// Four replies outgrow the pool. With AF_PARK they take turns and all of them end.
+static void park() {
+    Bench b(4);
+    std::vector<Ask> asks(4);
+    for (int i = 0; i < 4; ++i) { asks[i].prompt = text(1400 + i, 700); asks[i].max_tokens = 2500; asks[i].stop = {-1}; }
+    asks[1].think = {900, 34, 35, true};
+    asks[2].greedy = true;
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (int i = 0; i < 4; ++i) {
+        b.expect(asks[i], *rs[i]);
+        CHECK(rs[i]->st.generated_tokens == static_cast<int>(rs[i]->toks.size()) && rs[i]->st.prompt_tokens == 700);
+    }
+}
+
+// Submits `late` from another thread when `block` of the first big prefill chunk runs, and holds that block until then.
+struct Interrupt {
+    std::atomic<bool> hit{false}, sent{false};
+    std::thread t;
+    Interrupt(Bench& b, int block, std::vector<Ask> late, std::vector<std::shared_ptr<Reply>>& out) {
+        toy_on_block = [this, block](int, int, int rows, int at) {
+            if (rows <= 2048 || at != block || hit.exchange(true)) return;
+            while (!sent) std::this_thread::yield();
+        };
+        t = std::thread([&b, this, late, &out] {
+            while (!hit) std::this_thread::yield();
+            for (const auto& a : late) out.push_back(b.submit(a));
+            sent = true;
+        });
+    }
+    ~Interrupt() { t.join(); toy_on_block = nullptr; }
+};
+
+// A short request arrives while an idle 16K chunk runs.
+static void prefill_yield() {
+    Bench b(4, 32768, 16384);
+    Ask big, small;
+    big.prompt = text(1500, 16000);
+    big.max_tokens = 30;
+    small.prompt = text(1501, 300);
+    small.max_tokens = 150;
+    small.stop = {-1};
+    std::vector<std::shared_ptr<Reply>> late;
+    b.start();
+    std::shared_ptr<Reply> r;
+    {
+        Interrupt i(b, 3, {small}, late);
+        r = b.submit(big);
+        i.t.join();
+        i.t = std::thread([] {});
+        b.wait({r, late[0]});
+    }
+    b.finish();
+    b.expect(big, *r);
+    b.expect(small, *late[0]);
+    const long waited = late[0]->t_first - late[0]->t_submit;
+    std::printf("  first token of the short request after %ld rows x blocks, the whole chunk is %ld\n", waited, 16000L * toy_blocks());
+    CHECK(waited <= 16000L * 6 + 300L * toy_blocks());
+    CHECK(late[0]->t_done < r->t_first, "the short reply waited for the long prompt");
+}
+
+// Several short prompts, packed and single, and long ones arrive while a chunk is paused.
+static void prefill_yield_mix() {
+    Bench b(6, 32768, 16384);
+    Ask big;
+    big.prompt = text(1600, 20000);
+    big.max_tokens = 60;
+    std::vector<Ask> more;
+    for (int i = 0; i < 9; ++i) {
+        Ask a;
+        a.prompt = text(1610 + i, i % 3 == 0 ? 2040 : i % 3 == 1 ? 90 + i : (i == 2 ? 5000 : 200));
+        a.max_tokens = 10 + 13 * i;
+        a.greedy = i % 2 == 0;
+        more.push_back(a);
+    }
+    std::vector<std::shared_ptr<Reply>> late;
+    b.start();
+    std::shared_ptr<Reply> r;
+    {
+        Interrupt i(b, 1, more, late);
+        r = b.submit(big);
+        i.t.join();
+        i.t = std::thread([] {});
+        auto all = late;
+        all.push_back(r);
+        b.wait(all);
+    }
+    b.finish();
+    b.expect(big, *r);
+    for (size_t i = 0; i < more.size(); ++i) b.expect(more[i], *late[i]);
+}
+
+// The client leaves while its chunk is paused.
+static void prefill_yield_cancel() {
+    Bench b(4, 32768, 16384);
+    Ask big, small;
+    big.prompt = text(1700, 12000);
+    small.prompt = text(1701, 300);
+    small.max_tokens = 60;
+    std::atomic<bool> gone{false};
+    big.cancelled = [&] { return gone.load(); };
+    std::vector<std::shared_ptr<Reply>> late;
+    b.start();
+    std::shared_ptr<Reply> r;
+    {
+        Interrupt i(b, 2, {small}, late);
+        r = b.submit(big);
+        while (!i.hit) std::this_thread::yield();
+        gone = true;
+        i.t.join();
+        i.t = std::thread([] {});
+        b.wait({r, late[0]});
+    }
+    const long rows = toy.prefill_rows;
+    big.cancelled = nullptr;
+    auto again = b.submit(big);
+    b.wait({again});
+    b.finish();
+    CHECK(r->toks.empty() && rows <= 12000L * 8, "%ld rows x blocks were computed", rows);
+    b.expect(small, *late[0]);
+    b.expect(big, *again);
+}
+
+static std::vector<Case>& cases() {
+    static std::vector<Case> c = {
+        {"mixed_load", nullptr, "", "", mixed_load},
+        {"issue38_token_upload", "AF_ORDERED_UPLOAD=0", "", "a prompt is computed from another prompt's tokens", issue38},
+        {"catchup_upload", "AF_ORDERED_UPLOAD=0", "NC_V7_MULTI_K4=0", "the drafter caches the tokens of the next step", catchup_upload},
+        {"tight_pool", "AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=40 AF_ADMIT_PAGES=0", "stale page table entries, writes without a page", tight_pool},
+        {"decode_without_pages", "AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=24 AF_ADMIT_PAGES=0", "a lane without a page decodes", decode_without_pages},
+        {"restore_evicts_source", "AF_KV_TXN=0 AF_COW_STRICT=0 AF_ADMIT_PAGES=0", "NC_KV_POOL_PAGES=16", "the restored prefix is evicted while it is restored", restore_evicts_source},
+        {"exhaustion_keeps_prefixes", "AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=32 AF_ADMIT_PAGES=0", "every stored prefix is evicted for nothing", exhaustion_keeps_prefixes},
+        {"over_admission", "AF_ADMIT_PAGES=0 AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=64", "half prefilled prompts block each other for ever", over_admission},
+        {"over_admission_2", "AF_ADMIT_PAGES=0", "NC_KV_POOL_PAGES=64", "requests end with an error although waiting would do", over_admission},
+        {"impossible_prompts", "AF_ADMIT_PAGES=0 AF_KV_TXN=0", "NC_KV_POOL_PAGES=30", "a prompt that can never run blocks the server", impossible_prompts},
+        {"turn_checkpoint", "AF_TURN_CKPT=0", "", "nothing is stored at the last [INST]", turn_checkpoint},
+        {"transient_suffix", "AF_TURN_CKPT=0", "", "every stored prefix contains the transient tokens", transient_suffix},
+        {"stopped_reply_drafts", "AF_STOP_CATCHUP=0", "", "the turn after a reply runs without the drafter", stopped_reply_drafts},
+        {"image_hash", "AF_IMG_SHA=0", "", "a prompt gets the cached state of another image", image_hash},
+        {"cancel_prefill", "AF_CANCEL_PROBE=0", "", "the prompt of a client that has left is computed to its end", cancel_prefill},
+        {"think_budget", "AF_THINK_COMMIT_FIX=0", "", "tokens that were never sent stay in the context", think_budget},
+        {"mixed_load_all_on", nullptr, "AF_PREFILL_YIELD=3 AF_PREFILL_ORDER=1 AF_PARK=1 AF_ADMIT_BYPASS=2 AF_ADMIT_OUT=16 NC_KV_POOL_PAGES=80", "", mixed_load},
+        {"park", "AF_PARK=0", "AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=24", "replies are cut off when the pool runs out", park},
+        {"prefill_yield", "AF_PREFILL_YIELD=0", "AF_PREFILL_YIELD=2", "a short request waits for a whole 16K chunk", prefill_yield},
+        {"prefill_yield_mix", nullptr, "AF_PREFILL_YIELD=1", "", prefill_yield_mix},
+        {"prefill_yield_cancel", nullptr, "AF_PREFILL_YIELD=2", "", prefill_yield_cancel},
+        {"prefill_order", "AF_PREFILL_ORDER=0", "AF_PREFILL_ORDER=1", "", prefill_order},
+    };
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+static void set_env(const char* list) {
+    std::string s = list ? list : "";
+    for (size_t p = 0; p < s.size();) {
+        size_t q = s.find(' ', p);
+        if (q == std::string::npos) q = s.size();
+        const std::string kv = s.substr(p, q - p);
+        const size_t eq = kv.find('=');
+        if (eq != std::string::npos) setenv(kv.substr(0, eq).c_str(), kv.c_str() + eq + 1, 1);
+        p = q + 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    std::string only, one;
+    bool verbose = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "-k") && i + 1 < argc) only = argv[++i];
+        else if (!std::strcmp(argv[i], "--one") && i + 1 < argc) one = argv[++i];
+        else if (!std::strcmp(argv[i], "-v")) verbose = true;
+    }
+    if (!one.empty()) {
+        for (auto& c : cases()) {
+            if (one != c.name) continue;
+            c.run();
+            std::fflush(stdout);
+            std::_Exit(g_fails ? 3 : 0);
+        }
+        return 2;
+    }
+    int bad = 0, n = 0;
+    auto spawn = [&](const Case& c, const char* extra, const char* streams, const char* slow, std::string& out) {
+        int fd[2];
+        if (pipe(fd)) std::abort();
+        std::fflush(stdout);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            dup2(fd[1], 1); dup2(fd[1], 2);
+            close(fd[0]); close(fd[1]);
+            setenv("EMU_STREAMS", streams, 1);
+            setenv("TOY_SLOW_US", slow, 1);
+            set_env(c.env);
+            set_env(extra);
+            alarm(120);
+            execl("/proc/self/exe", argv[0], "--one", c.name, static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        close(fd[1]);
+        char buf[4096];
+        ssize_t k;
+        while ((k = read(fd[0], buf, sizeof buf)) > 0) out.append(buf, static_cast<size_t>(k));
+        close(fd[0]);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    };
+    for (auto& c : cases()) {
+        if (!only.empty() && std::string(c.name).find(only) == std::string::npos) continue;
+        for (int off = c.off ? 1 : 0; off >= 0; --off) {
+            for (auto mode : {std::pair<const char*, const char*>{"lazy", "0"}, {"async", "40"}}) {
+                if (off && !std::strcmp(mode.first, "async")) continue;  // one failing run is enough
+                std::string out;
+                const auto t0 = std::chrono::steady_clock::now();
+                const int rc = spawn(c, off ? c.off : "", mode.first, mode.second, out);
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const bool ok = off ? (rc == 3 || rc == 4) : rc == 0;
+                ++n;
+                bad += !ok;
+                std::printf("%-6s %-26s %-6s %-30s rc=%d  %.1f s  %s\n", ok ? "ok" : "WRONG", c.name, mode.first, off ? c.off : "fix on", rc, s,
+                            off ? c.defect : "");
+                if (!ok || verbose) {
+                    size_t p = 0;
+                    int lines = 0;
+                    while (p < out.size() && lines < (verbose ? 60 : 25)) {
+                        const size_t q = out.find('\n', p);
+                        const std::string l = out.substr(p, q == std::string::npos ? q : q - p);
+                        if (l.rfind("  ", 0) == 0 || l.rfind("[gpuemu]", 0) == 0 || l.rfind("[toy]", 0) == 0 || verbose) { std::printf("       %s\n", l.c_str()); ++lines; }
+                        if (q == std::string::npos) break;
+                        p = q + 1;
+                    }
+                }
+                std::fflush(stdout);
+            }
+        }
+    }
+    std::printf("%d runs, %d unexpected\n", n, bad);
+    return bad ? 1 : 0;
+}
