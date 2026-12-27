@@ -121,7 +121,7 @@ private:
     int master_fd_     = -1;          // Worker -> Rank 0 socket
     std::vector<int> worker_fds_;     // Rank 0 -> Workers [1..tp_world-1] sockets
     std::unique_ptr<RdmaMesh> rdma_mesh_;
-    void start_peer_watch();          // [AF:AF_PEER_WATCH]
+    bool start_peer_watch();          // [AF:AF_PEER_WATCH]
     std::mutex mesh_mu_;              // [AF:AF_PEER_WATCH] guards the pointer rdma_mesh_ against the watch thread
 };
 

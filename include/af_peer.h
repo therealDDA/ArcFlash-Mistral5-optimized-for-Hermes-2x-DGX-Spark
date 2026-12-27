@@ -36,12 +36,12 @@ public:
 
     static PeerWatch& get();
 
-    void start(Config cfg);
+    bool start(Config cfg);                              // false: no file descriptors left
     void expect_close();                                 // orderly shutdown has begun: a hangup is no failure any more
     void stop();                                         // joins the thread; call before closing the sockets
 
     // Reports a failure from any thread and returns at once. Only the first report counts. Returns false, and does nothing,
-    // when the watch is not running (AF_PEER_WATCH=0 or a single rank).
+    // when the watch is not running (AF_PEER_WATCH=0 or a single rank) or an orderly shutdown has begun.
     bool fail(const std::string& why);
 
     // cb runs once, before the GPU is released. It should return within milliseconds; AF_PEER_EXIT_MS bounds it.

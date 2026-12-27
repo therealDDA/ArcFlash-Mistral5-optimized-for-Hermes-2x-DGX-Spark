@@ -196,6 +196,7 @@ struct Rank {
                 if (t % 4 == 3 && (!tp.recv_from_worker(1, &echo, sizeof(echo)) || echo != t)) return SILENT_LOSS;
                 g_board->steps[0] = t + 1;
             }
+            PeerWatch::get().expect_close();
             TpCmdHeader h;
             h.op = static_cast<uint32_t>(TpOp::SHUTDOWN);
             tp.send_cmd(h);

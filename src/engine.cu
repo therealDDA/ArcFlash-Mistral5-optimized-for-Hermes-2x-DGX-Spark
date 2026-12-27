@@ -284,6 +284,7 @@ void SequenceState::free_all() {
 
 NemoChonkEngine::~NemoChonkEngine() {
     if (tp_.active() && tp_.is_master()) {
+        PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH] the workers hang up as soon as they have read this
         TpCmdHeader hdr{};
         hdr.op = static_cast<uint32_t>(TpOp::SHUTDOWN);
         tp_.send_cmd(hdr);

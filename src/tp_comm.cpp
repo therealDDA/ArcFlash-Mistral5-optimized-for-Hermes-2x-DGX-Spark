@@ -157,8 +157,8 @@ bool is_shutdown_cmd(const void* p) {
 } // namespace
 
 // [AF:AF_PEER_WATCH] Starts as soon as the ranks are connected, so it covers NCCL, the RDMA self tests and weight loading too.
-void TpCommunicator::start_peer_watch() {
-    if (af(AF_PEER_WATCH) == 0) return;
+bool TpCommunicator::start_peer_watch() {
+    if (af(AF_PEER_WATCH) == 0) return true;
     PeerWatch::Config c;
     c.rank    = tp_rank_;
     c.fds     = tp_rank_ == 0 ? worker_fds_ : std::vector<int>{master_fd_};
@@ -178,7 +178,7 @@ void TpCommunicator::start_peer_watch() {
         c.bye_bytes = sizeof(TpCmdHeader);
         c.is_bye    = is_shutdown_cmd;
     }
-    PeerWatch::get().start(std::move(c));
+    return PeerWatch::get().start(std::move(c));
 }
 // [/AF]
 
@@ -334,7 +334,7 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
         }
     }
 
-    start_peer_watch(); // [AF:AF_PEER_WATCH]
+    if (!start_peer_watch()) return false; // [AF:AF_PEER_WATCH]
 
     std::printf("[tp] Rank %d/%d initializing NCCL communicator...\n", tp_rank_, tp_world_);
     std::fflush(stdout);

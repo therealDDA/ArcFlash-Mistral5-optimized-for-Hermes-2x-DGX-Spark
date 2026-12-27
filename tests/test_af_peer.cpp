@@ -144,8 +144,9 @@ static void test_peer_watch() {
         nap(100);
         std::vector<char> junk(200000, 1);
         Bye b{99, {}};
-        if (write(fd, junk.data(), junk.size()) < 0 || write(fd, &b, sizeof(b)) < 0) _exit(97);
         w.expect_close();
+        if (write(fd, junk.data(), junk.size()) < 0 || write(fd, &b, sizeof(b)) < 0) _exit(97);
+        if (w.fail("too late to matter") || af_peer_failed()) _exit(89);
         w.stop();
         close(fd);
     };

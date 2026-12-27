@@ -30,7 +30,7 @@ struct PeerWatch::Impl {
     std::mutex              mu;
     std::condition_variable cv;                          // executor finished
     State                   state = State::OFF;
-    bool                    quit = false, release_only = false, done = false, hooked = false;
+    bool                    quit = false, done = false, hooked = false;
     int                     exit_code = AF_EXIT_PEER_LOST;
     Clock::time_point       t_fail;
     std::string             why;
@@ -78,14 +78,8 @@ struct PeerWatch::Impl {
             }
             State st;
             {
-                std::unique_lock<std::mutex> l(mu);
+                std::lock_guard<std::mutex> l(mu);
                 if (quit) return;
-                if (release_only) {
-                    release_only = false;
-                    l.unlock();
-                    if (cfg.release_gpu) cfg.release_gpu();
-                    l.lock();
-                }
                 st = state;
             }
             if (st == State::FAILED) finish();           // does not return
@@ -102,10 +96,10 @@ struct PeerWatch::Impl {
                     // The farewell may have been read a moment ago by a thread that has not called expect_close() yet.
                     std::this_thread::sleep_for(std::chrono::milliseconds(cfg.is_bye != nullptr ? 100 : 0));
                     report(err != 0 ? std::string("control connection to the peer failed: ") + std::strerror(err)
-                                    : std::string("the peer closed the control connection"), true);
+                                    : std::string("the peer closed the control connection"));
                 } else if (st == State::RUNNING && link_dead(p[i].fd, ms)) {
                     p[i].fd = -1;
-                    report("the peer host has not acknowledged control data for " + std::to_string(ms) + " ms", true);
+                    report("the peer host has not acknowledged control data for " + std::to_string(ms) + " ms");
                 }
             }
         }
@@ -116,19 +110,15 @@ struct PeerWatch::Impl {
         if (state == State::RUNNING) state = State::CLOSING;
     }
 
-    bool report(const std::string& w, bool hangup, int code = AF_EXIT_PEER_LOST) {
+    bool report(const std::string& w, int code = AF_EXIT_PEER_LOST) {
         std::lock_guard<std::mutex> l(mu);
-        if (state == State::OFF) return false;
+        if (state == State::OFF || state == State::CLOSING) return false;
         if (state == State::FAILED) return true;
-        if (state == State::CLOSING) {                   // the main thread is on its way out, only make sure it gets there
-            if (!hangup) release_only = true;
-        } else {
-            state     = State::FAILED;
-            why       = w;
-            exit_code = code;
-            t_fail    = Clock::now();
-            failed_.store(true, std::memory_order_release);
-        }
+        state     = State::FAILED;
+        why       = w;
+        exit_code = code;
+        t_fail    = Clock::now();
+        failed_.store(true, std::memory_order_release);
         poke();
         return true;
     }
@@ -167,11 +157,7 @@ struct PeerWatch::Impl {
     // for kernels that wait for the peer, so go through the failure path and keep the exit code.
     static void at_exit(int status, void*) {
         Impl* m = PeerWatch::get().impl_;
-        State st;
-        { std::lock_guard<std::mutex> l(m->mu); st = m->state; }
-        if (st == State::OFF || st == State::CLOSING) return;
-        m->report("this rank called exit(" + std::to_string(status) + ")", false, status != 0 ? status : AF_EXIT_PEER_LOST);
-        park();
+        if (m->report("this rank called exit(" + std::to_string(status) + ")", status != 0 ? status : AF_EXIT_PEER_LOST)) park();
     }
 };
 
@@ -182,19 +168,20 @@ PeerWatch& PeerWatch::get() {
     return *w;
 }
 
-void PeerWatch::start(Config cfg) {
+bool PeerWatch::start(Config cfg) {
     Impl& m = *impl_;
     std::lock_guard<std::mutex> l(m.mu);
-    if (m.state != Impl::State::OFF) return;
+    if (m.state != Impl::State::OFF) return true;
     if (m.wake[0] < 0 && pipe2(m.wake, O_NONBLOCK | O_CLOEXEC) != 0) {
-        std::fprintf(stderr, "[af] peer watch disabled: pipe2 failed (%s)\n", std::strerror(errno));
-        return;
+        std::fprintf(stderr, "[af] peer watch: pipe2 failed (%s)\n", std::strerror(errno));
+        return false;
     }
     m.cfg   = std::move(cfg);
     m.state = Impl::State::RUNNING;
     m.quit  = false;
     if (!m.hooked) m.hooked = (on_exit(Impl::at_exit, nullptr) == 0);
     m.th = std::thread([&m]() { m.run(); });
+    return true;
 }
 
 void PeerWatch::expect_close() { impl_->expect_close(); }
@@ -214,7 +201,7 @@ void PeerWatch::stop() {
     m.th.join();
 }
 
-bool PeerWatch::fail(const std::string& why) { return impl_->report(why, false); }
+bool PeerWatch::fail(const std::string& why) { return impl_->report(why); }
 
 void PeerWatch::on_failure(std::function<void(const std::string& why)> cb) {
     std::lock_guard<std::mutex> l(impl_->mu);
