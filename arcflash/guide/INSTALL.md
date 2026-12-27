@@ -1,0 +1,108 @@
+# Install
+
+Rank 0 is the Spark that you log in to. It runs half of the model, the HTTP server and all scripts. Rank 1 is the other Spark.
+Nothing has to be installed on rank 1 except Docker.
+
+## 1. Two nodes
+
+- Connect both ConnectX-7 ports of one Spark with the ports of the other. Give each cable its own subnet (for example 192.0.2.0/30 and
+  192.0.2.4/30) and use an MTU of 9000. The launcher finds the ports by comparing the subnets of both nodes, so it does not
+  matter which port is cabled to which.
+- `ssh user@spark-2 true` has to work from rank 0 without a question. Use a key.
+- Docker has to work without `sudo` on both nodes, with the NVIDIA runtime.
+- Stop other GPU programs. The launcher refuses to start next to a GPU container of another recipe.
+
+`arcflash/fleet-doctor.py` shows both nodes side by side: driver, kernel, links, speed, MTU, memory, disk, clocks.
+
+## 2. Weights
+
+About 170 GiB per node. Rank 1 can read them from rank 0 over NFS, but its own copy makes a start faster and less dependent.
+
+```bash
+hf download Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw \
+  --revision 382e7a98a2a53b4e49c1c2e84782aa638bafaaef --local-dir ~/models/NemoChonk-Flash-422B-FITQ2
+rsync -a ~/models/NemoChonk-Flash-422B-FITQ2/ user@spark-2:models/NemoChonk-Flash-422B-FITQ2/
+```
+
+A download can fill the memory of a Spark with page cache. Do it before the engine runs, not next to it.
+`./start-arcflash.sh --verify-weights` hashes every file on both nodes and compares them.
+
+### Draft head sidecar
+
+The engine can use a small file, `nc_pca256.bin` (66.5 MiB), that speeds up drafting. It is not in the checkpoint and has to be
+built from the original model. Without it each rank needs about 339 MiB more and drafting uses a slower path. Only one shard of the original
+model (17 GiB) is needed, and it can be deleted afterwards.
+
+```bash
+hf download mistralai/NemoChonk-Flash-422B-A24B-Preview consolidated-00013-of-00013.safetensors --local-dir ~/models/head
+.venv/bin/python scripts/build_pca_head.py --model-dir ~/models/head \
+  --out ~/models/NemoChonk-Flash-422B-FITQ2/nc_pca256.bin --rank 256
+```
+
+Copy the result to rank 1 as well if it has its own copy of the weights.
+
+## 3. Python for the HTTP server
+
+On rank 0, in this folder:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install numpy pillow 'mistral-common[opencv]' huggingface_hub
+```
+
+Another environment works too, set `AF_PYTHON` in `arcflash/local.sh`.
+
+## 4. Settings
+
+```bash
+cp arcflash/local.sh.example arcflash/local.sh
+```
+
+Fill in `AF_WORKER` (rank 1) and `AF_MODEL_DIR`. `arcflash/local.sh.two-aliases.example` is ready for two nodes that are named `spark-a` and
+`spark-b` in `~/.ssh/config`. `arcflash/config.sh` prints every setting and where its value came from.
+
+## 5. The engine
+
+The engine and the runtime image are separate. An engine build is a folder named after its hash with a manifest. The start copies it to
+rank 1 when it is missing there and checks every hash on both nodes. The runtime image holds CUDA 13.3.1, NCCL and the RDMA user space.
+
+**On rank 0:**
+
+```bash
+arcflash/build.sh
+```
+
+Do this while no engine is running, because compiling next to a loaded model can exhaust the memory. After building an image, restart Docker
+before the first start (`sudo systemctl restart docker`), so that it gives back the memory of the build.
+
+**On another arm64 machine**, for example a Mac with Podman or Docker, in a clone of this repository:
+
+```bash
+arcflash/build.sh --save runtime.tar                                  # engine and image
+AF_ALLOW_REMOTE=1 arcflash/ship.sh --dry-run --image runtime.tar user@spark-1 user@spark-2
+AF_ALLOW_REMOTE=1 arcflash/ship.sh --image runtime.tar user@spark-1 user@spark-2
+```
+
+`AF_ALLOW_REMOTE=1` is needed because the scripts never contact another host from a machine that is not a DGX Spark. The clone
+on rank 0 must have the same sources as the build. Otherwise name the build: `AF_ENGINE=<id>`. `arcflash/build.sh --list` shows the ids.
+
+## 6. Start
+
+```bash
+./start-arcflash.sh --dry-run      # settings, memory plan and commands
+./start-arcflash.sh --check        # every check on both nodes
+./start-arcflash.sh
+```
+
+The start waits until both ranks are ready, reads their logs (RDMA active, two rails, pool size, equal settings on both ranks), starts the HTTP
+server and sends a few requests. The first start takes the longest, because the weights are read from disk.
+
+## 7. Start at boot
+
+`arcflash/systemd/arcflash-m5.service` is a user unit. Its first lines are the commands to install it. It starts the pair, watches it, and
+restarts both ranks when one of them dies or the engine stops making progress. It does not retry when a check fails.
+
+## Remove
+
+`./stop-arcflash.sh --all` removes the containers, the NFS helper and its volume. What stays: `~/.cache/arcflash-m5` on both nodes (engines
+and session files), `arcflash/dist`, `arcflash/state`, `arcflash/archive`, and the images named `arcflash-m5-*`.

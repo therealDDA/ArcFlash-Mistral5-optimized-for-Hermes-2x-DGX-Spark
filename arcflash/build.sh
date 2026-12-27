@@ -8,6 +8,7 @@
 #   arcflash/build.sh --save FILE     also write the runtime image to FILE for arcflash/ship.sh --image FILE
 #   arcflash/build.sh --list          show the engine builds
 #   arcflash/build.sh --print-image   print the name of the runtime image and leave
+#   arcflash/build.sh --tests         also build test_kernels, the engine's own check of every kernel, and show how to run it
 #
 # Environment: JOBS (default 6, or fewer cores), CONTAINER_TOOL (docker or podman), KEEP (engine builds to keep, default 5).
 # The build runs next to a serving engine only if at least 10 GiB of memory are free (--force skips that check).
@@ -16,7 +17,7 @@ set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 root="$(dirname "$here")"
 dist="$here/dist"
-engine=1 image=1 from="" save="" force=0
+engine=1 image=1 from="" save="" force=0 tests=""
 
 sha12() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-12; }
 image_name() { echo "arcflash-m5-runtime:$(sha12 "$here/docker/Dockerfile.runtime")"; }
@@ -31,6 +32,7 @@ while [ $# -gt 0 ]; do
     --from) from="${2:?--from needs a folder}"; image=0; shift ;;
     --save) save="${2:?--save needs a file name}"; shift ;;
     --force) force=1 ;;
+    --tests) tests=1 ;;
     --list) af_dist list --dist "$dist"; exit 0 ;;
     --print-image) image_name; exit 0 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
@@ -78,7 +80,7 @@ if [ "$engine" = 1 ] && [ -z "$from" ]; then
   say "compiling with $jobs jobs"
   # shellcheck disable=SC2086  # $user is empty or two words
   "$tool" run --rm $user --entrypoint "" -v "$root:/src" -w /src "$builder" \
-    make -j"$jobs" TARGET=spark BUILD_DIR="$bdir" "$bdir/nemochonk_engine" "$bdir/libnc_shm.so"
+    make -j"$jobs" TARGET=spark BUILD_DIR="$bdir" "$bdir/nemochonk_engine" "$bdir/libnc_shm.so" ${tests:+"$bdir/test_kernels"}
   toolkit="$("$tool" run --rm --entrypoint "" "$builder" nvcc --version | sed -n 's/.*, V\([0-9.]*\)$/\1/p')"
   out="$(af_dist pack --build "$root/$bdir" --dist "$dist" --toolkit "$toolkit" --image "$builder")"
   af_dist prune --dist "$dist" --keep "${KEEP:-5}" --spare "$(basename "$out")"
@@ -97,4 +99,8 @@ fi
 if [ -n "$save" ]; then
   "$tool" save -o "$save" "$name"
   say "saved $name to $save"
+fi
+if [ -n "$tests" ] && [ "$engine" = 1 ] && [ -z "$from" ]; then
+  say "run the kernel tests on each Spark alone, with no other GPU program:"
+  say "  docker run --rm --gpus all --entrypoint '' -v $root/arcflash/state/build:/b:ro $name /b/test_kernels"
 fi

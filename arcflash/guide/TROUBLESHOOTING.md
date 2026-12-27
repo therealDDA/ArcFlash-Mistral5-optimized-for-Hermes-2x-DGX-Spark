@@ -1,0 +1,50 @@
+# Troubleshooting
+
+Start with `arcflash/status.sh`, then `arcflash/fleet-doctor.py`. Both only read.
+
+## Exit codes of start-arcflash.sh
+
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | done | |
+| 1 | `--dry-run` or `--check` found a problem | read the lines marked `FAIL` |
+| 2 | settings or checks failed, nothing was touched | same |
+| 3 | another start or stop is running | wait for it |
+| 4 | the GPU is used by a container of another recipe | stop that one first, or set `AF_ALLOW_FOREIGN=1` if you are sure |
+| 5 | the old pair did not stop, too little memory is free, or the memory guard did not start | `./stop-arcflash.sh --now`, then look at free memory with `fleet-doctor.py` |
+| 6 | the engine did not start | the reason and the last log lines are printed. Both logs are in `arcflash/state` |
+| 7 | the HTTP server did not start | its log is in `arcflash/state`, often a missing Python package |
+| 8 | the pair is up but the smoke test failed | try a request by hand before you trust it |
+
+The systemd unit does not retry after 2, 3 and 4.
+
+## Common failures
+
+| Message | Cause |
+|---|---|
+| `this machine is not a DGX Spark` | the scripts were run elsewhere. They then contact nothing. `AF_ALLOW_REMOTE=1` allows it |
+| one rail found, two expected | a cable, a port that is down, or an address missing on one side. `AF_RAILS=1` accepts one cable, at a lower speed |
+| `RDMA is off, the engine fell back to NCCL` | the pair would run, but slowly, so the start fails. Look at link state and GIDs with `fleet-doctor.py` |
+| `different ArcFlash knobs` | the ranks got different settings. That is a defect in the launcher, please report it with a capture |
+| `rank 1 needs N GiB free` | something else uses memory on that node, or the preset is too large. A stopped engine gives its memory back over some seconds |
+| `unknown setting AF_...` | a typing error, or a switch that this engine build does not have |
+| memory guard lines `trigger=hard` or `sustained` | free memory went below the floor and the guard stopped the engine before the whole machine would freeze. Use a smaller pool, fewer prefix entries, or a larger `AF_RESERVE_GIB` |
+
+## It hangs
+
+```bash
+arcflash/hang-capture.sh
+```
+
+It collects stacks, logs, counters, GPU state and settings of both nodes at the same time in one folder under `arcflash/archive`. It
+changes nothing. Do it before a restart, because a restart destroys the evidence. Look through the folder before you share it: it contains host names and addresses.
+Prompts are not collected.
+
+With the watchdog on (`AF_WATCHDOG=1`, default) this happens by itself: when a rank ends or the engine makes no progress for
+`AF_STALL_SEC` seconds, it writes a capture and stops both ranks. Under systemd the pair then starts again.
+
+## Wrong or strange text
+
+1. `./start-arcflash.sh --neutral` starts with every ArcFlash switch off. If the problem stays, it is in the original engine or in the weights.
+2. `./start-arcflash.sh --verify-weights` compares every weight file on both nodes.
+3. If neutral is right, turn switches back on in halves.

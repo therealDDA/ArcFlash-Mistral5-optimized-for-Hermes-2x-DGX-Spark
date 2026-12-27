@@ -9,7 +9,7 @@
 #   --offline         like --dry-run without network or Docker, adapters come from AF_LINKS_FILE
 #   --check           run every check on both nodes, change nothing
 #   --neutral         every ArcFlash engine knob at its off value (same as AF_NEUTRAL=1)
-#   --verify-weights  also hash every weight file on both nodes (reads about 185 GiB per node)
+#   --verify-weights  also hash every weight file on both nodes (reads about 170 GiB per node)
 #   --no-smoke        skip the requests after the start
 # Stop options:
 #   --now             do not wait for active requests
