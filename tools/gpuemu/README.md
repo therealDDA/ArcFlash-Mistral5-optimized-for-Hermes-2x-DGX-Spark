@@ -45,7 +45,7 @@ not between queue pairs, payloads are read when the write is delivered, and send
 of an engine helper without a kernel do not need the emulator.
 
 A new kernel should pass, in this order: the default run, `EMU_LOCKSTEP=off`, `EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand` with a few seeds, `EMU_STREAMS=lazy`
-and `rand` if it touches streams or events, `EMU_WIRE_US=200` if it communicates, and once each with `EMU_RACE=2` and `EMU_TRACK_INIT=1`.
+`rand` and `EMU_ORDER=1` if it touches streams or events, `EMU_WIRE_US=200` if it communicates, and once each with `EMU_RACE=2` and `EMU_TRACK_INIT=1`.
 
 ## Options
 
@@ -67,6 +67,8 @@ and `rand` if it touches streams or events, `EMU_WIRE_US=200` if it communicates
 | `EMU_TRACK_INIT` | 0 | 1: report reads of device memory nobody wrote (slower) |
 | `EMU_RACE` | 0 | report shared memory races, 1 as warnings, 2 as errors (slower): a word written by one thread and read or written by another, or read by one warp and overwritten by another, without a barrier in between. Accesses below 4 bytes are not tracked |
 | `EMU_WARPS` | `run`, `fair` | `run`: a warp keeps going until it blocks, the most hostile order for code that forgot a `__syncthreads()`. `fair`: warps take turns at every warp level operation, closer to hardware |
+| `EMU_ORDER` | 0 | 1: report work on different streams that touches the same memory without an order in between, 2: also explain every event wait. See "Stream order" below |
+| `EMU_ORDER_TRACE` | | file that receives one JSON line per operation: stream, kernel, waits, ranges read and written (needs `EMU_ORDER`) |
 | `EMU_HANG_SEC` | 120 | report a hang, with the position of each waiting thread, after this time without progress |
 | `EMU_WIRE_US`, `EMU_HCAS` | 0, 2 | random delay per RDMA write in microseconds, number of rails |
 | `EMU_RETRY_MS` | 600 | time until a write to a dead peer, queue pair or link completes with "transport retry counter exceeded". The queue pair is then in the error state and flushes everything else, as on hardware |
@@ -77,6 +79,35 @@ and `rand` if it touches streams or events, `EMU_WIRE_US=200` if it communicates
 | `EMU_KEEP_CPP`, `EMU_CXXFLAGS` | | keep the generated C++, add compiler flags |
 | `EMU_VERBOSE`, `EMU_PROFILE` | 0 | 1: log launches, print host time per kernel |
 | `EMU_HOME`, `EMU_CACHE`, `EMU_MANIFEST` | set by `run.sh` | where the translator, the kernel cache and the kernel list live |
+
+## Stream order
+
+`EMU_ORDER=1` records which 4-byte words every kernel, copy, memset and BLAS call loads and stores, and which operations are ordered by
+stream order, event waits, the NULL stream or a host wait. Two operations that touch the same word, one of them with a store, must be
+ordered. Otherwise the run stops with both kernels, their streams, the buffer and the offset:
+
+```
+no order between fitq_wide_kernel (stream 5, operation 212) writes and rdma_pack_kernel (stream 6, operation 214) reads 2048 bytes from ...
+```
+
+One eager run covers every legal schedule of the operations it has seen, so there is no need to be lucky with `EMU_STREAMS=rand`. With
+`EMU_ORDER=2` the summary at exit takes one event wait away at a time and says which accesses would lose their order. A wait that is
+reported as `0 of n needed` protects nothing that was observed in this run, which is either a redundant wait or a gap in the test:
+
+```
+wait: stream 5 before gdp_scan waits for stream 7 after gdp_prep: 63 of 64 needed, for example gdp_prep (...) writes and gdp_scan (...) reads ...
+```
+
+A test can name buffers and streams for the report. Both functions exist only in the emulator, so declare them weak:
+
+```
+extern "C" __attribute__((weak)) void gpuemu_name(void* p, size_t bytes, const char* name);
+extern "C" __attribute__((weak)) void gpuemu_name_stream(cudaStream_t s, const char* name);
+```
+
+Not tracked: accesses by the CPU and the NIC, and the order of nodes inside one CUDA graph (a graph launch is one operation). RDMA kernels
+of one channel share its sequence counter, so two collectives that are open at the same time on different streams are reported too. It works
+in every `EMU_STREAMS` mode. `eager` is the fastest.
 
 ## What is checked
 
