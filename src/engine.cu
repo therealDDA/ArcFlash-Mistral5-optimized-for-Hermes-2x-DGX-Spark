@@ -1808,6 +1808,14 @@ void NemoChonkEngine::run_sparse_mqa_layer(
     uint8_t* kv_cache  = st.smqa_kv_cache  + static_cast<size_t>(cache_layer_idx) * static_cast<size_t>(st.kv_layer_stride_rows) * SPARSE_MQA_FP8_ROW_BYTES;
     uint8_t* idx_cache = st.smqa_idx_cache + static_cast<size_t>(cache_layer_idx) * idx_cache_bytes_for_rows(st.kv_layer_stride_rows);
     const uint32_t* pt = st.smqa_page_table;
+    // [AF:AF_KV_SPLIT] Every kernel below reads and writes through a table that shows own pages in the pool and peer pages in scratch.
+    // The gather has to finish before the first writer (index K): it copies the partly filled last page.
+    const uint32_t* pt_kv = pt;
+    if (kvs_.on) {
+        const KvsLayer kl = kvs_layer(cache_layer_idx, slot_idx, start_pos, T);
+        kv_cache = kl.kv; idx_cache = kl.idx; pt = kl.pt_idx; pt_kv = kl.pt_kv;
+    }
+    // [/AF]
 
     const int dsa_topk = cfg.dsa_topk;
     const int t_short = std::max(0, std::min(T, dsa_topk - start_pos));
@@ -1951,24 +1959,24 @@ void NemoChonkEngine::run_sparse_mqa_layer(
                                      scratch_.smqa_qkv, T, false, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided(
-            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
+            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt_kv);
 
         if (t_short >= 8) {
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-                t_short, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+                t_short, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dsa_ag_done_ev_, 0));
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv + static_cast<size_t>(t_short) * qkv_local,
                 kv_cache,
                 scratch_.idx_topk + static_cast<size_t>(t_short) * dsa_topk,
                 scratch_.smqa_attn_out + static_cast<size_t>(t_short) * q_local,
-                T_long, start_pos + t_short, dsa_topk, main_stream_, pt, n_heads_loc);
+                T_long, start_pos + t_short, dsa_topk, main_stream_, pt_kv, n_heads_loc);
         } else {
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dsa_ag_done_ev_, 0));
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-                T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+                T, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
         }
     } else {
         if (t_short > 0) {
@@ -2019,12 +2027,12 @@ void NemoChonkEngine::run_sparse_mqa_layer(
                                      scratch_.smqa_qkv, T, false, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided(
-            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
+            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt_kv);
 
         // 3. Online-softmax FP8 Sparse MQA attention (local Q heads, 1 KV head, head_dim=256, NoPE)
         launch_sparse_mqa_fp8_attn(
             scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-            T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+            T, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
     }
 
     // 4. Column-sharded output projection wo + TP AllReduce
@@ -2044,6 +2052,7 @@ void NemoChonkEngine::run_sparse_mqa_layer_qp(
     __nv_bfloat16* out_owned,
     int slot_idx)
 {
+    kvs_unsupported("run_sparse_mqa_layer_qp"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const int dsa_h    = cfg.dsa_n_heads;
     const int dsa_kw   = cfg.dsa_kw_dim();
@@ -2200,7 +2209,7 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
         return e ? (std::atoi(e) != 0) : true;
     }();
 
-    if (env_batched_smqa && num_lanes > 1 && num_lanes <= SmqaLaneBatch::MAX_LANES) {
+    if (env_batched_smqa && num_lanes > 1 && num_lanes <= SmqaLaneBatch::MAX_LANES && kvs_lanes_fit(lanes, num_lanes)) { // [AF:AF_KV_SPLIT] fit [/AF]
         SmqaLaneBatch batch{};
         batch.num_lanes  = num_lanes;
         batch.max_rows   = 0;
@@ -2216,6 +2225,10 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
             batch.page_table[l] = st.smqa_page_table;
             if (ln.rows > batch.max_rows) batch.max_rows = ln.rows;
         }
+        // [AF:AF_KV_SPLIT] with the split on: gathers the history, then `batch` serves the index kernels and `batch_kv` the K/V kernels
+        SmqaLaneBatch batch_kv = batch;
+        kvs_lanes(cache_layer_idx, lanes, batch, batch_kv);
+        // [/AF]
         if (need_dsa_q) {
             const int64_t score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[lanes[0].slot_id].max_seq_len;
             launch_dsa_indexer_prep_and_cache_lanes(
@@ -2242,6 +2255,13 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
             uint8_t* kv_cache  = st.smqa_kv_cache  + static_cast<size_t>(cache_layer_idx) * static_cast<size_t>(st.kv_layer_stride_rows) * SPARSE_MQA_FP8_ROW_BYTES;
             uint8_t* idx_cache = st.smqa_idx_cache + static_cast<size_t>(cache_layer_idx) * idx_cache_bytes_for_rows(st.kv_layer_stride_rows);
             const uint32_t* pt = st.smqa_page_table;
+            // [AF:AF_KV_SPLIT]
+            const uint32_t* pt_kv = pt;
+            if (kvs_.on) {
+                const KvsLayer kl = kvs_layer(cache_layer_idx, ln.slot_id, ln.start_pos, ln.rows);
+                kv_cache = kl.kv; idx_cache = kl.idx; pt = kl.pt_idx; pt_kv = kl.pt_kv;
+            }
+            // [/AF]
 
             if (need_dsa_q && (ln.start_pos + ln.rows > cfg.dsa_topk)) {
                 launch_dsa_indexer_prep_and_cache(
@@ -2266,14 +2286,14 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
 
             launch_sparse_mqa_write_fp8_kv_strided(
                 scratch_.smqa_qkv + static_cast<size_t>(ln.row0) * qkv_local,
-                qkv_local, q_local, kv_cache, ln.rows, ln.start_pos, main_stream_, pt);
+                qkv_local, q_local, kv_cache, ln.rows, ln.start_pos, main_stream_, pt_kv);
 
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv + static_cast<size_t>(ln.row0) * qkv_local,
                 kv_cache,
                 scratch_.idx_topk + static_cast<size_t>(ln.row0) * cfg.dsa_topk,
                 scratch_.smqa_attn_out + static_cast<size_t>(ln.row0) * q_local,
-                ln.rows, ln.start_pos, cfg.dsa_topk, main_stream_, pt, n_heads_loc);
+                ln.rows, ln.start_pos, cfg.dsa_topk, main_stream_, pt_kv, n_heads_loc);
         }
     }
 
@@ -3110,6 +3130,10 @@ void NemoChonkEngine::forward_trunk_range(
             (bi + 1 < end_block) && (bi + 1 < n_blocks) &&
             (weights_.blocks[bi + 1].spec.mixer == MixerType::SPARSE_MQA) &&
             ((dense_prefill_mx8_mask_ & 2) == 0);
+        // [AF:AF_KV_SPLIT_PRELAUNCH] All collectives of this block run on rdma_stream_, after the gather. The next block always runs in
+        // this call (bi + 1 < end_block), so a gather is never left over at a cursor yield.
+        if (can_pipe_none_smqa) kvs_prelaunch(weights_.blocks[bi + 1].spec.smqa_idx, slot_idx, st.cur_pos, T);
+        // [/AF]
         const bool mixer_defer = defer_mixer_ar || overlap_prefill_moe || overlap_prefill_rdma ||
                                  can_pipe_dense_in || can_pipe_none_smqa || use_seq_prefill;
         const bool gdp_precomputed  = (precomputed_gdp_block == bi);
@@ -5910,6 +5934,7 @@ void NemoChonkEngine::build_dsa_shared_plan(
 
     const int B = sb.num_lanes;
     if (!env_dsa_shared || !paged_kv_enabled_ || B < 2 || B > SmqaLaneBatch::MAX_LANES) return;
+    if (kvs_.on) return; // [AF:AF_KV_SPLIT] the plan and its kernels work on whole replicated pages [/AF]
 
     bool eligible[SmqaLaneBatch::MAX_LANES] = {};
     int  act_q[SmqaLaneBatch::MAX_LANES]    = {};
@@ -6027,6 +6052,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
     const SmqaLaneBatch* d_smqa_batch,
     const DsaSharedPlan* d_dsa_plan)
 {
+    kvs_unsupported("emit_trunk_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const int n_blocks = static_cast<int>(weights_.blocks.size());
 
@@ -6167,6 +6193,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     int num_lanes, int max_rows, int total_rows, bool long_ctx,
     const SmqaLaneBatch* d_smqa_batch)
 {
+    if (!KVS_QP_DECODE_READY) kvs_unsupported("emit_trunk_dev_kernels_flash_tp"); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const int tp           = weights_.rt.tp_world;
     const int n_blocks     = static_cast<int>(weights_.blocks.size());
@@ -6277,9 +6304,14 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 run_routed_moe_pre_ar_sharded_post(blk.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
+                // [AF:AF_KV_SPLIT] The projection exchange stays open until moe_stream_ has unpacked it, and a channel carries one
+                // collective at a time. The mixer calls kvs_wait_open_collective() before its first exchange on main_stream_.
+                const bool kvs_open = kvs_.on && blk.spec.mixer == MixerType::SPARSE_MQA;
                 run_routed_moe_pre_ar_sharded_finish(
                     blk.moe, total_rows, moe_stream_, skip_f32_cvt_this_blk,
-                    split_ar1 ? dec_unpack_ev_ : nullptr);
+                    (split_ar1 || kvs_open) ? dec_unpack_ev_ : nullptr);
+                if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -6590,6 +6622,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
 void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch, bool use_pca)
 {
+    if (!KVS_QP_DECODE_READY) kvs_unsupported("emit_mtp_dev_kernels_flash_tp"); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
     const auto& smqa = mtp.smqa;
@@ -6652,7 +6685,10 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             run_routed_moe_pre_ar_sharded_post(mtp.moe, scratch_.normed_b, B_d, main_stream_);
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
             NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-            run_routed_moe_pre_ar_sharded_finish(mtp.moe, B_d, moe_stream_);
+            // [AF:AF_KV_SPLIT] as in emit_trunk_dev_kernels_flash_tp
+            run_routed_moe_pre_ar_sharded_finish(mtp.moe, B_d, moe_stream_, false, kvs_.on ? dec_unpack_ev_ : nullptr);
+            if (kvs_.on) kvs_.open_ev = dec_unpack_ev_;
+            // [/AF]
             NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
         } else {
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -9221,6 +9257,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels(
     int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
     const DsaSharedPlan* d_dsa_plan)
 {
+    kvs_unsupported("emit_mtp_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
 
@@ -9553,7 +9590,11 @@ void NemoChonkEngine::forward_trunk_lanes(
                 run_routed_moe_pre_ar_sharded_post(blk.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-                run_routed_moe_pre_ar_sharded_finish(blk.moe, total_rows, moe_stream_);
+                // [AF:AF_KV_SPLIT] the history gather of an SMQA layer waits until this exchange is closed
+                const bool kvs_open = kvs_.on && blk.spec.mixer == MixerType::SPARSE_MQA;
+                run_routed_moe_pre_ar_sharded_finish(blk.moe, total_rows, moe_stream_, false, kvs_open ? dec_unpack_ev_ : nullptr);
+                if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -9801,7 +9842,10 @@ void NemoChonkEngine::forward_mtp_lanes(
                 run_routed_moe_pre_ar_sharded_post(mtp.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-                run_routed_moe_pre_ar_sharded_finish(mtp.moe, total_rows, moe_stream_);
+                // [AF:AF_KV_SPLIT] as in forward_trunk_lanes
+                run_routed_moe_pre_ar_sharded_finish(mtp.moe, total_rows, moe_stream_, false, kvs_.on ? dec_unpack_ev_ : nullptr);
+                if (kvs_.on) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -10130,6 +10174,7 @@ void NemoChonkEngine::emit_mtp_cache_only_dev_kernels(
     int num_lanes, int max_rows, int total_rows,
     const SmqaLaneBatch* d_smqa_batch)
 {
+    kvs_unsupported("emit_mtp_cache_only_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
 
