@@ -1,9 +1,8 @@
-// Modified for ArcFlash (2026), see NOTICE.
-#include "af_log.h"
 #include "nc_config.h"
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
 #include "nc_weights.h"
+#include "af_log.h" // Modified for ArcFlash (2026), see NOTICE.
 
 #include <atomic>
 #include <cerrno>
