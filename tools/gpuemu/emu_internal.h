@@ -28,7 +28,8 @@ struct Options {
     int warn_uninit = 1;             // EMU_UNINIT       warn | error | off   (shared memory)
     int poison = 1;                  // EMU_POISON       0/1 fill new device and shared memory with junk
     int track_init = 0;              // EMU_TRACK_INIT   report reads of never written device memory
-    int race = 0;                    // EMU_RACE         shared memory race detector
+    int race = 0;                    // EMU_RACE         shared memory race detector: 1 warn, 2 error
+    int fair = 0;                    // EMU_WARPS        run | fair: a warp runs until it blocks | until its next warp level operation
     int verbose = 0;                 // EMU_VERBOSE      1 kernels, 2 jit commands
     int profile = 0;                 // EMU_PROFILE      per kernel host time summary at exit
     int hang_sec = 120;              // EMU_HANG_SEC     abort when nothing progresses for that long
