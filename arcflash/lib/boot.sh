@@ -454,7 +454,7 @@ af_stop_pair() {
   local name="$AF_CONTAINER" run="$AF_RUN_DIR" bad=0 got pid
   : > "$af_stop_mark"
   if [[ "$1" == drain && -S "$run/engine.sock" ]]; then
-    af_py "$af_dir/lib/af_sock.py" idle "$run/engine.sock" --max "$AF_DRAIN_SEC" || log "stopping with requests still active"
+    af_py "$af_dir/lib/af_sock.py" drain "$run/engine.sock" --max "$AF_DRAIN_SEC" || log "stopping with requests still active"
   fi
   if af_systemd_user; then
     systemctl --user stop "$name-http" >/dev/null 2>&1

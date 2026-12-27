@@ -59,7 +59,7 @@ af_capture_node() {
   sec sockets ss -tnpi "( sport = :$2 or dport = :$2 or sport = :$3 or dport = :$3 )"
   sec kernel bash -c 'dmesg 2>/dev/null | tail -n 200 || journalctl -k --no-pager -n 200'
   sec guard bash -c 'tail -n 60 "$HOME/.cache/arcflash-m5/memguard.txt"'
-  if [ "$4" = 1 ]; then docker kill -s USR2 "$name" >/dev/null 2>&1; sleep 1; fi
+  if [ "$4" = 1 ]; then docker kill -s USR2 "$name" >/dev/null 2>&1; sleep 1; fi    # prints the command ring into the log below
   echo; echo "@@ log"
   timeout 20 docker logs --tail 2000 "$name" 2>&1
 }
@@ -93,8 +93,9 @@ tail -n 200 "$run/http.txt" > "$out/http.txt" 2>/dev/null
     [[ -s "$f" ]] || { echo "rank $r: nothing collected"; continue; }
     echo "rank $r: $(sed -n 's/^state=\({.*}\) labels=.*/\1/p' "$f" | grep -o '"Status":"[a-z]*"\|"ExitCode":[0-9]*' | paste -sd ' ' -)"
     echo "rank $r busiest thread: $(awk '/^@@ threads/ {p = 1; next} /^@@/ {p = 0} p && NF {print; exit}' "$f")"
-    echo "rank $r last engine line: $(tail -n 1 "$f" | cut -c1-200)"
+    echo "rank $r last engine line: $(grep -v '^\[af-ring\]' "$f" | tail -n 1 | cut -c1-200)"
   done
+  [[ "$ring" != 1 ]] || { echo "commands between the ranks:"; af_py "$af_dir/lib/op_ring.py" "$out/rank0.txt" "$out/rank1.txt" 2>&1; }
 } > "$out/summary.txt"
 cat "$out/summary.txt"
 echo "saved in $out"

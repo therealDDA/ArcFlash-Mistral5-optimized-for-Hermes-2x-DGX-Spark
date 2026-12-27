@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Talks to the engine's Unix socket: health, waiting for idle, and the stall rule of the watchdog.
+"""Talks to the engine's Unix socket: health, waiting for idle, the ArcFlash commands and the stall rule of the watchdog.
 
   health SOCK                     the engine's health reply as JSON, exit 1 without an answer
   idle SOCK --max SEC             waits until no session is active, exit 0 idle, 1 still busy, 2 no answer
+  drain SOCK --max SEC            the same through the engine's own drain command, which also refuses new requests where the engine can.
+                                  An engine without the command is polled like idle
   watch SOCK --stall SEC --legacy SEC [--period SEC]
                                   runs until the engine stops making progress, then prints the reason and exits 3
 """
@@ -15,14 +17,15 @@ import sys
 import time
 
 
-def health(path: str, timeout: float = 5.0) -> dict | None:
+def one_line(path: str, body: dict, timeout: float) -> dict | None:
+    """One line out, one line back. None without a usable answer."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(path)
-            s.sendall(b'{"health":true}\n')
+            s.sendall(json.dumps(body).encode() + b"\n")
             buf = b""
-            while b"\n" not in buf and len(buf) < 1 << 20:
+            while b"\n" not in buf[-65536:] and len(buf) < 1 << 26:
                 b = s.recv(65536)
                 if not b:
                     break
@@ -31,6 +34,18 @@ def health(path: str, timeout: float = 5.0) -> dict | None:
         return d if isinstance(d, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def health(path: str, timeout: float = 5.0) -> dict | None:
+    return one_line(path, {"health": True}, timeout)
+
+
+def admin(path: str, name: str, timeout: float = 150.0, **fields) -> dict | None:
+    """An ArcFlash command (include/af_admin.h). None when this engine has none: it would take the line for a request to generate."""
+    h = health(path)
+    if h is None or not h.get("af_admin"):
+        return None
+    return one_line(path, {"af": name, **fields}, timeout)
 
 
 class Stall:
@@ -75,7 +90,7 @@ class Stall:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("health", "idle", "watch"))
+    ap.add_argument("cmd", choices=("health", "idle", "drain", "watch"))
     ap.add_argument("sock")
     ap.add_argument("--max", type=float, default=30)
     ap.add_argument("--stall", type=float, default=60)
@@ -88,7 +103,9 @@ def main() -> int:
             return 1
         print(json.dumps(h, indent=1))
         return 0
-    if a.cmd == "idle":
+    if a.cmd == "drain" and (r := admin(a.sock, "drain", a.max + 10, seconds=max(a.max, 0.1))) is not None and r.get("ok"):
+        return 0 if r.get("idle") else 1
+    if a.cmd in ("idle", "drain"):
         end = time.monotonic() + a.max
         told = False
         while True:

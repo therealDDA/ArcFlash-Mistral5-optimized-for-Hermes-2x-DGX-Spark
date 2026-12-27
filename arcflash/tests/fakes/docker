@@ -187,7 +187,11 @@ def main():
     elif a == "run":
         run()
     elif a in ("stop", "kill"):
-        if "-s" in argv and opt("-s") == "USR2":
+        if "-s" in argv and opt("-s") == "USR2":       # AF_OP_RING: rank 1 never finished what rank 0 sent last
+            with open(path(argv[-1])[:-5] + ".log", "a") as f:
+                f.write(f"[af-ring] rank {NODE} begin, 3 records, now 9000000000\n[af-ring] 1 1000000000 op=1 a=2 b=0 c=0\n"
+                        + ("[af-ring] 1 1100000000 op=1 end\n" if NODE == "1" else "") +
+                        f"[af-ring] 2 2000000000 op=8 a=2 b=16384 c=0\n[af-ring] rank {NODE} end\n")
             return
         c = load(argv[-1])
         if c is None or (a == "kill" and not c["State"]["Running"]):

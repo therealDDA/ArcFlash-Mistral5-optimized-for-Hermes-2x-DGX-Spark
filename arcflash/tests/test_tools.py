@@ -3,15 +3,18 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+REPO = os.path.dirname(ROOT)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, HERE)
 import af_config  # noqa: E402
@@ -20,6 +23,7 @@ import af_mem  # noqa: E402
 import af_smoke  # noqa: E402
 import af_sock  # noqa: E402
 import af_weights  # noqa: E402
+import op_ring  # noqa: E402
 from lab import KNOBS, WORKER, make_dist, write  # noqa: E402
 
 LINUX = sys.platform == "linux"
@@ -220,6 +224,86 @@ class Stall(unittest.TestCase):
     def test_no_answer(self):
         self.assertIsNone(self.feed([(0, None), (100, None), (110, {"active_sessions": 0}), (120, None), (230, None)]))
         self.assertIn("no health answer", self.feed([(0, None), (130, None)])[1])
+
+
+class Commands(unittest.TestCase):
+    """The command line of af_sock.py against a socket that answers from a list."""
+    def serve(self, replies):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(f"{d.name}/s")
+        s.listen(4)
+        self.addCleanup(s.close)
+        got = []
+
+        def loop():
+            for r in replies:
+                c, _ = s.accept()
+                with c:
+                    got.append(json.loads(c.recv(65536)))
+                    c.sendall(json.dumps(r).encode() + b"\n")
+        threading.Thread(target=loop, daemon=True).start()
+        return f"{d.name}/s", got
+
+    def drain(self, replies, limit="1"):
+        path, got = self.serve(replies)
+        rc = subprocess.run([sys.executable, af_sock.__file__, "drain", path, "--max", limit, "--period", "0.05"], capture_output=True, text=True, timeout=30).returncode
+        return rc, got
+
+    def test_drain(self):
+        new = {"active_sessions": 1, "af_admin": 1}
+        rc, got = self.drain([new, {"ok": True, "idle": True, "refusing": True}], "30")
+        self.assertEqual((rc, got), (0, [{"health": True}, {"af": "drain", "seconds": 30.0}]))
+        self.assertEqual(self.drain([new, {"ok": True, "idle": False}])[0], 1)
+        rc, got = self.drain([{"active_sessions": 1}, {"active_sessions": 1}, {"active_sessions": 0}])
+        self.assertEqual((rc, got), (0, [{"health": True}] * 3), "an engine without commands never sees one: it would generate text from it")
+
+    def test_admin(self):
+        path, got = self.serve([{"status": "ok"}])
+        self.assertIsNone(af_sock.admin(path, "knobs"))
+        self.assertEqual(len(got), 1)
+        self.assertIsNone(af_sock.admin("/nonexistent/s", "knobs"))
+        path, got = self.serve([{"af_admin": 1}, {"ok": True, "epoch": 1}])
+        self.assertEqual(af_sock.admin(path, "knobs", set={"AF_X": 1}), {"ok": True, "epoch": 1})
+        self.assertEqual(got[1], {"af": "knobs", "set": {"AF_X": 1}})
+
+
+class Ring(unittest.TestCase):
+    NAMES = {8: "FORWARD_TRUNK_RANGE", 1: "RESET_SLOT"}
+
+    @staticmethod
+    def ring(rank, recs, now=100.0):
+        out = f"[af-ring] rank {rank} begin, {len(recs)} records, now {int(now * 1e9)}\n"
+        for r in recs:
+            out += f"[af-ring] {r[0]} {int(r[1] * 1e9)} op={r[2]} " + ("end\n" if len(r) == 3 else f"a={r[3]} b={r[4]} c=0\n")
+        return "engine line\n" + out + f"[af-ring] rank {rank} end\n"
+
+    def judge(self, zero, one, **kw):
+        return op_ring.judge(self.ring(0, zero, **kw), self.ring(1, one, **kw), self.NAMES)
+
+    def test_verdicts(self):
+        zero = [(1, 90, 1, 0, 0), (2, 91, 8, 0, 16384), (3, 92, 8, 0, 100)]
+        self.assertIn("rank 1 is inside command 2 FORWARD_TRUNK_RANGE (a=0 b=16384 c=0) since 9.0 s, rank 0 has sent 1 more",
+                      self.judge(zero, [(1, 90, 1, 0, 0), (1, 90.5, 1), (2, 91, 8, 0, 16384)])[0])
+        self.assertIn("rank 1 finished command 2 and waits, but rank 0 has sent 1 more", self.judge(zero, [(2, 91, 8, 0, 16384), (2, 91.5, 8)])[0])
+        both = [(1, 90, 1, 0, 0), (1, 90.5, 1), (2, 91, 8, 0, 16384), (2, 91.5, 8), (3, 92, 8, 0, 100), (3, 93, 8)]
+        self.assertIn("in step: both finished command 3", self.judge(zero, both)[0])
+        self.assertIn("part at command 3: rank 0 sent FORWARD_TRUNK_RANGE (a=0 b=100 c=0), rank 1 got op 77", self.judge(zero, both[:4] + [(3, 92, 77, 0, 100)])[0])
+        self.assertIn("rank 0 was read first", self.judge(zero[:2], both)[0])
+        self.assertIn("done in 1000.0 ms", "\n".join(self.judge(zero, both)))
+
+    def test_missing_and_cut_lists(self):
+        good = self.ring(0, [(1, 90, 1, 0, 0)])
+        self.assertIn("no command ring in the log of rank 1", op_ring.judge(good, "nothing", {})[0])
+        self.assertIn("rank 0 and 1", op_ring.judge("", "", {})[0])
+        cut = good + "[af-ring] rank 0 begin, 9 records, now 5\n[af-ring] 7 5 op=1 a=0 b=0 c=0\n"
+        self.assertEqual(sorted(op_ring.last_ring(cut).start), [1], "the last complete list counts")
+        self.assertIn("no commands yet", op_ring.judge(self.ring(0, []), self.ring(1, []), {})[0])
+
+    def test_names(self):
+        n = op_ring.op_names(REPO)
+        self.assertEqual((n[8], n[99], n[80]), ("FORWARD_TRUNK_RANGE", "SHUTDOWN", "AF_OP_KNOBS"))
 
 
 class Weights(unittest.TestCase):

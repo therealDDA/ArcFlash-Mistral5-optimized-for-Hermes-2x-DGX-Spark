@@ -25,6 +25,7 @@ AF_KNOB(AF_KV_SPLIT, BOOT, DECODE_NUM, 0, 0, 0, 2, "split pool")
 AF_KNOB(AF_MOE_M128, GRAPH, PREFILL_NUM, 0, 0, 0, 4, "prefill change")
 AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "same bits")
 AF_KNOB(AF_ORDERED_UPLOAD, RUNTIME, FIX, 0, 1, 0, 1, "a fix")
+AF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "set by the launcher")
 """
 
 

@@ -394,6 +394,20 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         self.assertTrue(cap)
         self.assertIn("rank 1:", open(f"{lab.repo}/arcflash/archive/{cap[0]}/summary.txt").read())
 
+    def test_hang_capture_compares_the_command_rings(self):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        self.assertTrue(all("AF_OP_RING=1" in a for _, a in lab.runs()))
+        self.ok(lab.run("arcflash/hang-capture.sh", f"{lab.dir}/cap"))
+        self.assertIn("rank 1 is inside command 2 FORWARD_TRUNK_RANGE (a=2 b=16384 c=0) since 7.0 s", lab.out)
+        self.assertNotRegex(lab.out, r"last engine line: \[af-ring\]")
+        lab.flag("health.json", json.dumps({"status": "ok", "active_sessions": 0, "af_admin": 1, "ok": True, "idle": True}))
+        self.ok(lab.stop())
+        self.assertNotIn("still active", lab.out)
+        self.ok(lab.start("--no-smoke", "AF_OP_RING=0"))
+        self.ok(lab.run("arcflash/hang-capture.sh", f"{lab.dir}/cap2"))
+        self.assertNotIn("commands between the ranks", lab.out)
+
     def test_watchdog_stall_and_requested_stop(self):
         lab = self.lab
         self.ok(lab.start("--no-smoke", "AF_STALL_SEC=10"))

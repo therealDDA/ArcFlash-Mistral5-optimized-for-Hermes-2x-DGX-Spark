@@ -120,7 +120,9 @@ LAUNCH: dict[str, Setting] = dict([
 ])
 
 # Set by the launcher when the engine knows them. They compare the two ranks and report progress, they do not touch the model.
-SUPPORT_KNOBS = {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1"}
+SUPPORT_KNOBS = {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1"}
+# Socket commands for arcflash/bench/ab.py. No preset sets them.
+BENCH_KNOBS = {"AF_ALLOW_RUNTIME_KNOBS": "1", "AF_SCORE": "1"}
 
 # Upstream variables that a launch setting owns. Setting them directly would silently win over the shown value.
 OWNED_NC = {
@@ -700,7 +702,7 @@ def coverage(folder: str, registry: dict[str, Knob]) -> tuple[list[str], list[st
     """For the person who merges engine work: (names max.conf wants that the registry lacks, speed knobs max.conf does not mention)."""
     p = load_preset(folder, "max")
     missing = sorted(n for n in p.values if n.startswith("AF_") and n not in LAUNCH and n not in registry)
-    support = set(SUPPORT_KNOBS) | {"AF_LOG_KNOBS"}
+    support = set(SUPPORT_KNOBS) | set(BENCH_KNOBS) | {"AF_LOG_KNOBS"}
     quiet = sorted(n for n, k in registry.items()
                    if n not in p.values and n not in support and k.is_int and k.numerics != "FIX" and k.default == k.off)
     return missing, quiet

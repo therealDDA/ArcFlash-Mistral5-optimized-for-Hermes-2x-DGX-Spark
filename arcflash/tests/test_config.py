@@ -183,7 +183,7 @@ class Environment(unittest.TestCase):
     def test_defaults_are_not_sent(self):
         env = dict(C.rank_env(plan(), 0, LINKS))
         self.assertNotIn("AF_AR_TRAIN", env)
-        self.assertEqual({k for k in env if k.startswith("AF_")}, {"AF_KV_SPLIT"})
+        self.assertEqual({k for k in env if k.startswith("AF_")} - set(C.SUPPORT_KNOBS), {"AF_KV_SPLIT"})
 
     def test_support_knobs(self):
         reg = C.parse_registry(KNOBS + 'AF_KNOB(AF_HEALTH, BOOT, SAME_BITS, 0, 0, 0, 1, "x")\n')
