@@ -35,7 +35,7 @@ AF_KNOB(AF_ADMIT_PAGES, RUNTIME, FIX, 0, 1, 0, 1, "admit a request only when the
 AF_KNOB(AF_ADMIT_OUT, RUNTIME, SAME_BITS, 8192, 8192, 0, 1048576, "reply tokens reserved per request by AF_ADMIT_PAGES (smaller max_tokens win)")
 AF_KNOB(AF_ADMIT_BYPASS, RUNTIME, SAME_BITS, 0, 0, 0, 64, "queued requests looked at behind a head that does not fit yet (0 = strict FIFO)")
 AF_KNOB(AF_SLOT_MAX_TOKENS, RUNTIME, SAME_BITS, 0, 0, 0, 1048576, "reject prompts longer than this many tokens (0 = only the context window counts)")
-AF_KNOB(AF_PREFILL_YIELD, RUNTIME, SAME_BITS, 0, 0, 0, 64, "blocks per group of an idle wide prefill chunk, so that short requests can run between groups (0 = unsplit)")
+AF_KNOB(AF_PREFILL_YIELD, RUNTIME, PREFILL_NUM, 0, 0, 0, 64, "blocks per group of an idle wide prefill chunk, so that short requests can run between groups (0 = unsplit)")
 AF_KNOB(AF_PREFILL_ORDER, RUNTIME, SAME_BITS, 0, 0, 0, 1, "pick the prompt with the fewest tokens left (aged by waiting time) instead of round robin")
 AF_KNOB(AF_CANCEL_PROBE, RUNTIME, FIX, 0, 1, 0, 1, "stop prefilling for a client that has left and keep the finished part as a prefix")
 AF_KNOB(AF_PARK, RUNTIME, SAME_BITS, 0, 0, 0, 1, "requeue the newest reply instead of ending it when the KV pool runs out")

@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "af_page_plan.h"
 #include "af_sched_policy.h"
 #include "af_upload_ring.h"
 #include "nc_config.h"
@@ -36,6 +37,7 @@ struct GenerationStats {
     int copy_len_acc[4]      = {0, 0, 0, 0};
     double prefill_ms        = 0.0;
     double decode_ms         = 0.0;
+    std::string error;       // [AF:ADMIT] why a request ended without a full reply, empty if it did not [/AF]
     double prefill_tok_s() const {
         int uncached = prompt_tokens - cached_tokens;
         int eff = (uncached > 0) ? uncached : prompt_tokens;
@@ -76,6 +78,8 @@ struct SpecLane {
     int start_pos = 0; // slot starting position (cur_pos for trunk, mtp_pos for MTP)
 };
 
+struct AfParkedReply; // [AF:PARK] engine.cu [/AF]
+
 struct ConcurrentRequest {
     ToolHeader tool_header;
     ThinkBudget think_budget;
@@ -86,6 +90,17 @@ struct ConcurrentRequest {
     std::function<bool(int)> on_token;
     std::function<void(const GenerationStats&)> on_done;
     int cache_before_suffix = 0;  // Transient assistant prefix, still part of prompt_ids.
+    // [AF:SESS]
+    std::function<bool()> cancelled;  // AF_CANCEL_PROBE: true when the client has left. Called by the scheduler thread.
+    struct AfQueued {                 // filled in by the engine
+        uint64_t id = 0, match_epoch = UINT64_MAX;
+        int match_idx = -1, match_len = 0;
+        std::chrono::steady_clock::time_point since;
+        GenerationStats stats;        // of a request that ends in the queue
+        int generated = 0;            // AF_PARK: reply tokens sent before it had to give way
+        std::shared_ptr<AfParkedReply> parked;
+    } af_q;
+    // [/AF]
 };
 
 class NemoChonkEngine {
@@ -110,6 +125,10 @@ public:
     // Multi-slot continuous-batching server API (thread-safe enqueue + single-GPU-thread scheduler loop)
     void enqueue_request(ConcurrentRequest req);
     void run_concurrent_scheduler(std::atomic<bool>& stop_flag);
+    // [AF:GRACEFUL_STOP] both can be called from any thread
+    void af_request_stop(std::atomic<bool>& stop_flag);  // run_concurrent_scheduler() ends its sessions and returns
+    bool af_drain(double seconds);                       // refuse new requests, wait until none is running
+    // [/AF]
     // TP worker follower loop (ranks 1..tp_world-1)
     void run_tp_worker_loop();
     int tp_world() const { return tp_.world(); }
@@ -433,7 +452,21 @@ private:
     void publish_global_prefix(int slot_idx, const std::vector<int>& toks,
                                const std::vector<ImageSpanKey>& img_spans,
                                const __nv_bfloat16* d_last_hidden, bool mtp_valid,
-                               bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream);
+                               bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream,
+                               PrefixKind af_kind = PrefixKind::PLAIN);
+    // [AF:SESS] src/af/af_session.cu
+    PoolView af_pool_view() const;
+    std::vector<PrefixView> af_prefix_views(bool find_superseded = true) const;
+    bool af_make_room(int want);                    // frees pages until `want` are free, or evicts nothing and returns false
+    bool af_evict_one();
+    int  af_prefix_target() const;                  // entry a new prefix goes to, -1 if all are pinned
+    bool af_tail_shared(int slot, int pos) const;   // is the page of row pos - 1 shared?
+    bool af_admit_front(int active_sessions, int owed_pages, std::vector<ConcurrentRequest>& ended);
+    void af_match_prefix(ConcurrentRequest& req) const;  // engine.cu
+    void af_wide_swap(int row0, int rows, bool back);    // rows of wide_streams to or from cursor_wide_streams, on both ranks
+    void af_end_queue(const char* why, std::vector<ConcurrentRequest>& ended);  // caller holds queue_mu_
+    static AdmitLimits af_admit_limits(const KvPagePool& pool, int max_seq_len);
+    // [/AF]
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
     // [AF:ORDERED_UPLOAD] host to device copy in main_stream_ order. upstream_async picks the upstream call for knob value 0.
     void af_upload(void* d_dst, const void* h_src, size_t bytes, bool upstream_async = true);
@@ -450,6 +483,9 @@ private:
     KvPagePool kv_pool_;
     AfUploadRing af_ring_; // [AF:ORDERED_UPLOAD] used by the thread that issues the GPU work [/AF]
     std::vector<PrefixCheckpoint> global_prefixes_;
+    uint64_t af_prefix_epoch_ = 0; // [AF:ADMIT] counts changes of global_prefixes_ [/AF]
+    uint64_t af_request_seq_  = 0; // [AF:ADMIT] guarded by queue_mu_ [/AF]
+    bool af_draining_ = false, af_closed_ = false; // [AF:GRACEFUL_STOP] guarded by queue_mu_ [/AF]
     bool mtp_cache_only_graph_enabled_ = true;
     bool tp4_trunk_graph_enabled_      = false;
     bool tp4_mtp_graph_enabled_        = false;

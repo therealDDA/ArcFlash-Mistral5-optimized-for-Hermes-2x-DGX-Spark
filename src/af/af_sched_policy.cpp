@@ -26,7 +26,7 @@ Admit admit_request(const AdmitAsk& ask, const AdmitState& st, const AdmitLimits
             std::to_string(lim.slot_max_tokens));
         return Admit::REJECT;
     }
-    const int least = pages_for_tokens(static_cast<int64_t>(ask.prompt_len) + 8, lim.page_tokens) + 1;
+    const int least = pages_for_tokens(static_cast<int64_t>(ask.prompt_len) + 8, lim.page_tokens);
     if (least > lim.capacity_pages) {
         say("context_exceeds_pool: the prompt is " + std::to_string(ask.prompt_len) + " tokens and the KV pool holds " +
             std::to_string(static_cast<int64_t>(lim.capacity_pages) * lim.page_tokens));

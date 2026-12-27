@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cublasLt.h>
@@ -56,6 +57,7 @@ struct ImageInput {
     int width  = 0;
     std::vector<float> rgb_chw; // Normalized [3, height, width] float32
     uint64_t content_hash = 0;  // FNV-1a 64-bit digest for prefix-cache image matching
+    uint64_t content_hash2 = 0; // [AF:IMG_SHA] with content_hash the first 128 bits of a SHA-256, 0 with the hash below [/AF]
 
     uint64_t ensure_hash() const {
         if (content_hash != 0) return content_hash;

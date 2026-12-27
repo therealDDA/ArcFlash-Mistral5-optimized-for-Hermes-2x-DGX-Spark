@@ -103,8 +103,8 @@ static void limits() {
     CHECK(admit_request({19998, 1, 0}, idle, lim, &why) == Admit::YES);
     CHECK(admit_request({19999, 1, 0}, idle, lim, &why) == Admit::REJECT && why.find("context_length_exceeded") == 0);
     lim.capacity_pages = 40;
-    CHECK(admit_request({9976, 1, 0}, idle, lim, &why) == Admit::YES);
-    CHECK(admit_request({9977, 1, 0}, idle, lim, &why) == Admit::REJECT && why.find("context_exceeds_pool") == 0);
+    CHECK(admit_request({10232, 1, 0}, idle, lim, &why) == Admit::YES);
+    CHECK(admit_request({10233, 1, 0}, idle, lim, &why) == Admit::REJECT && why.find("context_exceeds_pool") == 0);
     lim.slot_max_tokens = 5000;
     CHECK(admit_request({5000, 1 << 20, 0}, idle, lim, &why) == Admit::YES);
     CHECK(admit_request({5001, 1, 0}, idle, lim, &why) == Admit::REJECT && why.find("5000") != std::string::npos);
