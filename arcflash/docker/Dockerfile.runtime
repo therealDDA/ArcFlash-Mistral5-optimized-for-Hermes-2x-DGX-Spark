@@ -1,0 +1,19 @@
+# Runtime image for both ranks: CUDA 13.3.1, NCCL and the RDMA user space. The engine itself is not in it, it is mounted from an
+# engine folder (arcflash/dist/<id>), so a new build does not need a new image.
+# Derived from docker/Dockerfile.tp4 of NemoChonk-Engine (Copyright 2026 MiaAI-Lab, Apache-2.0). Changes: base image pinned by digest to the
+# CUDA version the engine is built with, and this comment.
+ARG BASE=nvidia/cuda:13.3.1-runtime-ubuntu24.04@sha256:63da350831208559df18c7b8f3e0d5d1c984eaa815cdde690aacd6606cd0cb11
+FROM ${BASE}
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates ibverbs-providers ibverbs-utils libibverbs1 libnuma1 librdmacm1t64 rdma-core \
+ && rm -rf /var/lib/apt/lists/* \
+ && ldconfig -p | grep -q 'libnccl\.so\.2' \
+ && ldconfig -p | grep -q 'libcublasLt\.so\.13'
+
+ENV PATH="/opt/nemochonk/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/nemochonk/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH}" \
+    CUDA_DEVICE_ORDER="PCI_BUS_ID"
+
+LABEL arcflash.role="runtime"
