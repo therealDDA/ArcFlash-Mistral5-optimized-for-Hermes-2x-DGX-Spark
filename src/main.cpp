@@ -2,7 +2,8 @@
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
 #include "nc_weights.h"
-#include "af_log.h" // Modified for ArcFlash (2026), see NOTICE.
+#include "af_log.h"
+#include "af_op_ring.h" // Modified for ArcFlash (2026), see NOTICE.
 
 #include <atomic>
 #include <cerrno>
@@ -452,12 +453,13 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     return;
                 }
 
+                if (nc::af_is_command(req)) { send_all(cli, engine.af_admin(req)); close(cli); return; } // [AF:ADMIN] [/AF]
                 if (req.find("\"health\"") != std::string::npos) {
                     auto m = engine.metrics_snapshot();
                     std::ostringstream os;
                     os << "{\"status\":\"ok\",\"device\":\"" << engine.device().name
                        << "\",\"sm\":\"" << engine.device().sm_major << "." << engine.device().sm_minor
-                       << "\",\"vision\":" << ((engine.weights().vision && engine.weights().vision->loaded) ? "true" : "false")
+                       << "\",\"vision\":" << (engine.af_has_vision() ? "true" : "false") << engine.af_health_fields() // [AF:HEALTH] [/AF]
                        << ",\"max_slots\":" << m.max_slots
                        << ",\"active_sessions\":" << m.active_sessions
                        << ",\"pending_requests\":" << m.pending_requests
@@ -678,6 +680,7 @@ int main(int argc, char** argv) {
     sp.greedy = (sp.temperature <= 1e-6f);
 
     nc::af_log_start(rt.tp_rank); // [AF:AF_LOG_KNOBS]
+    nc::af_ring_start(rt.tp_rank); // [AF:OP_RING] [/AF]
 
     nc::NemoChonkEngine engine;
     if (!engine.init(rt)) {

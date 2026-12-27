@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <atomic>
@@ -17,6 +18,10 @@
 #include "nc_tp.h"
 #include "nc_types.h"
 #include "nc_vision.h"
+// [AF:ADMIN]
+#include "af_admin.h"
+#include "af_pair.h"
+// [/AF]
 
 namespace nc {
 
@@ -74,6 +79,7 @@ struct SpecLane {
 };
 
 struct ConcurrentRequest {
+    std::shared_ptr<AfScoreSink> af_score;  // [AF:SCORE] set for a score request, filled in chunk by chunk [/AF]
     ToolHeader tool_header;
     ThinkBudget think_budget;
     std::vector<int> prompt_ids;
@@ -115,6 +121,12 @@ public:
     int max_slots() const { return static_cast<int>(slots_.size()); }
     int active_sessions() const { return active_sessions_.load(std::memory_order_relaxed); }
     EngineMetricsSnapshot metrics_snapshot() const;
+    // [AF:ADMIN] src/af/af_admin_engine.cu, callable from any thread
+    std::string af_admin(const std::string& line);  // one {"af":...} line, returns the reply line
+    std::string af_health_fields() const;           // JSON fields with a leading comma, or "" with AF_HEALTH=0
+    bool af_has_vision() const;
+    bool af_wait_idle(double seconds);              // true when no request is active or queued
+    // [/AF]
 
     // Expose low-level forward pass for testing / verification
     // Runs main 40-block trunk for tokens[0..T-1] on `slot_idx` starting at slots_[slot_idx].cur_pos.
@@ -421,6 +433,11 @@ private:
     void flush_gdp_pending(int slot_idx);
     void tp_sync_slot_table(int slot_idx, int from_page, cudaStream_t stream);
     void reset_slot_state(int slot_idx);
+    // [AF:ADMIN]
+    void af_run_admin();                                                                      // scheduler thread, no request active
+    bool af_worker_command(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);      // true when it was one of ours
+    void af_score_rows(ConcurrentRequest& req, int pos, int row0, int n);
+    // [/AF]
 
     // Round 7 Frontier 1: Dynamic Paged KV + Cross-Slot Global Prefix Pool helpers
     bool ensure_slot_kv_pages(int slot_idx, int needed_tokens, cudaStream_t stream);
@@ -457,6 +474,7 @@ private:
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;
+    AfAdminQueue af_admin_; // [AF:ADMIN] [/AF]
     std::deque<ConcurrentRequest> pending_queue_;
     std::atomic<int> active_sessions_{0};
     std::atomic<int> pending_requests_{0};

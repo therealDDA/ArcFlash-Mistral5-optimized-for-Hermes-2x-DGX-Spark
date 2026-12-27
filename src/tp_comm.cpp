@@ -1,4 +1,8 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_tp.h"
+#include "af_admin.h"   // [AF:ADMIN] [/AF]
+#include "af_op_ring.h" // [AF:OP_RING] [/AF]
+#include "af_pair.h"    // [AF:PAIR_CHECK] [/AF]
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -288,6 +292,7 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
 
     std::printf("[tp] Rank %d/%d initializing NCCL communicator...\n", tp_rank_, tp_world_);
     std::fflush(stdout);
+    if (!af_pair_check(tp_rank_, tp_rank_ == 0 ? worker_fds_ : std::vector<int>{master_fd_})) return false; // [AF:PAIR_CHECK] [/AF]
     NcclResult nr = g_nccl.comm_init_rank(&nccl_comm_, tp_world_, uid, tp_rank_);
     if (nr != NCCL_SUCCESS) {
         std::fprintf(stderr, "[tp] ncclCommInitRank failed on rank %d: %s\n",
@@ -445,6 +450,8 @@ void TpCommunicator::allgather_i32(const int32_t* d_send, int32_t* d_recv, size_
 
 bool TpCommunicator::send_cmd(const TpCmdHeader& hdr, const void* payload) {
     if (tp_world_ <= 1 || tp_rank_ != 0) return true;
+    af_ring_op(hdr.op, hdr.a, hdr.b, hdr.c); // [AF:OP_RING] [/AF]
+    af_progress(); // [AF:HEALTH] [/AF]
     for (size_t w = 0; w < worker_fds_.size(); ++w) {
         int fd = worker_fds_[w];
         if (!write_exact(fd, &hdr, sizeof(hdr))) {
@@ -464,12 +471,14 @@ bool TpCommunicator::send_cmd(const TpCmdHeader& hdr, const void* payload) {
 }
 
 bool TpCommunicator::recv_cmd(TpCmdHeader& hdr, std::vector<uint8_t>& payload) {
+    af_ring_op_end(); // [AF:OP_RING] [/AF]
     if (tp_world_ <= 1 || tp_rank_ == 0 || master_fd_ < 0) return false;
     if (!read_exact(master_fd_, &hdr, sizeof(hdr))) return false;
     payload.resize(hdr.payload_bytes);
     if (hdr.payload_bytes > 0) {
         if (!read_exact(master_fd_, payload.data(), hdr.payload_bytes)) return false;
     }
+    af_ring_op(hdr.op, hdr.a, hdr.b, hdr.c); // [AF:OP_RING] [/AF]
     return true;
 }
 
