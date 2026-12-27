@@ -84,7 +84,9 @@ struct Cta {
     u64 stall_us, resume_at;
     u64 rng;
     Cta* next;
+    struct FootLine* foot;                   // EMU_ORDER: cache of 64 page bitmaps
 };
+struct FootLine { u64 page; u64* bits; };    // 4 KiB page, 1024 bits for words loaded and 1024 for words stored
 
 // ---- globals exported by the core -----------------------------------------------------------------------
 extern "C" {
@@ -98,6 +100,7 @@ void emu_sfault(Thr*, u32 addr, u32 size, u32 kind, u32 pc) EMU_COLD;
 void emu_unsupported(Thr*, const char* what, u32 pc) EMU_COLD;
 void emu_poll(Thr*, u64 addr, u64 val, u32 pc);
 void emu_spin(Thr*);
+void emu_foot_page(Cta*, u64 page);
 void emu_lockstep(Thr*, u32 pc);
 void emu_warp_sync(Thr*, u32 pc, u32 mask, void (*fn)(Warp*, u32, const void*), void* slot, const void* aux);
 void emu_bar(Thr*, u32 id, u32 pc);
@@ -169,12 +172,24 @@ EMU_INL void gmark(u64 a, u32 n) {
     if (n > 8) emu_initmap[(o >> 3) + 1] = 0xff;
 }
 #endif
+#ifdef EMU_ORDER
+EMU_INL void gfoot(Thr* t, u64 a, u32 n, u32 kind) {
+    FootLine& e = t->c->foot[(a >> 12) & 63];
+    if (EMU_UNLIKELY(e.page != a >> 12)) emu_foot_page(t->c, a >> 12);
+    u32 w = (a & 4095) >> 2; u64 m = (n <= 4 ? 1ull : n == 8 ? 3ull : 15ull) << (w & 63);
+    u64* b = e.bits + (w >> 6) + (kind == FK_LOAD ? 0 : 16);
+    if ((__atomic_load_n(b, __ATOMIC_RELAXED) & m) != m) __atomic_fetch_or(b, m, __ATOMIC_RELAXED);
+}
+#endif
 EMU_INL bool gcheck(Thr* t, u64 a, u32 n, u32 kind, u32 pc) {
     if (EMU_UNLIKELY(a & (n - 1))) { emu_gfault(t, a, n, kind | FK_ALIGN, pc); return false; }
     if (EMU_UNLIKELY(!gvalid(a, n))) { emu_gfault(t, a, n, kind, pc); return false; }
 #ifdef EMU_TRACK_INIT
     if (kind != FK_STORE && EMU_UNLIKELY(!ginit(a, n))) emu_gfault(t, a, n, kind | FK_UNINIT, pc);
     if (kind != FK_LOAD) gmark(a, n);
+#endif
+#ifdef EMU_ORDER
+    gfoot(t, a, n, kind);
 #endif
     return true;
 }
