@@ -2281,7 +2281,8 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
     const __nv_bfloat16* shortcut_normed,
     int T,
     cudaStream_t stream,
-    bool* out_deferred_og10)
+    bool* out_deferred_og10,
+    size_t wdq_off) // [AF:MOE_EARLY]
 {
     if (out_deferred_og10 != nullptr) *out_deferred_og10 = false;
     LinearWeight gate_w;
@@ -2300,7 +2301,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
         weights_.cfg.moe_router_bias_logit);
 
     launch_linear(lt_handle_, shortcut_normed, moe.routed_down_proj, scratch_.moe_latent_in,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+                  scratch_.w_dequant + wdq_off / sizeof(*scratch_.w_dequant), scratch_.w_dequant_bytes - wdq_off, T, false, stream); // [AF:MOE_EARLY] offset
 
     launch_moe_mxfp4_latent(
         scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
@@ -3152,6 +3153,27 @@ void NemoChonkEngine::forward_trunk_range(
             ((blk.gdp.wo_full.N & 127) == 0) && ((blk.gdp.wo_full.K & 127) == 0) &&
             (wdq_rdown != nullptr) && (moe_stream_ != nullptr) &&
             (static_cast<size_t>(seq_n_owned_padded) * 672ULL <= static_cast<size_t>(tp_.rdma_dev().cap));
+
+        // [AF:MOE_EARLY] normed_b is final since the previous block, and a GDP mixer shares no buffer with the experts, so the
+        // routed experts can start next to it instead of after it. Attention blocks keep the upstream order: their scratch
+        // aliases moe_inter. The mixer expands weights in w_dequant [0, 82.5 MiB), routed_down goes above that.
+        constexpr size_t af_early_wdq = 96ULL << 20;
+        const bool af_moe_early =
+            af(AF_MOE_EARLY) != 0 && overlap_prefill_rdma && is_fitq2_moe && tp_.world() == 2 && T >= 2048 &&
+            blk.spec.mixer == MixerType::GDP && !use_seq_prefill && !record_spec_snapshots &&
+            blk.moe.experts.is_fitq2 && scratch_.w_dequant_bytes > af_early_wdq &&
+            (blk.moe.routed_down_proj.mode == WeightQuantMode::BF16 || blk.moe.routed_down_proj.mode == WeightQuantMode::FITQ2) &&
+            static_cast<size_t>(blk.gdp.wqkv_gate.N) * blk.gdp.wqkv_gate.K <= af_early_wdq &&
+            static_cast<size_t>(blk.gdp.wo.N) * blk.gdp.wo.K <= af_early_wdq;
+        bool af_early_deferred_og10 = false;
+        if (af_moe_early) {
+            const char* e = std::getenv("NC_FITQ2_OVERLAP_RED_SH"); // same rule as can_defer_og10 in window 1
+            NC_CUDA_CHECK(cudaEventRecord(af_moe_in_ev_, main_stream_));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, af_moe_in_ev_, 0));
+            run_routed_moe_pre_ar(blk.moe, scratch_.normed_b, T, moe_stream_,
+                                  (e == nullptr || std::atoi(e) > 0) ? &af_early_deferred_og10 : nullptr, af_early_wdq);
+        }
+        // [/AF]
 
         if (blk.spec.mixer == MixerType::GDP) {
             if (can_gdp_owner_wo) {
@@ -4786,6 +4808,7 @@ void NemoChonkEngine::forward_trunk_range(
             const bool can_defer_og10 =
                 is_fitq2_moe && (tp_.world() == 2) && (env_tp2_ov_red_sh > 0) && (T >= 512);
             bool deferred_og10_tp2 = false;
+            if (af_moe_early) deferred_og10_tp2 = af_early_deferred_og10; else // [AF:MOE_EARLY] already on moe_stream_
             run_routed_moe_pre_ar(blk.moe, scratch_.normed_b, T, moe_stream_,
                                   can_defer_og10 ? &deferred_og10_tp2 : nullptr);
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, moe_stream_));

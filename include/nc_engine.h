@@ -286,7 +286,8 @@ private:
         const __nv_bfloat16* shortcut_normed,
         int T,
         cudaStream_t stream,
-        bool* out_deferred_og10 = nullptr);
+        bool* out_deferred_og10 = nullptr,
+        size_t wdq_off = 0); // [AF:MOE_EARLY] where routed_down is expanded in w_dequant
 
     void run_routed_moe_pre_ar_sharded_post(
         const MoeLayerWeights& moe,

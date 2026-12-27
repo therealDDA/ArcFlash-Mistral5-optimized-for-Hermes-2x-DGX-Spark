@@ -24,6 +24,7 @@ AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differ
 
 // --- trunk ---
 AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "prefill: compute wide residual and next mixer projections in stripes of this many 512-row all-reduce pairs, 0 = one split")
+AF_KNOB(AF_MOE_EARLY, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill: start the routed experts of GDP blocks next to the mixer instead of after it")
 AF_KNOB(AF_DSA_AG_STREAM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill past 64K: gather each round of DSA top-k rows behind the scoring of the next round")
 AF_KNOB(AF_DSA_AG_PACK, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill past 64K: send DSA top-k positions with 17 to 24 bits, implies AF_DSA_AG_STREAM")
 AF_KNOB(AF_GDP_PIPE2, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill: run the GDP prep kernel of the next macro next to the scan of the current one")
