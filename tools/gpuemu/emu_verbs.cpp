@@ -45,7 +45,7 @@ ibv_wc_status deliver(const Wr& w) {
             else { memcpy((void*)dst, src, n); __atomic_thread_fence(__ATOMIC_RELEASE); }
             return IBV_WC_SUCCESS;
         }
-        iovec l{(void*)src, n}, r{(void*)dst, n};
+        iovec l{(void*)src, n}, r{(void*)dst, n}; __atomic_thread_fence(__ATOMIC_SEQ_CST);   // keep the order of payload and flag for the reader
         if (process_vm_writev(pid, &l, 1, &r, 1, 0) != (ssize_t)n) { std::fprintf(stderr, "[gpuemu] process_vm_writev to rank process %d: %s\n", (int)pid, strerror(errno)); return IBV_WC_REM_ACCESS_ERR; }
         return IBV_WC_SUCCESS;
     };
