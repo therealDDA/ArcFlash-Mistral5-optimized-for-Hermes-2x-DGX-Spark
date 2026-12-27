@@ -379,10 +379,16 @@ static void worker_main(WorkerState* ws) {
         if (!g_active.empty()) g_cv.notify_one();
     }
 }
+static volatile sig_atomic_t g_term, g_watching;
+static void summary();
 static void watchdog_main() {
-    u64 last = activity; u64 t = now_ns();
+    u64 last = activity; u64 t = now_ns(); g_watching = 1;
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (g_term) {   // usually the time limit of run.sh: say where the time went before leaving
+            { std::lock_guard<std::mutex> l(g_mu); for (auto& g : g_active) std::fprintf(stderr, "[gpuemu] terminated while running %s: %llu CTAs, %llu done\n", describe_kernel(g->k).c_str(), (unsigned long long)g->ncta, (unsigned long long)g->done); }
+            opt.profile = 1; summary(); std::fflush(stdout); std::fflush(stderr); std::_Exit(124);
+        }
         u64 a = activity; u64 n = now_ns();
         if (a != last) { last = a; t = n; }
         for (auto* w : g_workers) { Cta* c = w->cta; if (c && (s64)(n - w->since) > (s64)opt.hang_sec * 1000000000ll) { pthread_kill(w->th, SIGUSR2); std::this_thread::sleep_for(std::chrono::seconds(2)); die("a CTA ran for more than %d s without reaching a sync point (EMU_HANG_SEC)", opt.hang_sec); } }
@@ -611,6 +617,7 @@ void core_init() {
         const char* c = getenv("EMU_CACHE"); opt.cache = c ? c : "/tmp/gpuemu-cache"; run_cmd("mkdir -p '" + opt.cache + "'"); const char* m = getenv("EMU_MANIFEST"); if (m) opt.manifest = m;
         opt.cxxflags = "-O1 -std=c++17 -march=native -shared -fPIC -fwrapv -fno-strict-aliasing -fno-exceptions -fno-rtti -fno-math-errno -ffp-contract=off -fno-trapping-math -fno-stack-protector -fno-asynchronous-unwind-tables -w -Wframe-larger-than=100000 -Werror=frame-larger-than=100000 -Wl,--unresolved-symbols=ignore-all";
         if (opt.track_init) opt.cxxflags += " -DEMU_TRACK_INIT"; if (opt.race) opt.cxxflags += " -DEMU_RACE"; if (opt.lockstep == 2) opt.cxxflags += " -DEMU_LOCKSTEP_FULL"; if (const char* x = getenv("EMU_CXXFLAGS")) opt.cxxflags += std::string(" ") + x;
+        struct sigaction st{}; st.sa_handler = [](int) { if (!g_watching) std::_Exit(124); g_term = 1; }; sigaction(SIGTERM, &st, nullptr);
         g_toolhash = hash_text(slurp(opt.home + "/emu_rt.h") + slurp(opt.home + "/ptx2cpp.py") + opt.cxxflags);
         if (slurp(opt.home + "/ptx2cpp.py").empty()) die("cannot find ptx2cpp.py in %s (set EMU_HOME)", opt.home.c_str());
         arena_init();
