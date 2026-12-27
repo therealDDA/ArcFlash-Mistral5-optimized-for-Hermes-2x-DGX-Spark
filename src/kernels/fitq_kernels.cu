@@ -9272,8 +9272,9 @@ void launch_moe_fitq2_latent(
                 topk_ids, topk_weights, ws.d_exp_cursor,
                 gather_idx_scratch, gather_wt_scratch, tok_to_slot, total_slots, TOP_K);
 
-            // [AF:AF_MOE_M128]
-            const int max_c128 = std::min(FITQ_MOE_MAX_CHUNKS, (total_slots >> ((m64 && !af128) ? 6 : 7)) + experts.num_experts);
+            // [AF:AF_MOE_M128] [AF:AF_MOE_CHUNK_BOUND] every chunk holds at least one slot, so total_slots is a bound as well
+            const int max_c_all = std::min(FITQ_MOE_MAX_CHUNKS, (total_slots >> ((m64 && !af128) ? 6 : 7)) + experts.num_experts);
+            const int max_c128  = (af(AF_MOE_CHUNK_BOUND) != 0) ? std::min(max_c_all, total_slots) : max_c_all;
             // [/AF]
             static const bool env_m64_w1_ldsm = []() {
                 const char* e = std::getenv("NC_FITQ2_MOE_M64_W1_LDSM");
