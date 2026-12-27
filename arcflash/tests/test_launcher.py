@@ -36,6 +36,8 @@ class Launcher(unittest.TestCase):
         self.assertEqual(lab.runs(), [], "a dry run must not start anything")
         self.assertEqual(os.listdir(f"{lab.state}/node1/home"), [], "a dry run must not write on the worker")
         self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/pair.txt"))
+        planner = os.path.exists(f"{lab.repo}/tools/memplan.py")
+        self.assertIn("source: " + ("memplan" if planner else "built-in estimate"), lab.out)
         want = self.shown()
         self.ok(lab.start())
         self.assertIn("up: turbo, 4194304 tokens, 8 slots", lab.out)
@@ -440,7 +442,10 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         eid = os.path.basename(old)
         self.ok(lab.start("--dry-run", f"AF_ENGINE={eid[:6]}"))
         self.assertTrue([a for a in self.shown()["r0"] if a.startswith(old)])
-        self.ok(lab.start("--dry-run", "AF_ENGINE=zzz"), 2)
+        self.ok(lab.start("--dry-run", "AF_ENGINE=zzz"), 1)
+        self.assertRegex(lab.out, r"FAIL +engine +.*AF_ENGINE=zzz: 0 builds match. Available: \w{12}, \w{12}")
+        self.ok(lab.start("AF_ENGINE=zzz"), 2)
+        self.assertEqual(lab.runs(), [])
 
 
 if __name__ == "__main__":

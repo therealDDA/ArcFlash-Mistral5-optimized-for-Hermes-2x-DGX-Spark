@@ -2,6 +2,7 @@
 Addresses are documentation addresses (RFC 5737), the worker is worker.invalid. Nothing leaves the test folder."""
 import atexit
 import functools
+import glob
 import hashlib
 import json
 import os
@@ -68,6 +69,10 @@ def template():
     for name in ("start-arcflash.sh", "stop-arcflash.sh", "Makefile"):
         shutil.copy2(os.path.join(REPO, name), os.path.join(top, "repo"))
     os.makedirs(os.path.join(top, "repo/src"))
+    write(os.path.join(top, "repo/include/af_knobs.def"), KNOBS)  # the result must not depend on which knobs this tree has
+    os.makedirs(os.path.join(top, "repo/tools"))
+    for p in glob.glob(os.path.join(REPO, "tools/memplan*")):  # the launcher works without the planner too
+        shutil.copy2(p, os.path.join(top, "repo/tools"))
     shutil.copytree(os.path.join(HERE, "fakes"), os.path.join(top, "fakes"))
     shutil.copytree(os.path.join(HERE, "fixtures"), os.path.join(top, "fixtures"))
     return top

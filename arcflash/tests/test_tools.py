@@ -155,7 +155,8 @@ class Memory(unittest.TestCase):
             row = '{"rows": {"weights": 91268055040}, "items": {"weights": 5, "residual": 7, "shadow_u8": 9}, "transient": 3221225472, "need": 107374182400}'
             write(tool, "import sys\nopen(sys.argv[0] + '.args', 'w').write(' '.join(sys.argv[1:]))\n"
                   f"print('''{{\"ranks\": [{row}, {row}], \"errors\": [\"rank 1: too much\"]}}''')\nsys.exit(3)\n")
-            res = af_mem.from_memplan(tool, self.plan(), d, [118.0, 117.0])
+            res, why = af_mem.from_memplan(tool, self.plan(), d, [118.0, 117.0])
+            self.assertEqual(why, "")
             self.assertEqual((res["source"], res["ranks"][0]["need"], res["ranks"][0]["counted"]), ("memplan", 100 << 30, 5))
             self.assertEqual(af_mem.judge(res, [118, 117], 2.0), ([], ["rank 1: too much"]), "below the reserve only costs optional shadows")
             self.assertEqual(len(af_mem.judge(res, [118, 117], 4.0, 0)[0]), 2, "3 GiB left with the shadows, 4 wanted")
@@ -163,11 +164,18 @@ class Memory(unittest.TestCase):
                 args = f.read()
             for want in ("--idle-gib 118.00,117.00", "AF_POOL_TOKENS=4194304", "AF_KV_SPLIT=2", "AF_SLOTS=8", "AF_CHUNK=16384", "PLAN_PCA=1"):
                 self.assertIn(want, args)
-            write(tool, "import sys\nsys.exit(1)\n")
-            self.assertIsNone(af_mem.from_memplan(tool, self.plan(), d, [0, 0]))
-            self.assertIsNone(af_mem.from_memplan(f"{d}/none.py", self.plan(), d, [0, 0]))
+            write(tool, "import sys\nsys.exit('memplan: boom')\n")
+            self.assertEqual(af_mem.from_memplan(tool, self.plan(), d, [0, 0]), (None, "memplan: boom"))
+            self.assertEqual(af_mem.from_memplan(f"{d}/none.py", self.plan(), d, [0, 0]), (None, ""))
+            write(tool, "print('[]')\n")
+            self.assertIn("output not understood", af_mem.from_memplan(tool, self.plan(), d, [0, 0])[1])
+            write(tool, "import sys\nif '--model-dir' in sys.argv: sys.exit('memplan: bad header')\n"
+                  f"print('''{{\"ranks\": [{row}, {row}], \"errors\": []}}''')\n")
+            res, why = af_mem.from_memplan(tool, self.plan(), d, [0, 0])
+            self.assertEqual((res["source"], why), ("memplan", ""))
+            self.assertIn("could not be read (memplan: bad header)", res["notes"][0])
             write(tool, "print('{\"ranks\": [], \"errors\": [\"bad setting\"]}')\nimport sys\nsys.exit(3)\n")
-            res = af_mem.from_memplan(tool, self.plan(), d, [0, 0])
+            res, _ = af_mem.from_memplan(tool, self.plan(), d, [0, 0])
             self.assertEqual(af_mem.judge(res, [0, 0], 2.0), (["bad setting"], []), "a setting that cannot work is refused without the free memory")
 
     def test_presets_in_the_real_planner(self):
@@ -181,7 +189,8 @@ class Memory(unittest.TestCase):
                 p = af_config.resolve({"AF_PROFILE": name}, {}, {"AF_WORKER": WORKER, "AF_MODEL_DIR": "/none"}, reg, os.path.join(ROOT, "presets"))
                 if any("needs AF_KV_SPLIT" in e for e in p["errors"]):
                     continue
-                res = af_mem.from_memplan(tool, p, "/none", [118.9, 118.9])
+                res, why = af_mem.from_memplan(tool, p, "/none", [118.9, 118.9])
+                self.assertEqual(why, "")
                 self.assertEqual((res["source"], res["errors"]), ("memplan", []))
 
 

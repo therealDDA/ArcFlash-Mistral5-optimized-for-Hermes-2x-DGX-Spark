@@ -68,13 +68,33 @@ def find_memplan() -> str:
     return ""
 
 
-def from_memplan(path: str, plan: dict, model_dir: str, idle: list, sidecar: bool = True, residual: list | None = None) -> dict | None:
-    """tools/memplan.py of the memory work. It knows the arena, the lazy workspaces and the vision options, and understands     the launcher's names and the engine's."""
+def ask_memplan(cmd: list) -> tuple[dict | None, str]:
+    """(plan, "") or (None, reason)"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)[:200]
+    said = (r.stderr.strip().splitlines() or [f"exit code {r.returncode}"])[-1][:200]
+    if r.returncode not in (0, 3):
+        return None, said
+    try:
+        d = json.loads(r.stdout)
+        ranks = [{"rows": p["rows"], "need": int(p["need"]), "lowest": int(p["transient"]),
+                  "counted": sum(b for k, b in p["items"].items() if k != "residual" and not k.startswith("shadow_"))} for p in d["ranks"]]
+        errors, notes = [str(e) for e in d["errors"]], [str(n) for n in d.get("notes", []) if "no effect on this plan" not in str(n)]
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return None, f"output not understood: {e!r}"[:200]
+    if len(ranks) != 2 and not errors:
+        return None, f"a plan for {len(ranks)} ranks"
+    return {"source": "memplan", "ranks": ranks, "errors": errors, "notes": notes}, ""
+
+
+def from_memplan(path: str, plan: dict, model_dir: str, idle: list, sidecar: bool = True, residual: list | None = None) -> tuple[dict | None, str]:
+    """tools/memplan.py of the memory work. It knows the arena, the lazy workspaces and the vision options, and understands the
+    launcher's names and the engine's. Returns the plan and "", or None and the reason ("" when there is no such tool)."""
     if not os.path.isfile(path):
-        return None
+        return None, ""
     cmd = [sys.executable, "-I", path, "--json", "--idle-gib", ",".join(f"{x:.2f}" if x else "118.9" for x in idle)]
-    if os.path.isdir(model_dir):
-        cmd += ["--model-dir", model_dir]                   # else its built-in header table of the FITQ2 checkpoint
     if residual:
         cmd += ["--residual-gib", ",".join(f"{x:.3f}" for x in residual)]
     names = ["AF_POOL_TOKENS", "AF_SLOTS", "AF_CTX", "AF_CHUNK", "AF_PREFIX_ENTRIES", "AF_RESERVE_GIB", "AF_MEMGUARD_GIB", "AF_MTP", "AF_HTTP_WORKERS"]
@@ -84,17 +104,15 @@ def from_memplan(path: str, plan: dict, model_dir: str, idle: list, sidecar: boo
     want["PLAN_PCA"] = "1" if sidecar else "0"
     for a, b in want.items():
         cmd += ["--set", f"{a}={b}"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        d = json.loads(r.stdout)
-        ranks = [{"rows": p["rows"], "need": int(p["need"]), "lowest": int(p["transient"]),
-                  "counted": sum(b for k, b in p["items"].items() if k != "residual" and not k.startswith("shadow_"))} for p in d["ranks"]]
-        errors, notes = [str(e) for e in d["errors"]], [str(n) for n in d.get("notes", []) if "no effect on this plan" not in str(n)]
-    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
-        return None
-    if r.returncode not in (0, 3) or (len(ranks) != 2 and not errors):
-        return None
-    return {"source": "memplan", "ranks": ranks, "errors": errors, "notes": notes}
+    if not os.path.isdir(model_dir):
+        return ask_memplan(cmd)                             # its built-in header table of the FITQ2 checkpoint
+    res, why = ask_memplan(cmd + ["--model-dir", model_dir])
+    if res:
+        return res, ""
+    res, again = ask_memplan(cmd)
+    if res:
+        res["notes"].append(f"weights are those of the published FITQ2 checkpoint, the files here could not be read ({why})")
+    return res, again
 
 
 def judge(res: dict, idle: list, floor: float, slack: float = SLACK) -> tuple[list[str], list[str]]:
@@ -185,8 +203,11 @@ def main() -> int:
         return 1
     idle = [float(x) for x in a.idle.split(",")]
     measured = read_calib(a.calib, a.key)
-    res = from_memplan(a.memplan, plan, af_config.val(plan, "AF_MODEL_DIR"), idle, not a.no_sidecar, measured) \
-        or builtin(plan, not a.no_sidecar, measured)
+    res, why = from_memplan(a.memplan, plan, af_config.val(plan, "AF_MODEL_DIR"), idle, not a.no_sidecar, measured)
+    if not res:
+        res = builtin(plan, not a.no_sidecar, measured)
+        if why:
+            res["notes"] = [f"tools/memplan.py failed ({why}). The built-in estimate does not know the memory knobs"]
     res["idle"] = idle
     res["refused"], res["warnings"] = judge(res, idle, float(af_config.val(plan, "AF_MEMGUARD_GIB")), 0 if measured else SLACK)
     if not res["ranks"]:
