@@ -1,0 +1,14 @@
+# Ready to use for two Sparks that are named spark-a (rank 0, this machine) and spark-b in ~/.ssh/config:
+#   cp arcflash/local.sh.two-aliases.example arcflash/local.sh
+#
+# ~/.ssh/config on spark-a:
+#   Host spark-b
+#     HostName <address of spark-b>
+#     User <user on spark-b>
+#     IdentityFile ~/.ssh/id_ed25519
+#
+# The port is 8890, so a server that already uses 8888 keeps its clients while ArcFlash is tried out.
+AF_WORKER=spark-b
+AF_MODEL_DIR="$HOME/models/NemoChonk-Flash-422B-FITQ2"
+AF_PROFILE=turbo
+AF_PORT=8890
