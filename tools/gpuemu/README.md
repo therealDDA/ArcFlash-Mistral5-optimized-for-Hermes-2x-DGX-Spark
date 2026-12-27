@@ -107,6 +107,21 @@ memory (lanes with the lowest program counter go first, all loads of one instruc
 around `cp.async`. `off` is strict PTX: a kernel that passes in this mode does not rely on lockstep at all. Test new kernels with `off` too, and
 add the missing `__syncwarp()` if they fail there.
 
+Upstream kernels known to need lockstep, found by running `tests/test_kernels.cu` with `off`:
+
+| Kernel | Pattern |
+|---|---|
+| `fitq_a8_imma_prefill_kernel`, `fitq_a8_imma_prefill_relu2_a8_kernel`, `fitq_moe_w1_a8_imma_prefill_k128_kernel` | `cp.async` is issued into the buffer the warp has just read, no `__syncwarp()` in between |
+| `dsa_prefill_dense_radix_reg_kernel` | a shared counter is read by all lanes and then overwritten by one of them |
+
+### Known failure
+
+`round5_kernels` fails in its last check with the default options and passes with `EMU_WARPS=fair`. The kernel is wrong, not the emulator:
+`pca_finalize_sparse_draft_kernel` uses `s_dval[0]` first for the sum Z, which all threads read after a barrier, and then for the best key of
+warp 0, without a barrier in between. When warp 0 is far ahead, the other warps normalise with the wrong number. `EMU_RACE=1` names both
+instructions. On the GPU the window is a few thousand cycles long, so it is unlikely to be hit, but nothing excludes it. A separate array for the keys
+fixes it.
+
 ## Limits of fidelity
 
 - `rcp`, `sqrt`, `rsqrt`, `div`, `ex2`, `lg2`, `sin`, `cos`, `tanh` return correctly rounded or libm values. The hardware `.approx` forms are
