@@ -1,10 +1,10 @@
 // Modified for ArcFlash (2026), see NOTICE.
-#include "af_cpu.h"
-#include "af_knobs.h"
-#include "af_peer.h"
 #include "nc_config.h"
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
+#include "af_cpu.h"
+#include "af_knobs.h"
+#include "af_peer.h"
 #include "nc_weights.h"
 
 #include <atomic>
@@ -708,8 +708,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    sp.greedy = (sp.temperature <= 1e-6f);
-
     // [AF:AF_RDMA_CPU_FENCE] before the first thread exists, because threads inherit the mask of their creator
     if (rt.tp_world > 1 && af(AF_RDMA_CPU_FENCE) != 0) {
         const int cpu = nc::af_proxy_cpu();
@@ -717,6 +715,8 @@ int main(int argc, char** argv) {
         std::printf("[af] %s %s for the RDMA proxy.\n", ok ? "Reserved" : "Could not reserve", nc::af_describe_cpu(cpu).c_str());
     }
     // [/AF]
+
+    sp.greedy = (sp.temperature <= 1e-6f);
 
     nc::NemoChonkEngine engine;
     if (!engine.init(rt)) {
