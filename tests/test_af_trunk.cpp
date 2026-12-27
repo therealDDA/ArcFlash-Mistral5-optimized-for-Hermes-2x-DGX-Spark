@@ -43,7 +43,7 @@ static void check_events(const AfTrainPlan& p, int T, int rpp) {
 static void test_train() {
     const int rpp = 512;
     int stripes_16k = 0;
-    for (int K : {5120, 2560, 6144}) for (int max_tile : {1024, 512, 2048}) for (int T = 1025; T <= 16384; T += (T < 4096 || T > 16000) ? 1 : 7) {
+    for (int K : {5632, 2560, 6144}) for (int max_tile : {1024, 512, 2048}) for (int T = 1025; T <= 16384; T += (T < 4096 || T > 16000) ? 1 : 7) {
         const int win3 = T >= 15360 ? 12 : T >= 11264 ? 10 : T >= 6656 ? 6 : T >= 4608 ? 5 : T >= 3072 ? 3 : 1;
         const int other = T >= 3072 ? 2 : 1;
         for (int split_pairs : {win3, other}) {
@@ -60,7 +60,7 @@ static void test_train() {
                 Tiles mine;
                 for (int s = 0; s < p.n; ++s) add_tiles(mine, p.row_begin(s), p.row_end[s] - p.row_begin(s), K, max_tile);
                 CHECK(mine == up, "K %d tile %d T %d split %d knob %d", K, max_tile, T, split, knob);
-                if (K == 5120 && max_tile == 1024 && T == 16384 && split_pairs == 12 && knob == 4) stripes_16k = p.n;
+                if (K == 5632 && max_tile == 1024 && T == 16384 && split_pairs == 12 && knob == 4) stripes_16k = p.n;
             }
         }
         for (int knob = 1; knob <= 16; ++knob) check_events(af_train_plan_rows(T, knob * rpp, rpp), T, rpp);
