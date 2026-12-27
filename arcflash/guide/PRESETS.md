@@ -60,8 +60,16 @@ ranks, which can change the last bits. For upstream's exact arithmetic use `AF_K
 ./start-arcflash.sh AF_PROFILE=upstream AF_MOE_M128=2              # one switch on top of the unchanged engine
 ```
 
-Compare it with a run that differs in nothing else, more than once and in alternating order. Clocks and temperature move results by more than most
-switches do.
+A start says nothing about speed, because clocks and temperature move results by more than most switches do. `arcflash/bench/ab.py` compares two
+settings in the order A, B, B, A, checks the tokens, and tells a gain from noise:
+
+```bash
+arcflash/bench/ab.py plan moe                    # what would run, and about how long
+arcflash/bench/ab.py run moe --arms n256         # stops and starts the pair as needed
+arcflash/bench/ab.py run ablation                # everything in max on, one part off at a time
+```
+
+A comparison of your own is a small file like those in `arcflash/bench/matrix`. [CLUSTER_DAY.md](CLUSTER_DAY.md) explains the result table.
 
 ## The preset max
 

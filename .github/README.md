@@ -66,6 +66,7 @@ arcflash/fleet-doctor.py      # compares the two nodes
 | [INSTALL.md](../arcflash/guide/INSTALL.md) | cables, weights, building on a Spark or elsewhere, systemd |
 | [PRESETS.md](../arcflash/guide/PRESETS.md) | settings, presets, single-switch runs |
 | [FIRST_DAY.md](../arcflash/guide/FIRST_DAY.md) | the order in which to try a new build on hardware |
+| [CLUSTER_DAY.md](../arcflash/guide/CLUSTER_DAY.md) | benchmark day on a pair that serves another model: commands, gates, the way back, reading A/B results |
 | [TROUBLESHOOTING.md](../arcflash/guide/TROUBLESHOOTING.md) | exit codes, common failures, hang capture |
 | [RESULTS.md](../arcflash/guide/RESULTS.md) | what has been measured |
 | [CREDITS.md](../CREDITS.md), [NOTICE](../NOTICE) | who made what |

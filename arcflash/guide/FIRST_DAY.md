@@ -1,7 +1,7 @@
 # First day of a new build on hardware
 
 An order that finds problems early. Each step has a rule for going on. When a step fails, stop there: later results would mean nothing.
-Durations are estimates.
+Durations are estimates. [CLUSTER_DAY.md](CLUSTER_DAY.md) has the commands for a pair that serves another model at other times.
 
 ## Before
 
@@ -19,11 +19,11 @@ Durations are estimates.
 |---|---|---|---|
 | 0 | Stop the other model. Run `test_kernels` of this build in the runtime image, on each node alone | every suite passes on both | 15 min |
 | 1 | `./start-arcflash.sh AF_PROFILE=upstream` | two rails, RDMA active, the smoke test passes | 10 min |
-| 2 | Measure that: cold prefill at 128K, decode with one and four clients, twice | within a few percent of upstream's published numbers. If not, find out why first (clocks, temperature, sidecar, one rail) | 35 min |
+| 2 | Measure that: `arcflash/bench/ab.py solo upstream --suites "prefill 131105x2" "decode c1x2 c4x2"` | within a few percent of upstream's published numbers. If not, find out why first (clocks, temperature, sidecar, one rail) | 35 min |
 | 3 | Fixes on, small pool: `./start-arcflash.sh sprint` | same tokens at temperature 0 as step 1 for a set of fixed prompts, no speed lost | 45 min |
 | 4 | Split pool: `./start-arcflash.sh turbo` | correct answers at prompt lengths of 255, 256, 257, 511, 512 and 513 tokens and at 128K, lowest free memory above 3 GiB on both | 60 min |
 | 5 | Everything: `./start-arcflash.sh max` | it starts, passes the smoke test and answers correctly. Its speed says how much there is to gain | 30 min |
-| 6 | One switch at a time on top of `turbo`, `SAME_BITS` first. Every switch needs a restart | each one: same tokens (or the quality check for the other classes), and faster | 3 to 5 h |
+| 6 | One part at a time: the files in `arcflash/bench/matrix`, for example `arcflash/bench/ab.py run moe`. `RUNTIME` switches change without a restart | each one: `KEEP` | 3 to 5 h |
 | 7 | The switches that won, together, in a preset | faster than each alone | 2 h |
 | 8 | One hour of mixed load: a 1M prompt, eight sessions, an image in the middle of a long prompt | no error, no memory guard event, memory flat in the last half hour | 2 h |
 | 9 | Break it: `docker kill` rank 1 during a prompt, then stop the HTTP process | a capture is written, both ranks are down, the supervisor starts them again, the next request is right | 30 min |

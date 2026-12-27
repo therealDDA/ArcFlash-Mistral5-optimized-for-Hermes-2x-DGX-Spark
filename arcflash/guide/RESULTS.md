@@ -23,6 +23,6 @@ These are targets, not results.
 ## Rules
 
 1. Measure upstream first, on the same two machines and the same day. All later numbers are compared with that run, not with the published one.
-2. Change one thing at a time, alternate the order (A, B, B, A) and repeat.
+2. Change one thing at a time, alternate the order (A, B, B, A) and repeat. `arcflash/bench/ab.py` does this, and its folder is the receipt.
 3. A `SAME_BITS` switch has to give the same tokens at temperature 0. If it does not, it is wrong, however fast it is.
 4. A speed switch goes from `max.conf` into the other presets only when its row is in this file.
