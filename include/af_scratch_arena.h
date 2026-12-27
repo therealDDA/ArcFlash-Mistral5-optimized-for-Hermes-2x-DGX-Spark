@@ -88,6 +88,16 @@ bool af_arena_solve(const AfArenaProblem& p, AfArenaPlan& plan, std::string& err
 // backward pass, and compares every pair directly. Uses only plan.off and plan.total.
 bool af_arena_verify(const AfArenaProblem& p, const AfArenaPlan& plan, std::string& err);
 
+// Feature bits for the given settings. mode = AF_SCRATCH_ARENA: 1 = what is on at startup, 2 = also what may be switched on later
+// (AF_MOE_EARLY and AF_PREFILL_YIELD are RUNTIME knobs, but the placement is fixed at startup).
+uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision);
+
+struct AfRange {
+    uint8_t* p = nullptr;
+    uint64_t n = 0;
+    int      item = -1;  // guard ranges: the buffer in front of it
+};
+
 // ---- the engine's arena ----
 class AfScratchArena {
 public:
@@ -102,7 +112,15 @@ public:
     void bind(void* base);               // sets every registered pointer
     void track(AfBuf b, void* ptr, uint64_t bytes);  // records a separate allocation (arena off), for the poison mode
 
-    // Problem for the static table with the registered sizes. Used by plan() and by the debug mode with separate allocations.
+    bool analyse(std::string& err);      // liveness only, for tracked allocations. plan() includes it
+
+    // ---- debug modes, after plan() + bind() or track() + analyse() ----
+    // Registered bytes that no phase needs any more when `ph` starts: poison them. Overlap with a live buffer is left out.
+    std::vector<AfRange> dead_ranges(AfPhase ph) const;
+    std::vector<AfRange> guards(AfPhase ph) const;      // guard bytes behind the buffers in use during `ph`
+    bool follows(AfPhase from, AfPhase to) const;       // may `to` come directly after `from`?
+
+    // Problem for the static table with the registered sizes.
     bool build(AfArenaProblem& p, std::string& err) const;
 
     bool     active(AfBuf b) const { return e_[static_cast<int>(b)].present; }
@@ -131,6 +149,7 @@ private:
     uint32_t    feat_  = 0;
     uint64_t    guard_ = 0;
     void*       base_  = nullptr;
+    AfArenaProblem prob_;
     AfArenaPlan plan_;
     std::string notes_;
 };

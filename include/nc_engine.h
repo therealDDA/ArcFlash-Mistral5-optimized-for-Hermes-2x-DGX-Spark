@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <atomic>
@@ -7,9 +8,11 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "af_scratch_arena.h" // [AF:MEM] [/AF]
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -210,6 +213,21 @@ public:
 private:
     void allocate_scratchpads();
     void free_scratchpads();
+    // [AF:MEM] scratch arena and its debug modes, src/af/mem_arena.cu
+    std::string af_arena_refusal() const;                   // why the arena table does not fit this configuration, or ""
+    bool        af_arena_wanted() const;                    // valid once the weights are loaded, before the arena exists
+    bool        af_arena_begin();                           // true: the buffers of af_arena.def go into the arena
+    void        af_arena_add(AfBuf b, size_t bytes);
+    void        af_arena_commit(const std::function<void*(size_t)>& alloc);
+    // May a RUNTIME switch that needs `feature` (AF_AR_EARLY, AF_AR_PAUSE) be used now? Always without the arena
+    bool        af_arena_allows(uint32_t feature) const { return !af_sa_on_ || (af_sa_.features() & feature) == feature; }
+    size_t      af_vision_work_bytes() const;               // work buffers of the largest image, 0 without a tower on this rank
+    AfPhase     af_mixer_phase(bool gdp, bool precomputed, bool before_attention, bool moe_block) const;
+    void        af_phase(AfPhase ph, int rows) { if (af_dbg_ != 0) af_phase_enter(ph, rows); }
+    void        af_phase_enter(AfPhase ph, int rows);
+    void        af_phase_attention(int rows);
+    std::string af_phase_counts() const;
+    // [/AF]
     void prepare_prefill_dense_weights();
 
     // Round 3 Bet 1B helper: dispatches cuBLASLt MXFP8 (with optional pre-quantized X_fp8/X_sf_lt)
@@ -678,11 +696,20 @@ private:
         int            vision_embed_cap    = 0;
         int*           vision_img_idx_buf  = nullptr; // [vision_img_idx_cap]
         int            vision_img_idx_cap  = 0;
+        uint8_t*       kvs_hist            = nullptr; // [AF:MEM] arena only: gather scratch of the split KV cache
+        uint8_t*       vision_work         = nullptr; // arena only: work buffers of the vision tower [/AF]
         std::vector<void*> allocs;
         std::vector<void*> host_allocs;
         size_t total_bytes           = 0;
     } scratch_;
     using Scratchpad = Scratch;
+
+    // [AF:MEM]
+    AfScratchArena af_sa_;
+    bool af_sa_on_    = false;                   // the arena holds the buffers of af_arena.def
+    int  af_dbg_      = 0;                       // debug modes, 0 = af_phase() does nothing
+    int  af_dbg_phase_ = -1;                     // phase entered last, -1 = unknown
+    uint64_t af_dbg_steps_[AF_PHASE_COUNT] = {}; // [/AF]
 };
 
 } // namespace nc

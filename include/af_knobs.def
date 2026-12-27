@@ -22,5 +22,10 @@
 // --- foundation ---
 AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differs from its off value at startup")
 
+// --- mem ---
+AF_KNOB(AF_SCRATCH_ARENA, BOOT, SAME_BITS, 0, 0, 0, 2, "phase bound scratch buffers share one allocation (include/af_arena.def): 1 = for the features that are on at startup, 2 = also for AF_MOE_EARLY and AF_PREFILL_YIELD switched on later")
+AF_KNOB(AF_SCRATCH_POISON, BOOT, SAME_BITS, 0, 0, 0, 1, "debug, very slow: overwrite every scratch byte that the arena table calls dead at the start of each prefill phase, also without the arena")
+AF_KNOB(AF_SCRATCH_CANARY, BOOT, SAME_BITS, 0, 0, 0, 1, "debug, slow: 64 KiB of guard bytes behind every arena buffer, checked after each prefill phase")
+
 #undef AF_KNOB
 #undef AF_SKNOB

@@ -623,7 +623,7 @@ def arena_for(cfg, rank, table):
     f = FEATURES["KVS"] if cfg["AF_KV_SPLIT"] == 2 else 0
     if cfg["AF_MOE_EARLY"] or cfg["AF_SCRATCH_ARENA"] == 2:
         f |= FEATURES["EARLY"]
-    if cfg["AF_TP2_SEQ_TRUNK"] or cfg["AF_SCRATCH_ARENA"] == 2:
+    if cfg["AF_TP2_SEQ_TRUNK"]:
         f |= FEATURES["SEQ"]
     if cfg["AF_PREFILL_YIELD"] or cfg["AF_SCRATCH_ARENA"] == 2:
         f |= FEATURES["PAUSE"]

@@ -291,6 +291,61 @@ int main(int argc, char** argv) {
         CHECK(a.add(AfBuf::normed_b, nullptr, 1024, 16384ULL * 1024, err) && a.size_notes() == "normed_b=1024(11264)");
     }
 
+    // Debug modes: dead ranges are exactly the registered bytes outside the live buffers, for the arena and for separate, overlapping buffers.
+    for (int separate = 0; separate < 2; ++separate) {
+        AfScratchArena a;
+        const uint32_t feat = separate ? 0u : uint32_t(AF_AR_KVS | AF_AR_EARLY);
+        CHECK(fill(a, 4096, feat, separate ? 0 : AF_ARENA_GUARD, nullptr, err));
+        uint8_t* const base = reinterpret_cast<uint8_t*>(uintptr_t(1) << 40);
+        Rng rng{77};
+        if (separate) {
+            AfScratchArena sizes = a;
+            a.configure(4096, 0, 0);
+            for (int i = 0; i < AF_BUF_COUNT; ++i) {
+                const auto b = static_cast<AfBuf>(i);
+                if (sizes.active(b)) a.track(b, base + uint64_t(rng.below(2000)) * 256 * 1024, sizes.bytes(b));
+            }
+            CHECK(a.analyse(err));
+        } else {
+            CHECK(a.plan(err));
+            a.bind(base);
+        }
+        for (int ph = 0; ph < AF_PHASE_COUNT; ++ph) {
+            const AfPhase phase = static_cast<AfPhase>(ph);
+            if (a.stage_of(phase) < 0) continue;
+            const uint64_t live = a.result().live_in[a.stage_of(phase)], used = a.result().occupied[a.stage_of(phase)];
+            const auto dead = a.dead_ranges(phase);
+            auto in = [](const uint8_t* x, const uint8_t* p, uint64_t n) { return x >= p && x < p + n; };
+            for (size_t k = 0; k < dead.size(); ++k) CHECK(dead[k].n > 0 && (k == 0 || dead[k].p >= dead[k - 1].p + dead[k - 1].n));
+            for (int t = 0; t < 4000; ++t) {
+                const uint8_t* x = base + (uint64_t(rng()) % (900ULL << 20));
+                bool reg = !separate && in(x, base, a.total()), keep = false, is_dead = false;
+                for (int i = 0; i < AF_BUF_COUNT; ++i) {
+                    const auto b = static_cast<AfBuf>(i);
+                    if (!a.active(b) || !in(x, static_cast<uint8_t*>(a.ptr(b)), a.bytes(b))) continue;
+                    reg = true;
+                    keep |= (live >> a.item_of(b)) & 1;
+                }
+                for (const auto& r : dead) is_dead |= in(x, r.p, r.n);
+                CHECK(is_dead == (reg && !keep));
+            }
+            const auto g = a.guards(phase);
+            CHECK(static_cast<int>(g.size()) == (separate ? 0 : __builtin_popcountll(used)));
+            for (const auto& r : g) {
+                for (int i = 0; i < AF_BUF_COUNT; ++i) {  // no buffer in use may lie on a guard
+                    const auto b = static_cast<AfBuf>(i);
+                    if (!a.active(b) || !((used >> a.item_of(b)) & 1)) continue;
+                    const uint8_t* q = static_cast<uint8_t*>(a.ptr(b));
+                    CHECK(q + a.bytes(b) <= r.p || q >= r.p + r.n);
+                }
+            }
+        }
+        CHECK(a.follows(AfPhase::MGN, AfPhase::W1) && !a.follows(AfPhase::MGN, AfPhase::W2) && a.follows(AfPhase::W3L, AfPhase::IDLE));
+    }
+    CHECK(af_arena_features(1, 0, false, false, false, false) == AF_AR_BASE);
+    CHECK(af_arena_features(1, 2, true, true, true, true) == AF_AR_ALL);
+    CHECK(af_arena_features(2, 0, false, false, false, false) == (AF_AR_EARLY | AF_AR_PAUSE));
+
     // Property test with random tables.
     {
         Rng rng{20261227};

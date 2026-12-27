@@ -224,6 +224,11 @@ bool af_arena_verify(const AfArenaProblem& p, const AfArenaPlan& plan, std::stri
     return true;
 }
 
+uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision) {
+    return (kv_split == 2 ? KVS : 0) | (moe_early || mode == 2 ? EARLY : 0) | (seq_trunk ? SEQ : 0) | (prefill_yield || mode == 2 ? PAUSE : 0) |
+           (vision ? VIS : 0);
+}
+
 // ---- AfScratchArena ----
 
 void AfScratchArena::number() {
@@ -239,6 +244,7 @@ void AfScratchArena::configure(int max_batch, uint32_t features, uint64_t guard)
     feat_  = features;
     guard_ = guard;
     base_  = nullptr;
+    prob_  = AfArenaProblem{};
     plan_  = AfArenaPlan{};
     notes_.clear();
     number();
@@ -314,8 +320,53 @@ bool AfScratchArena::build(AfArenaProblem& p, std::string& err) const {
 }
 
 bool AfScratchArena::plan(std::string& err) {
-    AfArenaProblem p;
-    return build(p, err) && af_arena_solve(p, plan_, err) && af_arena_verify(p, plan_, err);
+    return build(prob_, err) && af_arena_solve(prob_, plan_, err) && af_arena_verify(prob_, plan_, err);
+}
+
+bool AfScratchArena::analyse(std::string& err) { return build(prob_, err) && af_arena_liveness(prob_, plan_, err); }
+
+std::vector<AfRange> AfScratchArena::dead_ranges(AfPhase ph) const {
+    using Span = std::pair<uint8_t*, uint8_t*>;
+    const uint64_t live = plan_.live_in[stage_of(ph)];
+    std::vector<Span> all, keep;
+    for (int i = 0; i < AF_BUF_COUNT; ++i) {
+        if (item_[i] < 0 || e_[i].ptr == nullptr) continue;
+        uint8_t* p = static_cast<uint8_t*>(e_[i].ptr);
+        all.push_back({p, p + e_[i].full});
+        if (live & bit(item_[i])) keep.push_back(all.back());
+    }
+    if (base_ != nullptr) all.assign(1, {static_cast<uint8_t*>(base_), static_cast<uint8_t*>(base_) + plan_.total});
+    std::sort(all.begin(), all.end());
+    std::sort(keep.begin(), keep.end());
+    std::vector<AfRange> out;
+    uint8_t* at = nullptr;  // everything below is done
+    size_t k = 0;
+    for (const Span& a : all) {
+        uint8_t* p = std::max(at, a.first);
+        while (p < a.second) {
+            while (k < keep.size() && keep[k].second <= p) ++k;
+            uint8_t* e = k < keep.size() ? std::min(a.second, std::max(p, keep[k].first)) : a.second;
+            if (e > p) out.push_back({p, static_cast<uint64_t>(e - p), -1});
+            p = k < keep.size() && e < a.second ? std::min(a.second, keep[k].second) : a.second;
+        }
+        at = std::max(at, a.second);
+    }
+    return out;
+}
+
+std::vector<AfRange> AfScratchArena::guards(AfPhase ph) const {
+    std::vector<AfRange> out;
+    if (guard_ == 0) return out;
+    const uint64_t used = plan_.occupied[stage_of(ph)];
+    for (int i = 0; i < AF_BUF_COUNT; ++i) {
+        if (item_[i] >= 0 && e_[i].ptr != nullptr && (used & bit(item_[i]))) out.push_back({static_cast<uint8_t*>(e_[i].ptr) + e_[i].full, guard_, i});
+    }
+    return out;
+}
+
+bool AfScratchArena::follows(AfPhase from, AfPhase to) const {
+    const auto& next = prob_.stages[stage_of(from)].next;
+    return std::find(next.begin(), next.end(), stage_of(to)) != next.end();
 }
 
 void AfScratchArena::bind(void* base) {
