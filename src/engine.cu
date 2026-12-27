@@ -1,9 +1,9 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
 #include "nc_kernels.cuh"
+#include "af_peer.h"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
-#include "af_peer.h"
 
 #include <algorithm>
 #include <array>
