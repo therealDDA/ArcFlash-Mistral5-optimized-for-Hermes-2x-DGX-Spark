@@ -29,6 +29,7 @@ AF_KNOB(AF_MOE_M128_W2, RUNTIME, SAME_BITS, -1, -1, -1, 2, "tile mode of the sec
 AF_KNOB(AF_MOE_M128_MIN_T, GRAPH, SAME_BITS, 256, 256, 17, 1048576, "smallest row count that uses AF_MOE_M128; decode batches stay on their upstream path at the default")
 AF_KNOB(AF_MOE_EPI_FAST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "cheaper decoder and epilogue in the 64 row tiles of the first expert matrix (batches that AF_MOE_M128 does not take)")
 AF_KNOB(AF_MOE_CHUNK_BOUND, GRAPH, SAME_BITS, 0, 0, 0, 1, "bound the expert launch grid by the slot count, which removes empty blocks for 17 to 51 rows")
+AF_KNOB(AF_LMHEAD_M32, GRAPH, SAME_BITS, 0, 0, 0, 1, "read the lm_head weights once for 17 to 32 rows instead of once per 16 rows")
 
 #undef AF_KNOB
 #undef AF_SKNOB

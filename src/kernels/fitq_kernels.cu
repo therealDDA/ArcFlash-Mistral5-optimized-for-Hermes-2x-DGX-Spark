@@ -7961,6 +7961,20 @@ void dispatch_a8_imma_linear(
     const uint32_t* st = static_cast<const uint32_t*>(W.data);
     const int grid = W.N >> 4;
     const bool use_nw8 = (grid <= 96) && ((W.K >> 7) >= 8);
+    // [AF:AF_LMHEAD_M32] M > 16 only arrives here when af_lmhead_m32() is true
+    if constexpr (CODE == 3 && F32_OUT && !ACCUM_Y) {
+        if (M > 24) {
+            fitq_a8_imma_splitk_kernel<CODE, 4, 4, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            return;
+        }
+        if (M > 16) {
+            fitq_a8_imma_splitk_kernel<CODE, 4, 3, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            return;
+        }
+    }
+    // [/AF]
     if (M <= 8) {
         if (use_nw8) {
             fitq_a8_imma_splitk_kernel<CODE, 8, 1, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
@@ -8141,6 +8155,12 @@ void dispatch_fitq_prequant_prefill_bf16(
     #undef DISPATCH_PF
 }
 
+// [AF:AF_LMHEAD_M32] fq6 matrices without output rotation and with more than 96 N16 stripes: the target lm_head
+static bool af_lmhead_m32(const LinearWeight& W) {
+    return static_cast<int>(W.fitq_code) == 3 && W.fitq_rot_out <= 1 && (W.N >> 4) > 96 && af(AF_LMHEAD_M32) != 0;
+}
+// [/AF]
+
 template <bool F32_OUT>
 void launch_fitq_a8_decode_impl(
     const __nv_bfloat16* X,
@@ -8156,7 +8176,8 @@ void launch_fitq_a8_decode_impl(
     const size_t y_elem_bytes = F32_OUT ? sizeof(float) : sizeof(__nv_bfloat16);
 
     // Process up to 32 rows in a SINGLE weight pass (NM=1..4) for rot_out BF16 decode; 16 rows for F32/non-rot
-    const int row_step = (!F32_OUT && rot_out && (W.N >> 7) >= 1 && (W.N >> 7) <= 512) ? fitq_decode_max_m() : 16;
+    const int row_step = (!F32_OUT && rot_out && (W.N >> 7) >= 1 && (W.N >> 7) <= 512) ? fitq_decode_max_m()
+                       : ((F32_OUT && !accumulate_y && af_lmhead_m32(W)) ? 32 : 16); // [AF:AF_LMHEAD_M32] [/AF]
     for (int m0 = 0; m0 < M; m0 += row_step) {
         int mb = std::min(row_step, M - m0);
         const __nv_bfloat16* xm = X + static_cast<int64_t>(m0) * W.K;
