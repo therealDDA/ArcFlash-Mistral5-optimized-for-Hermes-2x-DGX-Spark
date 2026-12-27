@@ -1,5 +1,6 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
+#include "af_knobs.h" // [AF] [/AF]
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
@@ -1143,6 +1144,9 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
     if (weights_.lm_head.mode == WeightQuantMode::FITQ2 ||
         (!weights_.blocks.empty() && weights_.blocks[0].gdp.wqkv_gate.mode == WeightQuantMode::FITQ2)) {
         warmup_fitq_workspace();
+        // [AF:AF_FITQ_WS_LAZY] the two streams that run FITQ2 kernels get their sets before the shadows are sized and before any graph capture
+        if (af(AF_FITQ_WS_LAZY) != 0) for (cudaStream_t s : {main_stream_, moe_stream_}) bind_fitq_workspace(s);
+        // [/AF]
     }
 
     auto register_and_pack_lt = [&](LinearWeight& W, int fam_bit) -> size_t {
