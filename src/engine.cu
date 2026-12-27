@@ -13289,6 +13289,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (aligned_end > prompt_len) aligned_end = prompt_len;
                 cur_len = std::max(1, aligned_end - pos);
+            } else if (!use_cursor_now && tp_.world() == 2 && remaining > chunk_sz && af(AF_BALANCED_CHUNKS) != 0) { // [AF:BALANCED_CHUNKS]
+                cur_len = af_balanced_chunk_len(pos, prompt_len, chunk_sz, sess.forced_ckpt_pos, KV_PAGE_TOKENS); // [/AF]
             } else if (use_cursor_now && use_pf_cur_v2 && env_pf_cur_lookahead &&
                        remaining > env_prefill_cursor_min_len) {
                 // Round 28 Bet 1: 3-Point Cliff-Robust Whole-Remainder Lookahead 256-Aligned Chunk Selector

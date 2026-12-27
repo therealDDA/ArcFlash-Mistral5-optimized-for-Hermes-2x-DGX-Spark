@@ -28,6 +28,7 @@ AF_KNOB(AF_MOE_EARLY, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill: start the routed
 AF_KNOB(AF_DSA_AG_STREAM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill past 64K: gather each round of DSA top-k rows behind the scoring of the next round")
 AF_KNOB(AF_DSA_AG_PACK, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill past 64K: send DSA top-k positions with 17 to 24 bits, implies AF_DSA_AG_STREAM")
 AF_KNOB(AF_GDP_PIPE2, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill: run the GDP prep kernel of the next macro next to the scan of the current one")
+AF_KNOB(AF_BALANCED_CHUNKS, RUNTIME, PREFILL_NUM, 0, 0, 0, 1, "idle prefill: equal chunks instead of full chunks and a short last one (TP=2)")
 
 #undef AF_KNOB
 #undef AF_SKNOB
