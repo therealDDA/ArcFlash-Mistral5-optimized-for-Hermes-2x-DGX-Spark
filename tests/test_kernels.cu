@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fnmatch.h>
 #include <numeric>
 #include <random>
 #include <signal.h>
@@ -13560,6 +13561,25 @@ static void test_fitq2_round27_kernels(cudaStream_t stream) {
                static_cast<double>(total_bit_diffs), "bit_diffs");
 }
 
+// --suites a,b*  runs only the suites whose name (without the "test_" prefix) matches one of the comma separated
+// fnmatch patterns, --list prints the names, --no-bench skips the optional microbenchmarks. Default: everything.
+static const char* g_suites = nullptr;
+static bool g_list = false;
+
+static bool suite_enabled(const char* fn) {
+    const char* name = std::strncmp(fn, "test_", 5) == 0 ? fn + 5 : fn;
+    if (g_list) { std::printf("%s\n", name); return false; }
+    if (!g_suites) return true;
+    std::string pats(g_suites);
+    for (size_t p = 0; p <= pats.size();) {
+        size_t c = std::min(pats.find(',', p), pats.size());
+        if (fnmatch(pats.substr(p, c - p).c_str(), name, 0) == 0) return true;
+        p = c + 1;
+    }
+    return false;
+}
+#define NC_SUITE(fn, args) do { if (suite_enabled(#fn)) fn args; } while (0)
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -13576,6 +13596,9 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-r10") only_r10 = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
+        if (std::string(argv[i]) == "--no-bench") run_bench = false;
+        if (std::string(argv[i]) == "--suites" && i + 1 < argc) g_suites = argv[i + 1];
+        if (std::string(argv[i]) == "--list") g_list = true;
     }
     auto dev = detect_device(0);
     std::printf("=== NemoChonk-Nano Custom SM120/SM121 Engine Verification Suite ===\n");
@@ -13589,73 +13612,73 @@ int main(int argc, char** argv) {
 
     const bool p1 = (part == 0 || part == 1), p2 = (part == 0 || part == 2), p3 = (part == 0 || part == 3);
     if (p1 && !only_r6 && !only_r7 && !only_r8 && !only_r9 && !only_r10) {
-        test_layer_pattern();
-        test_wide_residual(stream);
-        test_relu2_and_router(stream);
-        test_quant_gemm(lt, stream);
-        test_moe_mxfp4(stream);
-        test_gdp_rank3(stream);
-        test_sparse_mqa_and_indexer(stream);
-        test_pca_draft_head(stream);
-        test_pixtral_vision(stream);
-        test_prefill_determinism_and_fused16(stream);
-        test_tc_moe_multitile_and_small_n_gemv(lt, stream);
-        test_p01_p02_block_verify_and_pca(stream);
-        test_round2_decode_and_smqa(stream);
-        test_round3_prefill_and_decode(lt, stream);
-        test_round4_gdp_and_moe(stream);
-        test_round5_kernels(stream);
+        NC_SUITE(test_layer_pattern, ());
+        NC_SUITE(test_wide_residual, (stream));
+        NC_SUITE(test_relu2_and_router, (stream));
+        NC_SUITE(test_quant_gemm, (lt, stream));
+        NC_SUITE(test_moe_mxfp4, (stream));
+        NC_SUITE(test_gdp_rank3, (stream));
+        NC_SUITE(test_sparse_mqa_and_indexer, (stream));
+        NC_SUITE(test_pca_draft_head, (stream));
+        NC_SUITE(test_pixtral_vision, (stream));
+        NC_SUITE(test_prefill_determinism_and_fused16, (stream));
+        NC_SUITE(test_tc_moe_multitile_and_small_n_gemv, (lt, stream));
+        NC_SUITE(test_p01_p02_block_verify_and_pca, (stream));
+        NC_SUITE(test_round2_decode_and_smqa, (stream));
+        NC_SUITE(test_round3_prefill_and_decode, (lt, stream));
+        NC_SUITE(test_round4_gdp_and_moe, (stream));
+        NC_SUITE(test_round5_kernels, (stream));
     }
     if (p2 && !only_r7 && !only_r8 && !only_r9 && !only_r10) {
-        test_round6_dsa_prefill(stream, run_bench);
-        test_round6_long_decode(stream, run_bench);
-        test_round6_vision_tc(stream, run_bench);
+        NC_SUITE(test_round6_dsa_prefill, (stream, run_bench));
+        NC_SUITE(test_round6_long_decode, (stream, run_bench));
+        NC_SUITE(test_round6_vision_tc, (stream, run_bench));
     }
     if (p2 && !only_r8 && !only_r9 && !only_r10) {
-        test_round7_paged_kv_and_16lane(stream);
-        test_round7_wide_pca_b8(stream);
-        test_round7_qmma_w2_bn64(stream, run_bench);
+        NC_SUITE(test_round7_paged_kv_and_16lane, (stream));
+        NC_SUITE(test_round7_wide_pca_b8, (stream));
+        NC_SUITE(test_round7_qmma_w2_bn64, (stream, run_bench));
     }
     if (p2 && !only_r9 && !only_r10) {
-        test_round8_dense_tc_v2(lt, stream);
-        test_round8_r32_moe_and_pca16(stream);
-        test_round8_int4_hybrid(lt, stream);
+        NC_SUITE(test_round8_dense_tc_v2, (lt, stream));
+        NC_SUITE(test_round8_r32_moe_and_pca16, (stream));
+        NC_SUITE(test_round8_int4_hybrid, (lt, stream));
     }
     if (p2 && !only_r10) {
-        test_round9_32lane_parity(stream);
-        test_round9_cursors_and_shm_ring(lt, stream);
+        NC_SUITE(test_round9_32lane_parity, (stream));
+        NC_SUITE(test_round9_cursors_and_shm_ring, (lt, stream));
     }
     if (p3) {
-    test_round10_w2_kmajor(stream, run_bench);
-    test_round10_dsa_shared_prefix(stream);
-    test_flash_sharded_bf16_nosplitk(lt, stream);
-    test_flash_p4_dist_stoch_verify(stream);
-    test_flash_p6_dsa_8h_dev(stream);
-    test_flash_r2_quant_gemm(lt, stream);
-    test_flash_r2_prefill_kernels(stream);
-    test_flash_r5_seq_prefill_parity(lt, stream);
-    test_flash_r5_hybrid_block_verify(stream);
-    test_flash_r5_decode_roofline(lt, stream);
-    test_flash_r6_cond_graph_and_pipe_shared(stream);
-    test_flash_r7_bet_a_and_b(stream);
-    test_fitq2_round9_kernels(stream);
-    test_fitq2_round10_kernels(stream);
-    test_fitq2_round11_kernels(stream);
-    test_fitq2_round12_kernels(stream);
-    test_fitq2_round13_kernels(stream);
-    test_fitq2_round14_kernels(stream);
-    test_fitq2_round16_kernels(stream);
-    test_fitq2_round17_kernels(stream);
-    test_fitq2_round18_kernels(stream);
-    test_fitq2_round19_kernels(stream);
-    test_fitq2_round20_kernels(stream);
-    test_fitq2_round21_kernels(stream);
-    test_fitq2_round22_kernels(stream);
-    test_fitq2_round23_kernels(stream);
-    test_fitq2_round24_kernels(stream);
-    test_fitq2_round25_kernels(stream);
-    test_fitq2_round26_kernels(stream);
-    test_fitq2_round27_kernels(stream);
+    NC_SUITE(test_round10_w2_kmajor, (stream, run_bench));
+    NC_SUITE(test_round10_dsa_shared_prefix, (stream));
+    NC_SUITE(test_flash_sharded_bf16_nosplitk, (lt, stream));
+    NC_SUITE(test_flash_p4_dist_stoch_verify, (stream));
+    NC_SUITE(test_flash_p6_dsa_8h_dev, (stream));
+    NC_SUITE(test_flash_r2_quant_gemm, (lt, stream));
+    NC_SUITE(test_flash_r2_prefill_kernels, (stream));
+    NC_SUITE(test_flash_r5_seq_prefill_parity, (lt, stream));
+    NC_SUITE(test_flash_r5_hybrid_block_verify, (stream));
+    NC_SUITE(test_flash_r5_decode_roofline, (lt, stream));
+    NC_SUITE(test_flash_r6_cond_graph_and_pipe_shared, (stream));
+    NC_SUITE(test_flash_r7_bet_a_and_b, (stream));
+    NC_SUITE(test_fitq2_round9_kernels, (stream));
+    NC_SUITE(test_fitq2_round10_kernels, (stream));
+    NC_SUITE(test_fitq2_round11_kernels, (stream));
+    NC_SUITE(test_fitq2_round12_kernels, (stream));
+    NC_SUITE(test_fitq2_round13_kernels, (stream));
+    NC_SUITE(test_fitq2_round14_kernels, (stream));
+    NC_SUITE(test_fitq2_round16_kernels, (stream));
+    NC_SUITE(test_fitq2_round17_kernels, (stream));
+    NC_SUITE(test_fitq2_round18_kernels, (stream));
+    NC_SUITE(test_fitq2_round19_kernels, (stream));
+    NC_SUITE(test_fitq2_round20_kernels, (stream));
+    NC_SUITE(test_fitq2_round21_kernels, (stream));
+    NC_SUITE(test_fitq2_round22_kernels, (stream));
+    NC_SUITE(test_fitq2_round23_kernels, (stream));
+    NC_SUITE(test_fitq2_round24_kernels, (stream));
+    NC_SUITE(test_fitq2_round25_kernels, (stream));
+    NC_SUITE(test_fitq2_round26_kernels, (stream));
+    NC_SUITE(test_fitq2_round27_kernels, (stream));
     }
 
     cublasLtDestroy(lt);
