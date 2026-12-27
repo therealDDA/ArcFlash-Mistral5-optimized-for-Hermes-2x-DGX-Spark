@@ -1,0 +1,444 @@
+// GPU tests for the ArcFlash routed expert kernels (AF_MOE_M128, AF_MOE_EPI_FAST, AF_MOE_CHUNK_BOUND, AF_LMHEAD_M32).
+// Every case runs the upstream path first and requires the same bytes from the knob under test.
+//
+//   moe [suite...]   suites: tiles full lowt nan range lmhead (default: these), big
+
+#include "af_knobs.h"
+#include "af_moe.cuh"
+#include "nc_kernels.cuh"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace nc;
+
+namespace {
+
+int g_pass = 0, g_fail = 0;
+void check(const std::string& name, bool ok, const std::string& detail = "") {
+    std::printf("  [%s] %s%s%s\n", ok ? "PASS" : "FAIL", name.c_str(), detail.empty() ? "" : "  ", detail.c_str());
+    std::fflush(stdout);
+    ++(ok ? g_pass : g_fail);
+}
+
+template <class T> T* dev_zero(size_t n) {
+    void* p = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
+    NC_CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+    return static_cast<T*>(p);
+}
+template <class T> T* dev(const std::vector<T>& v) {
+    void* p = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&p, v.size() * sizeof(T)));
+    NC_CUDA_CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return static_cast<T*>(p);
+}
+template <class T> std::vector<T> host(const T* p, size_t n) {
+    std::vector<T> v(n);
+    NC_CUDA_CHECK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    return v;
+}
+
+struct Rng {
+    std::mt19937 g;
+    explicit Rng(unsigned s) : g(s) {}
+    std::vector<uint32_t> words(size_t n) { std::vector<uint32_t> v(n); for (auto& x : v) x = g(); return v; }
+    std::vector<float> floats(size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> u(lo, hi);
+        std::vector<float> v(n);
+        for (auto& x : v) x = u(g);
+        return v;
+    }
+};
+
+struct Knobs { int m128 = 0, w1 = -1, w2 = -1, min_t = 17, epi = 0, bound = 0; std::string name; };
+void set_knobs(const Knobs& k) {
+    af_set(AfKnob::AF_MOE_M128, k.m128);
+    af_set(AfKnob::AF_MOE_M128_W1, k.w1);
+    af_set(AfKnob::AF_MOE_M128_W2, k.w2);
+    af_set(AfKnob::AF_MOE_M128_MIN_T, k.min_t);
+    af_set(AfKnob::AF_MOE_EPI_FAST, k.epi);
+    af_set(AfKnob::AF_MOE_CHUNK_BOUND, k.bound);
+}
+const Knobs kOff{};
+Knobs knobs(const std::string& name, int m128, int w1 = -1, int w2 = -1, int epi = 0, int bound = 0) {
+    Knobs k;
+    k.name = name; k.m128 = m128; k.w1 = w1; k.w2 = w2; k.epi = epi; k.bound = bound;
+    return k;
+}
+
+struct Experts {
+    MoeRoutedWeights w{};
+    Experts(Rng& r, int E, int H, int L) {
+        const size_t tiles = static_cast<size_t>(E) * (H / 16) * (L / 16) * 28, e = E;
+        w.is_fitq2 = true; w.num_experts = E; w.hidden_dim = H; w.latent_dim = L;
+        w.fitq_w1_streams  = dev(r.words(tiles));
+        w.fitq_w2_streams  = dev(r.words(tiles));
+        w.fitq_w1_srow     = dev(r.floats(e * H, 0.004f, 0.016f));
+        w.fitq_w2_srow     = dev(r.floats(e * L, 0.004f, 0.016f));
+        w.fitq_w1_sign_in  = dev(r.words(L / 32));
+        w.fitq_w1_sign_out = dev(r.words(e * (H / 32)));
+        w.fitq_w2_sign_in  = dev(r.words(e * (H / 32)));
+        w.fitq_w2_sign_out = dev(r.words(e * (L / 32)));
+    }
+    ~Experts() {
+        for (void* p : {static_cast<void*>(w.fitq_w1_streams), static_cast<void*>(w.fitq_w2_streams), static_cast<void*>(w.fitq_w1_srow),
+                        static_cast<void*>(w.fitq_w2_srow), static_cast<void*>(w.fitq_w1_sign_in), static_cast<void*>(w.fitq_w1_sign_out),
+                        static_cast<void*>(w.fitq_w2_sign_in), static_cast<void*>(w.fitq_w2_sign_out)}) cudaFree(p);
+    }
+};
+
+// Expert ids for T tokens so that expert e receives counts[e] slots; whatever is missing to 10 * T goes to the last expert.
+std::vector<int32_t> ids_from_counts(Rng& r, std::vector<int> counts, int& T) {
+    int sum = std::accumulate(counts.begin(), counts.end(), 0);
+    T = std::max(17, (sum + 9) / 10);
+    counts.back() += T * 10 - sum;
+    std::vector<int32_t> ids;
+    for (size_t e = 0; e < counts.size(); ++e) ids.insert(ids.end(), counts[e], static_cast<int32_t>(e));
+    std::shuffle(ids.begin(), ids.end(), r.g);
+    return ids;
+}
+
+struct Result { std::vector<uint8_t> inter, og10, latent; };   // inter and og10 in token order: independent of the slot order race
+struct Moe {
+    int T, H, L, S;
+    cudaStream_t stream = nullptr;
+    __nv_bfloat16 *x, *inter, *xg, *og, *out;
+    int32_t *ids, *gidx;
+    float *wts, *acc, *gwt;
+    size_t slot_b, used_b;
+    Moe(Rng& r, const std::vector<int32_t>& h_ids, int T_, int H_, int L_, bool nan_rows = false) : T(T_), H(H_), L(L_), S(T_ * 10) {
+        NC_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        slot_b = (static_cast<size_t>(L >> 7) * 164 + 31) & ~static_cast<size_t>(31);
+        used_b = static_cast<size_t>(L >> 7) * 164;
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<__nv_bfloat16> hx(static_cast<size_t>(T) * L);
+        for (int t = 0; t < T; ++t) {
+            const float amp = (t % 37 == 5) ? 0.0f : std::exp(0.7f * nd(r.g));          // some all zero rows, some large ones
+            for (int c = 0; c < L; ++c) hx[static_cast<size_t>(t) * L + c] = __float2bfloat16(amp * nd(r.g));
+        }
+        if (nan_rows) {
+            hx[static_cast<size_t>(3) * L + 5]   = __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
+            hx[static_cast<size_t>(9) * L + 130] = __float2bfloat16(std::numeric_limits<float>::infinity());
+        }
+        auto hw = r.floats(S, 0.01f, 0.3f);
+        if (nan_rows) hw[111] = std::numeric_limits<float>::quiet_NaN();
+        x = dev(hx); ids = dev(h_ids); wts = dev(hw);
+        inter = reinterpret_cast<__nv_bfloat16*>(dev_zero<uint8_t>(static_cast<size_t>(S) * H));
+        xg    = reinterpret_cast<__nv_bfloat16*>(dev_zero<int32_t>(S));
+        og    = reinterpret_cast<__nv_bfloat16*>(dev_zero<uint8_t>(static_cast<size_t>(S) * slot_b));
+        out   = dev_zero<__nv_bfloat16>(static_cast<size_t>(T) * L);
+        acc   = dev_zero<float>(16 * static_cast<size_t>(L));
+        gidx  = dev_zero<int32_t>(S); gwt = dev_zero<float>(S);
+    }
+    ~Moe() {
+        for (void* p : {static_cast<void*>(x), static_cast<void*>(inter), static_cast<void*>(xg), static_cast<void*>(og), static_cast<void*>(out),
+                        static_cast<void*>(ids), static_cast<void*>(gidx), static_cast<void*>(wts), static_cast<void*>(acc), static_cast<void*>(gwt)}) cudaFree(p);
+        // the stream stays: workspaces are bound to stream handles for the life of the process
+    }
+    Result run(const Experts& e, const Knobs& k, float clamp, bool defer) {
+        set_knobs(k);
+        NC_CUDA_CHECK(cudaMemset(inter, 0x5A, static_cast<size_t>(S) * H));
+        NC_CUDA_CHECK(cudaMemset(og, 0x5A, static_cast<size_t>(S) * slot_b));
+        bool deferred = false;
+        launch_moe_fitq2_latent(x, ids, wts, e.w, inter, acc, out, T, clamp, stream, xg, og, gidx, gwt, false, defer ? &deferred : nullptr);
+        if (deferred) launch_moe_fitq2_reduce_og10(og, reinterpret_cast<int32_t*>(xg), ids, e.w, out, T, 32, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto slot = host(reinterpret_cast<int32_t*>(xg), S);
+        const auto hi = host(reinterpret_cast<uint8_t*>(inter), static_cast<size_t>(S) * H);
+        const auto ho = host(reinterpret_cast<uint8_t*>(og), static_cast<size_t>(S) * slot_b);
+        Result r;
+        r.inter.resize(hi.size()); r.og10.resize(static_cast<size_t>(S) * used_b);
+        for (int i = 0; i < S; ++i) {
+            std::memcpy(&r.inter[static_cast<size_t>(i) * H], &hi[static_cast<size_t>(slot[i]) * H], H);
+            std::memcpy(&r.og10[i * used_b], &ho[slot[i] * slot_b], used_b);
+        }
+        const auto hl = host(out, static_cast<size_t>(T) * L);
+        r.latent.resize(hl.size() * 2);
+        std::memcpy(r.latent.data(), hl.data(), r.latent.size());
+        return r;
+    }
+};
+
+size_t differ(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    size_t d = a.size() == b.size() ? 0 : 1;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) d += a[i] != b[i];
+    return d;
+}
+
+cudaStream_t shared_stream() {   // one stream for all cases, so that they share one workspace
+    static cudaStream_t s = [] { cudaStream_t t; NC_CUDA_CHECK(cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking)); return t; }();
+    return s;
+}
+
+void compare(const std::string& name, Moe& m, const Experts& e, const std::vector<Knobs>& ks, float clamp = 6.0f) {
+    m.stream = shared_stream();
+    const Result ref = m.run(e, kOff, clamp, false);
+    size_t nz = 0;
+    for (uint8_t b : ref.inter) nz += b != 0;
+    check(name + " reference is not trivial", nz > ref.inter.size() / 4);
+    int i = 0;
+    for (const auto& k : ks) {
+        const Result got = m.run(e, k, clamp, (i++ & 1) != 0);
+        const size_t d1 = differ(ref.inter, got.inter), d2 = differ(ref.og10, got.og10), d3 = differ(ref.latent, got.latent);
+        check(name + " " + k.name, d1 + d2 + d3 == 0, "differ int8 " + std::to_string(d1) + " og10 " + std::to_string(d2) + " latent " + std::to_string(d3));
+    }
+    set_knobs(kOff);
+}
+
+const std::vector<Knobs> kAll = {
+    knobs("4w2t", 1), knobs("8w2t", 2), knobs("8w2t + 4w2t", 1, 2, 1), knobs("4w2t + 8w2t", 2, 1, 2),
+    knobs("fast 64 row W1", 0, -1, -1, 1), knobs("fast W1 + bound", 0, -1, -1, 1, 1), knobs("8w2t + bound", 2, -1, -1, 0, 1)};
+
+// Every fill of a 128 row and a 64 row tile that changes control flow, empty experts, more than two tiles per expert.
+void suite_tiles() {
+    Rng r(11);
+    const std::vector<int> fills[] = {
+        {1, 0, 8, 15, 16, 17, 0, 63, 64, 65, 0, 7},
+        {112, 113, 127, 128, 129, 0, 1},
+        {0, 0, 255, 256, 257, 300, 2, 31},
+        {321, 0, 96, 97, 111, 5, 0, 0}};
+    const int shapes[][2] = {{256, 128}, {512, 512}, {1408, 256}, {640, 768}, {128, 384}};
+    int n = 0;
+    for (const auto& s : shapes) {
+        const auto& f = fills[n++ % 4];
+        const auto& f2 = fills[n % 4];
+        for (const auto& counts : {f, f2}) {
+            int T;
+            const auto ids = ids_from_counts(r, counts, T);
+            Experts e(r, static_cast<int>(counts.size()), s[0], s[1]);
+            Moe m(r, ids, T, s[0], s[1]);
+            compare("H" + std::to_string(s[0]) + " L" + std::to_string(s[1]) + " T" + std::to_string(T) + " max" +
+                    std::to_string(*std::max_element(counts.begin(), counts.end())), m, e, kAll);
+        }
+    }
+    // L2 policy modes change cache hints only
+    int T;
+    const auto ids = ids_from_counts(r, {130, 3, 0, 64}, T);
+    Experts e(r, 4, 256, 256);
+    Moe m(r, ids, T, 256, 256);
+    for (int mode = 0; mode < 4; ++mode) {
+        set_fitq_moe_m64_l2_mode(mode);
+        compare("l2 mode " + std::to_string(mode), m, e, {kAll[0], kAll[1], kAll[4]});
+    }
+    set_fitq_moe_m64_l2_mode(1);
+}
+
+// The real matrix shape of one rank.
+void suite_full() {
+    Rng r(12);
+    int T;
+    const auto ids = ids_from_counts(r, {1, 130, 0, 63, 300, 17}, T);
+    Experts e(r, 6, 3584, 1536);
+    Moe m(r, ids, T, 3584, 1536);
+    compare("H3584 L1536 T" + std::to_string(T), m, e, {kAll[0], kAll[1], kAll[4]}, 16.0f);
+}
+
+// 17 to 103 rows over 512 experts: the launch grid bound with random, all equal and all distinct experts, and the minimum T knob.
+void suite_lowt() {
+    Rng r(13);
+    const int E = 512, H = 256, L = 256;
+    Experts e(r, E, H, L);
+    for (int T : {17, 20, 32, 51, 52, 103}) {
+        for (int kind = 0; kind < 3; ++kind) {
+            std::vector<int32_t> ids(static_cast<size_t>(T) * 10);
+            for (size_t i = 0; i < ids.size(); ++i)
+                ids[i] = kind == 0 ? static_cast<int32_t>(r.g() % E) : kind == 1 ? 511 : static_cast<int32_t>((i * 7) % E);
+            Moe m(r, ids, T, H, L);
+            Knobs below = kAll[1]; below.min_t = T + 1; below.name = "min_t above T";
+            compare("T" + std::to_string(T) + (kind == 0 ? " random" : kind == 1 ? " all equal" : " all distinct"), m, e,
+                    {knobs("bound", 0, -1, -1, 0, 1), kAll[0], kAll[1], kAll[5], kAll[6], below});
+        }
+    }
+    const auto plan = [](int T, int H2, int L2) { return af_moe_m128_plan(T, H2, L2); };
+    Knobs k = kAll[1]; k.min_t = 256; set_knobs(k);
+    check("plan: off below the minimum T", !plan(255, 3584, 1536) && plan(256, 3584, 1536).w1 == 2 && plan(256, 3584, 1536).w2 == 2);
+    check("plan: N128 where 256 columns do not fit", plan(256, 1408, 1536).w1 == 1 && plan(256, 1408, 1536).w2 == 2 && plan(256, 3584, 384).w2 == 1);
+    check("plan: off for widths outside multiples of 128", !plan(256, 3584 + 64, 1536) && !plan(256, 3584, 1536 + 64));
+    k.m128 = 0; k.w1 = 2; k.w2 = 2; set_knobs(k);
+    check("plan: AF_MOE_M128=0 wins over the overrides", !plan(4096, 3584, 1536));
+    set_knobs(kOff);
+}
+
+// NaN and infinity in the input and in the gate weights must come out the same way.
+void suite_nan() {
+    Rng r(14);
+    int T;
+    const auto ids = ids_from_counts(r, {140, 60, 9, 31}, T);
+    Experts e(r, 4, 256, 256);
+    Moe m(r, ids, T, 256, 256, true);
+    compare("NaN and Inf", m, e, kAll);
+}
+
+// Index ranges of a 32,768 row chunk with the full expert set: 327,680 slots x 3,584, expert 511, source row 32,767. The buffers have
+// their real size (about 4.3 GiB of address space), but only three tiles are filled. The reference is the same work in small buffers.
+void suite_range() {
+    Rng r(15);
+    const int H = 3584, L = 1536, E = 512, T = 32768, S = T * 10;
+    const size_t w_words = static_cast<size_t>(H / 16) * (L / 16) * 28, slot_b = (static_cast<size_t>(L >> 7) * 164 + 31) & ~static_cast<size_t>(31);
+    struct Tile { int eid, start, cnt; };
+    const Tile big[]   = {{511, S - 128, 128}, {510, S - 128 - 77, 77}, {0, 0, 9}};
+    const Tile small[] = {{2, 86, 128}, {1, 9, 77}, {0, 0, 9}};
+    const int  s_slots = 214, s_rows = 214;
+    auto alloc = [](size_t bytes) { void* p = nullptr; NC_CUDA_CHECK(cudaMalloc(&p, bytes)); return static_cast<uint8_t*>(p); };
+    auto put = [](void* dst, const void* src, size_t n) { NC_CUDA_CHECK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice)); };
+
+    // small reference data, one source row per slot
+    auto xq = r.words(static_cast<size_t>(s_rows) * L / 4);
+    for (auto& w : xq) for (int b = 0; b < 32; b += 8) if (((w >> b) & 255u) == 128u) w ^= 1u << b;   // -128 never occurs
+    const auto xs = r.floats(static_cast<size_t>(s_rows) * (L / 128), 0.002f, 0.03f), wt = r.floats(s_slots, 0.01f, 0.3f);
+    const auto w1 = r.words(3 * w_words), w2 = r.words(3 * w_words), so = r.words(3 * (H / 32)), si = r.words(3 * (H / 32));
+    const auto s1 = r.floats(3 * static_cast<size_t>(H), 0.004f, 0.016f), s2 = r.floats(3 * static_cast<size_t>(L), 0.004f, 0.016f);
+
+    auto run = [&](const Tile* t, int e_n, int slots, int rows, int m1, int m2) {
+        std::vector<uint8_t*> bufs;
+        auto a8 = [&](size_t n) { bufs.push_back(alloc(n)); return bufs.back(); };
+        const bool is_big = slots == S;
+        uint8_t* p_xq = a8(static_cast<size_t>(rows) * L);        uint8_t* p_xs = a8(static_cast<size_t>(rows) * (L / 128) * 4);
+        uint8_t* p_gt = a8(static_cast<size_t>(slots) * 4);       uint8_t* p_gw = a8(static_cast<size_t>(slots) * 4);
+        uint8_t* p_w1 = a8(e_n * w_words * 4);                    uint8_t* p_w2 = a8(e_n * w_words * 4);
+        uint8_t* p_s1 = a8(static_cast<size_t>(e_n) * H * 4);     uint8_t* p_s2 = a8(static_cast<size_t>(e_n) * L * 4);
+        uint8_t* p_so = a8(static_cast<size_t>(e_n) * (H / 8));   uint8_t* p_si = a8(static_cast<size_t>(e_n) * (H / 8));
+        uint8_t* p_iq = a8(static_cast<size_t>(slots) * H);       uint8_t* p_is = a8(static_cast<size_t>(slots) * (H / 128) * 4);
+        uint8_t* p_og = a8(static_cast<size_t>(slots) * slot_b);
+        std::vector<AfMoeChunk> ch;
+        for (int i = 0; i < 3; ++i) {
+            const Tile& s = small[i];
+            ch.push_back({t[i].eid, t[i].start, t[i].cnt, 3});
+            put(p_w1 + t[i].eid * w_words * 4, &w1[s.eid * w_words], w_words * 4);
+            put(p_w2 + t[i].eid * w_words * 4, &w2[s.eid * w_words], w_words * 4);
+            put(p_s1 + static_cast<size_t>(t[i].eid) * H * 4, &s1[static_cast<size_t>(s.eid) * H], H * 4);
+            put(p_s2 + static_cast<size_t>(t[i].eid) * L * 4, &s2[static_cast<size_t>(s.eid) * L], L * 4);
+            put(p_so + static_cast<size_t>(t[i].eid) * (H / 8), &so[s.eid * (H / 32)], H / 8);
+            put(p_si + static_cast<size_t>(t[i].eid) * (H / 8), &si[s.eid * (H / 32)], H / 8);
+            for (int j = 0; j < s.cnt; ++j) {
+                const int src = s.start + j, tok = is_big ? T - 1 - src * 11 : src;
+                put(p_gt + (static_cast<size_t>(t[i].start) + j) * 4, &tok, 4);
+                put(p_gw + (static_cast<size_t>(t[i].start) + j) * 4, &wt[src], 4);
+                put(p_xq + static_cast<size_t>(tok) * L, &xq[static_cast<size_t>(src) * (L / 4)], L);
+                put(p_xs + static_cast<size_t>(tok) * (L / 128) * 4, &xs[static_cast<size_t>(src) * (L / 128)], (L / 128) * 4);
+            }
+        }
+        const int n_ch = 3;
+        AfMoeChunk* d_ch = dev(ch);
+        int32_t* d_n = dev(std::vector<int32_t>{n_ch});
+        AfMoeArgs a{};
+        a.x_q = reinterpret_cast<uint32_t*>(p_xq); a.x_sc = reinterpret_cast<float*>(p_xs);
+        a.gather_tok = reinterpret_cast<int32_t*>(p_gt); a.gather_wt = reinterpret_cast<float*>(p_gw);
+        a.chunks = d_ch; a.num_chunks = d_n;
+        a.w1_streams = reinterpret_cast<uint32_t*>(p_w1); a.w1_srow = reinterpret_cast<float*>(p_s1);
+        a.w1_sign_out = reinterpret_cast<uint32_t*>(p_so); a.w2_sign_in = reinterpret_cast<uint32_t*>(p_si);
+        a.w2_streams = reinterpret_cast<uint32_t*>(p_w2); a.w2_srow = reinterpret_cast<float*>(p_s2);
+        a.inter_q = reinterpret_cast<uint32_t*>(p_iq); a.inter_sc = reinterpret_cast<float*>(p_is); a.og10 = p_og;
+        a.H = H; a.L = L; a.clamp_scale = 16.0f; a.l2_mode = 1; a.grid_chunks = 5;
+        af_launch_moe_w1_m128(a, m1, shared_stream());
+        af_launch_moe_w2_og10_m128(a, m2, shared_stream());
+        NC_CUDA_CHECK(cudaStreamSynchronize(shared_stream()));
+        std::vector<uint8_t> res;
+        for (int i = 0; i < 3; ++i) {
+            const auto h1 = host(p_iq + static_cast<size_t>(t[i].start) * H, static_cast<size_t>(t[i].cnt) * H);
+            const auto h2 = host(p_is + static_cast<size_t>(t[i].start) * (H / 128) * 4, static_cast<size_t>(t[i].cnt) * (H / 128) * 4);
+            res.insert(res.end(), h1.begin(), h1.end());
+            res.insert(res.end(), h2.begin(), h2.end());
+            for (int j = 0; j < t[i].cnt; ++j) {
+                const auto h3 = host(p_og + (static_cast<size_t>(t[i].start) + j) * slot_b, static_cast<size_t>(L >> 7) * 164);
+                res.insert(res.end(), h3.begin(), h3.end());
+            }
+        }
+        for (auto* p : bufs) cudaFree(p);
+        cudaFree(d_ch); cudaFree(d_n);
+        return res;
+    };
+    const auto ref = run(small, 3, s_slots, s_rows, 1, 1);
+    size_t nz = 0;
+    for (uint8_t b : ref) nz += b != 0;
+    check("range: reference is not trivial", nz > ref.size() / 4);
+    check("range: 32K rows, 512 experts, 4w2t", differ(ref, run(big, E, S, T, 1, 1)) == 0);
+    check("range: 32K rows, 512 experts, 8w2t", differ(ref, run(big, E, S, T, 2, 2)) == 0);
+}
+
+// Whole 16K and 32K chunks over 512 skewed experts on small matrices: chunk counts, grids and offsets of the complete path.
+void suite_big() {
+    Rng r(16);
+    const int E = 512, H = 256, L = 256;
+    Experts e(r, E, H, L);
+    std::vector<double> p(E);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    for (auto& v : p) v = std::exp(nd(r.g));
+    std::discrete_distribution<int> pick(p.begin(), p.end());
+    for (int T : {16384, 32768}) {
+        std::vector<int32_t> ids(static_cast<size_t>(T) * 10);
+        for (auto& i : ids) i = pick(r.g);
+        Moe m(r, ids, T, H, L);
+        compare("T" + std::to_string(T), m, e, {kAll[0], kAll[6], kAll[4]});
+    }
+}
+
+void suite_lmhead() {
+    Rng r(17);
+    const int K = 1408;
+    struct Case { int N; FitqCode code; const char* what; };
+    for (const Case& c : {Case{2048, FitqCode::FQ6, "fq6 128 stripes"}, Case{1536, FitqCode::FQ6, "fq6 96 stripes (upstream path)"},
+                          Case{2048, FitqCode::FQ5, "fq5 (upstream path)"}}) {
+        LinearWeight W{};
+        W.N = c.N; W.K = K; W.mode = WeightQuantMode::FITQ2; W.fitq_code = c.code; W.fitq_rot_out = 1;
+        W.data = dev(r.words(static_cast<size_t>(c.N / 16) * (K / 16) * fitq_tile_words(c.code)));
+        W.fitq_s_row = dev(r.floats(c.N, 0.002f, 0.01f));
+        W.fitq_sign_in = dev(r.words(K / 32));
+        const int max_m = 70;
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<__nv_bfloat16> hx(static_cast<size_t>(max_m) * K);
+        for (auto& v : hx) v = __float2bfloat16(nd(r.g));
+        __nv_bfloat16* x = dev(hx);
+        float* y = dev_zero<float>(static_cast<size_t>(max_m) * c.N);
+        const size_t bytes = static_cast<size_t>(max_m) * c.N * 4;
+        size_t bad = 0;
+        std::string ms;
+        for (int m : {1, 8, 15, 16, 17, 23, 24, 25, 31, 32, 33, 48, 49, 57, 64, 70}) {
+            std::vector<uint8_t> out[2];
+            for (int on = 0; on < 2; ++on) {
+                af_set(AfKnob::AF_LMHEAD_M32, on);
+                NC_CUDA_CHECK(cudaMemset(y, 0x5A, bytes));       // rows past m must stay untouched
+                launch_fitq_linear_f32_out(x, W, y, m, shared_stream());
+                NC_CUDA_CHECK(cudaStreamSynchronize(shared_stream()));
+                out[on] = host(reinterpret_cast<uint8_t*>(y), bytes);
+            }
+            const size_t d = differ(out[0], out[1]);
+            if (d) ms += " M" + std::to_string(m) + ":" + std::to_string(d);
+            bad += d;
+        }
+        af_set(AfKnob::AF_LMHEAD_M32, 0);
+        check(std::string("lm_head M=1..70 ") + c.what, bad == 0, ms);
+        cudaFree(W.data); cudaFree(W.fitq_s_row); cudaFree(W.fitq_sign_in); cudaFree(x); cudaFree(y);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    struct Suite { const char* name; void (*fn)(); bool by_default; };
+    const Suite suites[] = {{"tiles", suite_tiles, true}, {"full", suite_full, true}, {"lowt", suite_lowt, true}, {"nan", suite_nan, true},
+                            {"range", suite_range, true}, {"lmhead", suite_lmhead, true}, {"big", suite_big, false}};
+    bool big = false;
+    for (int i = 1; i < argc; ++i) big |= std::strcmp(argv[i], "big") == 0;
+    if (big) set_fitq_ws_max_rows(32768);
+    set_fitq_moe_m64(true);
+    set_fitq_moe_og10(true);
+    set_fitq_moe_m64_l2_mode(1);
+    for (const auto& s : suites) {
+        bool run = argc < 2 && s.by_default;
+        for (int i = 1; i < argc; ++i) run |= std::strcmp(argv[i], s.name) == 0;
+        if (!run) continue;
+        std::printf("%s\n", s.name);
+        s.fn();
+    }
+    std::printf("%d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 && g_pass > 0 ? 0 : 1;
+}
