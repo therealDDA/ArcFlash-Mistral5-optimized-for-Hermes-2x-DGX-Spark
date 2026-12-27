@@ -1,0 +1,334 @@
+#include "af_scratch_arena.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace nc {
+namespace {
+
+constexpr uint32_t BASE = AF_AR_BASE, KVS = AF_AR_KVS, EARLY = AF_AR_EARLY, SEQ = AF_AR_SEQ, VIS = AF_AR_VIS;
+constexpr uint32_t PLAIN = AF_AR_PLAIN, PERSIST = AF_AR_PERSIST, EXT = AF_AR_EXT, EXCL = AF_AR_EXCL, SEQFULL = AF_AR_SEQFULL;
+static_assert((BASE | KVS | EARLY | SEQ | VIS) == AF_AR_ALL && PLAIN == 0, "arena features");
+
+constexpr AfArenaBufDef kBufs[] = {
+#define AF_ABUF(name, row_bytes, rows, fixed_bytes, feature, flags, help) {#name, row_bytes, rows, fixed_bytes, feature, flags, help},
+#include "af_arena.def"
+};
+constexpr AfArenaPhaseDef kPhases[] = {
+#define AF_APHASE(name, feature, next, uses, help) {#name, feature, next, uses, help},
+#include "af_arena.def"
+};
+static_assert(AF_BUF_COUNT <= 64, "the arena uses one 64 bit mask per phase");
+static_assert((PERSIST | EXT | EXCL | SEQFULL) == 15, "arena flags");
+
+std::vector<std::string> split(const char* s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (; *s != '\0'; ++s) {
+        if (*s == ' ') { if (!cur.empty()) out.push_back(cur); cur.clear(); }
+        else cur += *s;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+inline uint64_t bit(int i) { return 1ULL << i; }
+inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
+
+std::string item_list(const AfArenaProblem& p, uint64_t mask) {
+    std::string s;
+    for (size_t i = 0; i < p.items.size(); ++i) {
+        if (mask & bit(static_cast<int>(i))) { if (!s.empty()) s += ' '; s += p.items[i].name; }
+    }
+    return s;
+}
+
+// Bytes of a and b that must not overlap. Both 0 = no constraint.
+struct PairSize { uint64_t a = 0, b = 0; };
+
+PairSize pair_size(const AfArenaItem& a, const AfArenaItem& b, bool together) {
+    if (together) return {a.full, b.full};
+    if ((a.flags | b.flags) & AF_AR_EXCL) return {};
+    return {(a.flags & AF_AR_PERSIST) ? a.full : a.small, (b.flags & AF_AR_PERSIST) ? b.full : b.small};
+}
+
+} // namespace
+
+const AfArenaBufDef&   af_arena_buf(int i) { return kBufs[i]; }
+const AfArenaPhaseDef& af_arena_phase(int i) { return kPhases[i]; }
+
+int af_arena_find_buf(const std::string& name) {
+    for (int i = 0; i < AF_BUF_COUNT; ++i) if (name == kBufs[i].name) return i;
+    return -1;
+}
+int af_arena_find_phase(const std::string& name) {
+    for (int i = 0; i < AF_PHASE_COUNT; ++i) if (name == kPhases[i].name) return i;
+    return -1;
+}
+
+bool af_arena_liveness(const AfArenaProblem& p, AfArenaPlan& plan, std::string& err) {
+    const int n = static_cast<int>(p.items.size()), m = static_cast<int>(p.stages.size());
+    if (n > 64) { err = "more than 64 arena items"; return false; }
+    uint64_t persist = 0;
+    for (int i = 0; i < n; ++i) if (p.items[i].flags & AF_AR_PERSIST) persist |= bit(i);
+    plan.live_in.assign(m, 0);
+    plan.occupied.assign(m, 0);
+    auto live_out = [&](int s) {
+        uint64_t o = 0;
+        for (int q : p.stages[s].next) o |= plan.live_in[q];
+        return o;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int s = m - 1; s >= 0; --s) {
+            const auto& st = p.stages[s];
+            const uint64_t in = st.reads | (live_out(s) & ~(st.writes | st.scratch));
+            if (in != plan.live_in[s]) { plan.live_in[s] = in; changed = true; }
+        }
+    }
+    for (int s = 0; s < m; ++s) {
+        const auto& st = p.stages[s];
+        const uint64_t out = live_out(s);
+        if (const uint64_t bad = out & st.scratch) {
+            err = "phase " + st.name + " leaves undefined content that is read later: " + item_list(p, bad);
+            return false;
+        }
+        if (st.boundary) {
+            if (const uint64_t bad = plan.live_in[s] & ~persist) {
+                err = "content is read before any phase writes it (seen at " + st.name + "): " + item_list(p, bad);
+                return false;
+            }
+        }
+        plan.occupied[s] = plan.live_in[s] | out | st.writes | st.scratch | st.reads;
+    }
+    plan.floor = 0;
+    plan.floor_stage = -1;
+    for (int s = 0; s < m; ++s) {
+        uint64_t sum = 0;
+        for (int i = 0; i < n; ++i) if (plan.occupied[s] & bit(i)) sum += p.items[i].full;
+        if (sum > plan.floor) { plan.floor = sum; plan.floor_stage = s; }
+    }
+    return true;
+}
+
+bool af_arena_solve(const AfArenaProblem& p, AfArenaPlan& plan, std::string& err, int iters) {
+    if (!af_arena_liveness(p, plan, err)) return false;
+    const int n = static_cast<int>(p.items.size());
+    std::vector<PairSize> ps(static_cast<size_t>(n) * n);
+    for (int a = 0; a < n; ++a) {
+        for (int b = 0; b < n; ++b) {
+            bool together = false;
+            for (uint64_t o : plan.occupied) together |= (o & bit(a)) && (o & bit(b));
+            ps[static_cast<size_t>(a) * n + b] = pair_size(p.items[a], p.items[b], together);
+        }
+    }
+    std::vector<uint64_t> cand;
+    // First fit in the given order. Returns false as soon as the result cannot be better than `limit` (0 = no limit).
+    auto place = [&](const std::vector<int>& order, uint64_t limit, std::vector<uint64_t>& off, uint64_t& top) {
+        top = 0;
+        for (int k = 0; k < n; ++k) {
+            const int x = order[k];
+            cand.assign(1, 0);
+            for (int j = 0; j < k; ++j) {
+                const PairSize& s = ps[static_cast<size_t>(order[j]) * n + x];
+                if (s.a != 0 && s.b != 0) cand.push_back(align_up(off[order[j]] + s.a, AF_ARENA_ALIGN));
+            }
+            std::sort(cand.begin(), cand.end());
+            for (uint64_t c : cand) {
+                bool ok = true;
+                for (int j = 0; j < k && ok; ++j) {
+                    const PairSize& s = ps[static_cast<size_t>(order[j]) * n + x];
+                    if (s.a == 0 || s.b == 0) continue;
+                    ok = c >= off[order[j]] + s.a || off[order[j]] >= c + s.b;
+                }
+                if (ok) { off[x] = c; break; }  // the last candidate lies above everything, so one always fits
+            }
+            top = std::max(top, off[x] + p.items[x].full);
+            if (limit != 0 && top >= limit) return false;
+        }
+        return true;
+    };
+    std::vector<int> cur(n);
+    for (int i = 0; i < n; ++i) cur[i] = i;
+    std::stable_sort(cur.begin(), cur.end(), [&](int a, int b) { return p.items[a].full > p.items[b].full; });
+    std::vector<uint64_t> best(n, 0), off(n, 0);
+    uint64_t top = 0, t2 = 0;
+    place(cur, 0, best, top);
+    const uint64_t goal = align_up(plan.floor, AF_ARENA_ALIGN);
+    uint32_t s = 12345;
+    auto next = [&] { s = (s * 1103515245u + 12345u) & 0x7FFFFFFFu; return static_cast<int>((s >> 8) % static_cast<uint32_t>(n)); };
+    for (int it = 0; it < iters && n > 1 && top > goal; ++it) {
+        const int i = next(), j = next();
+        if (i == j) continue;
+        std::swap(cur[i], cur[j]);
+        if (place(cur, top + 1, off, t2)) { best = off; top = t2; }
+        else std::swap(cur[i], cur[j]);
+    }
+    plan.off   = best;
+    plan.total = align_up(top, AF_ARENA_ALIGN);
+    return true;
+}
+
+bool af_arena_verify(const AfArenaProblem& p, const AfArenaPlan& plan, std::string& err) {
+    const int n = static_cast<int>(p.items.size()), m = static_cast<int>(p.stages.size());
+    if (static_cast<int>(plan.off.size()) != n) { err = "no placement"; return false; }
+    auto clash = [&](int a, uint64_t sa, int b, uint64_t sb) {
+        return sa != 0 && sb != 0 && plan.off[a] < plan.off[b] + sb && plan.off[b] < plan.off[a] + sa;
+    };
+    auto say = [&](const std::string& where, int a, int b) {
+        err = "arena overlap (" + where + "): " + p.items[a].name + " at " + std::to_string(plan.off[a]) + " and " + p.items[b].name +
+              " at " + std::to_string(plan.off[b]);
+        return false;
+    };
+    for (int i = 0; i < n; ++i) {
+        if (plan.off[i] % 256 != 0) { err = p.items[i].name + " is not aligned"; return false; }
+        if (plan.off[i] + p.items[i].full > plan.total) { err = p.items[i].name + " runs past the end of the arena"; return false; }
+        if (p.items[i].small > p.items[i].full) { err = p.items[i].name + " has a decode window larger than the buffer"; return false; }
+    }
+    // Rule 1: inside every stage. `needed` = content that some path after stage s reads before it is rewritten.
+    std::vector<char> seen(m);
+    std::vector<int>  todo;
+    for (int s = 0; s < m; ++s) {
+        const uint64_t touched = p.stages[s].reads | p.stages[s].writes | p.stages[s].scratch;
+        uint64_t needed = 0;
+        for (int x = 0; x < n; ++x) {
+            std::fill(seen.begin(), seen.end(), 0);
+            todo.assign(p.stages[s].next.begin(), p.stages[s].next.end());
+            while (!todo.empty()) {
+                const int q = todo.back();
+                todo.pop_back();
+                if (seen[q]) continue;
+                seen[q] = 1;
+                if (p.stages[q].reads & bit(x)) { needed |= bit(x); break; }
+                if ((p.stages[q].writes | p.stages[q].scratch) & bit(x)) continue;
+                for (int r : p.stages[q].next) todo.push_back(r);
+            }
+        }
+        for (int a = 0; a < n; ++a) {
+            if (!(touched & bit(a))) continue;
+            for (int b = 0; b < n; ++b) {
+                if (a == b || !((touched | needed) & bit(b))) continue;
+                if (clash(a, p.items[a].full, b, p.items[b].full)) return say("phase " + p.stages[s].name, a, b);
+            }
+        }
+    }
+    // Rule 2: the first rows of every pair, and persistent buffers in full against the first rows of everything else.
+    for (int a = 0; a < n; ++a) {
+        for (int b = 0; b < n; ++b) {
+            if (a == b || ((p.items[a].flags | p.items[b].flags) & AF_AR_EXCL)) continue;
+            if (clash(a, p.items[a].small, b, p.items[b].small)) return say("decode window", a, b);
+            if ((p.items[a].flags & AF_AR_PERSIST) && clash(a, p.items[a].full, b, p.items[b].small)) return say("persistent buffer", a, b);
+        }
+    }
+    return true;
+}
+
+// ---- AfScratchArena ----
+
+void AfScratchArena::number() {
+    int k = 0;
+    for (int i = 0; i < AF_BUF_COUNT; ++i) item_[i] = (kBufs[i].feature & ~feat_) == 0 ? k++ : -1;
+    k = 0;
+    for (int i = 0; i < AF_PHASE_COUNT; ++i) stage_[i] = (kPhases[i].feature & ~feat_) == 0 ? k++ : -1;
+}
+
+void AfScratchArena::configure(int max_batch, uint32_t features, uint64_t guard) {
+    for (auto& e : e_) e = Entry{};
+    batch_ = max_batch;
+    feat_  = features;
+    guard_ = guard;
+    base_  = nullptr;
+    plan_  = AfArenaPlan{};
+    notes_.clear();
+    number();
+}
+
+bool AfScratchArena::add(AfBuf b, void** dst, uint64_t row_bytes, uint64_t bytes, std::string& err) {
+    const AfArenaBufDef& d = kBufs[static_cast<int>(b)];
+    Entry& e = e_[static_cast<int>(b)];
+    if (item_of(b) < 0) { err = std::string(d.name) + ": registered, but its feature is off"; return false; }
+    if (e.present) { err = std::string(d.name) + ": registered twice"; return false; }
+    if (d.flags & AF_AR_EXT) {
+        e.full = e.small = bytes;
+    } else {
+        const bool all  = d.rows == 0 || ((d.flags & AF_AR_SEQFULL) && (feat_ & AF_AR_SEQ));
+        const int  rows = all ? batch_ : std::min(d.rows, batch_);
+        e.row   = row_bytes;
+        e.full  = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(rows), d.fixed_bytes);
+        e.small = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(std::min(rows, AF_ARENA_SMALL_ROWS)), d.fixed_bytes);
+        if (row_bytes == 0 || e.full > std::max<uint64_t>(bytes, d.fixed_bytes)) {
+            err = std::string(d.name) + ": the table needs " + std::to_string(e.full) + " bytes, upstream allocates " + std::to_string(bytes);
+            return false;
+        }
+        if (row_bytes != d.row_bytes) {
+            notes_ += (notes_.empty() ? "" : " ") + std::string(d.name) + "=" + std::to_string(row_bytes) + "(" + std::to_string(d.row_bytes) + ")";
+        }
+    }
+    if (e.full == 0) { err = std::string(d.name) + ": size 0"; return false; }
+    e.dst     = dst;
+    e.present = true;
+    return true;
+}
+
+bool AfScratchArena::build(AfArenaProblem& p, std::string& err) const {
+    p = AfArenaProblem{};
+    for (int i = 0; i < AF_BUF_COUNT; ++i) {
+        if (item_[i] < 0) continue;
+        if (!e_[i].present) { err = std::string(kBufs[i].name) + " is in the arena table but was not registered"; return false; }
+        AfArenaItem it;
+        it.name  = kBufs[i].name;
+        it.full  = e_[i].full + guard_;
+        it.small = e_[i].small + guard_;
+        it.flags = kBufs[i].flags & (AF_AR_PERSIST | AF_AR_EXCL);
+        p.items.push_back(it);
+    }
+    for (int i = 0; i < AF_PHASE_COUNT; ++i) {
+        if (stage_[i] < 0) continue;
+        AfArenaStage st;
+        st.name     = kPhases[i].name;
+        st.boundary = i == static_cast<int>(AfPhase::IDLE) || i == static_cast<int>(AfPhase::YIELD);
+        for (const auto& t : split(kPhases[i].next)) {
+            const int q = af_arena_find_phase(t);
+            if (q < 0) { err = st.name + ": unknown successor " + t; return false; }
+            if (stage_[q] >= 0) st.next.push_back(stage_[q]);
+        }
+        for (const auto& t : split(kPhases[i].uses)) {
+            const int b = t.size() > 2 && t[1] == ':' ? af_arena_find_buf(t.substr(2)) : -1;
+            if (b < 0) { err = st.name + ": bad use " + t; return false; }
+            if (item_[b] < 0) continue;
+            const uint64_t m = bit(item_[b]);
+            if ((st.reads | st.writes | st.scratch) & m) { err = st.name + ": " + t + " is listed twice"; return false; }
+            switch (t[0]) {
+                case 'r': case 't': st.reads |= m; break;
+                case 'w': st.writes |= m; break;
+                case 's': st.scratch |= m; break;
+                default: err = st.name + ": bad use " + t; return false;
+            }
+        }
+        p.stages.push_back(st);
+    }
+    return true;
+}
+
+bool AfScratchArena::plan(std::string& err) {
+    AfArenaProblem p;
+    return build(p, err) && af_arena_solve(p, plan_, err) && af_arena_verify(p, plan_, err);
+}
+
+void AfScratchArena::bind(void* base) {
+    base_ = base;
+    for (int i = 0; i < AF_BUF_COUNT; ++i) {
+        if (!e_[i].present || item_[i] < 0) continue;
+        e_[i].ptr = static_cast<uint8_t*>(base) + plan_.off[item_[i]];
+        if (e_[i].dst != nullptr) *e_[i].dst = e_[i].ptr;
+    }
+}
+
+void AfScratchArena::track(AfBuf b, void* ptr, uint64_t bytes) {
+    Entry& e  = e_[static_cast<int>(b)];
+    e.ptr     = ptr;
+    e.full    = e.small = bytes;
+    e.present = true;
+}
+
+} // namespace nc
