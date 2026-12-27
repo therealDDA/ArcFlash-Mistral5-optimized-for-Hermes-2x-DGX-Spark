@@ -8,6 +8,8 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 namespace nc {
 
@@ -88,6 +90,47 @@ bool NemoChonkEngine::af_prewarm_step() {
     }
     ++af_prewarm_next_;
     return true;
+}
+
+// AF_MTP_CATCHUP_NOBCAST: MTP cache rows for accepted tokens, with rank-local inputs. The worker already holds the hidden
+// states of the last trunk pass and of every slot, so rank 0 sends lanes, tokens and row numbers instead of the states.
+// src[i] >= 0 is a row of scratch_.final_hidden, src[i] < 0 the state of slot -1 - src[i] before this step's commit.
+// Rank 0 must have filled scratch_.mtp_prev_h already. Runs before COMMIT_GDP, which overwrites the slot states.
+void NemoChonkEngine::af_mtp_catchup(const SpecLane* lanes, int num_lanes, int total_rows,
+                                     const int32_t* toks, const int32_t* src) {
+    if (num_lanes <= 0 || total_rows <= 0) return;
+    if (tp_.is_master()) {
+        std::vector<int32_t> w(static_cast<size_t>(num_lanes) * 4 + static_cast<size_t>(total_rows) * 2);
+        for (int l = 0; l < num_lanes; ++l) {
+            w[l * 4 + 0] = lanes[l].slot_id;
+            w[l * 4 + 1] = lanes[l].row0;
+            w[l * 4 + 2] = lanes[l].rows;
+            w[l * 4 + 3] = lanes[l].start_pos;
+        }
+        std::memcpy(w.data() + num_lanes * 4, toks, static_cast<size_t>(total_rows) * sizeof(int32_t));
+        std::memcpy(w.data() + num_lanes * 4 + total_rows, src, static_cast<size_t>(total_rows) * sizeof(int32_t));
+        TpCmdHeader hdr{};
+        hdr.op = static_cast<uint32_t>(TpOp::AF_MTP_CATCHUP);
+        hdr.a  = num_lanes;
+        hdr.b  = total_rows;
+        hdr.payload_bytes = static_cast<uint32_t>(w.size() * sizeof(int32_t));
+        tp_.send_cmd(hdr, w.data());
+    } else {
+        const size_t dim = static_cast<size_t>(weights_.cfg.dim);
+        for (int i = 0; i < total_rows; ++i) {
+            const __nv_bfloat16* h = (src[i] >= 0) ? (scratch_.final_hidden + static_cast<size_t>(src[i]) * dim)
+                                                   : slots_[-1 - src[i]].d_mtp_hidden;
+            NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.mtp_prev_h + static_cast<size_t>(i) * dim, h,
+                                          dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, main_stream_));
+        }
+    }
+    // h_pin_acc has no other user in the serving path, and a full decode step lies between two uses of it.
+    std::memcpy(scratch_.h_pin_acc, toks, static_cast<size_t>(total_rows) * sizeof(int32_t));
+    NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, scratch_.h_pin_acc, static_cast<size_t>(total_rows) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, main_stream_));
+    af_mtp_inputs_local_ = true;
+    forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.mtp_prev_h, lanes, num_lanes, total_rows, /*allow_graph=*/false);
+    af_mtp_inputs_local_ = false;
 }
 
 } // namespace nc

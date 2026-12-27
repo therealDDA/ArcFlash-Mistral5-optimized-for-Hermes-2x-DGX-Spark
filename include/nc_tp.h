@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -37,6 +38,7 @@ enum class TpOp : uint32_t {
     RUN_FUSED_SPEC_FLASH   = 21,
     RUN_FUSED_MULTI_SPEC_FLASH = 22,
     VISION_ENCODE          = 23,
+    AF_MTP_CATCHUP         = 40, // [AF:AF_MTP_CATCHUP_NOBCAST]
     SHUTDOWN               = 99
 };
 

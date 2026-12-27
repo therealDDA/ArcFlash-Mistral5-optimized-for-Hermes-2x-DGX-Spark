@@ -10285,7 +10285,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
     const int dsa_kw_d = cfg.dsa_kw_dim();
     const int smqa_q_d = cfg.local_attn_q_dim(weights_.rt.tp_world);
 
-    if (tp_.active() && tp_.is_master()) {
+    if (tp_.active() && tp_.is_master() && !af_mtp_inputs_local_) { // [AF:AF_MTP_CATCHUP_NOBCAST]
         std::vector<TpLaneWire> wlanes(num_lanes);
         for (int l = 0; l < num_lanes; ++l) {
             wlanes[l] = TpLaneWire{lanes[l].slot_id, lanes[l].row0, lanes[l].rows, lanes[l].start_pos};
@@ -10297,7 +10297,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
         hdr.payload_bytes = static_cast<uint32_t>(wlanes.size() * sizeof(TpLaneWire));
         tp_.send_cmd(hdr, wlanes.data());
     }
-    if (tp_.active()) {
+    if (tp_.active() && !af_mtp_inputs_local_) { // [AF:AF_MTP_CATCHUP_NOBCAST]
         tp_.broadcast_i32(const_cast<int*>(d_token_ids), static_cast<size_t>(total_rows), main_stream_);
         tp_.broadcast_bf16(const_cast<__nv_bfloat16*>(d_prev_hidden), static_cast<size_t>(total_rows) * cfg.dim, main_stream_);
     }
@@ -15231,6 +15231,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::vector<bool> lane_stopped(B, false);
         std::vector<SpecLane> catchup_lanes;
         std::vector<int> h_catchup_toks;
+        std::vector<int32_t> af_cu_src; // [AF:AF_MTP_CATCHUP_NOBCAST] see af_mtp_catchup()
+        bool af_cu_local = tp_.active() && tp_.is_master() && env_mtp_cache_only && af(AF_MTP_CATCHUP_NOBCAST) != 0;
         int total_catchup_rows = 0;
         int total_newly_emitted = 0;
 
@@ -15412,6 +15414,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + (j - g)) * D,
                                 src_h, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
                             h_catchup_toks.push_back(verify_window[b][j]);
+                            af_cu_src.push_back((j == 0) ? (-1 - s) : (r0 + j - 1));        // [AF:AF_MTP_CATCHUP_NOBCAST]
+                            if (j == 0 && !st.mtp_hidden_synced) af_cu_local = false;       // the worker's copy is stale
                         }
                         total_catchup_rows += n_cu;
                     }
@@ -15428,6 +15432,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         generation_tokens_total_.fetch_add(static_cast<uint64_t>(total_newly_emitted), std::memory_order_relaxed);
 
+        // [AF:AF_MTP_CATCHUP_NOBCAST] Before COMMIT_GDP, which replaces the slot states this reads. The hidden states of the
+        // trunk pass survive it: neither rank's cache-only pass writes final_hidden.
+        if (af_cu_local && total_catchup_rows > 0 && total_catchup_rows <= scratch_.max_win_slots) {
+            af_mtp_catchup(catchup_lanes.data(), static_cast<int>(catchup_lanes.size()), total_catchup_rows,
+                           h_catchup_toks.data(), af_cu_src.data());
+            total_catchup_rows = 0;
+        }
+        // [/AF]
         // Send ONE batched COMMIT_GDP + worker-resident d_mtp_hidden sync TCP command for all B lanes!
         // Runs strictly BEFORE forward_mtp_cache_only_lanes (which reuses scratch_.final_hidden on workers).
         if (tp_.active() && tp_.is_master()) {
@@ -15752,6 +15764,14 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 }
                 forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.final_hidden,
                                              lanes.data(), num_lanes, total_rows, false);
+                break;
+            }
+            case TpOp::AF_MTP_CATCHUP: { // [AF:AF_MTP_CATCHUP_NOBCAST]
+                const int nl = hdr.a, nr = hdr.b;
+                const auto* w = reinterpret_cast<const int32_t*>(payload.data());
+                lanes.resize(nl);
+                for (int l = 0; l < nl; ++l) lanes[l] = SpecLane{w[l * 4], w[l * 4 + 1], w[l * 4 + 2], w[l * 4 + 3]};
+                af_mtp_catchup(lanes.data(), nl, nr, w + nl * 4, w + nl * 4 + nr);
                 break;
             }
             case TpOp::RUN_LM_HEAD: {
