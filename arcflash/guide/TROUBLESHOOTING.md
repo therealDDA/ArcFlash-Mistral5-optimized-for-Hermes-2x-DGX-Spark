@@ -26,7 +26,8 @@ The systemd unit does not retry after 2, 3 and 4.
 | one rail found, two expected | a cable, a port that is down, or an address missing on one side. `AF_RAILS=1` accepts one cable, at a lower speed |
 | `RDMA is off, the engine fell back to NCCL` | the pair would run, but slowly, so the start fails. Look at link state and GIDs with `fleet-doctor.py` |
 | `different ArcFlash knobs` | the ranks got different settings. That is a defect in the launcher, please report it with a capture |
-| `rank 1 needs N GiB free` | something else uses memory on that node, or the preset is too large. A stopped engine gives its memory back over some seconds |
+| `rank 1 needs N GiB with a large image` | something else uses memory on that node, or the preset is too large. As a warning the start goes on, because one part of the plan is an estimate until the first good start has measured it (saved in `arcflash/state/memory-plan.json`). As an error it stops before anything is touched |
+| `foreign GPU container NAME` | a container that computes on the GPU or holds more than 8 GiB. Dashboards that only read the GPU are listed, but do not block a start |
 | `unknown setting AF_...` | a typing error, or a switch that this engine build does not have |
 | memory guard lines `trigger=hard` or `sustained` | free memory went below the floor and the guard stopped the engine before the whole machine would freeze. Use a smaller pool, fewer prefix entries, or a larger `AF_RESERVE_GIB` |
 

@@ -124,18 +124,41 @@ class Memory(unittest.TestCase):
         diff = [(turbo["ranks"][r]["need"] - up["ranks"][r]["need"]) / af_mem.GIB for r in (0, 1)]
         self.assertEqual([round(x, 2) for x in diff], [4.28, 4.28])          # 3.95 for the pool and slots, 0.33 for the split buffers
         self.assertGreater(turbo["ranks"][1]["need"], turbo["ranks"][0]["need"], "rank 1 holds the vision tower")
-        self.assertEqual(af_mem.judge(turbo, [119, 119], 2.0), [])
-        self.assertIn("rank 1 needs", af_mem.judge(turbo, [119, 110], 2.0)[0])
-        self.assertEqual(af_mem.judge(turbo, [0, 0], 2.0), [], "unknown free memory is not a refusal")
+        self.assertEqual(af_mem.judge(turbo, [119, 119], 2.0), ([], []))
+        bad, warn = af_mem.judge(turbo, [119, 116], 2.0)
+        self.assertEqual(bad, [], "the residual is an estimate, so a small gap is a warning")
+        self.assertIn("rank 1 needs", warn[0])
+        self.assertIn("rank 1 needs", af_mem.judge(turbo, [119, 116], 2.0, 0)[0][0])
+        self.assertIn("rank 1 needs", af_mem.judge(turbo, [119, 110], 2.0)[0][0])
+        self.assertEqual(af_mem.judge(turbo, [0, 0], 2.0), ([], []), "unknown free memory is not a refusal")
+
+    def test_calibration(self):
+        with tempfile.TemporaryDirectory() as d:
+            mem, path = af_mem.builtin(self.plan(), True), f"{d}/c.json"
+            counted = [x["counted"] / af_mem.GIB for x in mem["ranks"]]
+            facts = {"rank0": {"bet1a_gib": 0.5, "pca_u8_gib": 0.6875}, "rank1": {"optc_gib": 0.25}}
+            now = [118 - counted[0] - 0.5 - 0.6875 - 2.0, 118 - counted[1] - 0.25 - 3.0]
+            self.assertIsNone(af_mem.read_calib(path, "k"))
+            self.assertEqual(af_mem.save_calib(path, "k", mem, facts, [118, 118], now), [2.0, 3.0])
+            self.assertEqual([round(x, 2) for x in af_mem.read_calib(path, "k")], [2.3, 3.3])
+            self.assertIsNone(af_mem.read_calib(path, "other engine"))
+            again = af_mem.builtin(self.plan(), True, af_mem.read_calib(path, "k"))
+            self.assertEqual(again["ranks"][0]["counted"], mem["ranks"][0]["counted"])
+            self.assertLess(again["ranks"][0]["need"], mem["ranks"][0]["need"])
+            with self.assertRaises(ValueError):
+                af_mem.save_calib(path, "k", mem, facts, [118, 118], [118, 118])
+            self.assertEqual([round(x, 2) for x in af_mem.read_calib(path, "k")], [2.3, 3.3], "the old value stays")
 
     def test_memplan_hook(self):
         with tempfile.TemporaryDirectory() as d:
             tool = f"{d}/memplan.py"
-            row = '{"rows": {"weights": 91268055040}, "steady": 6, "transient": 1, "need": 107374182400}'
+            row = '{"rows": {"weights": 91268055040}, "items": {"weights": 5, "residual": 7, "shadow_u8": 9}, "transient": 3221225472, "need": 107374182400}'
             write(tool, "import sys\nopen(sys.argv[0] + '.args', 'w').write(' '.join(sys.argv[1:]))\n"
                   f"print('''{{\"ranks\": [{row}, {row}], \"errors\": [\"rank 1: too much\"]}}''')\nsys.exit(3)\n")
             res = af_mem.from_memplan(tool, self.plan(), d, [118.0, 117.0])
-            self.assertEqual((res["source"], af_mem.judge(res, [118, 117], 2.0), res["ranks"][0]["need"]), ("memplan", ["rank 1: too much"], 100 << 30))
+            self.assertEqual((res["source"], res["ranks"][0]["need"], res["ranks"][0]["counted"]), ("memplan", 100 << 30, 5))
+            self.assertEqual(af_mem.judge(res, [118, 117], 2.0), ([], ["rank 1: too much"]), "below the reserve only costs optional shadows")
+            self.assertEqual(len(af_mem.judge(res, [118, 117], 4.0, 0)[0]), 2, "3 GiB left with the shadows, 4 wanted")
             with open(tool + ".args") as f:
                 args = f.read()
             for want in ("--idle-gib 118.00,117.00", "AF_POOL_TOKENS=4194304", "AF_KV_SPLIT=2", "AF_SLOTS=8", "AF_CHUNK=16384", "PLAN_PCA=1"):
@@ -145,7 +168,7 @@ class Memory(unittest.TestCase):
             self.assertIsNone(af_mem.from_memplan(f"{d}/none.py", self.plan(), d, [0, 0]))
             write(tool, "print('{\"ranks\": [], \"errors\": [\"bad setting\"]}')\nimport sys\nsys.exit(3)\n")
             res = af_mem.from_memplan(tool, self.plan(), d, [0, 0])
-            self.assertEqual(af_mem.judge(res, [0, 0], 2.0), ["bad setting"], "a setting that cannot work is refused without the free memory")
+            self.assertEqual(af_mem.judge(res, [0, 0], 2.0), (["bad setting"], []), "a setting that cannot work is refused without the free memory")
 
     def test_presets_in_the_real_planner(self):
         """Skipped until tools/memplan.py is merged. 118.9 GiB is its value for an idle DGX Spark."""

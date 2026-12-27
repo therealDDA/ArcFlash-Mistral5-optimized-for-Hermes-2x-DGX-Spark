@@ -19,7 +19,7 @@ SOURCE = {
     "vision_remote": "[engine] Vision encoder resident on rank 1",
     "profile": "[engine] Model Profile: %s (TP=%d, rank=%d)",
     "bet1a": "[prefill] Bet 1A BF16 shadow residency (mode=%s, avail=%.2f GiB): admitted %d matrices (%.2f GiB",
-    "pca_u8": "[fitq2] Bet #2 0-ULP uint8 PCA rerank shadow enabled",
+    "pca_u8": "[fitq2] Bet #2 0-ULP uint8 PCA rerank shadow enabled (%.1f MiB",
     "optc": "[fitq2] Bet #3 Option-C K128 shadow residency (avail=%.2f GiB): admitted %d matrices (%.2f GiB",
     "ready": "[engine] Ready! Total resident GPU memory: %.2f GiB",
     "daemon": "[daemon] Listening on Unix socket: %s",
@@ -39,6 +39,7 @@ PATTERNS = {
     "kv": re.compile(rf"\[state\] Paged FP8 KV\+Idx Pool \((\d+)L\): (\d+) physical pages \((\d+) tokens, {NUM} GiB\) \| (\d+) concurrent slots"),
     "bet1a": re.compile(rf"Bet 1A BF16 shadow residency \(mode=\S+, avail={NUM} GiB\): admitted (\d+) matrices \({NUM} GiB"),
     "optc": re.compile(rf"Option-C K128 shadow residency \(avail={NUM} GiB\): admitted (\d+) matrices \({NUM} GiB"),
+    "u8": re.compile(rf"uint8 PCA rerank shadow enabled \({NUM} MiB"),
     "ready": re.compile(rf"\[engine\] Ready! Total resident GPU memory: {NUM} GiB"),
     "profile": re.compile(r"\[engine\] Model Profile: (.+?) \(TP=(\d+), rank=(\d+)\)"),
     "af": re.compile(r"^\[af\] rank (\d) digest=([0-9a-f]+)(.*)$", re.M),
@@ -53,7 +54,11 @@ FATAL = {
 # A healthy pair according to upstream's notes: 16 us, 15.5 us and 21.4 GB/s (their measurement).
 LIMITS = {"us_11k": 24.0, "us_44k": 23.3}
 MIN_RATE = 18.0
-U8_GIB = 704 / 1024
+
+
+def shadows_gib(f: dict) -> float:
+    """The optional copies that the engine admitted."""
+    return f.get("bet1a_gib", 0) + f.get("optc_gib", 0) + f.get("pca_u8_gib", 0)
 
 
 def facts(text: str) -> dict:
@@ -75,7 +80,9 @@ def facts(text: str) -> dict:
         f["af_digest"], f["af_knobs"] = m[2], m[3].split()
     if m := PATTERNS["ready"].search(text):
         f["ready"], f["resident_gib"] = True, float(m[1])
-    f["pca_u8"] = SOURCE["pca_u8"] in text
+    f["pca_u8"] = SOURCE["pca_u8"].split(" (")[0] in text
+    if m := PATTERNS["u8"].search(text):
+        f["pca_u8_gib"] = round(float(m[1]) / 1024, 3)
     f["scratch_alias"] = SOURCE["alias"] in text
     f["vision_remote"] = SOURCE["vision_remote"] in text
     f["daemon"] = "[daemon] Listening on Unix socket:" in text
@@ -112,7 +119,7 @@ def judge(f0: dict, f1: dict, want: dict) -> tuple[str, list, list]:
                 warn.append(f"rank {r}: the scratch alias pool is not active")
             plan = (want.get("resident_gib") or [None, None])[r]
             if plan:
-                plan += f.get("bet1a_gib", 0) + f.get("optc_gib", 0) + (U8_GIB if f["pca_u8"] else 0)       # admitted shadows
+                plan += shadows_gib(f)
                 if abs(plan - f["resident_gib"]) > 1.0:
                     warn.append(f"rank {r}: {f['resident_gib']:.2f} GiB resident, the memory plan says {plan:.2f}")
         else:

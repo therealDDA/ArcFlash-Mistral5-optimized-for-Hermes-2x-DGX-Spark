@@ -3,7 +3,11 @@
 
 The numbers come from tools/memplan.py when it is there (without the checkpoint it uses its own header table). Else a built-in sum:
 weights and scratch are arithmetic from the checkpoint headers and the allocation code, the residual (CUDA contexts, graphs, rounding,
-exchange buffers) is an ESTIMATE until a boot on hardware replaces it.
+exchange buffers) is an ESTIMATE until a boot on hardware replaces it. After a good start --save writes the measured one to a file, and
+later starts of the same engine and preset read it with --calib.
+
+Refused is only what cannot work: settings that contradict each other, or less free memory during a large image than the memory guard
+allows. While the residual is an estimate, SLACK GiB of that are a warning, because the guard protects the machine in any case.
 
 Exit code: 0 fits or free memory unknown, 3 does not fit, 1 error.
 """
@@ -17,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import af_config  # noqa: E402
+import boot_facts  # noqa: E402
 
 GIB = 1 << 30
 MIB = 1 << 20
@@ -26,10 +31,15 @@ SCRATCH_MIB = {2048: 1100, 4096: 1500, 8192: 2100, 16384: 3476, 32768: 6320}    
 VISION_ARENA = 0.868                # rank 1, first 1540 px image
 HTTP_GIB = 0.63                     # rank 0
 SPLIT_MIB = 339
-RESIDUAL = 4.3                      # ESTIMATE
+RESIDUAL = 4.3                      # ESTIMATE, back-solved from upstream's published numbers with an assumed idle Spark
+SLACK = 2.5                         # how wrong that may be
+MARGIN = 0.3                        # added to a measured residual
 
 
-def builtin(plan: dict, sidecar: bool) -> dict:
+RESIDUAL_ROW = ("residual (estimate)", "residual (measured)")
+
+
+def builtin(plan: dict, sidecar: bool, residual: list | None = None) -> dict:
     v = lambda n: af_config.val(plan, n)
     cap = af_config.capacity(plan)
     chunk = int(v("AF_CHUNK"))
@@ -43,10 +53,11 @@ def builtin(plan: dict, sidecar: bool) -> dict:
             "split KV buffers": SPLIT_MIB * MIB if af_config.kv_split(plan) else 0,
             "vision arena": int(VISION_ARENA * GIB) if r == 1 else 0,
             "HTTP workers": int(HTTP_GIB * GIB) if r == 0 else 0,
-            "residual (estimate)": int(RESIDUAL * GIB),
+            RESIDUAL_ROW[residual is not None]: int((residual[r] if residual else RESIDUAL) * GIB),
         }
-        ranks.append({"rows": rows, "need": sum(rows.values())})
-    return {"source": "built-in estimate", "ranks": ranks, "errors": [], "judged": False}
+        total = sum(rows.values())
+        ranks.append({"rows": rows, "need": total, "counted": total - rows[RESIDUAL_ROW[residual is not None]] - rows["vision arena"]})
+    return {"source": "built-in estimate", "ranks": ranks, "errors": []}
 
 
 def find_memplan() -> str:
@@ -57,14 +68,15 @@ def find_memplan() -> str:
     return ""
 
 
-def from_memplan(path: str, plan: dict, model_dir: str, idle: list, sidecar: bool = True) -> dict | None:
-    """tools/memplan.py of the memory work. Its verdict counts, because it knows the arena, the lazy workspaces and the vision options.
-    It understands the launcher's names and the engine's, and notes the settings that have no effect on memory."""
+def from_memplan(path: str, plan: dict, model_dir: str, idle: list, sidecar: bool = True, residual: list | None = None) -> dict | None:
+    """tools/memplan.py of the memory work. It knows the arena, the lazy workspaces and the vision options, and understands     the launcher's names and the engine's."""
     if not os.path.isfile(path):
         return None
     cmd = [sys.executable, "-I", path, "--json", "--idle-gib", ",".join(f"{x:.2f}" if x else "118.9" for x in idle)]
     if os.path.isdir(model_dir):
         cmd += ["--model-dir", model_dir]                   # else its built-in header table of the FITQ2 checkpoint
+    if residual:
+        cmd += ["--residual-gib", ",".join(f"{x:.3f}" for x in residual)]
     names = ["AF_POOL_TOKENS", "AF_SLOTS", "AF_CTX", "AF_CHUNK", "AF_PREFIX_ENTRIES", "AF_RESERVE_GIB", "AF_MEMGUARD_GIB", "AF_MTP", "AF_HTTP_WORKERS"]
     want = {k: v for k, v in af_config.rank_env(plan, 0, {}) if k.startswith(("AF_", "NC_")) and k != "NC_KV_POOL_PAGES" and v != ""}
     want.update((n, r["value"]) for n, r in plan["knobs"].items() if r["value"] != "")
@@ -75,29 +87,70 @@ def from_memplan(path: str, plan: dict, model_dir: str, idle: list, sidecar: boo
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         d = json.loads(r.stdout)
-        ranks = [{"rows": p["rows"], "need": int(p["need"])} for p in d["ranks"]]
+        ranks = [{"rows": p["rows"], "need": int(p["need"]), "lowest": int(p["transient"]),
+                  "counted": sum(b for k, b in p["items"].items() if k != "residual" and not k.startswith("shadow_"))} for p in d["ranks"]]
         errors, notes = [str(e) for e in d["errors"]], [str(n) for n in d.get("notes", []) if "no effect on this plan" not in str(n)]
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         return None
     if r.returncode not in (0, 3) or (len(ranks) != 2 and not errors):
         return None
-    return {"source": "memplan", "ranks": ranks, "errors": errors, "notes": notes, "judged": all(idle) or len(ranks) != 2}
+    return {"source": "memplan", "ranks": ranks, "errors": errors, "notes": notes}
 
 
-def judge(res: dict, idle: list, floor: float) -> list[str]:
-    if res["judged"]:
-        return list(res["errors"])
+def judge(res: dict, idle: list, floor: float, slack: float = SLACK) -> tuple[list[str], list[str]]:
+    """(reasons to refuse, warnings)"""
+    if not res["ranks"]:
+        return list(res["errors"]), []                      # contradicting settings
+    bad, warn = [], []
+    for r, x in enumerate(res["ranks"]):
+        if not idle[r]:
+            continue
+        need = x["need"] / GIB
+        low = min(idle[r] - need, x["lowest"] / GIB if all(idle) and "lowest" in x else 1e9)      # with the shadows the engine will add
+        text = f"rank {r} needs {need:.1f} GiB with a large image and has {idle[r]:.1f} free, that leaves {low:.1f} and the memory guard acts below {floor:g}"
+        if low < floor - slack:
+            bad.append(text + ". Smaller: AF_SLOTS, AF_PREFIX_ENTRIES or AF_POOL_TOKENS. AF_MEM_CHECK=0 starts anyway")
+        elif low < floor:
+            warn.append(text + ". Part of that is an estimate, so the start goes on")
+    if all(idle) and not bad and not warn:
+        warn += res["errors"]                               # below the reserve: fewer optional shadows, nothing worse
+    return bad, warn
+
+
+def read_calib(path: str, key: str) -> list | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            x = json.load(f)[key]["residual_gib"]
+        return [float(x[0]) + MARGIN, float(x[1]) + MARGIN]
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def save_calib(path: str, key: str, mem: dict, facts: dict, before: list, now: list) -> list:
+    """What the pair really took beyond the counted parts. Written only when it is plausible."""
     out = []
     for r in (0, 1):
-        need = res["ranks"][r]["need"] / GIB + floor
-        if idle[r] and idle[r] < need:
-            out.append(f"rank {r} needs {need:.1f} GiB free (with the {floor:g} GiB guard floor) and has {idle[r]:.1f}")
+        out.append(round(before[r] - now[r] - mem["ranks"][r]["counted"] / GIB - boot_facts.shadows_gib(facts[f"rank{r}"]), 2))
+    if not all(0.3 <= x <= 12 for x in out):
+        raise ValueError(f"implausible residual {out}, not saved")
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    d.pop(key, None)
+    d[key] = {"residual_gib": out, "before_gib": before, "after_gib": now, "source": mem["source"]}
+    while len(d) > 20:
+        d.pop(next(iter(d)))
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=1)
+    os.replace(path + ".tmp", path)
     return out
 
 
 def table(res: dict, idle: list) -> None:
     keys = list(dict.fromkeys(k for r in res["ranks"] for k in r["rows"]))
-    print(f"  {'GiB, source: ' + res['source']:<44} {'rank 0':>9} {'rank 1':>9}")
+    print(f"  {'GiB per rank, source: ' + res['source']:<44} {'rank 0':>9} {'rank 1':>9}")
     for k in keys:
         x = [r["rows"].get(k, 0) for r in res["ranks"]]
         if any(isinstance(y, (int, float)) and y for y in x):
@@ -108,19 +161,34 @@ def table(res: dict, idle: list) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--plan", required=True)
+    ap.add_argument("--plan")
     ap.add_argument("--idle", default="0,0", help="free GiB of both nodes, 0 = unknown")
     ap.add_argument("--no-sidecar", action="store_true")
     ap.add_argument("--memplan", default=find_memplan())
     ap.add_argument("--out")
+    ap.add_argument("--calib", default="", help="file with measured residuals")
+    ap.add_argument("--key", default="", help="engine and preset of this start")
+    ap.add_argument("--save", nargs=4, metavar=("MEM_JSON", "FACTS_JSON", "BEFORE", "NOW"), help="measure the residual of a running pair")
     a = ap.parse_args()
+    if a.save:
+        try:
+            mem, facts = (json.load(open(p, encoding="utf-8")) for p in a.save[:2])
+            before, now = ([float(x) for x in t.split(",")] for t in a.save[2:])
+            print("%.2f and %.2f GiB" % tuple(save_calib(a.calib, a.key, mem, facts, before, now)))
+        except (OSError, ValueError, KeyError, IndexError) as e:
+            print(f"no memory calibration: {e}", file=sys.stderr)
+            return 1
+        return 0
     with open(a.plan, encoding="utf-8", errors="surrogateescape") as f:
         plan = json.load(f)
     if "derived" not in plan:
         return 1
     idle = [float(x) for x in a.idle.split(",")]
-    res = from_memplan(a.memplan, plan, af_config.val(plan, "AF_MODEL_DIR"), idle, not a.no_sidecar) or builtin(plan, not a.no_sidecar)
-    res["idle"], res["refused"] = idle, judge(res, idle, float(af_config.val(plan, "AF_MEMGUARD_GIB")))
+    measured = read_calib(a.calib, a.key)
+    res = from_memplan(a.memplan, plan, af_config.val(plan, "AF_MODEL_DIR"), idle, not a.no_sidecar, measured) \
+        or builtin(plan, not a.no_sidecar, measured)
+    res["idle"] = idle
+    res["refused"], res["warnings"] = judge(res, idle, float(af_config.val(plan, "AF_MEMGUARD_GIB")), 0 if measured else SLACK)
     if not res["ranks"]:
         print("  no plan: " + "; ".join(res["refused"]))
     else:

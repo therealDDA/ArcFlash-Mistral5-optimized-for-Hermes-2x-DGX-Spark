@@ -34,6 +34,7 @@ source "$af_boot_dir/upstream.sh"
 
 af_pair_file="$af_state/pair.txt"         # what was started, so that stop does not depend on settings that changed since
 af_stop_mark="$af_state/stop-requested"   # tells the watchdog that the end of the containers is wanted
+af_calib_file="$af_state/memory-plan.json"
 af_sidecars=nc_pca256_cov.bin,nc_pca256.bin   # draft head files upstream's launchers look for, best first
 af_live=0                                 # 1 once containers of this start exist
 af_mode=start                             # start | dry | check
@@ -126,6 +127,7 @@ af_check_nodes() {
     if [[ "${n[disk_kb]:-0}" =~ ^[0-9]+$ ]] && (( ${n[disk_kb]:-0} < 6291456 )); then
       af_check WARN "$name" "only $(( ${n[disk_kb]:-0} / 1048576 )) GiB free in the home folder"
     fi
+    [[ -z "${n[gpu_idle]:-}" ]] || af_check INFO "$name" "container ${n[gpu_idle]} may use the GPU, but holds little memory"
     [[ -z "${n[gpu_process]:-}" ]] || af_check WARN "$name" "a process outside Docker uses the GPU: ${n[gpu_process]}"
   done
   if [[ -n "${n0[driver]:-}" && -n "${n1[driver]:-}" && "${n0[driver]}" != "${n1[driver]}" ]]; then
@@ -320,10 +322,12 @@ af_check_memory() {
   idle="${a:-0},${b:-0}"
   [[ -z "$busy" ]] || idle=0,0
   [[ -n "$af_pca" ]] || extra=(--no-sidecar)
+  extra+=(--calib "$af_calib_file" --key "$af_engine_id/$AF_PROFILE")
   echo
   af_py "$af_dir/lib/af_mem.py" --plan "$af_plan" --idle "$idle" "${extra[@]}" --out "$af_tmp/mem.json"
   rc=$?
   echo
+  while IFS= read -r line; do af_check WARN memory "$line"; done < <(af_json "$af_tmp/mem.json" 'for e in d["warnings"]: print(e)')
   if (( rc == 3 )); then
     while IFS= read -r line; do
       af_check "$([[ "$AF_MEM_CHECK" == 1 ]] && echo FAIL || echo WARN)" memory "$line"
@@ -335,7 +339,7 @@ af_check_memory() {
   elif [[ -n "$busy" ]]; then
     af_check INFO memory "an engine is running now, free memory is checked again after the old pair has stopped"
   elif [[ -n "$a" && -n "$b" ]]; then
-    af_check PASS memory "fits, free now: $a and $b GiB"
+    [[ "$(af_json "$af_tmp/mem.json" 'print(len(d["warnings"]))')" != 0 ]] || af_check PASS memory "fits, free now: $a and $b GiB"
   else
     af_check SKIP memory "free memory unknown on one node"
   fi
@@ -420,16 +424,24 @@ af_guard_stop() {
 }
 
 # Waits until both nodes have the memory the plan needs. The kernel gives a stopped engine's memory back over some seconds.
+af_free_before=""
 af_wait_memory() {
-  local end=$((SECONDS + ${ARCFLASH_MEM_WAIT:-120})) a b extra=() rc=0
+  local end=$((SECONDS + ${ARCFLASH_MEM_WAIT:-120})) a b extra=() rc=0 last=""
   [[ -n "$af_pca" ]] || extra=(--no-sidecar)
+  extra+=(--calib "$af_calib_file" --key "$af_engine_id/$AF_PROFILE")
   while :; do
     read -r a _ < <(af_call 0 af_free_gib)
     read -r b _ < <(af_call 1 af_free_gib)
     af_py "$af_dir/lib/af_mem.py" --plan "$af_plan" --idle "${a:-0},${b:-0}" "${extra[@]}" --out "$af_tmp/mem.json" >/dev/null
     rc=$?
-    (( rc == 3 )) || { log "free memory: rank 0 ${a:-?} GiB, rank 1 ${b:-?} GiB"; return 0; }
+    # With a warning it also waits while the free memory is still growing.
+    if (( rc != 3 )) && [[ "$last" == "$a,$b" || "$(af_json "$af_tmp/mem.json" 'print(len(d["warnings"]))')" == 0 ]]; then
+      af_free_before="${a:-0},${b:-0}"
+      log "free memory: rank 0 ${a:-?} GiB, rank 1 ${b:-?} GiB"
+      return 0
+    fi
     (( SECONDS < end )) || break
+    last="$a,$b"
     sleep 3
   done
   af_json "$af_tmp/mem.json" 'for e in d["refused"]: print(e)' >&2
@@ -511,9 +523,10 @@ af_run_engines() {
 
 # Follows both logs until lib/boot_facts.py says ready.
 af_wait_ready() {
-  local end=$((SECONDS + AF_BOOT_TIMEOUT)) t0=$SECONDS want rc told=$SECONDS r s
+  local end=$((SECONDS + AF_BOOT_TIMEOUT)) t0=$SECONDS want rc told=$SECONDS r s arena
+  arena="$(af_py "$af_dir/lib/af_config.py" get --plan "$af_plan" AF_SCRATCH_ARENA)"
   want="$(af_json "$af_tmp/mem.json" 'print("%.2f, %.2f" % tuple(sum(v for k, v in r["rows"].items() if k in ("weights", "KV pool, slots, prefix entries", "scratch")) / 2**30 for r in d["ranks"]) if d["source"].startswith("built") else "null, null")')"
-  want="{\"rails\": $AF_RAILS, \"kv_tokens\": $AF_POOL_TOKENS, \"slots\": $AF_SLOTS, \"resident_gib\": [${want:-null, null}]}"
+  want="{\"rails\": $AF_RAILS, \"kv_tokens\": $AF_POOL_TOKENS, \"slots\": $AF_SLOTS, \"resident_gib\": [${want:-null, null}], \"arena\": ${arena:-0}}"
   while :; do
     docker logs "$AF_CONTAINER" > "$af_tmp/rank0.txt" 2>&1
     af_ssh docker logs "$AF_CONTAINER" > "$af_tmp/rank1.txt" 2>&1
@@ -619,6 +632,20 @@ os.replace(out + ".tmp", out)
 PY
 }
 
+# What the pair takes beyond the parts that can be counted, for the memory plan of the next start.
+af_calibrate() {
+  local a b
+  read -r a _ < <(af_call 0 af_free_gib)
+  read -r b _ < <(af_call 1 af_free_gib)
+  [[ -n "$a" && -n "$b" && "$af_free_before" == *[1-9]*,*[1-9]* ]] || return 0
+  if a="$(af_py "$af_dir/lib/af_mem.py" --calib "$af_calib_file" --key "$af_engine_id/$AF_PROFILE" \
+          --save "$af_tmp/mem.json" "$af_tmp/facts.json" "$af_free_before" "$a,$b" 2>&1)"; then
+    log "memory outside the plan: $a, saved for the next start"
+  else
+    log "$a"
+  fi
+}
+
 af_start_watchdog() {
   [[ "$AF_WATCHDOG" == 1 && "${ARCFLASH_SUPERVISED:-0}" != 1 ]] || return 0
   local -a cmd=("$af_dir/lib/watch.sh")
@@ -702,6 +729,7 @@ af_cmd_start() {
     code=8
   fi
   [[ "$AF_SMOKE" != off ]] || smoke=skipped
+  af_calibrate
   af_record "$smoke"
   trap - INT TERM
   af_start_watchdog

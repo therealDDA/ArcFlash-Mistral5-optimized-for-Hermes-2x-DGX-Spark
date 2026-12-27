@@ -115,8 +115,10 @@ af_links_probe() {
 }
 
 # af_node_probe IMAGE CONTAINER ENGINE_ID "PORT PORT..."   key=value lines, one round trip per node
+# A container that may use the GPU counts as foreign when it has a compute process or holds more than 8 GiB (a model that is loading).
+# Anything smaller, for example a dashboard, is only named. When its memory cannot be read it counts as foreign.
 af_node_probe() {
-  local image="$1" name="$2" id="$3" ports="$4" c line cname running req rt label p dir
+  local image="$1" name="$2" id="$3" ports="$4" c line cname running req rt label p dir pids used f
   echo "host=$(hostname 2>/dev/null)"
   echo "home=$HOME"
   echo "arch=$(uname -m)"
@@ -140,6 +142,7 @@ af_node_probe() {
       echo "image=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null)"
       echo "layers=$(docker image inspect -f '{{json .RootFS.Layers}}' "$image" 2>/dev/null | sha256sum | cut -c1-64)"
     fi
+    pids="$(timeout 10 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -dc '0-9\n')"
     for c in $(docker ps -aq --no-trunc 2>/dev/null); do
       line="$(docker inspect -f '{{.Name}}|{{.State.Running}}|{{json .HostConfig.DeviceRequests}}|{{.HostConfig.Runtime}}|{{index .Config.Labels "arcflash.engine"}}' "$c" 2>/dev/null)" || continue
       IFS='|' read -r cname running req rt label <<< "$line"
@@ -148,7 +151,15 @@ af_node_probe() {
       if [ "$cname" = "$name" ]; then
         echo "ours=$running ${label:-unlabelled}"
       elif [ "$running" = true ] && { [ "$rt" = nvidia ] || { [ -n "$req" ] && [ "$req" != null ] && [ "$req" != "[]" ]; }; }; then
-        echo "foreign=$cname"
+        used=""
+        for f in "${ARCFLASH_SYSFS:-/sys}/fs/cgroup/system.slice/docker-$c.scope" "${ARCFLASH_SYSFS:-/sys}/fs/cgroup/docker/$c"; do
+          [ -n "$used" ] || used="$(cat "$f/memory.current" 2>/dev/null)"
+        done
+        for p in $pids; do ! grep -qs "$c" "/proc/$p/cgroup" || used=""; done
+        case "$used" in
+          ''|*[!0-9]*) echo "foreign=$cname" ;;
+          *) if [ "$used" -gt 8589934592 ]; then echo "foreign=$cname"; else echo "gpu_idle=$cname"; fi ;;
+        esac
       fi
     done
   fi

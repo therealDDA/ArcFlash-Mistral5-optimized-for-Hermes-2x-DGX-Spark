@@ -146,7 +146,13 @@ class Launcher(unittest.TestCase):
         self.assertFalse([a for _, a in lab.calls() if a[:2] in (["docker", "stop"], ["docker", "rm"], ["docker", "kill"])])
         lab.container(1, "other-engine", running=False)
         lab.container(1, "web", gpu=False)
+        lab.container(1, "dashboard")
+        write(f"{lab.state}/node1/sys/fs/cgroup/docker/dashboard/memory.current", f"{200 << 20}\n")
         self.ok(lab.start("--check"))
+        self.assertIn("container dashboard may use the GPU", lab.out)
+        write(f"{lab.state}/node1/sys/fs/cgroup/docker/dashboard/memory.current", f"{20 << 30}\n")
+        self.ok(lab.start("--check"), 1)
+        self.assertIn("foreign GPU container dashboard", lab.out)
 
     def test_occupied_port(self):
         write(f"{self.lab.state}/node0/ports", "29591\n")
@@ -173,6 +179,9 @@ class Launcher(unittest.TestCase):
         self.ok(lab.start(), 2)
         self.assertRegex(lab.out, r"FAIL +memory +rank 1 needs .* and has 100.0")
         self.ok(lab.start("--check", "AF_MEM_CHECK=0"))
+        lab.memory(1, 116)
+        self.ok(lab.start("--check"))
+        self.assertRegex(lab.out, r"WARN +memory +rank 1 needs .* and has 116.0")
 
     def test_damaged_engine_is_refused_here_and_repaired_there(self):
         lab = self.lab
