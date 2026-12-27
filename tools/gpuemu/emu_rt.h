@@ -341,6 +341,9 @@ EMU_INL u64 bfi64(u64 a, u64 b, u32 p, u32 l) {
     p &= 255; l &= 255; if (p > 63 || l == 0) return b;
     u64 m = l > 63 ? ~0ull : (1ull << l) - 1; return (b & ~(m << p)) | ((a & m) << p);
 }
+template <class T> EMU_INL T sad(T a, T b, T c) { return (T)(c + (a < b ? (T)(b - a) : (T)(a - b))); }
+EMU_INL u32 bmsk(u32 a, u32 b, int clamp) { a = clamp ? (a > 32 ? 32 : a) : a & 31; b = clamp ? (b > 32 ? 32 : b) : b & 31; return shl32(b > 31 ? ~0u : (1u << b) - 1, a); }
+EMU_INL u32 szext(u32 a, u32 b, int clamp, int sg) { b = clamp ? (b > 32 ? 32 : b) : b & 31; if (b == 0) return 0; if (b == 32) return a; return sg ? (u32)((s32)(a << (32 - b)) >> (32 - b)) : a & ((1u << b) - 1); }
 EMU_INL u32 fns32(u32 mask, u32 base, s32 off) {
     u32 temp = mask;
     if (off == 0) { return (temp >> (base & 31)) & 1 ? base : 0xffffffffu; }

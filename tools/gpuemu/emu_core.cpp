@@ -448,6 +448,11 @@ static std::string normalize(std::string s) {
 }
 static size_t match_brace(const std::string& s, size_t p) { int d = 0; for (; p < s.size(); p++) { if (s[p] == '{') d++; else if (s[p] == '}' && --d == 0) return p; } return std::string::npos; }
 
+static bool has_word(const std::string& s, const std::string& w) {
+    auto id = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == '$' || c == '%'; };
+    for (size_t p = s.find(w); p != std::string::npos; p = s.find(w, p + 1)) if ((p == 0 || !id(s[p - 1])) && (p + w.size() >= s.size() || !id(s[p + w.size()]))) return true;
+    return false;
+}
 static void parse_module(Module* m, const std::string& raw) {
     std::string s; s.reserve(raw.size());                       // drop comments first: they may contain braces
     for (size_t i = 0; i < raw.size(); i++) {
@@ -481,7 +486,7 @@ static void parse_module(Module* m, const std::string& raw) {
     }
     for (auto& e : ents) {
         auto* k = new Kernel(); k->name = e.first; k->mod = m; std::string u;
-        for (auto& v : vars) if (e.second.find(v.first) != std::string::npos) u += v.second + "\n";
+        for (auto& v : vars) if (has_word(e.second, v.first)) u += v.second + "\n";
         k->unit = u + e.second; m->kernels[k->name] = k;
         int st = 0; char* dm = abi::__cxa_demangle(k->name.c_str(), nullptr, nullptr, &st);
         if (st == 0 && dm) { std::string q = dm; free(dm); for (const char* z : {"(anonymous namespace)::", "nc::"}) for (size_t p; (p = q.find(z)) != std::string::npos;) q.erase(p, strlen(z)); if (q.rfind("void ", 0) == 0) q = q.substr(5); k->short_name = q.substr(0, q.find('(')); k->demangled = k->short_name; }

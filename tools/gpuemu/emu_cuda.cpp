@@ -346,6 +346,7 @@ cudaError_t cudaGetLastError(void) { auto e = tl_err; tl_err = cudaSuccess; retu
 cudaError_t cudaPeekAtLastError(void) { return tl_err; }
 cudaError_t cudaGetDevice(int* d) { rt(); *d = tl_dev; return cudaSuccess; }
 cudaError_t cudaSetDevice(int d) { rt(); if (d < 0 || d >= opt.devices) return fail(cudaErrorInvalidDevice, "device %d of %d (EMU_DEVICES)", d, opt.devices); tl_dev = d; return cudaSuccess; }
+void gpuemu_set_devices(int n) { rt(); if (n > opt.devices) opt.devices = std::min(n, 16); }
 cudaError_t cudaGetDeviceCount(int* n) { rt(); *n = opt.devices; return cudaSuccess; }
 cudaError_t cudaDeviceSynchronize(void) { rt(); if (capture_unsafe("cudaDeviceSynchronize")) return cudaErrorStreamCaptureUnsupported; wait_all(tl_dev); return cudaSuccess; }
 static size_t total_mem() { static size_t t = (size_t)(getenv("EMU_MEM_GB") ? atof(getenv("EMU_MEM_GB")) : 119.7) * (size_t)(1u << 30); return t; }
@@ -385,7 +386,7 @@ cudaError_t cudaMalloc(void** p, size_t n) {
     if (dev_bytes_live() + n > total_mem()) { *p = nullptr; return tl_err = cudaErrorMemoryAllocation; }
     *p = dev_alloc(n, true, "cudaMalloc buffer"); return cudaSuccess;
 }
-cudaError_t cudaFree(void* p) { rt(); if (!p) return cudaSuccess; if (capture_unsafe("cudaFree")) return cudaErrorStreamCaptureUnsupported; wait_all(-1); dev_free(p); return cudaSuccess; }
+cudaError_t cudaFree(void* p) { rt(); if (!p) return cudaSuccess; if (capture_unsafe("cudaFree")) return cudaErrorStreamCaptureUnsupported; wait_all(tl_dev); dev_free(p); return cudaSuccess; }
 cudaError_t cudaHostAlloc(void** p, size_t n, unsigned int) {
     rt(); if (capture_unsafe("cudaHostAlloc")) return cudaErrorStreamCaptureUnsupported; if (!n) { *p = nullptr; return cudaSuccess; }
     *p = dev_alloc(n, true, "cudaHostAlloc buffer"); mark_init(*p, n); return cudaSuccess;
@@ -538,7 +539,7 @@ CUresult cuMemGetAllocationGranularity(size_t* g, const CUmemAllocationProp*, CU
 CUresult cuMemCreate(CUmemGenericAllocationHandle* h, size_t n, const CUmemAllocationProp*, unsigned long long) { rt(); *h = n; return CUDA_SUCCESS; }
 CUresult cuMemRelease(CUmemGenericAllocationHandle) { return CUDA_SUCCESS; }
 CUresult cuMemAddressReserve(CUdeviceptr* p, size_t n, size_t, CUdeviceptr, unsigned long long) { rt(); *p = (CUdeviceptr)dev_alloc(n, true, "cuMem slab"); mark_init((void*)*p, n); return CUDA_SUCCESS; }
-CUresult cuMemAddressFree(CUdeviceptr p, size_t) { wait_all(-1); dev_free((void*)p); return CUDA_SUCCESS; }
+CUresult cuMemAddressFree(CUdeviceptr p, size_t) { wait_all(tl_dev); dev_free((void*)p); return CUDA_SUCCESS; }
 CUresult cuMemMap(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) { return CUDA_SUCCESS; }
 CUresult cuMemUnmap(CUdeviceptr, size_t) { return CUDA_SUCCESS; }
 CUresult cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) { return CUDA_SUCCESS; }

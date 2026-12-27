@@ -709,6 +709,29 @@ class Entry:
         return self.set(o[0], 'bfi%s(%s, %s, %s, %s)' % (typ[1:], self.isrc(o[1], typ), self.isrc(o[2], typ),
                                                         self.isrc(o[3], 'u32'), self.isrc(o[4], 'u32')), typ)
 
+    def op_sad(self, opc, m, o):
+        typ = m.pop()
+        self.done(opc, m)
+        return self.set(o[0], 'sad<%s>(%s, %s, %s)' % (typ, *[self.isrc(x, typ) for x in o[1:4]]), typ)
+
+    def op_bmsk(self, opc, m, o):
+        k = self.take(m, 'wrap', 'clamp')
+        if m != ['b32'] or not k:
+            raise Unsupported(opc)
+        return self.set(o[0], 'bmsk(%s, %s, %d)' % (self.isrc(o[1], 'u32'), self.isrc(o[2], 'u32'), k == 'clamp'), 'b32')
+
+    def op_szext(self, opc, m, o):
+        k = self.take(m, 'wrap', 'clamp')
+        if m not in (['u32'], ['s32']) or not k:
+            raise Unsupported(opc)
+        return self.set(o[0], 'szext(%s, %s, %d, %d)' % (self.isrc(o[1], 'u32'), self.isrc(o[2], 'u32'), k == 'clamp', m[0] == 's32'), 'b32')
+
+    def op_mul24(self, opc, m, o):
+        if m not in (['lo', 'u32'], ['lo', 's32']):
+            raise Unsupported(opc)
+        f = '((s32)((%s) << 8) >> 8)' if m[1] == 's32' else '((%s) & 0xffffffu)'
+        return self.set(o[0], '(u32)%s * (u32)%s' % (f % self.isrc(o[1], 'u32'), f % self.isrc(o[2], 'u32')), 'b32')
+
     def op_prmt(self, opc, m, o):
         if m != ['b32']:
             raise Unsupported(opc)
