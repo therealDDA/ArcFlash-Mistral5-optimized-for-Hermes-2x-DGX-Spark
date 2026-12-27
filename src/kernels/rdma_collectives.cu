@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_rdma.h"
 #include "nc_types.h"
 
@@ -5278,8 +5279,18 @@ void launch_rdma_allreduce_bf16_rs_ag(
     size_t split_after_pairs,
     cudaEvent_t split_event,
     size_t early_split_after_pairs,
-    cudaEvent_t early_split_event)
+    cudaEvent_t early_split_event,
+    const size_t* train_after_pairs,
+    const cudaEvent_t* train_evs,
+    int n_train)
 {
+    // [AF:AR_TRAIN] The destructor records whatever the pair loop did not reach, so no return path leaves a waiter behind.
+    struct Train {
+        const size_t* after; const cudaEvent_t* ev; int n; cudaStream_t stream; int next = 0;
+        void pairs_done(size_t p) { while (next < n && after[next] <= p) cudaEventRecord(ev[next++], stream); }
+        ~Train() { while (next < n) cudaEventRecord(ev[next++], stream); }
+    } train{train_after_pairs, train_evs, (train_after_pairs && train_evs) ? n_train : 0, stream};
+    // [/AF]
     bool recorded_early = (early_split_event == nullptr);
     auto record_early = [&]() {
         if (!recorded_early) { cudaEventRecord(early_split_event, stream); recorded_early = true; }
@@ -5360,6 +5371,7 @@ void launch_rdma_allreduce_bf16_rs_ag(
                 rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, boff + 3u, dual_rail);
                 rdma_pipe_unpack_ag_nospin_kernel<<<32, 256, 0, stream>>>(
                     ch, out1, q_el, boff + 3u, is_last ? static_cast<int>(boff + 3u) : -1);
+                train.pairs_done(p + 1); // [AF:AR_TRAIN]
                 if (early_split_after_pairs > 0 && (p + 1 == early_split_after_pairs)) record_early();
                 if (split_event != nullptr && split_after_pairs > 0 && (p + 1 == split_after_pairs)) {
                     record_early();
@@ -5397,6 +5409,7 @@ void launch_rdma_allreduce_bf16_rs_ag(
                 }
                 rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 3u, dual_rail);
                 rdma_pipe_unpack_ag_nospin_kernel<<<32, 256, 0, stream>>>(ch, out1, q_el, 3u, 3);
+                train.pairs_done(p + 1); // [AF:AR_TRAIN]
                 if (split_event != nullptr && split_after_pairs > 0 && (p + 1 == split_after_pairs)) {
                     cudaEventRecord(split_event, stream);
                     recorded_split = true;

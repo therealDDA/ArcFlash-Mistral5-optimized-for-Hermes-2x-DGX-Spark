@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "af_trunk_plan.h" // [AF]
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -504,6 +506,10 @@ private:
     // Round 24 Bet 1: Dedicated decode Split-AR#1 events (safe across CUDA graphs & eager)
     cudaEvent_t dec_unpack_ev_        = nullptr;
     cudaEvent_t dec_mix_ar_ev_        = nullptr;
+    // [AF:AR_TRAIN] [AF:MOE_EARLY]
+    cudaEvent_t af_train_ev_[AF_TRAIN_MAX] = {};
+    cudaEvent_t af_moe_in_ev_         = nullptr;
+    // [/AF]
     cublasLtHandle_t lt_handle_    = nullptr;
 
     // Round 3 Prefill Dense controls (Track A shadow default ON; Track B MX8 default OFF!)

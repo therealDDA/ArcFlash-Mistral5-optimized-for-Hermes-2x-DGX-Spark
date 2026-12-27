@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -121,7 +122,13 @@ void launch_rdma_allreduce_bf16_rs_ag(
     size_t split_after_pairs = 0,
     cudaEvent_t split_event = nullptr,
     size_t early_split_after_pairs = 0,   // Round 16: optional earlier split (< split_after_pairs)
-    cudaEvent_t early_split_event = nullptr);
+    cudaEvent_t early_split_event = nullptr,
+    // [AF:AR_TRAIN] train_evs[i] is recorded once train_after_pairs[i] pairs (ascending) are complete in `out`, at the latest
+    // when the call is done. Every event is recorded exactly once on every path.
+    const size_t* train_after_pairs = nullptr,
+    const cudaEvent_t* train_evs = nullptr,
+    int n_train = 0);
+    // [/AF]
 
 // Round 5 Bet 1 (P7A): Sequence-Parallel Fused RS-Reduce + Owner WideResidual + AG(out1_normed)
 //   - Each rank exclusively updates its owned interleaved 128-row quarters (plus variable-quarter tail)

@@ -357,6 +357,10 @@ NemoChonkEngine::~NemoChonkEngine() {
     if (pf_s3_last_pack_ev_) cudaEventDestroy(pf_s3_last_pack_ev_);
     if (dec_unpack_ev_) cudaEventDestroy(dec_unpack_ev_);
     if (dec_mix_ar_ev_) cudaEventDestroy(dec_mix_ar_ev_);
+    // [AF:AR_TRAIN] [AF:MOE_EARLY]
+    for (auto& e : af_train_ev_) if (e) cudaEventDestroy(e);
+    if (af_moe_in_ev_) cudaEventDestroy(af_moe_in_ev_);
+    // [/AF]
     if (rdma_stream_) cudaStreamDestroy(rdma_stream_);
     if (moe_stream_) cudaStreamDestroy(moe_stream_);
     if (main_stream_) cudaStreamDestroy(main_stream_);
@@ -808,6 +812,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     NC_CUDA_CHECK(cudaEventCreateWithFlags(&pf_s3_last_pack_ev_, cudaEventDisableTiming));
     NC_CUDA_CHECK(cudaEventCreateWithFlags(&dec_unpack_ev_, cudaEventDisableTiming));
     NC_CUDA_CHECK(cudaEventCreateWithFlags(&dec_mix_ar_ev_, cudaEventDisableTiming));
+    // [AF:AR_TRAIN] [AF:MOE_EARLY]
+    for (auto& e : af_train_ev_) NC_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    NC_CUDA_CHECK(cudaEventCreateWithFlags(&af_moe_in_ev_, cudaEventDisableTiming));
+    // [/AF]
     cublasLtCreate(&lt_handle_);
 
     // Initialize TP=4/TP=2 NCCL communicator & CX7 TCP/RDMA full-mesh BEFORE loading weights!
@@ -4697,6 +4705,71 @@ void NemoChonkEngine::forward_trunk_range(
             }
         };
 
+        // [AF:AR_TRAIN] All-reduce ar_buf on rdma_stream_ as a train of stripes: when the rows of a stripe have landed, moe_stream_
+        // writes the wide residual and runs the projections of mixer bi+1 on them. The stripes are cut at the GEMM tiles of the
+        // upstream split at split_rows (af_trunk_plan.h), so every GEMM sees the same rows. main_stream_ joins at the end.
+        // Returns false, with nothing launched, if the boundary has no such plan. ready_ev is any event main_stream_ may record.
+        const int af_train_rows = (tp_.world() == 2 && p2b_base_ok) ? static_cast<int>(af(AF_AR_TRAIN)) * p2_rows_per_pair : 0;
+        auto af_train_into_mixer = [&](__nv_bfloat16* ar_buf, int split_rows, cudaEvent_t ready_ev, bool routed_up,
+                                       const __nv_bfloat16* u1, const __nv_bfloat16* w1_l, const __nv_bfloat16* ret1_l,
+                                       const __nv_bfloat16* ext_u2, const __nv_bfloat16* w2_l, const __nv_bfloat16* ret2_l) -> bool {
+            if (af_train_rows <= 0 || !env_tp2_wide_a8_mixer || next_r1_logit == nullptr || bi + 1 >= n_blocks ||
+                cfg.dim > 6144 || (cfg.dim & 127) != 0 || split_rows <= 16 || T - split_rows <= 16) return false;
+            const auto& nb = weights_.blocks[bi + 1];
+            const bool gdp = (nb.spec.mixer == MixerType::GDP);
+            const LinearWeight& W_main = gdp ? nb.gdp.wqkv_gate : nb.smqa.wqkv;
+            const LinearWeight& W_aux  = gdp ? nb.gdp.w_decay_beta : nb.smqa.idx_wk_wproj;
+            __nv_bfloat16* Y_main      = gdp ? scratch_.gdp_qkv_gate : scratch_.smqa_qkv;
+            __nv_bfloat16* Y_aux       = gdp ? scratch_.gdp_dec_beta : scratch_.idx_kw_raw;
+            if (W_main.mode != WeightQuantMode::FITQ2 || W_aux.mode != WeightQuantMode::BF16) return false;
+
+            uint32_t* aq; float* asc; float* asum;
+            int m_big0 = 0, m_big1 = 0;
+            launch_fitq_get_pf_a8_ptrs(moe_stream_, W_main.K, split_rows, aq, asc, asum, m_big0);
+            launch_fitq_get_pf_a8_ptrs(moe_stream_, W_main.K, T - split_rows, aq, asc, asum, m_big1);
+            const AfTrainPlan plan = af_train_plan_tiles(T, split_rows, m_big0, std::min(env_tp2_wide_a8_tile, split_rows),
+                                                         m_big1, env_tp2_wide_a8_tile, af_train_rows, p2_rows_per_pair);
+            if (plan.n < 2) return false;
+
+            NC_CUDA_CHECK(cudaEventRecord(ready_ev, main_stream_));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, ready_ev, 0));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, ready_ev, 0));
+            launch_rdma_allreduce_bf16_rs_ag(
+                tp_.rdma_dev(), ar_buf, ar_buf, static_cast<size_t>(T) * cfg.dim, rdma_stream_,
+                /*custom_q_elems=*/128ULL * cfg.dim, 0, nullptr, 0, nullptr, plan.after_pairs, af_train_ev_, plan.n);
+            NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
+
+            if (routed_up) run_routed_moe_post_ar(blk.moe, T, scratch_.routed_out, moe_stream_);
+            const uint4* optc = nullptr;
+            if (W_main.fitq_optc_shadow == nullptr && scratch_.w_dequant != nullptr && T >= env_fitq2_optc_min_t &&
+                scratch_.w_dequant_bytes >= static_cast<size_t>(W_main.N) * static_cast<size_t>(W_main.K) &&
+                ((W_main.N & 127) == 0) && ((W_main.K & 127) == 0)) {
+                launch_fitq_expand_optc_s8(W_main, reinterpret_cast<uint4*>(scratch_.w_dequant), moe_stream_);
+                optc = reinterpret_cast<const uint4*>(scratch_.w_dequant);
+            }
+            for (int s = 0; s < plan.n; ++s) {
+                const int    r0  = plan.row_begin(s);
+                const size_t o_d = static_cast<size_t>(r0) * cfg.dim;
+                NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, af_train_ev_[s], 0));
+                emit_wide_a8_and_mixer(
+                    wide_buf + o_d * cfg.num_residual_streams,
+                    u1 ? (u1 + o_d) : nullptr, w1_l, ret1_l,
+                    ar_buf + o_d, ext_u2 ? (ext_u2 + o_d) : nullptr, w2_l, ret2_l,
+                    next_r1_logit, next_n1_w,
+                    next_r2_logit, next_n2_w, next_o2 ? (next_o2 + o_d) : nullptr,
+                    W_main, optc, Y_main + static_cast<size_t>(r0) * W_main.N,
+                    W_aux, Y_aux + static_cast<size_t>(r0) * W_aux.N,
+                    gdp ? scratch_.normed_a : (scratch_.normed_a + o_d), plan.row_end[s] - r0, env_tp2_wide_a8_tile,
+                    /*keep_full_out1=*/!gdp, moe_stream_);
+            }
+            NC_CUDA_CHECK(cudaEventRecord(stripe0_gemm_done_ev_, moe_stream_));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, rdma_done_ev_, 0));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, stripe0_gemm_done_ev_, 0));
+            (gdp ? precomputed_gdp_block : precomputed_smqa_block) = bi + 1;
+            return true;
+        };
+        // [/AF]
+
         if (overlap_prefill_rdma) {
             // Window 1: Overlap mixer_out RS+AG (44/88 MiB) on HIGH-prio rdma_stream_ (-5) while routed MoE
             // runs on LOW-prio moe_stream_ (0) so tiny 15 us RDMA pack/reduce/unpack bursts preempt MoE immediately!
@@ -4842,6 +4915,16 @@ void NemoChonkEngine::forward_trunk_range(
                     const int rem_rows   = T - split_rows;
                     const bool sub3      = pipe_sub3 && (p_split >= 2);
                     const int  part_rows[3] = {0, sub3 ? p2_rows_per_pair : split_rows, split_rows}; // stripe-0 parts [r0, r1)
+
+                    // [AF:AR_TRAIN]
+                    if (use_a8_win3 && af_train_into_mixer(
+                            scratch_.shared_out, split_rows, shortcut_ready_ev_, /*routed_up=*/true,
+                            lazy_wide_moe ? scratch_.mixer_out : nullptr, blk.attn_res.write_logit, blk.attn_res.retention_logit,
+                            scratch_.routed_out, blk.ffn_res.write_logit, blk.ffn_res.retention_logit)) {
+                        if (pf_prof) { const double w3 = pf_sync_ms() - pf_te1; pf_moe_ms += w3; pf_win3_ms += w3; }
+                        continue;
+                    }
+                    // [/AF]
 
                     NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                     NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, shortcut_ready_ev_, 0));
@@ -5250,6 +5333,12 @@ void NemoChonkEngine::forward_trunk_range(
                 const int  part_rows[3] = {0, sub3 ? p2_rows_per_pair : split_rows, split_rows}; // stripe-0 parts [r0, r1)
                 const auto& nb_smqa  = weights_.blocks[bi + 1].smqa;
 
+                // [AF:AR_TRAIN]
+                if (af_train_into_mixer(scratch_.mixer_out, split_rows, ffn_local_ready_ev_, /*routed_up=*/false,
+                                        nullptr, nullptr, nullptr,
+                                        nullptr, blk.attn_res.write_logit, blk.attn_res.retention_logit)) continue;
+                // [/AF]
+
                 NC_CUDA_CHECK(cudaEventRecord(ffn_local_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, ffn_local_ready_ev_, 0));
                 launch_rdma_allreduce_bf16_rs_ag(
@@ -5392,6 +5481,9 @@ void NemoChonkEngine::forward_trunk_range(
                      (blk.dense_ffn.w1.N >> 7) >= 22 && (blk.dense_ffn.w2.N >> 7) >= 22);
 
                 // Phase A: Overlap Stripe-0 Wide0 + dense_ffn(w1 + relu2 + w2) behind Stripe-1 mixer_out RS+AG
+                // [AF:AR_TRAIN] every row of the fused wide + dense pair is independent, so equal stripes will do
+                const AfTrainPlan af_plan_a = af_train_rows > 0 ? af_train_plan_rows(T, af_train_rows, p2_rows_per_pair) : AfTrainPlan{};
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(ffn_local_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, ffn_local_ready_ev_, 0));
                 launch_rdma_allreduce_bf16_rs_ag(
@@ -5399,7 +5491,7 @@ void NemoChonkEngine::forward_trunk_range(
                     static_cast<size_t>(T) * cfg.dim, rdma_stream_,
                     /*custom_q_elems=*/128ULL * cfg.dim,
                     /*split_after_pairs=*/static_cast<size_t>(p_split),
-                    stripe0_ready_ev_);
+                    stripe0_ready_ev_, 0, nullptr, af_plan_a.after_pairs, af_train_ev_, af_plan_a.n); // [AF:AR_TRAIN] train
                 NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
 
                 static const bool env_fitq2_wide_dense = []() {
@@ -5422,6 +5514,20 @@ void NemoChonkEngine::forward_trunk_range(
                     env_tp2_wide_lazy && is_fitq2_tp2_p2b && fuse_wide_dense && use_a8_dense_gdp;
 
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, stripe0_ready_ev_, 0));
+                // [AF:AR_TRAIN]
+                const bool af_train_a = af_plan_a.n >= 2 && fuse_wide_dense && split_rows > 16 && rem_rows > 16;
+                for (int s = 0; af_train_a && s < af_plan_a.n; ++s) {
+                    const int    r0  = af_plan_a.row_begin(s);
+                    const size_t o_d = static_cast<size_t>(r0) * cfg.dim;
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, af_train_ev_[s], 0));
+                    launch_fitq_wide_write_read_rmsnorm_ffn_pair(
+                        wide_buf + o_d * cfg.num_residual_streams, scratch_.mixer_out + o_d,
+                        blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
+                        blk.ffn_res.read_logit, blk.ffn_norm, cfg.num_residual_streams, cfg.norm_eps,
+                        blk.dense_ffn.w1, blk.dense_ffn.w2, scratch_.shared_out + o_d,
+                        af_plan_a.row_end[s] - r0, cfg.clamp_scale, moe_stream_, nullptr, 0, /*write_streams=*/!lazy_wide_dense);
+                }
+                if (!af_train_a) // [/AF]
                 if (fuse_wide_dense && split_rows > 16) {
                     launch_fitq_wide_write_read_rmsnorm_ffn_pair(
                         wide_buf, scratch_.mixer_out,
@@ -5457,6 +5563,9 @@ void NemoChonkEngine::forward_trunk_range(
                 __nv_bfloat16* nf_s1       = scratch_.normed_ffn + static_cast<size_t>(split_rows) * cfg.dim;
                 __nv_bfloat16* fi_s1       = scratch_.ffn_inter + static_cast<size_t>(split_rows) * local_dense_h;
                 __nv_bfloat16* sh_s1       = scratch_.shared_out + static_cast<size_t>(split_rows) * cfg.dim;
+                if (af_train_a) { // [AF:AR_TRAIN] moe_stream_ has done every row
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, stripe0_gemm_done_ev_, 0));
+                } else // [/AF]
                 if (fuse_wide_dense && rem_rows > 16) {
                     NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, stripe0_gemm_done_ev_, 0));
                     launch_fitq_wide_write_read_rmsnorm_ffn_pair(
@@ -5490,6 +5599,15 @@ void NemoChonkEngine::forward_trunk_range(
 
                 // Phase B: Overlap Stripe-0 Wide0 + next_blk.gdp.(wqkv_gate + w_decay_beta) behind Stripe-1 dense_out RS+AG
                 if (can_pipe_dense_out) {
+                    // [AF:AR_TRAIN]
+                    if (use_a8_dense_gdp && af_train_into_mixer(
+                            scratch_.shared_out, split_rows, ffn_local_ready_ev_, /*routed_up=*/false,
+                            lazy_wide_dense ? scratch_.mixer_out : nullptr, blk.attn_res.write_logit, blk.attn_res.retention_logit,
+                            nullptr, blk.ffn_res.write_logit, blk.ffn_res.retention_logit)) {
+                        if (pf_prof) pf_dense_ms += pf_sync_ms() - pf_td0;
+                        continue;
+                    }
+                    // [/AF]
                     const auto& nb_gdp = weights_.blocks[bi + 1].gdp;
                     NC_CUDA_CHECK(cudaEventRecord(ffn_local_ready_ev_, main_stream_));
                     NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, ffn_local_ready_ev_, 0));
