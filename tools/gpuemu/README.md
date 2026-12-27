@@ -43,8 +43,8 @@ Only libibverbs underneath is replaced: writes are bounds checked against the re
 not between queue pairs, payloads are read when the write is delivered, and send slots return only through polled completions. Host tests
 of an engine helper without a kernel do not need the emulator.
 
-A new kernel should pass, in this order: the default run, `EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand` with a few seeds, `EMU_STREAMS=lazy`
-and `rand` if it touches streams or events, `EMU_WIRE_US=200` if it communicates, and once each with `EMU_RACE=1` and `EMU_TRACK_INIT=1`.
+A new kernel should pass, in this order: the default run, `EMU_LOCKSTEP=off`, `EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand` with a few seeds, `EMU_STREAMS=lazy`
+and `rand` if it touches streams or events, `EMU_WIRE_US=200` if it communicates, and once each with `EMU_RACE=2` and `EMU_TRACK_INIT=1`.
 
 ## Options
 
@@ -64,7 +64,8 @@ and `rand` if it touches streams or events, `EMU_WIRE_US=200` if it communicates
 | `EMU_UNINIT` | `warn`, `error`, `off` | reads of shared memory nobody wrote |
 | `EMU_POISON` | 1 | fill fresh device and shared memory with a pattern (0: zeros) |
 | `EMU_TRACK_INIT` | 0 | 1: report reads of device memory nobody wrote (slower) |
-| `EMU_RACE` | 0 | 1: report shared memory races between threads without a barrier in between (slower) |
+| `EMU_RACE` | 0 | report shared memory races, 1 as warnings, 2 as errors (slower): a word written by one thread and read or written by another, or read by one warp and overwritten by another, without a barrier in between. Accesses below 4 bytes are not tracked |
+| `EMU_WARPS` | `run`, `fair` | `run`: a warp keeps going until it blocks, the most hostile order for code that forgot a `__syncthreads()`. `fair`: warps take turns at every warp level operation, closer to hardware |
 | `EMU_HANG_SEC` | 120 | report a hang, with the position of each waiting thread, after this time without progress |
 | `EMU_WIRE_US`, `EMU_HCAS` | 0, 2 | random delay per RDMA write in microseconds, number of rails |
 | `EMU_DEVICES`, `EMU_MEM_GB` | 1, 119.7 | what the program sees (`run_ranks` raises the device count itself) |
@@ -117,7 +118,7 @@ add the missing `__syncwarp()` if they fail there.
 - cuBLAS results are those of a plain f32 GEMM, not bit identical to NVIDIA's kernels.
 - Memory is sequentially consistent apart from what the host CPU reorders. A missing fence, `volatile` or release/acquire is usually **not** found.
   Review those by hand.
-- Within a block, one warp runs until it blocks. Races between warps show up through `EMU_RACE=1` and random order, not in every run.
+- The order of warps within a block is legal but not the hardware's. Run `EMU_RACE=1` to find races instead of hoping for a bad order.
 - Global memory accesses are not ordered in lockstep and not checked for races.
 - `rand` stream order and random thread order sample the legal schedules. They do not prove anything about the ones not sampled.
 - Caches, cache hints, prefetch, persisting L2 and priorities have no effect.
