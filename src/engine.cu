@@ -4,6 +4,8 @@
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
 #include "af_knobs.h"
+#include "af_multi_decide.cuh"
+#include "af_multi_decide.h"
 
 #include <algorithm>
 #include <array>
@@ -661,7 +663,7 @@ void NemoChonkEngine::allocate_scratchpads() {
         // [AF:AF_PAIR_CAP_FIX] Pairs above the cap are dropped and leave stale logits in the verifier. A batch has at most
         // 32 - B proposals with 1024 candidates per rank each, so 32768 pairs (263 KB of a 2 MiB slot) always suffice.
         // The buffer below already has 65536 entries at TP=2.
-        if (is_fitq2_tp2_alloc && af(AF_PAIR_CAP_FIX)) scratch_.dist_max_pairs_cap = 32768;
+        if (is_fitq2_tp2_alloc && (af(AF_PAIR_CAP_FIX) || af(AF_MULTI_B8_TP2))) scratch_.dist_max_pairs_cap = 32768;
         // [/AF]
         scratch_.dist_local_pairs     = static_cast<RdmaSparsePair*>(alloc(static_cast<size_t>(std::max(max_logits_rows * max_loc_k_alloc, scratch_.dist_max_pairs_cap)) * sizeof(RdmaSparsePair)));
         scratch_.dist_local_cnts      = static_cast<int32_t*>(alloc(static_cast<size_t>(max_logits_rows) * sizeof(int32_t)));
@@ -8646,7 +8648,11 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const FusedMultiSpecCfg& multi_cfg)
 {
     const bool is_fitq2_tp4 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
-    const int max_b_allowed = is_fitq2_tp4 ? 8 : 4;
+    // [AF:AF_MULTI] The flags travel with the command, so both ranks take the same decisions below.
+    const int32_t af_fl = multi_cfg.af_flags;
+    const bool af_b8 = (af_fl & afm::F_B8) != 0 && (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2);
+    const int max_b_allowed = (is_fitq2_tp4 || af_b8) ? 8 : 4;
+    // [/AF]
     if (B < 2 || B > max_b_allowed || !tp_.active() || !tp_.rdma_active() ||
         !tp4_mtp_graph_enabled_ || !tp4_trunk_graph_enabled_ ||
         !enable_dist_stoch_verify_ || !weights_.rt.enable_sharded_lm_head ||
@@ -8742,6 +8748,17 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                 scratch_.h_pin_win + b * Scratchpad::WIN_STRIDE,
                 sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
         }
+        // [AF:AF_MULTI_MIXED] Draft tokens of copy lanes (rank 0 uploaded its whole window already)
+        for (int b = 0; b < B && (af_fl & afm::F_ACTIVE) != 0; ++b) {
+            if (afm::kind_of(multi_cfg, b) != afm::KIND_COPY) continue;
+            const int n = std::min(4, multi_cfg.af_copy_k[b]);
+            for (int i = 0; i < n; ++i) scratch_.h_pin_win[b * Scratchpad::WIN_STRIDE + 1 + i] = multi_cfg.af_copy_tok[b][i];
+            NC_CUDA_CHECK(cudaMemcpyAsync(
+                scratch_.d_verify_window + b * Scratchpad::WIN_STRIDE + 1,
+                scratch_.h_pin_win + b * Scratchpad::WIN_STRIDE + 1,
+                static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+        }
+        // [/AF]
     }
 
     FusedMultiSpecCfg cfg_loc = multi_cfg;
@@ -8771,6 +8788,17 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         dd.greedy       = 0;
         dd.rng_key      = cfg_loc.rng_key[b];
         dd.rng_step     = cfg_loc.rng_step[b];
+        // [AF:AF_MULTI] The depth 0 wave runs for every lane because it also writes the MTP cache row of the current token.
+        // Greedy lanes take the argmax. Copy and draftless lanes do the same into a window entry that nobody reads.
+        if ((af_fl & afm::F_ACTIVE) != 0) {
+            const bool af_mtp = afm::kind_of(cfg_loc, b) == afm::KIND_MTP;
+            if (!af_mtp || afm::greedy_of(cfg_loc, b)) {
+                dd.prop_slot = -1;
+                dd.greedy    = 1;
+            }
+            if (!af_mtp) dd.out_win_idx = b * Scratchpad::WIN_STRIDE + afm::WIN_UNUSED;
+        }
+        // [/AF]
         h_dd0[b]        = dd;
     }
     NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_draft_descs, h_dd0,
@@ -8841,12 +8869,19 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         const char* e = std::getenv("NC_FLASH_SPLIT_COND_TRUNK");
         return e ? (std::atoi(e) != 0) : true;
     }();
-    const bool split_trunk = (env_split_cond_trunk_m || (tp_.world() == 4 && B > 4)) &&
+    const bool split_trunk = (env_split_cond_trunk_m || (tp_.world() == 4 && B > 4) ||
+                              B > 4 || (af_fl & (afm::F_K0 | afm::F_CANON)) != 0) && // [AF:AF_MULTI] lazy capture only
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2 || tp_.world() == 4);
+    // [AF:AF_MULTI] Row count of trunk graph 0, and the lane count captured in the trunk graphs
+    const int  af_r0          = afm::first_trunk_rows(B, af_fl);
+    const bool af_canon       = split_trunk && (af_fl & afm::F_CANON) != 0 && multi_cfg.af_lanes >= B;
+    const int  af_trunk_lanes = af_canon ? multi_cfg.af_lanes : B;
+    // [/AF]
     const LinearWeight& head = weights_.lm_head;
     const int cols_local = head.N;
     const int global_col_off = tp_.rank() * cols_local;
     auto capture_trunk_verify_multi = [&](int R) -> cudaGraph_t {
+        const int B = af_trunk_lanes; // [AF:AF_GRAPH_CANON] kernels of lanes >= batch.num_lanes return at once
         cudaGraph_t cap = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
@@ -8892,6 +8927,11 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                     (allow_multi_k4 ? 4ULL : 0ULL) |
                     (use_draft ? 2ULL : 0ULL) |
                     (long_ctx ? 1ULL : 0ULL);
+    // [AF:AF_MULTI]
+    if ((af_fl & afm::F_ACTIVE) != 0) fkey |= 32ULL;
+    if ((af_fl & afm::F_K0) != 0)     fkey |= 64ULL;
+    const uint64_t af_tkey = af_canon ? ((6ULL << 60) | (long_ctx ? 1ULL : 0ULL)) : fkey;
+    // [/AF]
     auto it = fused_spec_graphs_.find(fkey);
     if (it == fused_spec_graphs_.end()) {
         const int dim = cfg.dim;
@@ -8982,7 +9022,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                            &p_map_d1, &p_dd_d1, &p_smqa_d1, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
         cudaGraphNodeParams np_dec1{};
         np_dec1.type                = cudaGraphNodeTypeKernel;
-        np_dec1.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d1_kernel);
+        np_dec1.kernel.func         = (af_fl & afm::F_ACTIVE) ? af_multi_decide_d1_func() // [AF:AF_MULTI]
+                                   : reinterpret_cast<void*>(fused_multi_decide_d1_kernel);
         np_dec1.kernel.gridDim      = dim3(1);
         np_dec1.kernel.blockDim     = dim3(1);
         np_dec1.kernel.kernelParams = args_d1;
@@ -9007,7 +9048,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                                &p_map_d2, &p_dd_d2, &p_smqa_d2, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
             cudaGraphNodeParams np_dec2{};
             np_dec2.type                = cudaGraphNodeTypeKernel;
-            np_dec2.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d2_kernel);
+            np_dec2.kernel.func         = (af_fl & afm::F_ACTIVE) ? af_multi_decide_d2_func() // [AF:AF_MULTI]
+                                       : reinterpret_cast<void*>(fused_multi_decide_d2_kernel);
             np_dec2.kernel.gridDim      = dim3(1);
             np_dec2.kernel.blockDim     = dim3(1);
             np_dec2.kernel.kernelParams = args_d2;
@@ -9034,7 +9076,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                                    &p_map_d3, &p_dd_d3, &p_smqa_d3, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
                 cudaGraphNodeParams np_dec3{};
                 np_dec3.type                = cudaGraphNodeTypeKernel;
-                np_dec3.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d3_kernel);
+                np_dec3.kernel.func         = (af_fl & afm::F_ACTIVE) ? af_multi_decide_d3_func() // [AF:AF_MULTI]
+                                           : reinterpret_cast<void*>(fused_multi_decide_d3_kernel);
                 np_dec3.kernel.gridDim      = dim3(1);
                 np_dec3.kernel.blockDim     = dim3(1);
                 np_dec3.kernel.kernelParams = args_d3;
@@ -9065,15 +9108,16 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         // Node 5: SWITCH(h_sw_trunk) OR standalone static TRUNK+VERIFY(R = 2*B + br)!
         // For B >= 5, instantiate static trunk graphs lazily on first visited R (avoids capturing all 17 graphs upfront).
         if (split_trunk) {
-            std::vector<cudaGraphExec_t> texecs(static_cast<size_t>(2 * B + 1), nullptr);
-            if (B <= 4) {
+            // [AF:AF_MULTI] index = R - af_r0, or R itself for the shared graphs. Those and the K0 set are captured on demand.
+            std::vector<cudaGraphExec_t> texecs(static_cast<size_t>(af_canon ? 33 : (4 * B - af_r0 + 1)), nullptr);
+            if (B <= 4 && !af_canon && (af_fl & (afm::F_K0 | afm::F_PREWARM)) == 0) {
                 for (int br = 0; br <= 2 * B; ++br) {
                     cudaGraph_t g_tv = capture_trunk_verify_multi(2 * B + br);
                     instantiate_fitq2_tp4_trunk_graph(g_tv, 2 * B + br, &texecs[br]);
                     NC_CUDA_CHECK(cudaGraphDestroy(g_tv));
                 }
             }
-            fused_spec_trunk_graphs_.emplace(fkey, std::move(texecs));
+            fused_spec_trunk_graphs_.emplace(af_tkey, std::move(texecs));
         } else {
             cudaGraphNodeParams np_swt{};
             np_swt.type               = cudaGraphNodeTypeConditional;
@@ -9102,6 +9146,25 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         }
     }
 
+    // [AF:AF_GRAPH_CANON] The shared set may be missing when the knob changed after the draft graph was captured.
+    if (split_trunk) {
+        fused_spec_trunk_graphs_.try_emplace(af_tkey, static_cast<size_t>(af_canon ? 33 : (4 * B - af_r0 + 1)), nullptr);
+    }
+    // [AF:AF_GRAPH_PREWARM] Capture only: nothing is launched, so the ranks stay in step without a collective.
+    if ((af_fl & afm::F_PREWARM) != 0) {
+        const int pr = multi_cfg.af_prewarm_rows;
+        if (split_trunk && pr >= af_r0 && pr <= 4 * B) {
+            cudaGraphExec_t& ex = fused_spec_trunk_graphs_.at(af_tkey)[af_canon ? pr : (pr - af_r0)];
+            if (ex == nullptr) {
+                cudaGraph_t g_tv = capture_trunk_verify_multi(pr);
+                instantiate_fitq2_tp4_trunk_graph(g_tv, pr, &ex);
+                NC_CUDA_CHECK(cudaGraphDestroy(g_tv));
+            }
+        }
+        NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        return true;
+    }
+    // [/AF]
     NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
     if (split_trunk) {
         NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
@@ -9109,15 +9172,16 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
         int R = 0;
         for (int b = 0; b < B; ++b) R += scratch_.h_pin_chosen_k[b] + 1;
-        auto& tvec = fused_spec_trunk_graphs_.at(fkey);
-        const int br = std::max(0, std::min(static_cast<int>(tvec.size()) - 1, R - 2 * B));
+        auto& tvec = fused_spec_trunk_graphs_.at(af_tkey);         // [AF:AF_MULTI]
+        const int af_base = af_canon ? 0 : af_r0;                  // [AF:AF_MULTI] rows of graph 0
+        const int br = std::max(0, std::min(static_cast<int>(tvec.size()) - 1, R - af_base));
         if (tvec[br] == nullptr) {
-            cudaGraph_t g_tv = capture_trunk_verify_multi(2 * B + br);
-            instantiate_fitq2_tp4_trunk_graph(g_tv, 2 * B + br, &tvec[br]);
+            cudaGraph_t g_tv = capture_trunk_verify_multi(af_base + br);
+            instantiate_fitq2_tp4_trunk_graph(g_tv, af_base + br, &tvec[br]);
             NC_CUDA_CHECK(cudaGraphDestroy(g_tv));
             if (tp_.is_master()) {
                 std::printf("[graph] Lazily captured 4-rank MULTI-LANE STATIC TRUNK+VERIFY (B=%d, R=%d, long=%d)\n",
-                            B, 2 * B + br, long_ctx ? 1 : 0);
+                            B, af_base + br, long_ctx ? 1 : 0);
                 std::fflush(stdout);
             }
         }
@@ -12105,6 +12169,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             int n_active = 0;
             for (int s = 0; s < num_slots; ++s) if (active[s]) n_active++;
 
+            // [AF:AF_GRAPH_PREWARM] Idle: capture graphs one by one until a request arrives
+            while (n_active == 0 && max_mtp_k > 0 && pending_queue_.empty() && !stop_flag.load(std::memory_order_relaxed)) {
+                lk.unlock();
+                const bool more = af_prewarm_step();
+                lk.lock();
+                if (!more) break;
+            }
+            // [/AF]
             if (n_active == 0 && pending_queue_.empty()) {
                 queue_cv_.wait(lk, [&]() {
                     return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty();
@@ -13684,6 +13756,30 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             return e ? (std::atoi(e) != 0) : true;
         }();
 
+        // [AF:AF_MULTI] What the fused multi lane graph may take besides sampled lanes with an MTP draft
+        const int  af_mix    = is_fitq2_tp2_dec ? static_cast<int>(af(AF_MULTI_MIXED)) : 0; // 1 context, 2 copy, 4 greedy
+        const bool af_k0_on  = is_fitq2_tp2_dec && af(AF_MULTI_K0) != 0;
+        const bool af_b8_tp2 = is_fitq2_tp2_dec && af(AF_MULTI_B8_TP2) != 0;
+        if (af_b8_tp2 && B >= 5 && B <= 8 && is_flash_tp_srv && can_use_pca && tp4_graph_dedup_warmed_ && max_mtp_k > 0) {
+            // The host allocator may plan no draft for some of 5 to 8 lanes, which would close the graph for all of them.
+            // The graph picks depths itself, so ask for one token wherever the lane can take it.
+            bool ok = true;
+            for (int b = 0; b < B && ok; ++b) {
+                const auto& ss = *active[dec_slots[b]];
+                ok = !ss.req.tool_header.active() && ss.mtp_synced && slots_[dec_slots[b]].mtp_hidden_synced &&
+                     (use_stochastic_spec[b] || (af_mix & 4) != 0) && (!ss.close_think_next || af_k0_on) &&
+                     (depth_in[b].copy_k == 0 || used_k[b] == 0 || ((af_mix & 2) != 0 && used_k[b] <= 3)) &&
+                     (depth_in[b].kv_headroom >= 1 || af_k0_on);
+            }
+            for (int b = 0; b < B && ok; ++b) {
+                if (used_k[b] == 0 && depth_in[b].kv_headroom >= 1 && !active[dec_slots[b]]->close_think_next) {
+                    used_k[b] = 1;
+                    depth_in[b].copy_k = 0; // the allocator turned the copy down
+                }
+            }
+        }
+        // [/AF]
+
         int max_gpu_draft_k = 0;
         bool any_spec = false;
         bool any_sparse_draft = false;
@@ -13746,7 +13842,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             return e ? (std::atoi(e) != 0) : true;
         }();
         const bool is_fitq2_tp4_dec = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
-        const int v7_multi_max_b = (is_fitq2_tp4_dec && env_v7_fused_multi_b8) ? 8 : 4;
+        const int v7_multi_max_b = ((is_fitq2_tp4_dec && env_v7_fused_multi_b8) || af_b8_tp2) ? 8 : 4; // [AF:AF_MULTI_B8_TP2]
         bool can_v7_fused_multi =
             env_v7_fused_multi && !env_pv_telemetry && env_block_verify &&
             is_flash_tp_srv && (B >= 2 && B <= v7_multi_max_b) && can_use_pca &&
@@ -13754,10 +13850,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             tp4_mtp_graph_enabled_ && tp4_trunk_graph_enabled_ &&
             enable_dist_stoch_verify_ && tp4_graph_dedup_warmed_ &&
             (env_stop_gate_pmax <= 0.0f);
+        // [AF:AF_MULTI] Lane kind inside the fused graph (nc::afm::KIND_*), -1 = the lane keeps the batch out of it
+        auto af_lane_kind = [&](int b) -> int {
+            if (!active[dec_slots[b]]->mtp_synced || !slots_[dec_slots[b]].mtp_hidden_synced) return -1;
+            const int g = use_stochastic_spec[b] ? 0 : afm::KIND_GREEDY;
+            if (g != 0 && (af_mix & 4) == 0) return -1;
+            if (used_copy_draft[b]) return ((af_mix & 2) != 0 && used_k[b] <= 3) ? (afm::KIND_COPY | g) : -1;
+            if (used_k[b] >= 1) return afm::KIND_MTP | g;
+            return af_k0_on ? (afm::KIND_PLAIN | g) : -1;
+        };
+        // [/AF]
         if (can_v7_fused_multi) {
             for (int b = 0; b < B; ++b) {
                 if (used_copy_draft[b] || !use_stochastic_spec[b] || used_k[b] < 1 ||
                     !slots_[dec_slots[b]].mtp_hidden_synced) {
+                    if (af_lane_kind(b) >= 0) continue; // [AF:AF_MULTI]
                     can_v7_fused_multi = false;
                     break;
                 }
@@ -13839,6 +13946,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool all_gpu_drafts_synced = true;
         bool ran_fused_cond_b1 = false;
         bool ran_fused_multi   = false;
+        int32_t af_ran_flags   = 0;  // [AF:AF_MULTI] flags and lane kinds of the graph that ran
+        int32_t af_ran_kind[8] = {}; // [AF:AF_MULTI]
 
         // Round 6 Bet #2: Zero-Sync 4-Rank CUDA 13 Conditional Super-Graph (1 TCP hop, 0 mid-chain syncs!)
         // Executes MTP(d=0..3) + GPU IF/SWITCH stopping-time gate + TRUNK+VERIFY(R=2..5) inside ONE graph!
@@ -13995,6 +14104,28 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int km = std::min(multi_k_cap, depth_in[b].kv_headroom);
                 if (env_multi_fixed_k >= 1 && env_multi_fixed_k <= 3) km = std::min(env_multi_fixed_k, depth_in[b].kv_headroom);
                 km = std::min(km, af_k_res[b]); // [AF:AF_KV_RESERVE_FIX]
+                // [AF:AF_MULTI_MIXED] The long context graph treats every row by its own length, so one lane past dsa_topk
+                // selects it for the batch and no lane needs a depth limit at the boundary.
+                const int af_kd = (af_mix != 0 || af_k0_on) ? af_lane_kind(b) : 0;
+                const int af_kk = af_kd & afm::KIND_MASK;
+                if (af_kd < 0) { ok_multi = false; break; }
+                if (af_kk != afm::KIND_MTP) km = used_k[b]; // fixed depth: copy length or 0
+                if ((af_mix & 1) != 0) {
+                    const bool l = (pos_before[b] + km + 1 > dsa_topk) || (mtp_base_pos[b] + std::max(1, km) > dsa_topk);
+                    (l ? any_long : any_short) = true;
+                    if (km < 1 && af_kk == afm::KIND_MTP) ok_multi = false;
+                    k_max_m[b] = km;
+                    continue;
+                }
+                if (af_kk != afm::KIND_MTP) {
+                    const bool l0 = pos_before[b] + 1 > dsa_topk, l1 = pos_before[b] + km + 1 > dsa_topk;
+                    const bool l2 = mtp_base_pos[b] + 1 > dsa_topk;
+                    if (l0 != l1 || l0 != l2) ok_multi = false;
+                    (l0 ? any_long : any_short) = true;
+                    k_max_m[b] = km;
+                    continue;
+                }
+                // [/AF]
                 bool is_l = (pos_before[b] + 2 > dsa_topk) || (mtp_base_pos[b] + 1 > dsa_topk);
                 if (is_l) {
                     any_long = true;
@@ -14006,7 +14137,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (km < 1) ok_multi = false;
                 k_max_m[b] = km;
             }
-            if (any_long && any_short) ok_multi = false; // Landmine #13: never mix <=2048 & >2048 lanes!
+            if (any_long && any_short && (af_mix & 1) == 0) ok_multi = false; // Landmine #13: never mix <=2048 & >2048 lanes!
 
             if (ok_multi) {
                 static const float env_b8_cliff = []() {
@@ -14053,6 +14184,27 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 mcfg.cost_k4_ms      = (B == 2) ? 3.20f : 3.00f;
                 mcfg.q_k4_thresh     = 0.60f;
                 mcfg.cliff_16_ms     = (B >= 5 && is_fitq2_tp4_dec) ? env_b8_cliff : 0.0f;
+                // [AF:AF_MULTI]
+                if (af_b8_tp2 && B >= 5) {
+                    const int64_t r_tps = (B == 5) ? af(AF_MULTI_B8_RHO5) : ((B == 6) ? af(AF_MULTI_B8_RHO6)
+                                         : ((B == 7) ? af(AF_MULTI_B8_RHO7) : af(AF_MULTI_B8_RHO8)));
+                    mcfg.rho         = 1e-3f * static_cast<float>(r_tps) * env_multi_rho_scale;
+                    mcfg.cost_k2_ms  = 1e-3f * static_cast<float>(af(AF_MULTI_B8_C2_US));
+                    mcfg.cost_k3_ms  = 1e-3f * static_cast<float>(af(AF_MULTI_B8_C3_US));
+                    mcfg.cliff_16_ms = 1e-3f * static_cast<float>(af(AF_MULTI_B8_CLIFF_US));
+                }
+                mcfg.af_cost_k1_ms = 1e-3f * static_cast<float>(af(AF_MULTI_K0_C1_US));
+                mcfg.af_flags      = af_multi_graph_flags();
+                mcfg.af_lanes      = std::min(num_slots, afm::MAX_LANES);
+                for (int b = 0; b < B && (af_mix != 0 || af_k0_on); ++b) {
+                    mcfg.af_kind[b] = af_lane_kind(b);
+                    if (mcfg.af_kind[b] != afm::KIND_MTP) mcfg.af_flags |= afm::F_ACTIVE;
+                    if (used_copy_draft[b]) {
+                        mcfg.af_copy_k[b] = used_k[b];
+                        for (int i = 0; i < used_k[b] && i < 4; ++i) mcfg.af_copy_tok[b][i] = verify_window[b][i + 1];
+                    }
+                }
+                // [/AF]
 
                 int32_t m_sids[8] = {}, m_pos[8] = {}, m_itoks[8] = {};
                 for (int b = 0; b < B; ++b) {
@@ -14082,6 +14234,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     B, m_sids, m_pos, m_itoks, any_long, has_mxfp4_draft, pca_loc_k, mcfg);
                 if (ran_fused_multi) {
                     for (int b = 0; b < B; ++b) gpu_draft_synced_mask |= (1u << b);
+                    af_ran_flags = mcfg.af_flags;                                      // [AF:AF_MULTI]
+                    for (int b = 0; b < B; ++b) af_ran_kind[b] = mcfg.af_kind[b];      // [AF:AF_MULTI]
                 }
             }
         }
@@ -14957,10 +15111,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             int cur_r0 = 0;
             max_gpu_draft_k = 0;
             for (int b = 0; b < B; ++b) {
-                const int ck = std::max(1, std::min(k_max_m_rb, scratch_.h_pin_chosen_k[b]));
+                const int ck = std::max((af_ran_flags & afm::F_K0) ? 0 : 1, std::min(k_max_m_rb, scratch_.h_pin_chosen_k[b])); // [AF:AF_MULTI_K0]
                 used_k[b]            = ck;
                 gpu_drafted_k[b]     = ck;
                 lane_k_sparse[b]     = ck;
+                // [AF:AF_MULTI] The depth 0 wave wrote one MTP cache row for every lane, whatever the lane verified.
+                if ((af_ran_kind[b] & afm::KIND_MASK) != afm::KIND_MTP || ck == 0) gpu_drafted_k[b] = 1;
+                if (af_ran_kind[b] != afm::KIND_MTP) lane_k_sparse[b] = 0;
+                // [/AF]
                 verify_lanes[b].row0 = cur_r0;
                 verify_lanes[b].rows = ck + 1;
                 cur_r0              += ck + 1;
@@ -15225,6 +15383,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess.committed_tokens.push_back(verify_window[b][c]);
             }
 
+            // [AF:AF_MULTI_K0] The graph always writes the snapshot ring, also for a lane with one row.
+            if (k == 0 && ran_fused_multi) {
+                commit_gdp_spec_snapshot(last_slot, s, /*broadcast=*/false);
+                if ((af_ran_kind[b] & afm::KIND_MASK) == afm::KIND_MTP) sess.sw_ema[0] = afm::ema_after_k0(sess.sw_ema[0]);
+            }
+            // [/AF]
             if (k > 0) {
                 // Zero-copy GDP ring buffer rotation (always rotate when write_ring=1 i.e. rows = k+1 > 1!)
                 // Batch TCP COMMIT_GDP across all active lanes after the loop (1 TCP hop instead of B hops!).
@@ -15270,7 +15434,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             int32_t triplets[96]; // (slot_id, gdp_commit_idx or -1, final_hidden_row)
             for (int b = 0; b < B; ++b) {
                 triplets[b * 3 + 0] = dec_slots[b];
-                triplets[b * 3 + 1] = (used_k[b] > 0) ? last_commit_slot[b] : -1;
+                triplets[b * 3 + 1] = (used_k[b] > 0 || ran_fused_multi) ? last_commit_slot[b] : -1; // [AF:AF_MULTI_K0]
                 triplets[b * 3 + 2] = verify_lanes[b].row0 + last_commit_slot[b];
             }
             TpCmdHeader hdr{};
@@ -15790,9 +15954,16 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 bool long_ctx    = (flags & 1) != 0;
                 bool use_draft   = (flags & 2) != 0;
                 const auto* pay  = reinterpret_cast<const FusedMultiSpecWirePayload*>(payload.data());
-                run_fused_multi_spec_flash_graph(
+                const bool af_ran = run_fused_multi_spec_flash_graph(
                     B, pay->slot_ids, pay->pos_before, pay->init_toks,
                     long_ctx, use_draft, max_local_k, pay->multi_cfg);
+                // [AF:AF_MULTI] Rank 0 is inside the graph already. Without this rank it would wait forever.
+                if (!af_ran && pay->multi_cfg.af_flags != 0) {
+                    std::fprintf(stderr, "[tp] Fatal: this rank refused the multi lane graph (B=%d, flags=0x%x). Are the AF_ settings equal on both ranks?\n",
+                                 B, static_cast<unsigned>(pay->multi_cfg.af_flags));
+                    std::abort();
+                }
+                // [/AF]
                 break;
             }
             case TpOp::VISION_ENCODE: {
