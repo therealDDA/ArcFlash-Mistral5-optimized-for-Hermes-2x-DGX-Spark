@@ -1,7 +1,9 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
+#include "af_knobs.h"
 
 #include <algorithm>
 #include <array>
@@ -1058,6 +1060,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             const char* e = std::getenv("NC_TP_SPIN");
             g_tp_recv_spin = e ? std::atoi(e) : 1;
         }
+        // [AF:AF_TP2_RECV_SPIN]
+        if (rt.tp_world == 2 && af(AF_TP2_RECV_SPIN)) {
+            const char* e = std::getenv("NC_TP_SPIN");
+            g_tp_recv_spin = e ? std::atoi(e) : 1;
+        }
+        // [/AF]
         std::printf("[engine] Model Profile: %s (TP=%d, rank=%d) | Flash patches: rdma_mesh=%d, l2pf=%uKiB, coalesce_moe_ar=%d, "
                     "fused_ar_wide=%d, shard_moe_up=%d, shard_moe_pre=%d, shard_mtp=%d, dist_stoch=%d, flash_tc_prefill=%d, mx8=0x%x, qmma=%d, "
                     "sharded_lm_head=%d (%d rows/rank), tp4_graphs=%d, tp4_mtp_graphs=%d\n",
@@ -9132,7 +9140,11 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     const bool use_node_prio = env_node_prio &&
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4) &&
         (total_rows >= env_prio_min_t) && (total_rows <= env_prio_max_t);
-    if (!use_node_prio) {
+    // [AF:AF_NODE_PRIO_TP2] Rows above 16 use other expert kernels, so the range stays capped at 16 here.
+    const bool af_prio_tp2 = !use_node_prio && af(AF_NODE_PRIO_TP2) && env_node_prio &&
+        (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2) &&
+        (total_rows >= env_prio_min_t) && (total_rows <= std::min(env_prio_max_t, 16));
+    if (!use_node_prio && !af_prio_tp2) {
         NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));
         return;
     }
@@ -9174,7 +9186,19 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         }
         if (is_moe_w12) ++n_low; else ++n_high;
     }
-    if (n_low != expected_low || expected_low != 72) {
+    // [AF:AF_NODE_PRIO_TP2] Another expert kernel set (for example with other AF_ MoE knobs) is not an error at TP=2.
+    if (af_prio_tp2 && n_low != expected_low) {
+        static bool warned = false;
+        if (!warned && tp_.is_master()) {
+            std::fprintf(stderr, "[graph] AF_NODE_PRIO_TP2: found %d of %d MoE W1/W2 nodes at T=%d, using a plain graph\n",
+                         n_low, expected_low, total_rows);
+        }
+        warned = true;
+        NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));
+        return;
+    }
+    // [/AF]
+    if (!af_prio_tp2 && (n_low != expected_low || expected_low != 72)) {
         std::fprintf(stderr, "[graph] FATAL: expected n_low==%d (72) MoE W1/W2 nodes for T=%d, got %d (n_high=%d)\n",
                      expected_low, total_rows, n_low, n_high);
         std::abort();
@@ -9182,8 +9206,8 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     // CRITICAL: Must call 3-arg CUDA 12/13 cudaGraphInstantiate overload (5-arg wrapper discards flags!)
     NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, cudaGraphInstantiateFlagUseNodePriority));
     if (tp_.is_master()) {
-        std::printf("[graph] Instantiated FITQ2 TP=4 trunk graph with UseNodePriority (T=%d, low=%d[%d], high=%d[%d])\n",
-                    total_rows, n_low, least_prio, n_high, greatest_prio);
+        std::printf("[graph] Instantiated FITQ2 TP=%d trunk graph with UseNodePriority (T=%d, low=%d[%d], high=%d[%d])\n",
+                    tp_.world(), total_rows, n_low, least_prio, n_high, greatest_prio);
         std::fflush(stdout);
     }
 }
@@ -10969,7 +10993,8 @@ void allocate_multi_stream_depths_v3(
     bool cache_only_mtp,
     std::vector<int>& out_k,
     bool is_flash_tp = false,
-    bool is_fitq2_tp4 = false)
+    bool is_fitq2_tp4 = false,
+    bool af_tp2_cal = false)
 {
     const int B = static_cast<int>(in.size());
     out_k.assign(B, 0);
@@ -11043,12 +11068,18 @@ void allocate_multi_stream_depths_v3(
         return e ? (std::atoi(e) != 0) : true;
     }();
     const bool use_fitq2_b58_cal = is_fitq2_tp4 && env_b8_cal && (B >= 5);
-    const double c_dense   = use_fitq2_b58_cal
+    double c_dense   = use_fitq2_b58_cal
         ? (21.5 + 0.25 * static_cast<double>(B))
         : (is_flash_tp
             ? ((B >= 5) ? (29.5 + 0.25 * static_cast<double>(B)) : 24.0)
             : (is_spark ? ((B >= 5) ? (26.0 + 0.25 * static_cast<double>(B)) : 21.0) : 4.8));
-    const double c_exp     = use_fitq2_b58_cal ? 0.265 : (is_flash_tp ? 0.28 : (is_spark ? ((B >= 5) ? 0.44 : 0.39) : 0.085));
+    double c_exp     = use_fitq2_b58_cal ? 0.265 : (is_flash_tp ? 0.28 : (is_spark ? ((B >= 5) ? 0.44 : 0.39) : 0.085));
+    // [AF:AF_ALLOC_TP2_CAL]
+    if (af_tp2_cal) {
+        c_dense = 1e-3 * static_cast<double>(af(AF_ALLOC_DENSE_US));
+        c_exp   = 1e-3 * static_cast<double>(af(AF_ALLOC_EXP_US));
+    }
+    // [/AF]
     const double c_verify  = is_spark ? 0.015 : 0.008;
     const double c_catchup = is_flash_tp
         ? (cache_only_mtp ? 0.14 : 0.60)
@@ -13521,6 +13552,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             return std::max(0.05f, target_temp * sc);
         };
+        // [AF:AF_DRAFT_CAL_ALL] The proposal of the chain, step and v5 paths. The arena stores the resulting q, so any value
+        // here keeps the output distribution exact.
+        const bool af_draft_cal = is_fitq2_tp2_dec && af(AF_DRAFT_CAL_ALL) != 0;
+        auto af_path_draft_temp = [&](float target_temp, int d) -> float {
+            return af_draft_cal ? compute_draft_temp(target_temp, d) : std::max(0.05f, target_temp * env_draft_temp_d[d]);
+        };
+        const float af_path_minp_cap = af_draft_cal ? 0.01f : 0.002f;
+        // [/AF]
         static const int env_fitq2_pca_kloc = []() {
             const char* e = std::getenv("NC_FITQ2_PCA_KLOC");
             return e ? std::atoi(e) : 1024; // 1024/rank x 2 ranks = 2048 global shortlist (exact match to TP=4 512x4; avoids +1-2.5ms rerank tax!)
@@ -13615,7 +13654,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 depth_in, max_mtp_k, device_.is_spark, can_use_pca, has_mxfp4_draft,
                 env_pca_max_b, weights_.pca_draft_head.rank, env_pca_k, env_mtp_cache_only, used_k,
                 weights_.cfg.is_flash() && tp_.active(),
-                weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() == 4);
+                weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() == 4,
+                is_fitq2_tp2_dec && af(AF_ALLOC_TP2_CAL) != 0);
         } else if (env_alloc_v2) {
             allocate_multi_stream_depths_v2(
                 depth_in, max_mtp_k, device_.is_spark, can_use_pca, has_mxfp4_draft,
@@ -14061,9 +14101,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         dd.out_win_idx  = d_abs + 1;
                         dd.logical_lane = 0;
                         dd.draft_depth  = d_abs;
-                        dd.temperature  = std::max(0.05f, params0.temperature * env_draft_temp_d[d_abs]);
+                        dd.temperature  = af_path_draft_temp(params0.temperature, d_abs); // [AF:AF_DRAFT_CAL_ALL]
                         dd.min_p        = (env_draft_minp_d[d_abs] >= 0.0f) ? env_draft_minp_d[d_abs]
-                                          : ((params0.min_p > 0.0f) ? std::min(params0.min_p, 0.002f) : 0.002f);
+                                          : ((params0.min_p > 0.0f) ? std::min(params0.min_p, af_path_minp_cap) : 0.002f);
                         dd.greedy       = 0;
                         dd.rng_key      = params0.seed;
                         dd.rng_step     = lane_rng_step[0];
@@ -14281,11 +14321,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             dd.logical_lane = b;
                             dd.draft_depth  = d;
                             dd.temperature  = use_stochastic_spec[b]
-                                ? std::max(0.05f, params.temperature * env_draft_temp_d[d])
+                                ? af_path_draft_temp(params.temperature, d) // [AF:AF_DRAFT_CAL_ALL]
                                 : params.temperature;
                             dd.min_p        = use_stochastic_spec[b]
                                 ? ((env_draft_minp_d[d] >= 0.0f) ? env_draft_minp_d[d]
-                                   : ((params.min_p > 0.0f) ? std::min(params.min_p, 0.002f) : 0.002f))
+                                   : ((params.min_p > 0.0f) ? std::min(params.min_p, af_path_minp_cap) : 0.002f))
                                 : params.min_p;
                             dd.greedy       = use_stochastic_spec[b] ? 0 : 1;
                             dd.rng_key      = params.seed;
@@ -14346,11 +14386,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         dd.logical_lane = b;
                         dd.draft_depth  = d;
                         dd.temperature  = use_stochastic_spec[b]
-                            ? std::max(0.05f, params.temperature * env_draft_temp_d[d])
+                            ? af_path_draft_temp(params.temperature, d) // [AF:AF_DRAFT_CAL_ALL]
                             : params.temperature;
                         dd.min_p        = use_stochastic_spec[b]
                             ? ((env_draft_minp_d[d] >= 0.0f) ? env_draft_minp_d[d]
-                               : ((params.min_p > 0.0f) ? std::min(params.min_p, 0.002f) : 0.002f))
+                               : ((params.min_p > 0.0f) ? std::min(params.min_p, af_path_minp_cap) : 0.002f))
                             : params.min_p;
                         dd.greedy       = use_stochastic_spec[b] ? 0 : 1;
                         dd.rng_key      = params.seed;

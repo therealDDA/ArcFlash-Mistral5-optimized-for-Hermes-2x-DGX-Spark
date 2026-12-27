@@ -22,5 +22,13 @@
 // --- foundation ---
 AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differs from its off value at startup")
 
+// --- decode ---
+AF_KNOB(AF_TP2_RECV_SPIN, BOOT, SAME_BITS, 0, 0, 0, 1, "TP=2: the worker spins on the command socket instead of sleeping (falls back to blocking after 200 ms)")
+AF_KNOB(AF_DRAFT_CAL_ALL, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: calibrated draft temperature and min_p cap on the chain, step and v5 draft paths too")
+AF_KNOB(AF_ALLOC_TP2_CAL, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: use AF_ALLOC_DENSE_US and AF_ALLOC_EXP_US in the host depth allocator")
+AF_KNOB(AF_ALLOC_DENSE_US, RUNTIME, DECODE_NUM, 20000, 20000, 0, 200000, "depth allocator: fixed cost of one trunk pass in us (AF_ALLOC_TP2_CAL)")
+AF_KNOB(AF_ALLOC_EXP_US, RUNTIME, DECODE_NUM, 690, 690, 0, 20000, "depth allocator: cost of one unique expert per layer in us (AF_ALLOC_TP2_CAL)")
+AF_KNOB(AF_NODE_PRIO_TP2, GRAPH, SAME_BITS, 0, 0, 0, 1, "TP=2: low graph node priority for MoE W1/W2 kernels in trunk graphs with 9 to 16 rows")
+
 #undef AF_KNOB
 #undef AF_SKNOB
