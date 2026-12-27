@@ -17,7 +17,10 @@ CXXFLAGS := $(OPT) -std=c++17 $(WARN) -pthread $(INC) $(RDMA) -MMD -MP $(EXTRA)
 RTFLAGS  := -O2 -g1 -std=c++17 -march=native -fPIC -pthread $(WARN) -Wno-misleading-indentation -Wno-sign-compare $(INC) -MMD -MP
 
 KERNELS := $(basename $(notdir $(wildcard src/kernels/*.cu)))
-OBJS    := $(KERNELS:%=$(B)/k_%.o) $(B)/weight_loader.o $(B)/tp_comm.o $(B)/rdma_mesh.o $(B)/shm_ring.o $(B)/engine.o
+AF_CU   := $(sort $(wildcard src/af/*.cu))
+AF_CPP  := $(sort $(wildcard src/af/*.cpp))
+AFOBJS  := $(AF_CU:src/af/%.cu=$(B)/af_%.cu.o) $(AF_CPP:src/af/%.cpp=$(B)/af_%.cpp.o)
+OBJS    := $(KERNELS:%=$(B)/k_%.o) $(AFOBJS) $(B)/weight_loader.o $(B)/tp_comm.o $(B)/rdma_mesh.o $(B)/shm_ring.o $(B)/engine.o
 RT      := $(B)/emu_core.o $(B)/emu_cuda.o $(B)/emu_blas.o $(B)/emu_verbs.o
 
 $(B)/$(NAME): $(OBJS) $(B)/t_$(NAME).o $(B)/libgpuemu.so
@@ -31,6 +34,10 @@ $(B)/k_%.o: src/kernels/%.cu | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 $(B)/engine.o: src/engine.cu | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
+$(B)/af_%.cu.o: src/af/%.cu | $(B)
+	$(NVCC) $(NVFLAGS) -c $< -o $@
+$(B)/af_%.cpp.o: src/af/%.cpp | $(B)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(B)/t_$(NAME).o: $(TEST) | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 $(B)/shm_ring.o: src/shm_ring.c | $(B)
