@@ -1,3 +1,5 @@
+// Modified for ArcFlash (2026), see NOTICE.
+#include "af_log.h"
 #include "nc_config.h"
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
@@ -675,6 +677,8 @@ int main(int argc, char** argv) {
     }
 
     sp.greedy = (sp.temperature <= 1e-6f);
+
+    nc::af_log_start(rt.tp_rank); // [AF:AF_LOG_KNOBS]
 
     nc::NemoChonkEngine engine;
     if (!engine.init(rt)) {

@@ -28,6 +28,7 @@ SOURCE = {
     "nccl_selftest": "Self-test failed on >=1 rank; unanimously falling back to NCCL.",
     "init_failed": "[error] Engine initialization failed.",
     "knob_problem": "[af] knob problems:",
+    "af": "[af] rank %d digest=%016llx",
     "cuda_error": "CUDA error at %s:%d (%s): %s",
 }
 
