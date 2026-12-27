@@ -22,5 +22,27 @@
 // --- foundation ---
 AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differs from its off value at startup")
 
+// --- sess ---
+AF_KNOB(AF_ORDERED_UPLOAD, RUNTIME, FIX, 0, 1, 0, 1, "copy token, table and index uploads through pinned staging in stream order (upstream issue 38)")
+AF_KNOB(AF_KV_TXN, RUNTIME, FIX, 0, 1, 0, 1, "page growth is all or nothing, a restored prefix is pinned, a lane without pages waits instead of writing")
+AF_KNOB(AF_COW_STRICT, RUNTIME, FIX, 0, 1, 0, 1, "never store a prefix whose last page the publishing slot would keep writing to")
+AF_KNOB(AF_EVICT_POLICY, RUNTIME, FIX, 0, 1, 0, 1, "evict superseded intermediate prefixes before the oldest one")
+AF_KNOB(AF_TURN_CKPT, RUNTIME, FIX, 0, 1, 0, 1, "publish a prefix before the transient direct answer suffix and after the last [INST]")
+AF_KNOB(AF_TURN_CKPT_MIN, RUNTIME, SAME_BITS, 1, 1, 1, 1048576, "new tokens a direct answer prompt needs before AF_TURN_CKPT stores its stable part")
+AF_KNOB(AF_STOP_CATCHUP, RUNTIME, FIX, 0, 1, 0, 1, "finish the drafter rows of a stopped reply so that its stored prefix keeps drafting")
+AF_KNOB(AF_IMG_SHA, RUNTIME, FIX, 0, 1, 0, 1, "key cached images by SHA-256 of size and pixels instead of a weak 64-bit hash")
+AF_KNOB(AF_ADMIT_PAGES, RUNTIME, FIX, 0, 1, 0, 1, "admit a request only when the KV pool can hold its prompt and a bounded reply")
+AF_KNOB(AF_ADMIT_OUT, RUNTIME, SAME_BITS, 8192, 8192, 0, 1048576, "reply tokens reserved per request by AF_ADMIT_PAGES (smaller max_tokens win)")
+AF_KNOB(AF_ADMIT_BYPASS, RUNTIME, SAME_BITS, 0, 0, 0, 64, "queued requests looked at behind a head that does not fit yet (0 = strict FIFO)")
+AF_KNOB(AF_SLOT_MAX_TOKENS, RUNTIME, SAME_BITS, 0, 0, 0, 1048576, "reject prompts longer than this many tokens (0 = only the context window counts)")
+AF_KNOB(AF_PREFILL_YIELD, RUNTIME, SAME_BITS, 0, 0, 0, 64, "blocks per group of an idle wide prefill chunk, so that short requests can run between groups (0 = unsplit)")
+AF_KNOB(AF_PREFILL_ORDER, RUNTIME, SAME_BITS, 0, 0, 0, 1, "pick the prompt with the fewest tokens left (aged by waiting time) instead of round robin")
+AF_KNOB(AF_CANCEL_PROBE, RUNTIME, FIX, 0, 1, 0, 1, "stop prefilling for a client that has left and keep the finished part as a prefix")
+AF_KNOB(AF_PARK, RUNTIME, SAME_BITS, 0, 0, 0, 1, "requeue the newest reply instead of ending it when the KV pool runs out")
+AF_KNOB(AF_GRACEFUL_STOP, BOOT, FIX, 0, 1, 0, 1, "end sessions, publish prefixes and stop rank 1 on SIGTERM")
+AF_KNOB(AF_LINE_READER, RUNTIME, FIX, 0, 1, 0, 1, "read daemon requests in linear time")
+AF_KNOB(AF_MULTI_K4_ROWFIX, GRAPH, FIX, 0, 1, 0, 1, "capture the fused 2 to 4 lane graph with five rows per lane when a lane may draft four tokens")
+AF_KNOB(AF_THINK_COMMIT_FIX, RUNTIME, FIX, 0, 1, 0, 1, "commit only the emitted drafts when the thinking budget closes a reply's reasoning")
+
 #undef AF_KNOB
 #undef AF_SKNOB
