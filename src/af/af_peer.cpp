@@ -1,4 +1,5 @@
 #include "af_peer.h"
+#include "af_cpu.h"
 
 #include <cerrno>
 #include <chrono>
@@ -67,6 +68,7 @@ struct PeerWatch::Impl {
     }
 
     void run() {
+        af_cpu_fence(af_proxy_cpu());                    // this thread wakes once a second, never on the CPU of the proxy
         std::vector<pollfd> p;
         p.push_back({wake[0], POLLIN, 0});
         for (int fd : cfg.fds) p.push_back({fd, POLLRDHUP, 0});
