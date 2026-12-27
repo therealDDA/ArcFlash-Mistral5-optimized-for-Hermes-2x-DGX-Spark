@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "af_sched_policy.h"
 #include "af_upload_ring.h"
 #include "nc_config.h"
 #include "nc_kernels.cuh"

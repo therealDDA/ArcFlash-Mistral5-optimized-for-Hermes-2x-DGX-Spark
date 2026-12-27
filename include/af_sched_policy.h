@@ -60,4 +60,8 @@ struct StallChoice {
 // the most recently admitted one. A lone session ends.
 StallChoice pick_stalled(const std::vector<StallCand>& cands, int active_sessions);
 
+// Rows per lane that the attention grids of the fused 2 to 4 lane trunk graph must launch. A lane that drafts four tokens
+// verifies five rows. Upstream captures four rows in every case.
+constexpr int multi_trunk_rows(bool row_fix, bool lane_may_draft_4) { return row_fix && lane_may_draft_4 ? 5 : 4; }
+
 } // namespace nc

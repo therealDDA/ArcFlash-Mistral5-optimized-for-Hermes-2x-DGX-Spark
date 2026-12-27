@@ -8683,6 +8683,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const int mtp_score_stride   = static_cast<int>((score_cap / B) & ~int64_t(15));
     const int trunk_score_stride = static_cast<int>((score_cap / (4 * B)) & ~int64_t(15));
     const int max_row_chk = allow_multi_k4 ? 5 : 4;
+    // [AF:MULTI_K4_ROWFIX] the attention grids must launch the fifth row of a lane that drafts four tokens
+    const int af_trunk_rows = multi_trunk_rows(af(AF_MULTI_K4_ROWFIX) != 0, allow_multi_k4);
+    // [/AF]
     const int max_k_chk   = allow_multi_k4 ? 4 : 3;
     if (long_ctx) {
         for (int b = 0; b < B; ++b) {
@@ -8805,7 +8808,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
 
     SmqaLaneBatch& tsb = scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT];
     tsb.num_lanes  = B;
-    tsb.max_rows   = 4;
+    tsb.max_rows   = af_trunk_rows; // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
     tsb.total_rows = 2 * B;
     tsb.score_stride = trunk_score_stride;
     tsb.kv_layer_stride_rows = st0.kv_layer_stride_rows;
@@ -8858,7 +8861,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         cudaGraph_t cap = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
-        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/4, R, long_ctx,
+        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/af_trunk_rows, R, long_ctx, // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
                                         scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
         launch_rdma_dist_global_max_f32(
@@ -15081,7 +15084,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     ntok = sess.req.think_budget.close_id();
                     sess.close_think_next = false;
                 }
-                last_slot = tau;
+                last_slot = af(AF_THINK_COMMIT_FIX) ? accepted : tau; // [AF:THINK_COMMIT_FIX] they differ after the break above [/AF]
                 sess.cur_tok = ntok;
                 sess.stats.generated_tokens++;
                 total_newly_emitted++;
@@ -15207,7 +15210,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (sess.mtp_synced && max_mtp_k > 0) {
                 const int g = gpu_drafted_k[b];
                 const int c = committed_count[b];
-                if (!stopped) {
+                if (!stopped || af(AF_STOP_CATCHUP)) { // [AF:STOP_CATCHUP] so that the stored prefix can draft [/AF]
                     if (c > g) {
                         const int n_cu = c - g;
                         catchup_lanes.push_back(SpecLane{s, total_catchup_rows, n_cu, mtp_base_pos[b] + g});

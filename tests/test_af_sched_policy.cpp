@@ -165,7 +165,14 @@ static void stalled() {
     CHECK(c.slot == 0 && !c.park);
 }
 
+static void rows() {
+    CHECK(multi_trunk_rows(true, true) == 5);
+    CHECK(multi_trunk_rows(true, false) == 4);
+    CHECK(multi_trunk_rows(false, true) == 4);
+}
+
 int main() {
+    rows();
     admission();
     limits();
     order();
