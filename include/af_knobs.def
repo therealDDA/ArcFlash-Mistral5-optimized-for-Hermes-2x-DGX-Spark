@@ -22,5 +22,9 @@
 // --- foundation ---
 AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differs from its off value at startup")
 
+// --- e2e ---
+AF_KNOB(AF_TINY_MODEL, BOOT, SAME_BITS, 0, 0, 0, 1, "tests only: accept a checkpoint with Flash dimensions and any number of blocks as a Flash model (tools/tinymodel)")
+AF_SKNOB(AF_E2E_TAP, BOOT, "", "tests only: file that receives the final hidden state of every committed row (include/af_tap.h)")
+
 #undef AF_KNOB
 #undef AF_SKNOB

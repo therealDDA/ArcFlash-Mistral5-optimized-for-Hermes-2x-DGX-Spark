@@ -1,7 +1,9 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
+#include "af_tap.h"
 
 #include <algorithm>
 #include <array>
@@ -11957,6 +11959,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         kv_used_tokens_.store(used, std::memory_order_relaxed);
     };
 
+    // [AF:E2E_TAP] test tap, off unless AF_E2E_TAP names a file
+    auto af_tap = [&](const ActiveSession& sess, bool decode, const __nv_bfloat16* d_rows, int first_len, int rows) {
+        if (!af_tap_on() || rows <= 0) return;
+        std::vector<__nv_bfloat16> h(static_cast<size_t>(rows) * weights_.cfg.dim);
+        NC_CUDA_CHECK(cudaMemcpyAsync(h.data(), d_rows, h.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, main_stream_));
+        NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        af_tap_rows(sess.slot_id, decode, sess.committed_tokens.data(), first_len, h.data(), rows, weights_.cfg.dim);
+    };
+    // [/AF]
+
     struct ActivePrefillCursor {
         bool active = false;
         bool is_small = false;
@@ -12703,6 +12715,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.req.prompt_ids.begin() + pos,
                     sess.req.prompt_ids.begin() + pos + cur_len);
                 sess.prefill_pos += cur_len;
+                af_tap(sess, false, scratch_.final_hidden, pos + 1, cur_len); // [AF:E2E_TAP] [/AF]
 
                 if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
                     (next_chunk_is_last || (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos)) &&
@@ -13026,6 +13039,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         sess.req.prompt_ids.begin() + pos,
                         sess.req.prompt_ids.begin() + pos + rem);
                     sess.prefill_pos += rem;
+                    af_tap(sess, false, scratch_.final_hidden + static_cast<size_t>(pf_lanes[l].row0) * D, pos + 1, rem); // [AF:E2E_TAP] [/AF]
 
                     flush_gdp_pending(s);
                     if (paged_kv_enabled_) {
@@ -15170,6 +15184,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             for (int c = 0; c < committed_count[b]; ++c) {
                 sess.committed_tokens.push_back(verify_window[b][c]);
             }
+            af_tap(sess, true, scratch_.final_hidden + static_cast<size_t>(r0) * D, pos_before[b] + 1, committed_count[b]); // [AF:E2E_TAP] [/AF]
 
             if (k > 0) {
                 // Zero-copy GDP ring buffer rotation (always rotate when write_ring=1 i.e. rows = k+1 > 1!)
