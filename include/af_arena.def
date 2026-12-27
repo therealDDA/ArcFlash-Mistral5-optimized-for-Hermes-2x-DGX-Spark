@@ -15,16 +15,19 @@
 //             EXT       size comes from the caller (depends on MAX_SEQ_LEN or on the vision tower)
 //             EXCL      used only while no other command runs, so the decode window rule does not apply to it
 //             SEQFULL   MAX_BATCH rows with AF_TP2_SEQ_TRUNK (owned rows live in it), otherwise the row limit
+//             PAUSED    PERSIST while the feature PAUSE is on
 // AF_APHASE(name, feature, "successors", "uses", "where")
 //   uses      r:NAME  reads content of an earlier phase
 //             w:NAME  rewrites every row that is read later, old content is not needed
 //             t:NAME  updates it, old content is needed
 //             s:NAME  scratch inside the phase, undefined before and after
 //             Uses of a buffer whose feature is off are ignored.
-//   feature   BASE, KVS (split KV), EARLY (AF_MOE_EARLY), SEQ (AF_TP2_SEQ_TRUNK), VIS. SEQ|KVS needs both
+//   feature   BASE, KVS (split KV), EARLY (AF_MOE_EARLY), SEQ (AF_TP2_SEQ_TRUNK), VIS, PAUSE (AF_PREFILL_YIELD: a chunk of any size
+//             stops between two blocks and leaves its streams in wide_streams while short requests run). SEQ|KVS needs both
 //
 // Decode graphs, packed prefill and prefill chunks below 1024 rows run their streams in other orders. They are covered by the second
-// rule instead: any two buffers are disjoint on their first AF_ARENA_SMALL_ROWS rows, whatever the phase.
+// rule instead: any two buffers are disjoint on their first AF_ARENA_SMALL_ROWS rows, whatever the phase. With PAUSE the window is
+// AF_ARENA_PAUSE_ROWS, the longest chunk that may run while another one is paused.
 #ifndef AF_ABUF
 #define AF_ABUF(name, row_bytes, rows, fixed_bytes, feature, flags, help)
 #endif
@@ -32,7 +35,7 @@
 #define AF_APHASE(name, feature, next, uses, help)
 #endif
 
-AF_ABUF(wide_streams,     33792,    0,       0, BASE, PLAIN,   "three residual streams, BF16")
+AF_ABUF(wide_streams,     33792,    0,       0, BASE, PAUSED,  "three residual streams, BF16")
 AF_ABUF(normed_a,         11264,    0,       0, BASE, PLAIN,   "mixer input")
 AF_ABUF(normed_b,         11264,    0,       0, BASE, PLAIN,   "MoE shortcut input. Seq trunk: owned normed_b, then owned normed_a")
 AF_ABUF(normed_ffn,       11264, 1024,       0, BASE, PLAIN,   "FFN input on paths without the fused wide FFN kernel")
@@ -77,10 +80,13 @@ AF_ABUF(vision_work,          0,    1,       0, VIS,  EXT|EXCL, "vision tower wo
 // --- between commands ---
 AF_APHASE(IDLE, BASE, "EMB QE MTPC VISE", "r:final_hidden", "a finished chunk waits for its MTP fill, first token or prefix publish")
 AF_APHASE(YIELD, BASE, "EMB VISY", "", "a paused prefill cursor keeps its streams in cursor_wide_streams, outside the arena")
+AF_APHASE(HOLD, PAUSE, "RES QR VISP", "r:wide_streams", "a paused chunk of any size, its first rows are parked in cursor_wide_streams while others run")
 AF_APHASE(EMB, BASE, "MGN MHN MEN SAN", "w:wide_streams w:normed_a w:normed_b", "embedding, or resume from the cursor, then the first wide read")
+AF_APHASE(RES, PAUSE, "MGN MHN MEN SAN", "r:wide_streams w:normed_a w:normed_b", "a held chunk continues")
 AF_APHASE(MTPC, BASE, "MTPC IDLE", "r:final_hidden w:mtp_embed w:mtp_concat w:mtp_res w:normed_a w:idx_kw_raw w:idx_k_norm w:smqa_qkv s:kvs_hist", "forward_mtp_cache_only_layer")
 AF_APHASE(VISE, VIS, "IDLE", "s:vision_work", "image encode after a finished chunk")
 AF_APHASE(VISY, VIS, "YIELD", "s:vision_work", "image encode while a cursor is paused")
+AF_APHASE(VISP, VIS|PAUSE, "HOLD", "s:vision_work", "image encode while a chunk is held")
 
 // --- GDP mixer. N computes qkv from normed_a, P got it from the previous block ---
 AF_APHASE(MGN, BASE, "W1 NS NF NL DN1", "r:normed_a w:gdp_qkv_gate w:gdp_dec_beta w:gdp_qkv_conv w:gdp_attn_out w:gdp_norm_out w:mixer_out", "run_gdp_layer")
@@ -104,33 +110,34 @@ AF_APHASE(W3G, BASE, "MGP MHP MEP", "r:mixer_out r:moe_latent_o t:shared_out t:w
 AF_APHASE(W3S, BASE, "SAP", "r:mixer_out r:moe_latent_o t:shared_out t:wide_streams s:moe_latent_n w:routed_out w:normed_a w:normed_b w:smqa_qkv w:idx_kw_raw", "the same, next mixer is SMQA")
 AF_APHASE(W3F, BASE, "MGN MHN MEN SAN", "r:mixer_out r:moe_latent_o t:shared_out t:wide_streams s:moe_latent_n w:routed_out w:normed_a w:normed_b", "fallback without the next mixer")
 AF_APHASE(W3L, BASE, "IDLE", "r:mixer_out r:moe_latent_o t:shared_out t:wide_streams s:moe_latent_n w:routed_out w:final_hidden", "last block")
-AF_APHASE(W3Y, BASE, "YIELD", "r:mixer_out r:moe_latent_o t:shared_out t:wide_streams s:moe_latent_n w:routed_out", "a cursor pauses here")
+AF_APHASE(W3Y, BASE, "YIELD HOLD", "r:mixer_out r:moe_latent_o t:shared_out t:wide_streams s:moe_latent_n w:routed_out", "a cursor pauses here")
 
 // --- block without FFN ---
 AF_APHASE(NS, BASE, "SAP", "t:mixer_out t:wide_streams w:normed_a w:normed_b w:smqa_qkv w:idx_kw_raw", "all-reduce of mixer_out, wide update, qkv of the next SMQA mixer")
 AF_APHASE(NSH, KVS, "SAH", "t:mixer_out t:wide_streams w:normed_a w:normed_b w:smqa_qkv w:idx_kw_raw", "the same with a prelaunched history gather")
-AF_APHASE(NF, BASE, "MGN MHN MEN SAN YIELD", "t:mixer_out t:wide_streams w:normed_a w:normed_b", "fallback without the next mixer")
+AF_APHASE(NF, BASE, "MGN MHN MEN SAN YIELD HOLD", "t:mixer_out t:wide_streams w:normed_a w:normed_b", "fallback without the next mixer")
 AF_APHASE(NL, BASE, "IDLE", "t:mixer_out t:wide_streams w:final_hidden", "last block")
 
 // --- dense FFN ---
 AF_APHASE(DN1, BASE, "DN2G DN2F DN2L", "t:mixer_out t:wide_streams w:shared_out s:normed_ffn s:ffn_inter", "all-reduce of mixer_out, FFN")
 AF_APHASE(DN2G, BASE, "MGP MHP MEP", "r:mixer_out t:shared_out t:wide_streams s:normed_a w:normed_b w:gdp_qkv_gate w:gdp_dec_beta", "all-reduce of shared_out, wide update, qkv of the next GDP mixer (normed_a holds tiles only)")
-AF_APHASE(DN2F, BASE, "MGN MHN MEN SAN YIELD", "r:mixer_out t:shared_out t:wide_streams w:normed_a w:normed_b", "fallback without the next mixer")
+AF_APHASE(DN2F, BASE, "MGN MHN MEN SAN YIELD HOLD", "r:mixer_out t:shared_out t:wide_streams w:normed_a w:normed_b", "fallback without the next mixer")
 AF_APHASE(DN2L, BASE, "IDLE", "r:mixer_out t:shared_out t:wide_streams w:final_hidden", "last block")
 
 // --- AF_TP2_SEQ_TRUNK (PREFILL_TRUNK.md 4.3). Its streams overlap stage borders, so each stage lists the tail of the stage before it.
 // normed_b holds the owned normed_b and normed_a, gdp_norm_out the owned decay_beta and top-k, moe_latent_n the owned moe_latent_in ---
 AF_APHASE(QE, SEQ, "QM QMH QSA", "w:wide_streams w:normed_a w:normed_b w:gdp_qkv_gate w:gdp_dec_beta w:smqa_qkv w:idx_kw_raw w:moe_router_logits w:moe_latent_n w:gdp_norm_out w:moe_latent_in w:moe_topk_ids w:moe_topk_weights", "embedding and first mixer input")
+AF_APHASE(QR, SEQ|PAUSE, "QM QMH QSA", "r:wide_streams w:normed_a w:normed_b w:gdp_qkv_gate w:gdp_dec_beta w:smqa_qkv w:idx_kw_raw w:moe_router_logits w:moe_latent_n w:gdp_norm_out w:moe_latent_in w:moe_topk_ids w:moe_topk_weights", "a held chunk continues")
 AF_APHASE(QM, SEQ, "QB QN QD QL", "t:normed_a t:normed_b t:gdp_qkv_gate t:gdp_dec_beta w:gdp_qkv_conv w:gdp_attn_out w:mixer_out t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights w:moe_inter w:moe_accum_f32 w:moe_latent_o w:moe_x_grouped w:moe_o_grouped w:moe_gather_idx w:moe_gather_wt", "GDP mixer beside the owner shortcut and the experts of this block")
 AF_APHASE(QMH, SEQ|KVS, "QNH", "t:normed_a t:normed_b t:gdp_qkv_gate t:gdp_dec_beta w:gdp_qkv_conv w:gdp_attn_out w:mixer_out t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights w:kvs_hist", "GDP mixer of a block without FFN beside the history gather")
-AF_APHASE(QB, SEQ, "QM QMH", "t:mixer_out t:wide_streams w:normed_a w:normed_b s:normed_ffn s:ffn_inter w:shared_out w:gdp_qkv_gate w:gdp_dec_beta t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights t:moe_inter t:moe_accum_f32 t:moe_latent_o t:moe_x_grouped t:moe_o_grouped t:moe_gather_idx t:moe_gather_wt", "MoE block after QM: end of the experts, reduce, FFN, wide updates, next qkv, next owner shortcut")
-AF_APHASE(QBS, SEQ, "QM QMH", "t:mixer_out t:wide_streams w:normed_a w:normed_b s:normed_ffn s:ffn_inter w:shared_out w:gdp_qkv_gate w:gdp_dec_beta t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights w:moe_inter w:moe_accum_f32 w:moe_latent_o w:moe_x_grouped w:moe_o_grouped w:moe_gather_idx w:moe_gather_wt", "MoE block after an SMQA mixer: the experts start here")
-AF_APHASE(QN, SEQ, "QSA", "t:mixer_out t:wide_streams w:normed_a w:normed_b w:smqa_qkv w:idx_kw_raw w:moe_router_logits w:moe_latent_n w:gdp_norm_out w:moe_latent_in w:moe_topk_ids w:moe_topk_weights", "block without FFN, next mixer is SMQA")
+AF_APHASE(QB, SEQ, "QM QMH HOLD", "t:mixer_out t:wide_streams w:normed_a w:normed_b s:normed_ffn s:ffn_inter w:shared_out w:gdp_qkv_gate w:gdp_dec_beta t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights t:moe_inter t:moe_accum_f32 t:moe_latent_o t:moe_x_grouped t:moe_o_grouped t:moe_gather_idx t:moe_gather_wt", "MoE block after QM: end of the experts, reduce, FFN, wide updates, next qkv, next owner shortcut")
+AF_APHASE(QBS, SEQ, "QM QMH HOLD", "t:mixer_out t:wide_streams w:normed_a w:normed_b s:normed_ffn s:ffn_inter w:shared_out w:gdp_qkv_gate w:gdp_dec_beta t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights w:moe_inter w:moe_accum_f32 w:moe_latent_o w:moe_x_grouped w:moe_o_grouped w:moe_gather_idx w:moe_gather_wt", "MoE block after an SMQA mixer: the experts start here")
+AF_APHASE(QN, SEQ, "QSA HOLD", "t:mixer_out t:wide_streams w:normed_a w:normed_b w:smqa_qkv w:idx_kw_raw w:moe_router_logits w:moe_latent_n w:gdp_norm_out w:moe_latent_in w:moe_topk_ids w:moe_topk_weights", "block without FFN, next mixer is SMQA")
 AF_APHASE(QNH, SEQ|KVS, "QSH", "t:mixer_out t:wide_streams w:normed_a w:normed_b w:smqa_qkv w:idx_kw_raw w:moe_router_logits w:moe_latent_n w:gdp_norm_out w:moe_latent_in w:moe_topk_ids w:moe_topk_weights", "the same with a prelaunched history gather")
 AF_APHASE(QSA, SEQ, "QSB", "t:normed_a t:normed_b t:smqa_qkv t:idx_kw_raw w:idx_k_norm w:idx_q_norm w:idx_q_raw w:idx_q_fp8 w:idx_weights w:idx_scores w:idx_topk t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights w:kvs_hist", "SMQA scoring beside the owner shortcut")
 AF_APHASE(QSH, SEQ|KVS, "QSB", "t:normed_a t:normed_b t:smqa_qkv t:idx_kw_raw w:idx_k_norm w:idx_q_norm w:idx_q_raw w:idx_q_fp8 w:idx_weights w:idx_scores w:idx_topk t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights r:kvs_hist", "the same, history prelaunched")
 AF_APHASE(QSB, SEQ, "QBS", "t:normed_b t:smqa_qkv r:idx_topk r:kvs_hist w:smqa_attn_out w:mixer_out t:moe_router_logits t:moe_latent_n t:gdp_norm_out t:moe_latent_in t:moe_topk_ids t:moe_topk_weights", "SMQA attention")
-AF_APHASE(QD, SEQ, "QM QMH", "t:mixer_out t:wide_streams w:normed_a w:normed_b s:normed_ffn s:ffn_inter w:shared_out w:gdp_qkv_gate w:gdp_dec_beta w:moe_router_logits w:moe_latent_n w:gdp_norm_out w:moe_latent_in w:moe_topk_ids w:moe_topk_weights", "dense block")
+AF_APHASE(QD, SEQ, "QM QMH HOLD", "t:mixer_out t:wide_streams w:normed_a w:normed_b s:normed_ffn s:ffn_inter w:shared_out w:gdp_qkv_gate w:gdp_dec_beta w:moe_router_logits w:moe_latent_n w:gdp_norm_out w:moe_latent_in w:moe_topk_ids w:moe_topk_weights", "dense block")
 AF_APHASE(QL, SEQ, "IDLE", "t:mixer_out t:wide_streams s:normed_a s:normed_b s:normed_ffn s:ffn_inter w:shared_out w:final_hidden", "last block")
 
 #undef AF_ABUF

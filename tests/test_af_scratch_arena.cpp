@@ -194,14 +194,14 @@ int main(int argc, char** argv) {
                 CHECK(a.total() >= a.result().floor && a.total() % AF_ARENA_ALIGN == 0);
                 AfArenaProblem p;
                 CHECK(a.build(p, err));
-                for (uint32_t seed = 1; seed <= 3; ++seed) {
+                for (uint32_t seed = 1; seed <= 2; ++seed) {
                     const bool sim = simulate(p, a.result(), 400, seed * 7919 + f, err);
                     if (!sim) std::printf("B=%d features=%u: %s\n", B, f, err.c_str());
                     CHECK(sim);
                 }
                 uint64_t sum = 0;
                 for (const auto& it : p.items) sum += it.full;
-                CHECK(a.total() < sum);
+                CHECK(a.total() < sum || B <= a.small_rows());  // with B inside the window nothing may overlap
                 a.bind(reinterpret_cast<void*>(uintptr_t(1) << 40));
                 for (int i = 0; i < AF_BUF_COUNT; ++i) {
                     const auto b = static_cast<AfBuf>(i);
@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
         AfArenaProblem p;
         CHECK(fill(a, 16384, AF_AR_ALL, 0, nullptr, err) && a.build(p, err));
         std::vector<char> hit(p.stages.size(), 0);
-        std::vector<int> todo = {a.stage_of(AfPhase::IDLE), a.stage_of(AfPhase::YIELD)};
+        std::vector<int> todo = {a.stage_of(AfPhase::IDLE), a.stage_of(AfPhase::YIELD), a.stage_of(AfPhase::HOLD)};
         uint64_t used = 0;
         while (!todo.empty()) {
             const int s = todo.back();

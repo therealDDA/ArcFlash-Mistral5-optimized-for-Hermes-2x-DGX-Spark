@@ -13,12 +13,13 @@ namespace nc {
 // Any two buffers are disjoint on their first AF_ARENA_SMALL_ROWS rows, whatever the phase. Covers decode graphs (up to 32 rows),
 // packed prefill (up to 512) and every prefill chunk below 1024 rows, which use other stream orders than the phase table.
 constexpr int      AF_ARENA_SMALL_ROWS = 1024;
+constexpr int      AF_ARENA_PAUSE_ROWS = 2048;         // the same window with AF_AR_PAUSE, equal to Scratch::cursor_max_t
 constexpr uint64_t AF_ARENA_ALIGN      = 1ULL << 20;
 constexpr uint64_t AF_ARENA_GUARD      = 64ULL << 10;  // AF_SCRATCH_CANARY: guard bytes behind every buffer
 constexpr int      AF_ARENA_ITERS      = 3000;
 
-enum AfArenaFeature : uint32_t { AF_AR_BASE = 0, AF_AR_KVS = 1, AF_AR_EARLY = 2, AF_AR_SEQ = 4, AF_AR_VIS = 8, AF_AR_ALL = 15 };
-enum AfArenaFlag : uint32_t { AF_AR_PLAIN = 0, AF_AR_PERSIST = 1, AF_AR_EXT = 2, AF_AR_EXCL = 4, AF_AR_SEQFULL = 8 };
+enum AfArenaFeature : uint32_t { AF_AR_BASE = 0, AF_AR_KVS = 1, AF_AR_EARLY = 2, AF_AR_SEQ = 4, AF_AR_VIS = 8, AF_AR_PAUSE = 16, AF_AR_ALL = 31 };
+enum AfArenaFlag : uint32_t { AF_AR_PLAIN = 0, AF_AR_PERSIST = 1, AF_AR_EXT = 2, AF_AR_EXCL = 4, AF_AR_SEQFULL = 8, AF_AR_PAUSED = 16 };
 
 enum class AfBuf : int {
 #define AF_ABUF(name, row_bytes, rows, fixed_bytes, feature, flags, help) name,
@@ -57,7 +58,7 @@ int                    af_arena_find_phase(const std::string& name);  // -1 when
 struct AfArenaItem {
     std::string name;
     uint64_t    full  = 0;  // bytes used by a full chunk
-    uint64_t    small = 0;  // bytes used by the first AF_ARENA_SMALL_ROWS rows
+    uint64_t    small = 0;  // bytes used by the first rows (the decode window)
     uint32_t    flags = 0;  // AF_AR_PERSIST, AF_AR_EXCL
 };
 struct AfArenaStage {
@@ -110,6 +111,7 @@ public:
     uint64_t row_bytes(AfBuf b) const { return e_[static_cast<int>(b)].row; }
     uint64_t total() const { return plan_.total; }
     uint64_t guard() const { return guard_; }
+    int      small_rows() const { return (feat_ & AF_AR_PAUSE) ? AF_ARENA_PAUSE_ROWS : AF_ARENA_SMALL_ROWS; }
     uint32_t features() const { return feat_; }
     void*    base() const { return base_; }
     const AfArenaPlan& result() const { return plan_; }

@@ -6,9 +6,10 @@
 namespace nc {
 namespace {
 
-constexpr uint32_t BASE = AF_AR_BASE, KVS = AF_AR_KVS, EARLY = AF_AR_EARLY, SEQ = AF_AR_SEQ, VIS = AF_AR_VIS;
-constexpr uint32_t PLAIN = AF_AR_PLAIN, PERSIST = AF_AR_PERSIST, EXT = AF_AR_EXT, EXCL = AF_AR_EXCL, SEQFULL = AF_AR_SEQFULL;
-static_assert((BASE | KVS | EARLY | SEQ | VIS) == AF_AR_ALL && PLAIN == 0, "arena features");
+constexpr uint32_t BASE = AF_AR_BASE, KVS = AF_AR_KVS, EARLY = AF_AR_EARLY, SEQ = AF_AR_SEQ, VIS = AF_AR_VIS, PAUSE = AF_AR_PAUSE;
+constexpr uint32_t PLAIN = AF_AR_PLAIN, PERSIST = AF_AR_PERSIST, EXT = AF_AR_EXT, EXCL = AF_AR_EXCL, SEQFULL = AF_AR_SEQFULL,
+                   PAUSED = AF_AR_PAUSED;
+static_assert((BASE | KVS | EARLY | SEQ | VIS | PAUSE) == AF_AR_ALL && PLAIN == 0, "arena features");
 
 constexpr AfArenaBufDef kBufs[] = {
 #define AF_ABUF(name, row_bytes, rows, fixed_bytes, feature, flags, help) {#name, row_bytes, rows, fixed_bytes, feature, flags, help},
@@ -19,7 +20,7 @@ constexpr AfArenaPhaseDef kPhases[] = {
 #include "af_arena.def"
 };
 static_assert(AF_BUF_COUNT <= 64, "the arena uses one 64 bit mask per phase");
-static_assert((PERSIST | EXT | EXCL | SEQFULL) == 15, "arena flags");
+static_assert((PERSIST | EXT | EXCL | SEQFULL | PAUSED) == 31, "arena flags");
 
 std::vector<std::string> split(const char* s) {
     std::vector<std::string> out;
@@ -255,7 +256,7 @@ bool AfScratchArena::add(AfBuf b, void** dst, uint64_t row_bytes, uint64_t bytes
         const int  rows = all ? batch_ : std::min(d.rows, batch_);
         e.row   = row_bytes;
         e.full  = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(rows), d.fixed_bytes);
-        e.small = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(std::min(rows, AF_ARENA_SMALL_ROWS)), d.fixed_bytes);
+        e.small = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(std::min(rows, small_rows())), d.fixed_bytes);
         if (row_bytes == 0 || e.full > std::max<uint64_t>(bytes, d.fixed_bytes)) {
             err = std::string(d.name) + ": the table needs " + std::to_string(e.full) + " bytes, upstream allocates " + std::to_string(bytes);
             return false;
@@ -280,13 +281,15 @@ bool AfScratchArena::build(AfArenaProblem& p, std::string& err) const {
         it.full  = e_[i].full + guard_;
         it.small = e_[i].small + guard_;
         it.flags = kBufs[i].flags & (AF_AR_PERSIST | AF_AR_EXCL);
+        if ((kBufs[i].flags & AF_AR_PAUSED) && (feat_ & AF_AR_PAUSE)) it.flags |= AF_AR_PERSIST;
         p.items.push_back(it);
     }
     for (int i = 0; i < AF_PHASE_COUNT; ++i) {
         if (stage_[i] < 0) continue;
         AfArenaStage st;
         st.name     = kPhases[i].name;
-        st.boundary = i == static_cast<int>(AfPhase::IDLE) || i == static_cast<int>(AfPhase::YIELD);
+        st.boundary = i == static_cast<int>(AfPhase::IDLE) || i == static_cast<int>(AfPhase::YIELD) ||
+                      i == static_cast<int>(AfPhase::HOLD);
         for (const auto& t : split(kPhases[i].next)) {
             const int q = af_arena_find_phase(t);
             if (q < 0) { err = st.name + ": unknown successor " + t; return false; }
