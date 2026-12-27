@@ -1,0 +1,54 @@
+#!/usr/bin/python3 -IS
+"""Stands in for the python that runs server/http_server.py: answers import checks and serves a scripted OpenAI endpoint."""
+import json
+import os
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STATE = os.environ["FAKE_STATE"]
+if sys.argv[1] == "-c":
+    sys.exit("ModuleNotFoundError: No module named 'mistral_common'" if os.path.exists(os.path.join(STATE, "no_packages")) else 0)
+if os.path.exists(os.path.join(STATE, "http_dies")):
+    sys.exit("RuntimeError: cannot load the tokenizer")
+seen = set()
+with open(os.path.join(STATE, "http"), "w") as f:
+    json.dump({"argv": sys.argv[1:], "pid": os.getpid(), "key": os.environ.get("API_KEY"), "lib": os.path.exists(
+        os.path.abspath(os.path.join(os.path.dirname(sys.argv[1]), "..", "build", "libnc_shm.so")))}, f)
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, d):
+        b = json.dumps(d).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        self.reply(200, {"status": "ok", "vision": True})
+
+    def do_POST(self):
+        if os.environ.get("API_KEY") and self.headers.get("Authorization") != "Bearer " + os.environ["API_KEY"]:
+            return self.reply(401, {"error": "unauthorized"})
+        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        c = d["messages"][0]["content"]
+        text = c if isinstance(c, str) else c[-1]["text"]
+        n = max(1, len(text) // 3)
+        cached = n - 5 if text in seen else 0
+        seen.add(text)
+        out = "Red" if not isinstance(c, str) else "QUARTZ-7319" if "code word" in text else "OK, 2 3 5 7"
+        if os.path.exists(os.path.join(STATE, "bad_answers")):
+            out = "gibberish"
+        self.reply(200, {"choices": [{"message": {"content": out}}], "usage": {"prompt_tokens": n, "completion_tokens": 3,
+                                                                              "prompt_tokens_details": {"cached_tokens": cached}}})
+
+
+srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H)
+srv.timeout = 1
+end = time.time() + 180
+while time.time() < end:
+    srv.handle_request()

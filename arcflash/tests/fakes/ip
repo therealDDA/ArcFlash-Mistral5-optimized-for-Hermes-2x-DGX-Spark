@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# only: ip -o -4 addr show dev DEV
+dev="${*: -1}"
+n=0
+while read -r cidr; do
+  n=$((n + 1))
+  echo "$n: $dev    inet $cidr scope global $dev"
+done < "${ARCFLASH_SYSFS}/class/net/$dev/ipv4"

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+case "$*" in
+  *compute-apps*) ;;
+  *driver_version*) cat "$FAKE_STATE/node${FAKE_NODE:-0}/driver" ;;
+  *temperature.gpu*) echo "45, 20.5 W, 208 MHz, 3003 MHz, 0x0000000000000001, Enabled" ;;
+  *name*) echo "NVIDIA GB10" ;;
+  -L) echo "GPU 0: NVIDIA GB10" ;;
+esac
