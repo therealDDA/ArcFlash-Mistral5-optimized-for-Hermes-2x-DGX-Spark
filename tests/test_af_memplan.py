@@ -17,7 +17,7 @@ spec.loader.exec_module(mp)
 GiB, MiB = 1 << 30, 1 << 20
 BIG = ["AF_POOL_TOKENS=4194304", "AF_KV_SPLIT=2", "AF_SLOTS=8", "AF_RESERVE_GIB=4"]
 MEM = ["AF_MEM_DEBT=1", "AF_SCRATCH_ARENA=1", "AF_FITQ_WS_LAZY=1", "AF_VISION_ARENA_ALIAS=1", "AF_VISION_COMPACT=1", "AF_IMG_EMBED_WINDOW=1"]
-STREAM = ["AF_VISION_RESIDENCY=stream", "AF_VISION_STATUS=1"]
+STREAM = ["AF_VISION_RESIDENCY=stream"]
 
 
 def tool(*args, sets=(), env=None):
@@ -71,7 +71,6 @@ def test_refusals():
         "AF_CHUNK=65536": "AF_CHUNK",
         "AF_SLOTS=33": "AF_SLOTS",
         "AF_VISION_ARENA_ALIAS=1": "needs AF_SCRATCH_ARENA",
-        "AF_VISION_RESIDENCY=stream": "AF_VISION_STATUS",
         "AF_VISION_RESIDENCY=disk": "resident, cached or stream",
         "AF_SHADOW_ORDER=u8,u8,optc": "once each",
         "AF_RESERVE_GIB=1": "2 to 64",
@@ -84,6 +83,7 @@ def test_refusals():
         assert r.returncode == 3 and "REFUSED" in r.stdout
     d = plan("AF_KV_SPLIT=2", "AF_SCRATCH_ARENA=1", "AF_KV_SPLIT_SCRATCH=moe")
     assert any("moe" in e for e in d["errors"])
+    assert any("AF_VISION_STATUS" in e for e in plan("AF_VISION_RESIDENCY=stream", "AF_VISION_STATUS=0")["errors"])
     d = plan(*BIG, "AF_MEM_DEBT=1", args=("--idle-gib", "118.9,100"))
     assert d["errors"] and all(e.startswith("rank 1") for e in d["errors"])
 
@@ -193,7 +193,7 @@ def test_more_costs_more():
     base = need()
     for s in ("AF_CHUNK=24576", "AF_SLOTS=9", "AF_PREFIX_ENTRIES=17", "AF_SCRATCH_ARENA=2", "AF_POOL_TOKENS=4194816"):
         assert all(b > a for a, b in zip(base, need(s))), s
-    assert need("AF_VISION_RESIDENCY=stream", "AF_VISION_STATUS=1")[1] < base[1] - 2900 * MiB
+    assert need(*STREAM)[1] < base[1] - 2900 * MiB
 
 
 def test_same_layouts_as_the_engine():
@@ -214,6 +214,46 @@ def test_same_layouts_as_the_engine():
         B, f, guard, total, floor, *off = map(int, line.split())
         a = mp.Arena(table, B, f, ext, guard)
         assert (a.total, a.floor) == (total, floor) and [a.off[n] for n in a.names] == off, (B, f, guard)
+
+
+def test_same_plan_as_the_engine():
+    """src/af/af_mem.cpp has the same arithmetic. Byte for byte, except the weights, which the engine adds up from the headers."""
+    cxx = shutil.which("g++") or shutil.which("c++")
+    if cxx is None:
+        print("no C++ compiler, plan comparison skipped")
+        return
+    names = dict(AF_CHUNK="chunk", AF_SLOTS="slots", AF_CTX="ctx", AF_PREFIX_ENTRIES="prefix", AF_MTP="mtp", AF_KV_SPLIT="split", PLAN_PCA="pca",
+                 AF_SCRATCH_ARENA="arena", AF_SCRATCH_CANARY="canary", AF_MOE_EARLY="early", AF_TP2_SEQ_TRUNK="seq", AF_PREFILL_YIELD="yield",
+                 AF_FITQ_WS_LAZY="lazy", PLAN_VISION="vision", NC_FITQ2_TP2_VISION_RANK1="vision_rank", AF_VISION_COMPACT="compact",
+                 AF_VISION_ARENA_ALIAS="alias", AF_MEM_DEBT_MIB="debt")
+    T, _ = mp.load_tensors()
+    table = mp.read_arena_def()
+    tensors = "".join(f"{n} {nb} {sh[0] * (16 if n.endswith('.streams') else 1)} {512 if '.experts.0.' in n else 1}\n" for n, (_, sh, nb) in T.items())
+    big = ["AF_POOL_TOKENS=4194304", "AF_KV_SPLIT=2", "AF_SLOTS=8", "AF_SCRATCH_ARENA=1", "AF_FITQ_WS_LAZY=1", "AF_VISION_COMPACT=1"]
+    cases = [[], ["AF_CHUNK=2048"], ["AF_CHUNK=32768", "AF_MTP=0"], ["AF_CHUNK=24576", "AF_KV_SPLIT=2", "AF_CTX=262144"], ["NC_FITQ2_TP2_VISION_RANK1=0", "PLAN_PCA=0"],
+             big, big + ["AF_VISION_ARENA_ALIAS=1", "AF_CHUNK=32768"], big + ["AF_VISION_ARENA_ALIAS=1", "AF_VISION_RESIDENCY=stream", "AF_CHUNK=24576"],
+             big + ["AF_VISION_RESIDENCY=cached", "AF_SCRATCH_ARENA=2", "AF_SCRATCH_CANARY=1"], big + ["AF_TP2_SEQ_TRUNK=1", "AF_MOE_EARLY=1", "AF_MEM_DEBT_MIB=300"],
+             ["PLAN_VISION=0", "AF_SCRATCH_ARENA=1", "AF_PREFILL_YIELD=1", "AF_SLOTS=16", "AF_PREFIX_ENTRIES=40"]]
+    with tempfile.TemporaryDirectory() as t:
+        exe = os.path.join(t, "plan")
+        subprocess.run([cxx, "-std=c++17", "-O2", "-I" + os.path.join(ROOT, "include")] + [os.path.join(ROOT, "src/af", f) for f in ("af_scratch_arena.cpp", "af_mem.cpp", "af_knobs.cpp")]
+                       + [os.path.join(ROOT, "tests/test_af_mem.cpp"), "-o", exe], check=True)
+        for case in cases:
+            cfg = mp.make_config([k.split("=") for k in case], [])
+            args = [f"{v}={cfg[k]}" for k, v in names.items()] + [f"pages={cfg['AF_POOL_TOKENS'] // 256}", f"streamed={int(mp.streamed(cfg))}"]
+            for r in (0, 1):
+                early, _, _ = mp.early_items(T, cfg, r, table)
+                plan_ = mp.plan_rank(T, dict(cfg, AF_MEM_DEBT=1), r, table, 118.9, 4.3)
+                out = subprocess.run([exe, "--items", f"rank={r}"] + args, capture_output=True, text=True, check=True).stdout
+                have = {"early": {}, "late": {}}
+                for line in out.splitlines():
+                    kind, name, nb = line.split()
+                    have[kind][name] = int(nb)
+                assert have["early"] == {k: v for k, v in early.items() if k not in ("weights", "vision")}, (case, r)
+                assert sum(have["late"].values()) == plan_["debt"], (case, r)
+                out = subprocess.run([exe, "--weights", f"rank={r}"] + args, input=tensors, capture_output=True, text=True, check=True).stdout.split()
+                assert out[0] == "weights" and abs(int(out[1]) - early["weights"]) < 32 * MiB, (case, r, int(out[1]) - early["weights"])
+                assert abs(int(out[3]) - early.get("vision", 0)) < MiB, (case, r)
 
 
 if __name__ == "__main__":

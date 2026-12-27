@@ -43,7 +43,7 @@ DEFAULTS = {
     "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
     "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_HTTP_WORKERS": 2,
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
-    "AF_SHADOW_SYMMETRIC": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 0,
+    "AF_SHADOW_SYMMETRIC": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
     "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_PREFILL_YIELD": 0, "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0,
     "NC_PREFILL_BF16_SHADOW": 2, "NC_FITQ2_PCA_U8_SHADOW": 1, "NC_FITQ2_OPTC_SHADOW": 1, "NC_FITQ2_TP2_VISION_RANK1": 1,
@@ -718,7 +718,7 @@ def image_embeddings(cfg):
     per = (cfg["PLAN_IMAGE_SIDE"] // 28) ** 2
     rows = cfg["PLAN_IMAGES"] * per
     if cfg["AF_IMG_EMBED_WINDOW"]:
-        rows = min(rows, cfg["AF_CHUNK"] + 2 * per)
+        rows = min(rows, cfg["AF_CHUNK"] + 3 * per)                  # AfImgWindow::capacity()
     return rows * D * 2
 
 
@@ -745,8 +745,9 @@ def plan_rank(T, cfg, rank, table, idle_gib, residual_gib, avail_cap=None):
     idle = int(idle_gib * GiB)
     at_admission = idle - sum(early.values()) - rows["residual"]
     debt = 0
-    if cfg["AF_MEM_DEBT"]:
-        debt = sum(late.values()) + sum(image.values()) + cfg["AF_MEM_DEBT_MIB"] * MiB
+    if cfg["AF_MEM_DEBT"]:                                           # af_mem_late(): the engine knows neither HTTP workers nor sessions
+        known = dict(late, http=int((HTTP_WORKER_MIB * 2 + IMAGE_RING_MIB) * MiB) if rank == 0 else 0, sessions=0)
+        debt = sum(known.values()) + sum(image.values()) + cfg["AF_MEM_DEBT_MIB"] * MiB
     budget = at_admission - debt if avail_cap is None else min(at_admission - debt, avail_cap)
     got = admit(budget, shadows, cfg)
     base = sum(rows.values())
@@ -896,7 +897,8 @@ def compare(path, plans, save):
         av = d.get("avail") or {}
         if "start" in av and av:
             last = list(av.values())[-1]
-            residual[r] = (int(av["start"]) - int(last) - sum(have.values())) / GiB
+            http = 0 if list(av)[-1] == "ready" else want.get("http", 0)  # the server starts its workers after the engine
+            residual[r] = (int(av["start"]) - int(last) - sum(have.values()) - http) / GiB
             print(f"  not counted by the engine since its start: {residual[r]:.2f} GiB (planned residual {want['residual'] / GiB:.2f})")
     if save:
         if None in residual:

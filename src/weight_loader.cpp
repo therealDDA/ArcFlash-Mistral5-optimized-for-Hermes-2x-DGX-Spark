@@ -2,7 +2,7 @@
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
-#include "af_knobs.h" // [AF:AF_VISION_RESIDENCY]
+#include "af_mem.h" // [AF:MEM]
 #include "af_vision_stream.h" // [/AF]
 
 #include <algorithm>
@@ -332,6 +332,14 @@ public:
     // [AF:AF_VISION_RESIDENCY] file of a tensor and its position there
     int      file(const TensorView& tv) const { return shards_[tv.shard_idx].fd; }
     uint64_t file_offset(const TensorView& tv) const { return shards_[tv.shard_idx].data_start + tv.data_off; }
+    // [/AF]
+    // [AF:AF_MEM_ADMIT]
+    std::vector<AfTensorSize> sizes() const {
+        std::vector<AfTensorSize> out;
+        out.reserve(tensors_.size());
+        for (const auto& [name, tv] : tensors_) out.push_back({name, tv.data_size, tv.shape.empty() ? 1 : tv.shape[0]});
+        return out;
+    }
     // [/AF]
 
     const uint8_t* ptr(const TensorView& tv) const {
@@ -1641,6 +1649,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
 
     SafetensorsArchive arc;
     if (!arc.open_dir(rt.model_dir)) return false;
+    if (g_af_admit && !g_af_admit(cfg, arc.sizes())) return false; // [AF:AF_MEM_ADMIT] nothing is allocated yet [/AF]
 
     const bool is_fitq2 = (arc.find("output.weight.streams") != nullptr);
     if (is_fitq2 && rank == 0) {

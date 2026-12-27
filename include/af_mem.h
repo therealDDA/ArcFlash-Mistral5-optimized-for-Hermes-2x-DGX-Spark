@@ -1,11 +1,16 @@
 #pragma once
-// Shared helpers of the ArcFlash memory code. Host only, no CUDA calls.
+// Memory plan of one rank and shared helpers of the ArcFlash memory code. Host only, no CUDA calls.
+// The formulas are those of tools/memplan.py, tests/test_af_memplan.py compares both. They describe Flash FITQ2 at TP=2.
 
 #include "af_knobs.h"
+#include "nc_config.h"
 
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace nc {
 
@@ -23,5 +28,54 @@ inline bool nc_env_on(const char* name, bool def) {
 
 // MemAvailable of /proc/meminfo in bytes, 0 when it cannot be read.
 uint64_t af_mem_available();
+
+using AfMemItems = std::vector<std::pair<std::string, uint64_t>>;  // item id of memplan.py -> bytes, in memplan's order
+uint64_t af_mem_sum(const AfMemItems& items);
+
+struct AfMemSetup {
+    ModelConfig cfg;
+    int      rank = 0;
+    int      max_batch = 16384, slots = 4, max_seq_len = 1048576, prefix_entries = 16, mtp_steps = 3;
+    int64_t  pool_pages = 8192;       // NC_KV_POOL_PAGES: 256 token pages of both ranks together
+    int64_t  kv_split = 0, union_tokens = 0;
+    bool     pca = true;              // PCA draft head file present
+    int      arena = 0;               // AF_SCRATCH_ARENA
+    bool     canary = false, moe_early = false, seq_trunk = false, prefill_yield = false;
+    bool     ws_lazy = false;
+    bool     vision = true;           // the checkpoint has a vision tower
+    int      vision_rank = 1;
+    bool     vis_compact = false, vis_alias = false, vis_streamed = false;
+    int64_t  debt_mib = 0;            // AF_MEM_DEBT_MIB
+
+    bool vision_here() const { return vision && rank == vision_rank; }
+};
+// Everything except model paths and `pca`, from the knobs and the environment.
+AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg);
+
+// Everything allocated before the optional shadows are chosen, except weights and vision tower. Empty with `err` set on a bad arena.
+AfMemItems af_mem_early(const AfMemSetup& s, std::string& err);
+// Allocated after that: what AF_MEM_DEBT=1 keeps free on top of the reserve. The last item is AF_MEM_DEBT_MIB.
+AfMemItems af_mem_late(const AfMemSetup& s);
+
+// Resident bytes of one checkpoint tensor on this rank, before anything is loaded. Added up over all tensors, the result is within
+// 0.02 % of the exact sum of memplan.py. `rows` is the first dimension of the tensor's shape.
+uint64_t af_mem_tensor_bytes(const AfMemSetup& s, const std::string& name, uint64_t bytes, int64_t rows);
+uint64_t af_mem_draft_head_bytes(const AfMemSetup& s);  // not in the checkpoint: the PCA draft head, or an MXFP4 copy of the LM head
+
+// Order of the optional shadows from AF_SHADOW_ORDER: 0 = BF16, 1 = u8 rerank, 2 = INT8 matrices. False when a name is wrong or missing.
+bool af_shadow_order(const std::string& text, int order[3]);
+
+// One tensor of the checkpoint headers. The loader calls g_af_admit, when set, before it allocates anything, and stops on false.
+struct AfTensorSize {
+    std::string name;
+    uint64_t    bytes = 0;
+    int64_t     rows  = 0;
+};
+extern std::function<bool(const ModelConfig&, const std::vector<AfTensorSize>&)> g_af_admit;
+
+uint64_t af_fitq_workspace_bytes(int max_batch);  // one stream workspace of src/kernels/fitq_kernels.cu
+int      fitq_workspace_sets();                   // sets allocated now (fitq_kernels.cu)
+
+std::string af_mem_text(const AfMemItems& items);  // "kv 17.93, scratch 6.14 GiB", items above 0.05 GiB
 
 } // namespace nc

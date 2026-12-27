@@ -224,6 +224,16 @@ private:
     // May a RUNTIME switch that needs `feature` (AF_AR_EARLY, AF_AR_PAUSE) be used now? Always without the arena
     bool        af_arena_allows(uint32_t feature) const { return !af_sa_on_ || (af_sa_.features() & feature) == feature; }
     size_t      af_vision_work_bytes() const;               // work buffers of the largest image, 0 without a tower on this rank
+    // memory plan, src/af/mem_report.cu
+    void        af_mem_mark(const char* when);              // AF_MEM_REPORT: remembers MemAvailable
+    void        af_mem_begin(const RuntimeConfig& rt);
+    bool        af_mem_admit(const RuntimeConfig& rt, const ModelConfig& cfg, const std::vector<AfTensorSize>& tensors);
+    bool        af_mem_exchange(int64_t mine, int64_t& peer);
+    int         af_shadow_step(int i);
+    size_t      af_shadow_avail(size_t avail) const;        // memory the optional shadows may use, from MemAvailable
+    void        af_mem_note(const char* id, uint64_t bytes);  // memory that only its owner knows, for the report
+    void        af_mem_report(const char* when);
+    void        af_mem_request();
     // vision tower, src/af/mem_vision.cu
     void        af_vision_bind();
     bool        af_vision_worker(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
@@ -717,6 +727,10 @@ private:
     int  af_dbg_      = 0;                       // debug modes, 0 = af_phase() does nothing
     int  af_dbg_phase_ = -1;                     // phase entered last, -1 = unknown
     uint64_t af_dbg_steps_[AF_PHASE_COUNT] = {};
+    AfMemItems af_mem_marks_, af_mem_shadows_, af_mem_notes_;
+    int      af_shadow_kinds_[3] = {0, 1, 2};
+    uint64_t af_shadow_cut_ = 0, af_shadow_mark_ = 0;
+    int      af_mem_requests_ = 0;
     std::string af_vision_error_;               // why encode_vision_image() returned false [/AF]
 };
 

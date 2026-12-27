@@ -8240,7 +8240,15 @@ void warmup_fitq_workspace() {
     ensure_optc_256x128_smem_attr();
 }
 
-void bind_fitq_workspace(cudaStream_t stream) { (void)get_fitq_ws(stream); } // [AF:AF_FITQ_WS_LAZY] [/AF]
+// [AF:AF_FITQ_WS_LAZY]
+void bind_fitq_workspace(cudaStream_t stream) { (void)get_fitq_ws(stream); }
+int fitq_workspace_sets() {
+    std::lock_guard<std::mutex> lk(g_fitq_ws_mu);
+    int n = 0;
+    for (const auto& w : g_fitq_ws) n += w.d_sk_arrive != nullptr;
+    return n;
+}
+// [/AF]
 
 void launch_fitq_expand_optc_s8(
     const LinearWeight& W,

@@ -764,6 +764,7 @@ void NemoChonkEngine::free_scratchpads() {
 }
 
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
+    af_mem_mark("start"); // [AF:AF_MEM_REPORT] [/AF]
     device_ = detect_device(0);
     NC_CUDA_CHECK(cudaSetDevice(device_.device_id));
     std::printf("[engine] Target GPU: %s (SM %d.%d, %d SMs, %.1f GiB) -> Profile: %s\n",
@@ -834,9 +835,14 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         rt_eff.enable_sharded_lm_head = want_shard && tp_.rdma_active();
     }
 
+    // [AF:AF_MEM_ADMIT]
+    af_mem_mark("connected");
+    af_mem_begin(rt_eff);
+    // [/AF]
     if (!load_nemochonk_weights(rt_eff, weights_, main_stream_)) {
         return false;
     }
+    af_mem_mark("weights"); // [AF:AF_MEM_REPORT] [/AF]
 
     has_vision_    = (weights_.vision && weights_.vision->loaded);
     remote_vision_ = false;
@@ -1124,7 +1130,9 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         mtp_cache_only_graph_enabled_ = env_bool("NC_MTP_CACHE_ONLY_GRAPH", trunk_graph_enabled_);
     }
 
+    af_mem_mark("state"); // [AF:AF_MEM_REPORT] [/AF]
     allocate_scratchpads();
+    af_mem_mark("scratch"); // [AF:AF_MEM_REPORT] [/AF]
     prepare_prefill_dense_weights();
     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
 
@@ -1139,6 +1147,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     std::printf("[engine] Ready! Total resident GPU memory: %.2f GiB (%d concurrent slots, mode_tag=0x%x)\n",
                 total_gib, actual_slots, prefill_numeric_mode_tag_);
     std::fflush(stdout);
+    af_mem_report("ready"); // [AF:AF_MEM_REPORT] [/AF]
     return true;
 }
 
@@ -1251,6 +1260,10 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         }
     }
 
+    // [AF:AF_SHADOW_ORDER] the three blocks below, 0 = BF16, 1 = u8, 2 = INT8 matrices, run in this order upstream
+    for (int af_i = 0, af_kind = 0; (af_kind = af_shadow_step(af_i)) >= 0; ++af_i) {
+    if (af_kind == 0) {
+    // [/AF]
     // 2. Round 3 Bet 1A: Strict Bitwise VRAM-Gated BF16 Shadow Residency (default: auto)
     //    Run BEFORE BF16 cuBLAS warmup so warmup exercises resident shadows directly (zero throwaway dequant!).
     const char* env_sh = std::getenv("NC_PREFILL_BF16_SHADOW");
@@ -1280,6 +1293,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                 }
             }
         }
+        avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
         size_t spark_reserve_bytes = 12ULL * 1024 * 1024 * 1024;
         if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
             double rg = std::atof(er);
@@ -1354,6 +1368,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     admitted, admitted_bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
+    } else if (af_kind == 1) { // [AF:AF_SHADOW_ORDER] [/AF]
     // 2B. Round 11 Bet #2: 0-ULP Row-Contiguous uint8_t Shadow for FITQ2 fq6 PCA-256 Rerank (704 MiB/rank)
     if (weights_.lm_head.mode == WeightQuantMode::FITQ2 &&
         weights_.lm_head.fitq_code == FitqCode::FQ6 &&
@@ -1378,6 +1393,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     }
                 }
             }
+            avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
             size_t spark_floor = 11ULL * 1024 * 1024 * 1024 + 512ULL * 1024 * 1024;
             if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
                 double rg = std::atof(er);
@@ -1405,6 +1421,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         }
     }
 
+    } else { // [AF:AF_SHADOW_ORDER] [/AF]
     // 2C. Round 11 Bet #3 Stage 3D: Selective High-ms/GiB Option-C INT8 Shadow Residency for FITQ2 Prefill
     //     Strictly preserves >= 12.2 GiB MemAvailable on Spark (and NC_KV_POOL_PAGES=2048 untouched!).
     //     Non-resident matrices (incl. 40L gdp.wqkv_gate = 82.5 MiB) transiently expand into scratch_.w_dequant (128 MiB)!
@@ -1427,6 +1444,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     }
                 }
             }
+            avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
             size_t spark_reserve = 13ULL * 1024 * 1024 * 1024 + 512ULL * 1024 * 1024;
             if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
                 double rg = std::atof(er);
@@ -1509,6 +1527,9 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                         avail / (1024.0 * 1024.0 * 1024.0), n_admit, bytes_admit / (1024.0 * 1024.0 * 1024.0));
         }
     }
+
+    } // [AF:AF_SHADOW_ORDER]
+    } // [/AF]
 
     // 3. Round 5 v5.0 (Both Track A & Track B): Complete cuBLAS BF16 warmup across ALL distinct
     //    dense (N, K) shape families + MoE router (BF16->F32) at aligned & unaligned M!

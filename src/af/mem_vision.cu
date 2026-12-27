@@ -116,6 +116,7 @@ bool NemoChonkEngine::af_vision_reply() {
 
 // Start of a request, on both ranks
 void NemoChonkEngine::af_request_start() {
+    af_mem_request();
     if (weights_.vision && weights_.vision->af_stream) weights_.vision->af_stream->idle();
 }
 
