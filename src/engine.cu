@@ -658,6 +658,11 @@ void NemoChonkEngine::allocate_scratchpads() {
         const bool is_fitq2_tp2_alloc = (tp_.world() == 2) && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
         const int max_loc_k_alloc     = is_fitq2_tp2_alloc ? 2048 : 1024;
         scratch_.dist_max_pairs_cap   = 16384; // Supports up to B=4 K=4 K_local=1024 (<132 KiB << 2 MiB RDMA slot!)
+        // [AF:AF_PAIR_CAP_FIX] Pairs above the cap are dropped and leave stale logits in the verifier. A batch has at most
+        // 32 - B proposals with 1024 candidates per rank each, so 32768 pairs (263 KB of a 2 MiB slot) always suffice.
+        // The buffer below already has 65536 entries at TP=2.
+        if (is_fitq2_tp2_alloc && af(AF_PAIR_CAP_FIX)) scratch_.dist_max_pairs_cap = 32768;
+        // [/AF]
         scratch_.dist_local_pairs     = static_cast<RdmaSparsePair*>(alloc(static_cast<size_t>(std::max(max_logits_rows * max_loc_k_alloc, scratch_.dist_max_pairs_cap)) * sizeof(RdmaSparsePair)));
         scratch_.dist_local_cnts      = static_cast<int32_t*>(alloc(static_cast<size_t>(max_logits_rows) * sizeof(int32_t)));
         scratch_.dist_row_prop_slots  = static_cast<int32_t*>(alloc(static_cast<size_t>(max_logits_rows) * sizeof(int32_t)));
@@ -2778,7 +2783,7 @@ bool NemoChonkEngine::run_lm_head_verify_dist(
         tp_.is_master() ? scratch_.pv_scratch.tile_best_id  : nullptr,
         tp_.is_master() ? scratch_.dist_single_lgt          : nullptr,
         tp_.is_master() ? scratch_.dist_target_lgt          : nullptr,
-        main_stream_);
+        main_stream_, scratch_.dist_max_pairs_cap);
 
     if (tp_.is_master()) {
         launch_dist_pv_k3_verify(
@@ -7387,7 +7392,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                 tp_.is_master() ? scratch_.pv_scratch.tile_best_id  : nullptr,
                 tp_.is_master() ? scratch_.dist_single_lgt          : nullptr,
                 tp_.is_master() ? scratch_.dist_target_lgt          : nullptr,
-                main_stream_);
+                main_stream_, scratch_.dist_max_pairs_cap);
             if (tp_.is_master()) {
                 launch_dist_pv_k3_verify(
                     B, tp_.world(), scratch_.d_pv_lanes, scratch_.draft_arena,
@@ -7966,7 +7971,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                 tp_.is_master() ? scratch_.pv_scratch.tile_best_id  : nullptr,
                 tp_.is_master() ? scratch_.dist_single_lgt          : nullptr,
                 tp_.is_master() ? scratch_.dist_target_lgt          : nullptr,
-                main_stream_);
+                main_stream_, scratch_.dist_max_pairs_cap);
             if (tp_.is_master()) {
                 launch_dist_pv_k3_verify(
                     1, tp_.world(), scratch_.d_pv_lanes, scratch_.draft_arena,
@@ -8867,7 +8872,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
             tp_.is_master() ? scratch_.pv_scratch.tile_best_id  : nullptr,
             tp_.is_master() ? scratch_.dist_single_lgt          : nullptr,
             tp_.is_master() ? scratch_.dist_target_lgt          : nullptr,
-            main_stream_);
+            main_stream_, scratch_.dist_max_pairs_cap);
         if (tp_.is_master()) {
             launch_dist_pv_k3_verify(
                 B, tp_.world(), scratch_.d_pv_lanes, scratch_.draft_arena,
@@ -13764,6 +13769,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             can_use_pca && weights_.pca_draft_head.enabled && (weights_.pca_draft_head.rank == 256) &&
             tp4_mtp_graph_enabled_ && enable_dist_stoch_verify_ && (env_stop_gate_pmax <= 0.0f);
 
+        // [AF:AF_KV_RESERVE_FIX] Draft tokens each lane has pages for. The graphs pick depths on the GPU and would otherwise
+        // write rows past the reserved pages when the pool runs dry.
+        const bool af_res_fix = af(AF_KV_RESERVE_FIX) != 0;
+        std::vector<int> af_k_res(B, 99);
+        // [/AF]
         if (paged_kv_enabled_) {
             const int v6_k_res    = is_fitq2_tp2_dec ? 5 : 4;
             const int multi_k_res = is_fitq2_tp2_dec ? 4 : 3;
@@ -13776,7 +13786,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (!ensure_slot_kv_pages(s, pos_before[b] + k_need + 2, main_stream_)) {
                     if (k_need > used_k[b] && ensure_slot_kv_pages(s, pos_before[b] + used_k[b] + 2, main_stream_)) {
                         // Fall back to non-expanded used_k[b]
+                        if (af_res_fix) af_k_res[b] = used_k[b]; // [AF:AF_KV_RESERVE_FIX]
                     } else {
+                        if (af_res_fix) can_v7_fused_multi = false; // [AF:AF_KV_RESERVE_FIX]
                         used_k[b] = 0;
                         gpu_drafted_k[b] = 0;
                         lane_k_sparse[b] = 0;
@@ -13882,6 +13894,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (env_cond_fixed_k >= 1 && env_cond_fixed_k <= k_cap_v6) {
                 k_max_c = std::min(env_cond_fixed_k, depth_in[0].kv_headroom);
             }
+            k_max_c = std::min(k_max_c, af_k_res[0]); // [AF:AF_KV_RESERVE_FIX]
             const bool long_ctx_c = (pos_before[0] + 2 > dsa_topk) || (mtp_base_pos[0] + 1 > dsa_topk);
             if (!long_ctx_c) {
                 // Clamp k_max_c so neither trunk (pos_before + k + 1) nor MTP (mtp_base_pos + k) crosses 2048!
@@ -13981,6 +13994,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             for (int b = 0; b < B; ++b) {
                 int km = std::min(multi_k_cap, depth_in[b].kv_headroom);
                 if (env_multi_fixed_k >= 1 && env_multi_fixed_k <= 3) km = std::min(env_multi_fixed_k, depth_in[b].kv_headroom);
+                km = std::min(km, af_k_res[b]); // [AF:AF_KV_RESERVE_FIX]
                 bool is_l = (pos_before[b] + 2 > dsa_topk) || (mtp_base_pos[b] + 1 > dsa_topk);
                 if (is_l) {
                     any_long = true;
