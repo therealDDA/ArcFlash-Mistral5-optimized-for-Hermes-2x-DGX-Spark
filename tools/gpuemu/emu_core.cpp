@@ -271,6 +271,9 @@ static int cta_run(Cta* c) {
     }
 }
 
+// readers of each 4 shared bytes, stored behind the writer cells
+struct RaceRead { u32 epoch, warps; };
+static RaceRead* race_reads(Cta* c) { return (RaceRead*)(c->race + c->cap_smem / 4 + 4); }
 struct CtaPool { std::mutex mu; std::vector<Cta*> free_; } g_pool;
 static Cta* cta_get(u32 nthr, u32 ssize) {
     {
@@ -288,7 +291,7 @@ static Cta* cta_get(u32 nthr, u32 ssize) {
     if (c->stacks == MAP_FAILED || m == MAP_FAILED) die("out of memory for CTA contexts");
     m = (u8*)(((u64)m + 65535) & ~65535ull);
     c->sm = m; c->sms = m + c->cap_smem + 65536;
-    c->race = opt.race ? (RaceCell*)calloc(c->cap_smem / 4 + 4, sizeof(RaceCell)) : nullptr;
+    c->race = opt.race ? (RaceCell*)calloc(c->cap_smem / 4 + 4, sizeof(RaceCell) + sizeof(RaceRead)) : nullptr;
     c->warps = new Warp[(c->cap_thr + 31) / 32](); c->thr = new Thr[c->cap_thr]();
     return c;
 }
@@ -303,7 +306,7 @@ static Cta* cta_start(Grid* g, u32 idx) {
     c->nthr = c->live = nthr; c->nwarp = (nthr + 31) / 32; c->bar_arrived = 0; c->bar_epoch = 1; c->progress = 0; c->ssize = ssize; c->stall_us = 0; c->cur = nullptr;
     c->rng = opt.seed * 0x9E3779B97F4A7C15ull + idx * 0xD1B54A32D192ED03ull + 1;
     if (ssize) { memset(c->sm, opt.poison ? POISON_SHM : 0, ssize); memset(c->sms, SM_UNINIT, ssize); }
-    if (c->race) memset(c->race, 0, (ssize / 4 + 1) * sizeof(RaceCell));
+    if (c->race) { memset(c->race, 0, (ssize / 4 + 1) * sizeof(RaceCell)); memset(race_reads(c), 0, (ssize / 4 + 1) * sizeof(RaceRead)); }
     if (opt.order) { if (!c->foot) c->foot = new FootLine[64]; for (int i = 0; i < 64; i++) c->foot[i].page = ~0ull; }
     for (u32 w = 0; w < c->nwarp; w++) {
         Warp* W = &c->warps[w]; u32 n = std::min(32u, nthr - 32 * w);
@@ -612,7 +615,7 @@ void core_init() {
         opt.workers = env_i("EMU_WORKERS", 0); opt.serial = env_i("EMU_SERIAL", 0); opt.seed = (unsigned)env_i("EMU_SEED", 1); if (!opt.seed) opt.seed = 1;
         opt.cta_order = env_pick("EMU_CTA_ORDER", {"fwd", "rev", "rand"}, 0); opt.thr_order = env_pick("EMU_THREAD_ORDER", {"fwd", "rev", "rand"}, 0);
         opt.streams = env_pick("EMU_STREAMS", {"eager", "async", "lazy", "rand"}, 0); opt.fatal = !env_pick("EMU_ON_ERROR", {"abort", "continue"}, 0);
-        opt.warn_uninit = env_pick("EMU_UNINIT", {"off", "warn", "error"}, 1); opt.poison = env_i("EMU_POISON", 1); opt.track_init = env_i("EMU_TRACK_INIT", 0); opt.race = env_i("EMU_RACE", 0);
+        opt.warn_uninit = env_pick("EMU_UNINIT", {"off", "warn", "error"}, 1); opt.poison = env_i("EMU_POISON", 1); opt.track_init = env_i("EMU_TRACK_INIT", 0); opt.race = env_i("EMU_RACE", 0); opt.fair = env_pick("EMU_WARPS", {"run", "fair"}, 0);
         opt.verbose = env_i("EMU_VERBOSE", 0); opt.profile = env_i("EMU_PROFILE", 0); opt.hang_sec = env_i("EMU_HANG_SEC", 120); opt.devices = env_i("EMU_DEVICES", 1); opt.jit_jobs = env_i("EMU_JIT_JOBS", 4); opt.ats = env_i("EMU_ATS", 0); opt.lockstep = env_pick("EMU_LOCKSTEP", {"off", "cp", "full"}, 2); opt.order = env_i("EMU_ORDER", 0);
         const char* r = getenv("EMU_RESIDENCY"); if (r && strcmp(r, "hw")) { opt.hw_residency = 0; opt.max_resident = atoi(r); }
         const char* h = getenv("EMU_HOME"); if (h) opt.home = h; else { Dl_info di{}; dladdr((void*)&core_init, &di); std::string p = di.dli_fname ? di.dli_fname : "."; opt.home = p.substr(0, p.rfind('/')); }
@@ -677,7 +680,7 @@ void emu_warp_sync(Thr* t, u32 pc, u32 mask, void (*fn)(Warp*, u32, const void*)
     }
     if (!g) { if (w->ngrp == 32) die("too many warp level operations in flight"); g = &w->grp[w->ngrp++]; g->arrived = 0; g->pc = pc; g->mask = mask; g->fn = fn; g->aux = aux; }
     g->arrived |= bit;
-    if (g->arrived == need) { complete(w, g, need); return; }
+    if (g->arrived == need) { complete(w, g, need); if (EMU_UNLIKELY(opt.fair)) emu_ctx_switch(&t->sp, t->c->sched_sp); return; }
     w->ready &= ~bit; switch_out(t);
 }
 void emu_bar(Thr* t, u32 id, u32 pc) {
@@ -720,26 +723,25 @@ void emu_cp_wait(Thr* t, u32 keep, u32 pc) {
         CpAsync* e = &t->cp[i]; if (e->group >= done) { if (i != j) t->cp[j] = *e; j++; continue; }
         if (e->src && memcmp(e->src, e->data, e->size) && warn_once(t, e->pc, 0x1000)) report(0, "global source of a cp.async changed between issue and wait (data race)\n    %s", where(t, e->pc).c_str());
         memcpy(t->sm + e->dst, e->data, e->size); memset(t->sms + e->dst, SM_INIT, e->size);
-#define RC c->race
-        if (Cta* c = t->c; RC) for (u32 a = e->dst; a < e->dst + e->size; a += 4) RC[a >> 2] = {c->bar_epoch, (u16)(t->lin + 1), (u16)t->w->wepoch};
-#undef RC
+        emu_race_check(t, e->dst, e->size, 1, e->pc);
     }
     t->cp_n = j;
 }
 // Shared memory races: a word written by another thread may only be read (or overwritten) after a synchronisation that
 // covers both threads: any warp level rendezvous inside one warp, a CTA barrier otherwise.
 void emu_race_check(Thr* t, u32 a, u32 n, u32 store, u32 pc) {
-    Cta* c = t->c; if (!c->race) return;
+    Cta* c = t->c; if (!c->race || n < 4) return;
+    const u32 wbit = 1u << (t->lin >> 5); const u16 me = (u16)(t->lin + 1);
+    auto say = [&](const char* what, u32 x, const char* how, u32 who) {
+        if (warn_once(t, pc, 0x2000 | store)) report(opt.race > 1, "shared memory race: %s of 0x%x %s %u in the same barrier interval\n    %s", what, x, how, who, where(t, pc).c_str());
+    };
     for (u32 x = a & ~3u; x < a + n; x += 4) {
-        RaceCell* r = &c->race[x >> 2]; u16 me = (u16)(t->lin + 1);
-        if (r->w_tid && r->w_tid != me && r->w_epoch == c->bar_epoch && n >= 4) {
-            bool same = ((r->w_tid - 1) >> 5) == (t->lin >> 5);
-            if (!same || r->w_wepoch == (u16)t->w->wepoch) {
-                bool eq = store; // overwriting is benign only when the value does not change; the caller cannot tell, so report it as a warning
-                if (warn_once(t, pc, 0x2000 | eq)) report(0, "shared memory race: %s of 0x%x written by thread %u in the same barrier interval\n    %s", store ? "write" : "read", x, r->w_tid - 1, where(t, pc).c_str());
-            }
-        }
-        if (store && n >= 4) *r = {c->bar_epoch, me, (u16)t->w->wepoch};
+        RaceCell* r = &c->race[x >> 2]; RaceRead* q = race_reads(c) + (x >> 2);
+        if (r->w_tid && r->w_tid != me && r->w_epoch == c->bar_epoch && (((r->w_tid - 1) ^ t->lin) >> 5 || r->w_wepoch == (u16)t->w->wepoch))
+            say(store ? "write" : "read", x, "written by thread", r->w_tid - 1);
+        if (q->epoch != c->bar_epoch) *q = {c->bar_epoch, 0};
+        if (store) { if (u32 o = q->warps & ~wbit) say("write", x, "that was read by warp", __builtin_ctz(o)); *r = {c->bar_epoch, me, (u16)t->w->wepoch}; }
+        else q->warps |= wbit;
     }
 }
 

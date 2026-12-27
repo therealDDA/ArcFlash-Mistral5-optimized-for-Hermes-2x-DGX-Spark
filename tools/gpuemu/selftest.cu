@@ -220,6 +220,7 @@ __global__ void bug_shared_oob(uint32_t* o, int n) { __shared__ uint32_t s[32]; 
 __global__ void bug_shared_uninit(uint32_t* o) { __shared__ uint32_t s[64]; s[threadIdx.x] = 1; __syncthreads(); o[threadIdx.x] = s[threadIdx.x * 2]; }
 __global__ void bug_cp_nowait(const uint32_t* x, uint32_t* o) { __shared__ __align__(16) uint32_t s[128]; int t = threadIdx.x; uint32_t p = (uint32_t)__cvta_generic_to_shared(&s[t * 4]); asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\ncp.async.commit_group;" ::"r"(p), "l"(x + t * 4) : "memory"); __syncthreads(); o[t] = s[t * 4]; }
 __global__ void bug_diverge(uint32_t* o) { int t = threadIdx.x; uint32_t v = t; if (t & 1) { v = __shfl_sync(~0u, v, 0); o[t] = v + 1; } else { v = __shfl_xor_sync(~0u, v, 2) * 3; o[t] = v; } }
+__global__ void bug_war(uint32_t* o) { __shared__ uint32_t s[64]; int t = threadIdx.x; s[t] = t; __syncthreads(); o[t] = s[t < 32 ? 40 : 13]; if (t == 13) s[13] = 7; }
 __global__ void bug_race(uint32_t* o) { __shared__ uint32_t s[64]; int t = threadIdx.x; s[t] = t; o[t] = s[(t + 32) & 63]; }
 __global__ void bug_spin(volatile uint32_t* f) { while (*f == 0) {} }
 __global__ void bug_deadlock(uint32_t* o) { if (threadIdx.x < 16) __syncthreads(); else __syncwarp(~0u); o[threadIdx.x] = 1; }
@@ -248,6 +249,7 @@ static std::vector<Case> cases() {
         {"uninitialised device read", "EMU_TRACK_INIT=1", "uninitialised device memory", [=] { ok_copy<<<1, 32>>>(dmal<uint32_t>(64), buf()); return 97; }},
         {"cp.async without a wait", "", "before cp.async.wait", [=] { bug_cp_nowait<<<1, 32>>>(buf(), buf()); return 0; }},
         {"warp divergence at .sync", "", "warp divergence", [=] { bug_diverge<<<1, 32>>>(buf()); return 0; }},
+        {"shared word overwritten while another warp may still read it", "EMU_RACE=2", "that was read by warp", [=] { bug_war<<<1, 64>>>(buf()); return 97; }},
         {"shared race without a barrier", "EMU_RACE=1", "shared memory race", [=] { bug_race<<<1, 64>>>(buf()); return 97; }},
         {"half a warp at a barrier, half at a syncwarp", "", "deadlock", [=] { bug_deadlock<<<1, 32>>>(buf()); return 0; }},
         {"endless poll", "EMU_HANG_SEC=2", "no progress", [=] { bug_spin<<<1, 32>>>(buf()); return 0; }},
