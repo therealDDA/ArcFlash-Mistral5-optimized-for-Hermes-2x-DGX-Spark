@@ -6,6 +6,7 @@
 #include "af_knobs.h"
 #include "af_multi_decide.cuh"
 #include "af_multi_decide.h"
+#include "af_pf_quantum.h"
 
 #include <algorithm>
 #include <array>
@@ -724,7 +725,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     // + 17.72 MiB persistent Vision embedding slab (eliminates ALL hot-path admission cudaMalloc stalls!)
     scratch_.slot_mtp_hidden     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(max_slots_i) * D * sizeof(__nv_bfloat16)));
     scratch_.slot_prev_chunk_h   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(max_slots_i) * D * sizeof(__nv_bfloat16)));
-    const int cursor_max_t       = std::min(fitq2_tp4_seq ? 4096 : 2048, B);
+    const bool af_pf_tp2_alloc   = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && tp_.world() == 2 && af(AF_PF_CURSOR_TP2) != 0; // [AF:AF_PF_CURSOR_TP2]
+    const int cursor_max_t       = std::min((fitq2_tp4_seq || af_pf_tp2_alloc) ? 4096 : 2048, B);
     scratch_.cursor_max_t        = cursor_max_t;
     scratch_.cursor_wide_streams = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(cursor_max_t) * 3 * D * sizeof(__nv_bfloat16)));
     scratch_.cursor_d_tokens     = static_cast<int*>(alloc(static_cast<size_t>(cursor_max_t) * sizeof(int)));
@@ -12084,6 +12086,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     double pf_cls_r_small[3]   = {1.25, 1.25, 1.25};
     double pf_deficit_ms       = 0.0;
     int    pf_last_q_bucket    = -1;
+    // [AF:AF_PF_CURSOR_TP2] The cost table of the v2 cursor was fitted at TP=4. Start at twice that and let it adapt.
+    const bool   af_pf_tp2     = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && tp_.world() == 2 && af(AF_PF_CURSOR_TP2) != 0;
+    const double af_pf_r_max   = af_pf_tp2 ? 5.0 : 2.50;
+    double       af_dec_ema_ms = 0.0;
+    for (int c = 0; c < 3 && af_pf_tp2; ++c) { pf_cls_r[c] = 2.0; pf_cls_r_small[c] = 2.5; }
+    // [/AF]
 
     auto release_session_vision_bufs = [&](int s, ActiveSession& sess) {
         if (sess.d_all_img_embeds) {
@@ -12490,12 +12498,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const int cursor_cap_max = (scratch_.cursor_max_t > 0) ? scratch_.cursor_max_t : 2048;
         const int env_prefill_mixed_chunk = (env_prefill_mixed_chunk_raw > 0)
             ? std::max(64, std::min(cursor_cap_max, env_prefill_mixed_chunk_raw))
-            : ((is_fitq2_tp4_sched && env_fitq2_cursor_seq_sched) ? 2048 : 1024);
+            : (((is_fitq2_tp4_sched && env_fitq2_cursor_seq_sched) || af_pf_tp2) ? 2048 : 1024); // [AF:AF_PF_CURSOR_TP2]
         static const bool env_pf_cur_v2_flag = []() {
             const char* e = std::getenv("NC_PREFILL_CURSOR_V2");
             return e ? (std::atoi(e) != 0) : true;
         }();
-        const bool use_pf_cur_v2 = is_fitq2_tp4_sched && env_fitq2_cursor_seq_sched && env_pf_cur_v2_flag;
+        const bool use_pf_cur_v2 = ((is_fitq2_tp4_sched && env_fitq2_cursor_seq_sched) || af_pf_tp2) && env_pf_cur_v2_flag; // [AF:AF_PF_CURSOR_TP2]
         static const bool env_pf_cur_refit = []() {
             const char* e = std::getenv("NC_PREFILL_CURSOR_REFIT");
             return e ? (std::atoi(e) != 0) : true;
@@ -12585,6 +12593,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 q_bucket = 1; eff_q = env_pf_cur_q_c4; eff_cap = env_pf_cur_cap_c4;
             }
         }
+        // [AF:AF_PF_CURSOR_TP2]
+        if (use_pf_cur_v2 && af_pf_tp2) {
+            eff_q   = af_pf_quantum_ms(static_cast<int>(af(AF_PF_QUANTUM_FRAC)), af_dec_ema_ms);
+            eff_cap = 1.2 * eff_q;
+        }
+        // [/AF]
         if (cnt_decoding == 0) {
             pf_last_q_bucket = -1;
         } else {
@@ -12951,7 +12965,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         const double e = (q_ms - env_pf_cur_f) / (v2_pred_ms - env_pf_cur_f);
                         const double adj = std::clamp(1.0 + 0.25 * (e - 1.0), 0.80, 1.25);
                         for (int c = 0; c < 3; ++c) {
-                            if (v2_cls_cnt[c] > 0) cls_r_upd[c] = std::clamp(cls_r_upd[c] * adj, 0.40, 2.50);
+                            if (v2_cls_cnt[c] > 0) cls_r_upd[c] = std::clamp(cls_r_upd[c] * adj, 0.40, af_pf_r_max); // [AF:AF_PF_CURSOR_TP2]
                         }
                     }
                     if (env_pf_cur_log) {
@@ -12981,7 +12995,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             env_packed_prefill && (max_mtp_k == 0 || env_mtp_cache_only_pf_g))
         {
             const int mixed_packed_cap = (env_packed_max_rows_mixed_raw > 0)
-                ? env_packed_max_rows_mixed_raw : (is_fitq2_tp4_sched ? 512 : 1024);
+                ? env_packed_max_rows_mixed_raw : ((is_fitq2_tp4_sched || af_pf_tp2) ? 512 : 1024); // [AF:AF_PF_CURSOR_TP2]
             const int eff_packed_max_rows = std::min(
                 (cnt_decoding > 0) ? std::min(mixed_packed_cap, env_packed_max_rows) : env_packed_max_rows,
                 (scratch_.ffn_inter_rows > 0) ? scratch_.ffn_inter_rows : env_packed_max_rows);
@@ -13259,13 +13273,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (rem_plan > env_prefill_cursor_min_len && bucket_max >= env_prefill_cursor_min_len) {
                     const int n_blocks_dp = static_cast<int>(weights_.blocks.size());
-                    const double est_dec_ms = (q_bucket == 0) ? 34.5 : ((q_bucket == 1) ? 47.0 : 55.0);
+                    const double est_dec_ms = (af_pf_tp2 && af_dec_ema_ms > 0.0) ? af_dec_ema_ms // [AF:AF_PF_CURSOR_TP2]
+                        : ((q_bucket == 0) ? 34.5 : ((q_bucket == 1) ? 47.0 : 55.0));
                     const double max_sl_lim = (q_bucket == 0) ? eff_cap : (eff_cap + 0.5);
                     double sim_r_base[3] = {
                         std::clamp(pf_cls_r[0], 0.85, 1.15),
                         std::clamp(pf_cls_r[1], 0.85, 1.15),
                         std::clamp(pf_cls_r[2], 0.85, 1.15)
                     };
+                    for (int c = 0; c < 3 && af_pf_tp2; ++c) sim_r_base[c] = pf_cls_r[c]; // [AF:AF_PF_CURSOR_TP2]
                     struct ChunkEval { int t; double rob_wall; double max_sl; };
                     std::vector<ChunkEval> eval_cache;
                     eval_cache.reserve(40);
@@ -13476,7 +13492,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         const double e = (q_ms - env_pf_cur_f) / (v2_pred_ms - env_pf_cur_f);
                         const double adj = std::clamp(1.0 + 0.25 * (e - 1.0), 0.80, 1.25);
                         for (int c = 0; c < 3; ++c) {
-                            if (v2_cls_cnt[c] > 0) cls_r_upd[c] = std::clamp(cls_r_upd[c] * adj, 0.40, 2.50);
+                            if (v2_cls_cnt[c] > 0) cls_r_upd[c] = std::clamp(cls_r_upd[c] * adj, 0.40, af_pf_r_max); // [AF:AF_PF_CURSOR_TP2]
                         }
                     }
                     if (env_pf_cur_log) {
@@ -15497,6 +15513,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         auto t_prof_end = std::chrono::steady_clock::now();
         {
             double dec_ms = std::chrono::duration<double, std::milli>(t_prof_end - t_prof_0).count();
+            af_dec_ema_ms = af_pf_step_ema(af_dec_ema_ms, dec_ms); // [AF:AF_PF_CURSOR_TP2]
             if (env_adm_credit_pct >= 100) {
                 adm_credit_ms = std::max(adm_credit_ms, 1.0);
             } else {
