@@ -116,11 +116,21 @@ Upstream kernels known to need lockstep, found by running `tests/test_kernels.cu
 
 ### Known failure
 
-`round5_kernels` fails in its last check with the default options and passes with `EMU_WARPS=fair`. The kernel is wrong, not the emulator:
+`round5_kernels` fails in its last check with the default options. The same check, copied into a small program, passes with `EMU_WARPS=fair` and
+with `EMU_THREAD_ORDER=rev`. The kernel is wrong, not the emulator:
 `pca_finalize_sparse_draft_kernel` uses `s_dval[0]` first for the sum Z, which all threads read after a barrier, and then for the best key of
 warp 0, without a barrier in between. When warp 0 is far ahead, the other warps normalise with the wrong number. `EMU_RACE=1` names both
-instructions. On the GPU the window is a few thousand cycles long, so it is unlikely to be hit, but nothing excludes it. A separate array for the keys
-fixes it.
+instructions. On the GPU warp 0 has to finish its random race first, so a collision is unlikely, but nothing excludes it. A barrier before the
+second use, or a separate array for the keys, should fix it.
+
+### Coverage so far
+
+51 of the 57 suites have passed with `--no-bench`, all `fitq2_*` ones among them. Four of them (`layer_pattern`, `wide_residual`, `round6_dsa_prefill`,
+`round6_long_decode`) were not repeated after the last changes to the emulator. All `fitq2_*` suites, `gdp_rank3`, `relu2_and_router`,
+`round7_paged_kv_and_16lane`, `round10_dsa_shared_prefix`, `flash_p6_dsa_8h_dev` and `flash_r5_seq_prefill_parity` also ran with `EMU_RACE=1` without a warning. Not finished, because the shared machine was too slow for them: `p01_p02_block_verify_and_pca`,
+`round2_decode_and_smqa`, `round3_prefill_and_decode` (12000 to 20000 Monte Carlo launches each), `round4_gdp_and_moe`, `flash_r2_prefill_kernels`.
+Every check they reached passed. Of the hostile modes, only `EMU_LOCKSTEP=off` and `EMU_RACE=1` have been run over whole suites. `EMU_CTA_ORDER`,
+`EMU_THREAD_ORDER`, `EMU_TRACK_INIT`, `EMU_STREAMS` other than `eager` and `EMU_WIRE_US` have only been used on small programs or not at all.
 
 ## Limits of fidelity
 
