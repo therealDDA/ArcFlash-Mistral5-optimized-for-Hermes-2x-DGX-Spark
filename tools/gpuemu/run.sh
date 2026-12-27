@@ -45,6 +45,6 @@ one() {
 }
 export -f one; export B BIN ROOT LIMIT BENCH
 mapfile -t LIST < <("$BIN" --list 2>/dev/null | grep -E '^[a-z0-9_]+$'); SEL=(); IFS=, read -ra PATS <<< "$SUITES"
-for s in "${LIST[@]}"; do for p in "${PATS[@]}"; do [[ $s == $p ]] && { SEL+=("$s"); break; }; done; done
+for s in "${LIST[@]}"; do for p in "${PATS[@]}"; do [[ $s == ${p#test_} ]] && { SEL+=("$s"); break; }; done; done
 [[ ${#SEL[@]} -gt 0 ]] || { echo "no suite matches $SUITES"; printf '  %s\n' "${LIST[@]}"; exit 2; }
 printf '%s\n' "${SEL[@]}" | xargs -P "$P" -I{} bash -c 'one "$@"' _ {} "$@" && echo "all ${#SEL[@]} suites passed" || { echo "some suites failed, logs in $B/log"; exit 1; }

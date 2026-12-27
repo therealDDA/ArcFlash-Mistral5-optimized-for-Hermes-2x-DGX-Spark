@@ -5,6 +5,8 @@ B     ?= build/emu
 TEST  ?= tests/test_kernels.cu
 NAME  := $(basename $(notdir $(TEST)))
 OPT   ?= -O3
+CCACHE := $(shell command -v ccache 2>/dev/null)
+NVCC  ?= $(CCACHE) nvcc
 
 CUDA_INC := /usr/local/cuda/include
 INC      := -Iinclude -I$(CUDA_INC) -I$(EMU)
@@ -47,7 +49,6 @@ $(B)/%.o: src/%.cpp | $(B)
 $(B):
 	mkdir -p $@
 
-NVCC ?= nvcc
 -include $(wildcard $(B)/*.d)
 .SUFFIXES:
 .DELETE_ON_ERROR:

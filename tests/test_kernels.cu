@@ -13591,7 +13591,8 @@ static bool suite_enabled(const char* fn) {
     std::string pats(g_suites);
     for (size_t p = 0; p <= pats.size();) {
         size_t c = std::min(pats.find(',', p), pats.size());
-        if (fnmatch(pats.substr(p, c - p).c_str(), name, 0) == 0) return true;
+        const std::string pat = pats.substr(p, c - p);
+        if (fnmatch(pat.c_str(), name, 0) == 0 || fnmatch(pat.c_str(), fn, 0) == 0) return true;
         p = c + 1;
     }
     return false;
