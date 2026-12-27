@@ -126,6 +126,18 @@ static void arena_init() {
 }
 bool in_arena(const void* p) { return (u64)p - (u64)emu_arena < ARENA; }
 
+// Junk for new device memory. Large buffers map a file of junk copy-on-write, so they cost host memory only where they are
+// written: an engine allocates several times what a small test touches.
+static void fill_poison(u8* p, size_t n) {
+    constexpr size_t CH = 16u << 20; static int fd = -2; static const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (n < (1u << 20)) { memset(p, POISON_DEV, n); return; }
+    if (fd == -2) { fd = memfd_create("gpuemu-junk", MFD_CLOEXEC); std::string b(CH, (char)POISON_DEV); if (fd >= 0 && write(fd, b.data(), CH) != (ssize_t)CH) { close(fd); fd = -1; } }
+    n = (n + pg - 1) & ~(pg - 1);                   // the rest of the last page belongs to no other buffer
+    for (size_t o = 0; o < n; o += CH) {
+        size_t m = std::min(CH, n - o);
+        if (fd < 0 || mmap(p + o, m, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, fd, 0) == MAP_FAILED) memset(p + o, POISON_DEV, m);
+    }
+}
 void* dev_alloc(size_t n, bool poison, const char* what) {
     if (n == 0) n = 1;
     std::lock_guard<std::mutex> l(g_mem_mu);
@@ -143,7 +155,7 @@ void* dev_alloc(size_t n, bool poison, const char* what) {
         memset(f, 8, rest >> 3); if (rest & 7) f[rest >> 3] = rest & 7;
     }
     u8* p = emu_arena + off;
-    if (poison && opt.poison && n <= (256u << 20)) memset(p, POISON_DEV, n);
+    if (poison && opt.poison) fill_poison(p, n);
     g_allocs[(u64)p] = {(u64)p, n, what, true}; g_live += n;
     return p;
 }
@@ -379,10 +391,13 @@ static void worker_main(WorkerState* ws) {
         if (!g_active.empty()) g_cv.notify_one();
     }
 }
+static void summary();
+static volatile sig_atomic_t g_term = 0;
+static void on_term(int) { g_term = 1; }
 static void watchdog_main() {
     u64 last = activity; u64 t = now_ns();
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        for (int i = 0; i < 10; i++) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); if (g_term) { summary(); std::fflush(stdout); std::fflush(stderr); std::_Exit(0); } }   // servers only stop on a signal
         u64 a = activity; u64 n = now_ns();
         if (a != last) { last = a; t = n; }
         for (auto* w : g_workers) { Cta* c = w->cta; if (c && (s64)(n - w->since) > (s64)opt.hang_sec * 1000000000ll) { pthread_kill(w->th, SIGUSR2); std::this_thread::sleep_for(std::chrono::seconds(2)); die("a CTA ran for more than %d s without reaching a sync point (EMU_HANG_SEC)", opt.hang_sec); } }
@@ -410,6 +425,7 @@ void grid_submit(std::shared_ptr<Grid> g) {
         for (int i = 0; i < n; i++) { auto* w = new WorkerState(); g_workers.push_back(w); }
         for (auto* w : g_workers) { std::thread t(worker_main, w); w->th = t.native_handle(); t.detach(); }
         std::thread(watchdog_main).detach();
+        struct sigaction old{}; if (!sigaction(SIGTERM, nullptr, &old) && old.sa_handler == SIG_DFL) signal(SIGTERM, on_term);
     });
     g->ncta = g->g.n(); u32 ssize = g->dynshared ? g->k->info->dyn_shared_off + g->dynshared : g->k->info->static_shared;
     if (g->b.n() == 0 || g->b.n() > 1024) die("invalid block size in %s", describe_kernel(g->k).c_str());
