@@ -1,0 +1,363 @@
+"""The test cases. A suite is written as "NAME" or "NAME case case...", a case as "32768" or "32768x3" (three repetitions).
+
+  prefill   cold prompt, one token of reply          prefill 16384x3 32768x3 65536x2 131072x2 131105x1 262144x1
+  decode    N clients, 512 tokens each, prose        decode c1x3 c4x2 c8x2
+            c4@65536: each client's prompt is that long, all but its last 256 tokens are the same for all clients
+  mixed     three replies running, then a cold prompt of N tokens arrives
+  late      a cold prompt of N tokens is being read, one second later a request with 200 tokens arrives
+  fanout    N clients at once with a common prefix of 14,848 tokens and 1,000 tokens of their own
+  sessions  N conversations of 12,000 tokens taking turns, the last turn edits text near the end
+  needle    four codes hidden in N tokens
+  exact     greedy replies whose token ids have to be the same in every arm
+  score     likelihood of N tokens of fixed text (needs AF_SCORE=1)
+  long      one prompt of N tokens with four codes, then eight clients of an eighth of the pool each
+
+prefill, decode, mixed, late, fanout and sessions measure speed and run in every visit. The others are checks and run once per arm.
+"""
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+import engine_client as ec
+import stats
+
+# For time estimates only: 131,105 tokens in 45.7 s, 50.2 and 111.7 tok/s are published by upstream, 140 is an assumption.
+PREFILL_TOK_S = 2877.0
+DECODE_TOK_S = {1: 50.2, 4: 111.7, 8: 140.0}
+
+DEFAULTS = {
+    "prefill": "16384x3 32768x3 65536x2 131072x2 131105x1 262144x1",
+    "decode": "c1x3 c4x2 c8x2",
+    "mixed": "65536x1",
+    "late": "131072x1",
+    "fanout": "1 2 4 8",
+    "sessions": "4 8",
+    "needle": "32768 131072",
+    "exact": "100 2048 2049 16384 16385 32801 131105 repeat turns eight",
+    "score": "65536",
+    "long": "1000000",
+}
+SPEED = ("prefill", "decode", "mixed", "late", "fanout", "sessions")
+CHECKS = ("exact", "needle", "score", "long")
+SETS = {     # names for several suites
+    "quick": ["prefill 32768x2 131072x1", "decode c1x2 c4x1 c8x1"],
+    "checks": ["exact 100 2048 2049 16385 32801 repeat turns", "needle 32768"],
+    "full": ["prefill", "decode", "mixed", "late", "fanout", "sessions", "exact", "needle", "score"],
+}
+# The numbers a verdict is made from: name of the metric and which direction is better
+MAIN = {"prefill": [("tok_s", "higher")], "decode": [("tok_s", "higher")], "mixed": [("stream_tok_s", "higher"), ("prefill_tok_s", "higher")],
+        "late": [("short_ttft_ms", "lower"), ("prefill_tok_s", "higher")], "fanout": [("last_ttft_ms", "lower")], "sessions": [("turn_ttft_ms", "lower")]}
+MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("user_tok_s", "higher"), ("ttft_ms", "lower"), ("gap_p95_ms", "lower"), ("accept_pct", "higher")],
+        "mixed": [("gap_p95_ms", "lower")], "late": [], "fanout": [("median_ttft_ms", "lower"), ("computed", "lower")], "sessions": [("computed", "lower")]}
+
+PREFIX, TAIL = 14848, 1000
+
+
+def decode_seconds(n: int, tokens: int) -> float:
+    rate = DECODE_TOK_S[min(DECODE_TOK_S, key=lambda k: abs(k - n))]
+    return n * tokens / rate
+
+
+@dataclass
+class Context:
+    """What a case needs from the harness."""
+    sock: str
+    prompts: dict
+    decode_text: Callable[[list], list]
+    warn: Callable[[str], None] = print
+
+
+@dataclass
+class Case:
+    suite: str
+    name: str                                       # "prefill/131072"
+    reps: int
+    seconds: float                                  # estimate for one repetition
+    run: Callable[[Context, int], list]             # one dict per measured thing
+    wants: dict = field(default_factory=dict)       # prompt id -> want of prompts.py
+
+    @property
+    def check(self) -> bool:
+        return self.suite in CHECKS
+
+    @property
+    def limit(self) -> float:
+        """Nothing healthy takes this long."""
+        return 120 + 8 * self.seconds
+
+
+def sha(ids) -> str:
+    return hashlib.sha256(b"".join(int(i).to_bytes(4, "little") for i in ids)).hexdigest()
+
+
+def result(name: str, streams: list, cold=True, want_tokens=None, **extra) -> dict:
+    """The part of a record that is the same for every case. `problems` make the visit invalid."""
+    d = [s.done for s in streams]
+    total = lambda k: sum(int(x.get(k) or 0) for x in d)
+    out = {"case": name, "prompt_sha256": sha(i for s in streams for i in s.body["prompt_ids"]), "prompt_tokens": total("prompt_tokens"),
+           "cached_tokens": total("cached_tokens"), "generated_tokens": total("generated_tokens"), "token_sha256": [sha(s.tokens) for s in streams],
+           "mtp": {k: total("mtp_" + k) for k in ("cycles", "drafted", "accepted")}, "metrics": {}, "problems": [], **extra}
+    if cold and out["cached_tokens"]:
+        out["problems"].append(f"{name}: {out['cached_tokens']} tokens came from a stored prefix in a cold test")
+    for s in streams:
+        if s.done["prompt_tokens"] != len(s.body["prompt_ids"]):
+            out["problems"].append(f"{name}: the engine saw {s.done['prompt_tokens']} of {len(s.body['prompt_ids'])} prompt tokens")
+        if len(s.tokens) != (want_tokens or s.body["max_tokens"]):
+            out["problems"].append(f"{name}: {len(s.tokens)} tokens instead of {want_tokens or s.body['max_tokens']}")
+    return out
+
+
+# ---- speed ------------------------------------------------------------------------------------------------------------------------------
+def prefill(n: int, reps: int) -> Case:
+    name = f"prefill/{n}"
+
+    def run(c, rep):
+        s = ec.ask(c.sock, ec.Stream(c.prompts[f"{name}/{rep}"], 1), case.limit)
+        r = result(name, [s])
+        ms = float(s.done["prefill_ms"])
+        r["metrics"] = {"tok_s": n / (ms / 1000), "prefill_ms": ms, "ttft_ms": s.ttft_ms}
+        if s.ttft_ms > ms * 1.05 + 250:
+            c.warn(f"{name}: the first token came after {s.ttft_ms:.0f} ms, the engine reports {ms:.0f} ms")
+        return [r]
+    case = Case("prefill", name, reps, n / PREFILL_TOK_S, run, {f"{name}/{k}": {"kind": "text", "tokens": n, "seed": f"{name}/{k}"} for k in range(reps)})
+    return case
+
+
+def decode(n: int, reps: int, context=0, tokens=512) -> Case:
+    name = f"decode/c{n}" + (f"@{context}" if context else "")
+
+    def run(c, rep):
+        common, first = [], 0
+        if context:
+            common = c.prompts[f"{name}/{rep}/common"]
+            s = ec.ask(c.sock, ec.Stream(common, 1), case.limit)        # stored once, so that the clients do not all read it
+            first = s.done["prompt_tokens"]
+        ss = [ec.Stream(common + c.prompts[f"{name}/{rep}/{i}"], tokens, 0.6, 1000 * rep + i) for i in range(n)]
+        ec.drive(c.sock, ss, case.limit)
+        r = result(name, ss, cold=not context)
+        r["prompt_tokens"] += first
+        w = stats.decode_window([s.at for s in ss])
+        m = r["mtp"]
+        r["metrics"] = {"tok_s": w["tok_s"], "user_tok_s": stats.median([(len(s.at) - 1) / (s.at[-1] - s.at[0]) for s in ss]),
+                        "ttft_ms": stats.median([s.ttft_ms for s in ss]), "gap_p95_ms": w["gap_p95_ms"], "window_s": w["window_s"],
+                        "accept_pct": 100 * m["accepted"] / m["drafted"] if m["drafted"] else 0.0}
+        return [r]
+    chat = {"kind": "chat", "tokens": 1000}
+    if context:
+        chat = {"kind": "piece", "tokens": 256}
+    wants = {f"{name}/{k}/{i}": {**chat, "seed": f"{name}/{k}/{i}", "topic": k * n + i} for k in range(reps) for i in range(n)}
+    if context:
+        wants |= {f"{name}/{k}/common": {"kind": "text", "tokens": context - 256, "seed": f"{name}/{k}/common"} for k in range(reps)}
+    case = Case("decode", name, reps, decode_seconds(n, tokens) + (context + n * 1000) / PREFILL_TOK_S, run, wants)
+    return case
+
+
+def mixed(n: int, reps: int) -> Case:
+    name, tokens = f"mixed/{n}", 2400
+
+    def run(c, rep):
+        ss = [ec.Stream(c.prompts[f"{name}/{rep}/{i}"], tokens, 0.6, 50 + i) for i in range(3)]
+        big = ec.Stream(c.prompts[f"{name}/{rep}/big"], 1)
+        ec.drive(c.sock, ss, case.limit, later=[(big, lambda: all(len(s.at) >= 32 for s in ss))])
+        r = result(name, [*ss, big])
+        t0, t1 = big.sent, big.at[0]
+        end = min(t1, *(s.at[-1] for s in ss))              # a reply that ends first ends the window
+        got = [[t for t in s.at if t0 <= t <= end] for s in ss]
+        gaps = [b - a for s in got for a, b in zip(s, s[1:])]
+        r["metrics"] = {"stream_tok_s": sum(map(len, got)) / (end - t0), "prefill_tok_s": n / (t1 - t0),
+                        "gap_p95_ms": 1000 * stats.percentile(gaps, 95) if gaps else 0.0, "gap_max_ms": 1000 * max(gaps, default=0.0)}
+        return [r]
+    wants = {f"{name}/{k}/{i}": {"kind": "chat", "tokens": 1000, "seed": f"{name}/{k}/{i}", "topic": i} for k in range(reps) for i in range(3)}
+    wants |= {f"{name}/{k}/big": {"kind": "text", "tokens": n, "seed": f"{name}/{k}/big"} for k in range(reps)}
+    case = Case("mixed", name, reps, max(decode_seconds(3, tokens), n / PREFILL_TOK_S * 1.6), run, wants)
+    return case
+
+
+def late(n: int, reps: int) -> Case:
+    name = f"late/{n}"
+
+    def run(c, rep):
+        big, short = ec.Stream(c.prompts[f"{name}/{rep}/big"], 1), ec.Stream(c.prompts[f"{name}/{rep}/short"], 16)
+        ec.drive(c.sock, [big], case.limit, later=[(short, lambda: time.perf_counter() - big.sent > 1.0)])
+        r = result(name, [big, short])
+        r["metrics"] = {"short_ttft_ms": short.ttft_ms, "prefill_tok_s": n / (big.at[0] - big.sent)}
+        return [r]
+    wants = {f"{name}/{k}/{w}": {"kind": "text", "tokens": t, "seed": f"{name}/{k}/{w}"} for k in range(reps) for w, t in (("big", n), ("short", 200))}
+    case = Case("late", name, reps, n / PREFILL_TOK_S + 2, run, wants)
+    return case
+
+
+def fanout(n: int, reps: int) -> Case:
+    name = f"fanout/{n}"
+
+    def run(c, rep):
+        p = c.prompts
+        ss = [ec.Stream(p[f"{name}/{rep}/prefix"] + p[f"{name}/{rep}/{i}"], 16) for i in range(n)]
+        ec.drive(c.sock, ss, case.limit)
+        r = result(name, ss, cold=False)
+        tt = [s.ttft_ms for s in ss]
+        r["metrics"] = {"last_ttft_ms": max(tt), "median_ttft_ms": stats.median(tt), "computed": r["prompt_tokens"] - r["cached_tokens"]}
+        return [r]
+    wants = {f"{name}/{k}/prefix": {"kind": "text", "tokens": PREFIX, "seed": f"{name}/{k}/prefix"} for k in range(reps)}
+    wants |= {f"{name}/{k}/{i}": {"kind": "piece", "tokens": TAIL, "seed": f"{name}/{k}/{i}"} for k in range(reps) for i in range(n)}
+    case = Case("fanout", name, reps, n * (PREFIX + TAIL) / PREFILL_TOK_S + 1, run, wants)
+    return case
+
+
+def sessions(n: int, reps: int) -> Case:
+    name, start, turns, reply = f"sessions/{n}", 12000, 4, 32
+
+    def run(c, rep):
+        p = c.prompts
+        texts = [list(p[f"{name}/{rep}/{i}"]) for i in range(n)]
+        every, warm = [], []
+        for t in range(turns):
+            for i in range(n):
+                if t == turns - 1:
+                    texts[i] = texts[i][:-150]                      # somebody edits the last message
+                if t:
+                    texts[i] += p[f"{name}/{rep}/{i}/{t}"]
+                s = ec.ask(c.sock, ec.Stream(texts[i], reply), case.limit)
+                texts[i] = texts[i] + s.tokens
+                every.append(s)
+                if t:
+                    warm.append(s)
+        r = result(name, every, cold=False)
+        r["metrics"] = {"turn_ttft_ms": stats.median([s.ttft_ms for s in warm]), "worst_ttft_ms": max(s.ttft_ms for s in warm),
+                        "computed": sum(s.done["prompt_tokens"] - s.done["cached_tokens"] for s in warm)}
+        return [r]
+    wants = {f"{name}/{k}/{i}": {"kind": "text", "tokens": start, "seed": f"{name}/{k}/{i}"} for k in range(reps) for i in range(n)}
+    wants |= {f"{name}/{k}/{i}/{t}": {"kind": "piece", "tokens": 300, "seed": f"{name}/{k}/{i}/{t}"} for k in range(reps) for i in range(n) for t in range(1, turns)}
+    case = Case("sessions", name, reps, n * (start / PREFILL_TOK_S + turns * decode_seconds(1, reply) + 3 * 0.5), run, wants)
+    return case
+
+
+# ---- checks -----------------------------------------------------------------------------------------------------------------------------
+def exact(names: list) -> Case:
+    lengths = [int(x) for x in names if x.isdigit()]
+    want = lambda n: f"exact/{n}"
+
+    def one(c, name, ids, tokens=256, cold=True):
+        s = ec.ask(c.sock, ec.Stream(ids, tokens), case.limit)
+        return {**result(name, [s], cold), "tokens": [s.tokens]}, s
+
+    def run(c, rep):
+        out = []
+        for n in lengths:
+            r, s = one(c, f"exact/{n}", c.prompts[want(n)])
+            out.append(r)
+            if n == 2048 and "repeat" in names:
+                out.append(one(c, "exact/repeat", c.prompts[want(n)], cold=False)[0])
+        if "turns" in names:
+            ids, ss = list(c.prompts["exact/turns"]), []
+            for t in range(3):
+                r, s = one(c, "exact/turns", ids, 64, cold=False)
+                ss.append(s)
+                ids = ids + s.tokens + c.prompts[f"exact/turns/{t}"]
+            out.append({**result("exact/turns", ss, False), "tokens": [s.tokens for s in ss]})
+        if "eight" in names:
+            alone = [one(c, "exact/alone", c.prompts[f"exact/eight/{i}"], 128)[1] for i in range(8)]
+            out.append({**result("exact/alone", alone), "tokens": [s.tokens for s in alone]})
+            ss = [ec.Stream(c.prompts[f"exact/eight/{i}"], 128) for i in range(8)]
+            ec.drive(c.sock, ss, case.limit)
+            out.append({**result("exact/eight", ss, False), "tokens": [s.tokens for s in ss], "like_alone": sum(a.tokens == b.tokens for a, b in zip(alone, ss))})
+        return out
+    wants = {want(n): {"kind": "text", "tokens": n, "seed": f"exact/{n}"} for n in lengths}
+    if "repeat" in names and 2048 not in lengths:
+        raise ValueError("exact: repeat needs 2048 in the list")
+    seconds = sum(n / PREFILL_TOK_S + decode_seconds(1, 256) for n in lengths)
+    if "repeat" in names:
+        seconds += decode_seconds(1, 256)
+    if "turns" in names:
+        wants["exact/turns"] = {"kind": "text", "tokens": 600, "seed": "exact/turns"}
+        wants |= {f"exact/turns/{t}": {"kind": "piece", "tokens": 200, "seed": f"exact/turns/{t}"} for t in range(3)}
+        seconds += decode_seconds(1, 192) + 1
+    if "eight" in names:
+        wants |= {f"exact/eight/{i}": {"kind": "chat", "tokens": 300 + 60 * i, "seed": f"exact/eight/{i}", "topic": i} for i in range(8)}
+        seconds += 8 * decode_seconds(1, 128) + decode_seconds(8, 128) + 2
+    case = Case("exact", "exact", 1, seconds, run, wants)
+    return case
+
+
+def needle(lengths: list) -> Case:
+    def run(c, rep):
+        out = []
+        for n in lengths:
+            s = ec.ask(c.sock, ec.Stream(c.prompts[f"needle/{n}"], 96), case.limit)
+            text = c.decode_text([s.tokens])[0]
+            from prompts import NEEDLES
+            out.append({**result(f"needle/{n}", [s]), "found": sum(x in text for x in NEEDLES), "of": len(NEEDLES), "reply": text[:400]})
+        return out
+    case = Case("needle", "needle", 1, sum(n / PREFILL_TOK_S + 2 for n in lengths), run,
+                {f"needle/{n}": {"kind": "needle", "tokens": n, "seed": f"needle/{n}"} for n in lengths})
+    return case
+
+
+def score(n: int) -> Case:
+    def run(c, rep):
+        ids = c.prompts[f"score/{n}"]
+        r = ec.command(c.sock, "score", case.limit, ids=ids, top=True, seconds=case.limit)
+        return [{"case": f"score/{n}", "prompt_sha256": sha(ids), "prompt_tokens": len(ids), "mean_nll": sum(r["nll"]) / len(r["nll"]), "problems": [], "metrics": {},
+                 "nll": r["nll"], "top": r["top"]}]
+    case = Case("score", f"score/{n}", 1, n / PREFILL_TOK_S + 10, run, {f"score/{n}": {"kind": "source", "tokens": n, "seed": "score"}})
+    return case
+
+
+def long(n: int) -> Case:
+    def run(c, rep):
+        s = ec.ask(c.sock, ec.Stream(c.prompts[f"long/{n}"], 96), case.limit)
+        text = c.decode_text([s.tokens])[0]
+        from prompts import NEEDLES
+        h = ec.health(c.sock) or {}
+        first = {**result(f"long/{n}", [s]), "found": sum(x in text for x in NEEDLES), "of": len(NEEDLES), "kv_used_tokens": h.get("kv_used_tokens")}
+        ss = [ec.Stream(c.prompts[f"long/eight/{i}"], 64) for i in range(8)]
+        ec.drive(c.sock, ss, case.limit)
+        h = ec.health(c.sock) or {}
+        return [first, {**result("long/eight", ss), "kv_used_tokens": h.get("kv_used_tokens")}]
+    each = n // 2
+    case = Case("long", f"long/{n}", 1, (n + 8 * each) / PREFILL_TOK_S * 1.5, run,
+                {f"long/{n}": {"kind": "needle", "tokens": n, "seed": "long"}, **{f"long/eight/{i}": {"kind": "text", "tokens": each, "seed": f"long/eight/{i}"} for i in range(8)}})
+    return case
+
+
+# ---- parsing ----------------------------------------------------------------------------------------------------------------------------
+def expand(specs: list) -> list[Case]:
+    """["prefill 32768x2", "decode", "quick"] -> cases. A suite named twice takes the cases of the first entry only once each."""
+    flat: list[str] = []
+    for s in specs:
+        flat += SETS[s] if s in SETS else [s]
+    out: dict[str, Case] = {}
+    for spec in flat:
+        suite, _, rest = spec.partition(" ")
+        if suite not in DEFAULTS:
+            raise ValueError(f"unknown suite {suite!r}, known: {', '.join([*DEFAULTS, *SETS])}")
+        words = (rest or DEFAULTS[suite]).split()
+        if suite == "exact":
+            if bad := [w for w in words if not (w.isdigit() or w in ("repeat", "turns", "eight"))]:
+                raise ValueError(f"exact: unknown case {bad[0]!r}")
+            cases = [exact(words)]
+        else:
+            items = []
+            for w in words:
+                m = re.fullmatch(r"(c?)(\d+)(?:@(\d+))?(?:x(\d+))?", w)
+                if not m or bool(m[1]) != (suite == "decode") or (m[3] and suite != "decode") or int(m[2]) < 1 or int(m[4] or 1) < 1:
+                    raise ValueError(f"{suite}: cannot read the case {w!r}")
+                items.append((int(m[2]), int(m[4] or 1), *([int(m[3])] if m[3] else [])))
+            if suite == "needle":
+                cases = [needle([i[0] for i in items])]
+            elif suite in ("score", "long"):
+                cases = [{"score": score, "long": long}[suite](i[0]) for i in items]
+            else:
+                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "fanout": fanout, "sessions": sessions}[suite](*i) for i in items]
+        for c in cases:
+            out.setdefault(c.name, c)
+    return list(out.values())
+
+
+def matches(case: str, patterns: list) -> bool:
+    return any(fnmatch.fnmatchcase(case, p) for p in patterns)

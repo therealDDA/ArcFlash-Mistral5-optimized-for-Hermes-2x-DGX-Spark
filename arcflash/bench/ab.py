@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""Compares engine settings on the real pair, in the order A B B A, and says which ones help. Runs on the head node (rank 0).
+
+  ab.py plan MATRIX                 what would run, how often the engine restarts and about how long it takes. Contacts nothing
+  ab.py run MATRIX                  runs it. Stops and starts the pair through start-arcflash.sh
+  ab.py run --resume FOLDER         goes on after an interruption
+  ab.py solo PRESET --suites ...    one start, every case once, no comparison. For a soak or a first look
+  ab.py report FOLDER               the result table, --all with every metric
+  ab.py compare FOLDER FOLDER       two results of different days. Not an A/B test, only a comparison of absolute numbers
+  ab.py check [FILE]                every matrix against the presets and the knob list, by default that of this source tree
+
+MATRIX is a file or a name from bench/matrix. Results go to arcflash/results/NAME-TIME, one JSON file per visit.
+Options of plan, run and solo: --arms a,b   --suites "quick" "exact 100"   --blocks N   --restarts (confirm runtime knobs with a restart per visit)
+  --set NAME=VALUE (for every arm) or ARM:NAME=VALUE   --skip-missing (leave out arms whose knobs this engine lacks)   --budget MINUTES (stop at a block end)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import glob
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ARCFLASH = os.path.dirname(HERE)
+ROOT = os.path.dirname(ARCFLASH)
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(ARCFLASH, "lib"))
+import af_config  # noqa: E402
+import engine_client as ec  # noqa: E402
+import matrix as mx  # noqa: E402
+import metrics  # noqa: E402
+import report  # noqa: E402
+import suites  # noqa: E402
+
+BASE = mx.BASE
+BOOT_SECONDS = 200          # estimate: load, self tests and graph capture of one start
+OVERHEAD = 35               # estimate per visit: cooling, clearing, warm-up
+RETRIES = 2                 # repeats of a disturbed visit
+WARM_LIMIT = 300            # seconds for each step of the warm-up
+# Settings of every benchmark start: no visitors from outside, no watchdog that restarts behind our back.
+BENCH_ENV = {"AF_HOST": "127.0.0.1", "AF_WATCHDOG": "0", **af_config.BENCH_KNOBS}
+
+
+class Down(Exception):
+    """The engine did not start, died or stopped answering during a visit."""
+
+
+class Give(Exception):
+    """The run cannot go on."""
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def write_json(path: str, d):
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=1)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+
+
+def read_json(path: str):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# The pair
+# ----------------------------------------------------------------------------------------------------------------------
+def bench_env(profile: str, env: dict, registry: dict) -> dict:
+    """The settings of a start: those of the benchmark, then those of the matrix. Upstream's behaviour has no ArcFlash knobs, only launch settings."""
+    full = {**BENCH_ENV, **env}
+    neutral = full.get("AF_PROFILE", profile) == "upstream" or full.get("AF_NEUTRAL") == "1"
+    return {k: v for k, v in full.items() if not (neutral and k in registry) and not (k in af_config.BENCH_KNOBS and k not in registry)}
+
+
+class Pair:
+    """Everything that touches the machines. The tests run it against the launcher's fake pair."""
+    def __init__(self, out: str, say):
+        self.out, self.say = out, say
+        self.starts = len(glob.glob(os.path.join(out, "start-*.txt")))
+
+    def settings(self, profile: str, env: dict) -> dict:
+        p = subprocess.run(["bash", os.path.join(HERE, "env.sh"), "plan", f"AF_PROFILE={profile}", *(f"{k}={v}" for k, v in env.items())],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if p.returncode or not p.stdout:
+            raise Give("the launcher cannot resolve the settings: " + (p.stderr.strip().splitlines() or ["no message"])[-1])
+        d = json.loads(p.stdout)
+        if not d["ok"]:
+            raise Give("the launcher refuses the settings: " + "; ".join(d["errors"]))
+        return d
+
+    def boot(self, profile: str, env: dict, smoke: bool) -> dict:
+        self.starts += 1
+        log = os.path.join(self.out, f"start-{self.starts:03d}.txt")
+        cmd = ["bash", os.path.join(ROOT, "start-arcflash.sh"), profile, *(f"{k}={v}" for k, v in env.items()), *([] if smoke else ["--no-smoke"])]
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("$ " + shlex.join(cmd) + "\n")
+            f.flush()
+            rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT).returncode
+        if rc not in (0, 8):
+            with open(log, encoding="utf-8", errors="replace") as f:
+                tail = [x.strip() for x in f if "FAIL" in x or "ERROR" in x or "WARN" in x][-3:]
+            raise Down(f"start-arcflash.sh ended with code {rc}, see {log}: {' | '.join(tail)}")
+        if rc == 8:
+            self.say(f"  the smoke test failed, see {log}")
+        d = read_json(os.path.join(ARCFLASH, "state", "boot.json"))
+        d["smoke_failed"] = rc == 8
+        return d
+
+    def capture(self, name: str) -> str:
+        folder = os.path.join(self.out, name)
+        subprocess.run(["bash", os.path.join(HERE, "env.sh"), "capture", folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=600, check=False)
+        return folder
+
+    def sampler(self):
+        return metrics.Sampler(["bash", os.path.join(HERE, "env.sh"), "sample"])
+
+    def guard_lines(self) -> int:
+        """Lines of the memory guard that report trouble."""
+        try:
+            with open(os.path.join(ARCFLASH, "state", "memguard.txt"), encoding="utf-8", errors="replace") as f:
+                return sum("killed" in x or "recovered" in x or "exited" in x for x in f)
+        except OSError:
+            return 0
+
+
+class Prompts:
+    """Token ids through bench/prompts.py with the server's python. Built once per folder."""
+    def __init__(self, settings: dict, out: str):
+        python = settings["AF_PYTHON"] or next((p for p in (os.path.join(ROOT, ".venv/bin/python"),) if os.path.exists(p)), "python3")
+        self.cmd = [python, os.path.join(HERE, "prompts.py")]
+        self.model = settings["AF_MODEL_DIR"]
+        self.cache = os.path.join(out, "prompts.json")
+
+    def call(self, what: str, data):
+        p = subprocess.run([*self.cmd, what, "--model-dir", self.model], input=json.dumps(data), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if p.returncode:
+            raise Give("prompts.py failed: " + (p.stderr.strip().splitlines() or ["no message"])[-1])
+        return json.loads(p.stdout)
+
+    def build(self, wants: dict) -> dict:
+        key = hashlib.sha256(json.dumps(wants, sort_keys=True).encode()).hexdigest()
+        if os.path.exists(self.cache) and (d := read_json(self.cache))["key"] == key:
+            return d["ids"]
+        ids = self.call("build", wants)
+        write_json(self.cache, {"key": key, "ids": ids})
+        return ids
+
+    def decode(self, ids: list) -> list:
+        return self.call("decode", ids)
+
+
+def width(c: suites.Case) -> int:
+    """How many clients a case has at once, for the warm-up."""
+    return {"decode": lambda: int(c.name.split("/c")[1].split("@")[0]), "fanout": lambda: int(c.name.split("/")[1]), "mixed": lambda: 3}.get(c.suite, lambda: 1)()
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# The run
+# ----------------------------------------------------------------------------------------------------------------------
+class Runner:
+    def __init__(self, m: mx.Matrix, arms: list, out: str, pair: Pair, opts: dict, say=print):
+        self.m, self.arms, self.out, self.pair, self.opts, self.say = m, arms, out, pair, opts, say
+        self.state_file = os.path.join(out, "state.json")
+        self.st = read_json(self.state_file) if os.path.exists(self.state_file) else {"blocks": [], "failed": {}, "crashes": {}, "checked": {}, "next": 1}
+        self.sampler = None
+        self.live = None            # the running engine: {"boot", "arm", "fresh", "checked", "health", "knobs"}
+        self.last_control = None    # (record, group) of the latest usable control visit
+        self.t0 = time.time()
+
+    # ---- small things ----
+    def save(self):
+        write_json(self.state_file, self.st)
+
+    def fail(self, arm, why: str):
+        self.say(f"  {arm.name}: FAILED, {why}")
+        self.st["failed"][arm.name] = why
+        self.save()
+
+    def over(self) -> bool:
+        return bool(self.opts.get("budget")) and time.time() - self.t0 > 60 * self.opts["budget"]
+
+    def key(self, arm) -> str:
+        return hashlib.sha256(repr(arm.group).encode()).hexdigest()[:10]
+
+    # ---- engine state ----
+    def boot(self, group, name: str, env: dict):
+        self.live = None
+        self.say(f"  starting the pair for {name}")
+        boot = self.pair.boot(self.m.profile, bench_env(self.m.profile, {**self.m.env, **group.base_env, **env}, self.opts["registry"]), smoke=not self.st.get("booted"))
+        self.st["booted"] = True
+        self.sock = os.path.join(boot["plan"]["settings"]["AF_RUN_DIR"]["value"], "engine.sock")
+        h = ec.health(self.sock)
+        if h is None:
+            raise Down("the engine does not answer after the start")
+        self.live = {"boot": boot, "arm": name, "fresh": True, "checked": False, "health": h, "admin": bool(h.get("af_admin")) and bool(h.get("af_runtime_knobs")),
+                     "warm": False, "id": boot["started"]}
+
+    def switch(self, group, name: str, env: dict):
+        """Sets every knob that any arm of this group changes, so that nothing is left over from the arm before."""
+        own = {**self.m.env, **group.base_env, **env}
+        resolved = self.live["boot"]["plan"]["knobs"]
+        want = {n: int(own[n], 0) if n in own else int(str(resolved[n]["value"]), 0) for a in self.arms if a.group == group.group for n in a.env}
+        r = ec.command(self.sock, "knobs", 200, set=want)
+        self.live.update(arm=name, fresh=True, health=ec.health(self.sock) or {})
+        self.live["digest"] = r["digest"]
+
+    def ensure(self, group, name: str, env: dict, fresh: bool):
+        if group.runtime:
+            if self.live is None:
+                self.boot(group, BASE, {})
+                if not self.live["admin"]:
+                    raise Give("this engine does not accept knob changes, use --restarts")
+            if self.live["arm"] != name or "digest" not in self.live:
+                self.switch(group, name, env)
+        elif self.live is None or self.live["arm"] != name or (fresh and not self.live["fresh"]):
+            self.boot(group, name, env)
+
+    def clear(self):
+        if self.live["admin"]:
+            ec.command(self.sock, "clear_prefixes", 200)
+
+    def cool(self):
+        limit, target = self.opts.get("cool_s", 60), self.opts.get("cool_c", 60)
+        end = time.time() + limit
+        while time.time() < end and (t := self.sampler.hottest()) is not None and t > target:
+            time.sleep(1)
+
+    def warm(self, cases) -> int:
+        """Returns the number of prompt tokens sent. Unrecorded. The first requests after a start or a change capture graphs and are slower, so every width is used once."""
+        widths = sorted({width(c) for c in cases})
+        n, tokens = 4096, 64
+        if not self.live["warm"]:
+            n, tokens = 16384, 128
+            self.live["warm"] = True
+        ids = self.prompts
+        ec.ask(self.sock, ec.Stream(ids["warm/prefill"][:n], 1), WARM_LIMIT)
+        for w in widths:
+            ec.drive(self.sock, [ec.Stream(ids[f"warm/{i}"], tokens, 0.6, i) for i in range(w)], WARM_LIMIT)
+        return n + sum(len(ids[f"warm/{i}"]) for w in widths for i in range(w))
+
+    # ---- one visit ----
+    def visit(self, group, arm, kind: str, cases: list, compare=None) -> dict:
+        """Runs the cases once and stores the record. Repeats it when the machine was disturbed. Raises Down when the engine is lost."""
+        name, env = (BASE, {}) if arm is None else (arm.name, arm.env)
+        for attempt in range(1 if kind == "solo" else RETRIES + 1):
+            rec = {"schema": 1, "id": self.st["next"], "matrix": self.m.name, "arm": name, "group": self.key(group), "kind": kind, "started": now_iso(), "problems": [],
+                   "disturbed": [], "runs": []}
+            self.st["next"] += 1
+            self.save()
+            path = os.path.join(self.out, f"visit-{rec['id']:03d}.json")
+            try:
+                self.ensure(group, name, env, fresh=kind == "speed")
+                live = self.live
+                if kind == "check" and live["checked"] and not live["admin"]:       # upstream engine: only a restart forgets the prompts
+                    self.boot(group, name, env)
+                    live = self.live
+                boot = live["boot"]
+                facts = boot.get("facts") or {}
+                rec.update(boot_id=live["id"], engine=boot["engine"], image=boot.get("image"), env_digest=boot.get("env_digest"), profile=boot["plan"]["settings"]["AF_PROFILE"]["value"],
+                           settings={k: v["value"] for k, v in boot["plan"]["settings"].items() if v["source"] != "default"},
+                           knobs={**{k: v["value"] for k, v in boot["plan"]["knobs"].items() if v["value"] != v["off"]}, **({} if arm is None else arm.env)},
+                           boot={r: {k: v for k, v in (facts.get(r) or {}).items() if k != "af_knobs"} for r in ("rank0", "rank1")}, smoke_failed=boot.get("smoke_failed"))
+                self.cool()
+                self.clear()
+                h0 = ec.health(self.sock) or {}
+                rec["temp_start"] = self.sampler.hottest()
+                guard = self.pair.guard_lines()
+                warm = self.warm(cases)
+                self.clear()
+                t0 = time.time()
+                ctx = suites.Context(self.sock, self.prompts, self.decoder.decode, self.say)
+                live["fresh"] = False
+                live["checked"] |= kind == "check"
+                for c in cases:
+                    for rep in range(c.reps):
+                        try:
+                            got = c.run(ctx, rep)
+                        except (ValueError, ArithmeticError, LookupError, TypeError) as e:       # a reply no number can be made from
+                            rec["problems"].append(f"{c.name}: no result, {type(e).__name__}: {e}")
+                            continue
+                        for r in got:
+                            r.update(suite=c.suite, rep=rep)
+                            rec["problems"] += r.pop("problems")
+                            rec["runs"].append(r)
+                            self.progress(r)
+                t1 = time.time()
+                h1 = ec.health(self.sock)
+                if h1 is None:
+                    raise ec.EngineDown("no health answer after the visit")
+            except (ec.EngineDown, ec.EngineStuck, Down) as e:
+                rec["failed"] = f"{type(e).__name__}: {e}"
+                if self.live is not None or isinstance(e, ec.EngineStuck):
+                    rec["capture"] = os.path.basename(self.pair.capture(f"crash-{rec['id']:03d}"))
+                self.live = None
+                write_json(path, rec)
+                raise Down(str(e)) from e
+            except ec.Refused as e:
+                rec["problems"].append(f"the engine refused a request: {e}")
+                t0, t1, h0, h1, guard = time.time(), time.time(), {}, {}, self.pair.guard_lines()
+            rec.update(t0=t0, t1=t1, ended=now_iso(), epoch=h1.get("af_epoch"), host=metrics.summary(self.sampler.between(t0, t1)))
+            rec["disturbed"] += metrics.disturbed(rec["host"], (compare or {}).get("host"))
+            if self.pair.guard_lines() != guard:
+                rec["disturbed"].append("the memory guard reported low memory")
+            if h1 and h1.get("af_digest") != h0.get("af_digest"):
+                rec["disturbed"].append("the knobs changed during the visit")
+            self.same_hardware(rec, compare)
+            seen = int(h1.get("prompt_tokens_total") or 0) - int(h0.get("prompt_tokens_total") or 0)
+            if h1 and not rec["problems"] and seen != (sent := warm + sum(r["prompt_tokens"] for r in rec["runs"])):
+                rec["disturbed"].append(f"the engine read {seen} prompt tokens, the benchmark sent {sent}: somebody else used it")
+            self.split_scores(rec, path)
+            write_json(path, rec)
+            for x in rec["problems"] + rec["disturbed"]:
+                self.say(f"    {x}")
+            if not rec["problems"] and not rec["disturbed"]:
+                return rec
+            if attempt < RETRIES and kind != "solo":
+                self.say("    repeating the visit")
+        return rec
+
+    def same_hardware(self, rec, compare):
+        a, b = rec.get("boot") or {}, (compare or {}).get("boot") or {}
+        for r in ("rank0", "rank1"):
+            x, y = a.get(r) or {}, b.get(r) or {}
+            for k in ("rails", "hcas"):
+                if x and y and x.get(k) != y.get(k):
+                    rec["disturbed"].append(f"{r}: {k} is {x.get(k)}, in the control {y.get(k)}")
+            if not self.m.allow_memory_change:
+                for k in ("bet1a_n", "optc_n", "pca_u8"):
+                    if x and y and x.get(k) != y.get(k):
+                        rec["disturbed"].append(f"{r}: {k} is {x.get(k)}, in the control {y.get(k)}. The engine found a different amount of free memory")
+
+    @staticmethod
+    def split_scores(rec, path):
+        """65,535 likelihoods per run do not belong into a readable record."""
+        for r in rec["runs"]:
+            if "nll" in r:
+                r["file"] = os.path.basename(path).replace("visit-", "score-")
+                write_json(os.path.join(os.path.dirname(path), r["file"]), {"nll": r.pop("nll"), "top": r.pop("top")})
+
+    def progress(self, r):
+        m = r["metrics"]
+        if m:
+            k, v = next(iter(m.items()))
+            self.say(f"    {r['case']:<16} {k} {v:,.1f}")
+        elif "found" in r:
+            self.say(f"    {r['case']:<16} {r['found']} of {r['of']} codes")
+
+    # ---- blocks ----
+    def control(self, group, cases) -> dict:
+        """The control before an arm: the one after the previous arm if nothing came in between."""
+        if self.last_control and self.last_control[1] == self.key(group) and (not group.runtime or (self.live and self.last_control[0]["boot_id"] == self.live["id"])):
+            return self.last_control[0]
+        return self.measure_control(group, cases)
+
+    def measure_control(self, group, cases) -> dict:
+        for attempt in range(3):
+            try:
+                rec = self.visit(group, None, "speed", cases, self.last_control[0] if self.last_control and self.last_control[1] == self.key(group) else None)
+            except Down as e:
+                self.say(f"  the control failed: {e}")
+                self.last_control = None
+                continue
+            if rec["problems"]:
+                raise Give(f"the control gives no valid result: {rec['problems'][0]}")
+            self.last_control = (rec, self.key(group))
+            return rec
+        raise Give("the control failed three times")
+
+    def check_control(self, group, checks):
+        """Twice, because a case that the control itself does not reproduce cannot be held against an arm."""
+        key = self.key(group)
+        while len(self.st["checked"].setdefault(key, [])) < 2:
+            rec = self.visit(group, None, "check", checks)
+            if rec["problems"]:
+                raise Give(f"the control gives no valid check: {rec['problems'][0]}")
+            self.st["checked"][key].append(rec["id"])
+            self.save()
+
+    def block(self, arm, b: int):
+        cases = suites.expand(arm.specs)
+        speed, checks = [c for c in cases if not c.check], [c for c in cases if c.check]
+        self.say(f"\n{arm.name}, block {b + 1}: {' '.join(f'{k}={v}' for k, v in arm.env.items())}")
+        while arm.name not in self.st["failed"]:
+            crashed_in_arm = False
+            try:
+                before = self.control(arm, speed) if speed else None
+                if checks:
+                    self.check_control(arm, checks)
+                mine = []
+                for half in (0, 1) if speed else (0,):
+                    crashed_in_arm = True
+                    if speed:
+                        rec = self.visit(arm, arm, "speed", speed, before)
+                        if rec["problems"]:
+                            crashed_in_arm = False
+                            self.measure_control(arm, speed)            # gives up if the control has the same problem
+                            return self.fail(arm, rec["problems"][0])
+                        mine.append(rec["id"])
+                    if half == 0 and checks and arm.name not in self.st["checked"]:
+                        rec = self.visit(arm, arm, "check", checks)
+                        if rec["problems"]:
+                            return self.fail(arm, rec["problems"][0])
+                        self.st["checked"][arm.name] = [rec["id"]]
+                        self.save()
+                        if why := self.wrong(arm):
+                            crashed_in_arm = False
+                            # Once more with the control before the arm is blamed
+                            self.st["checked"][self.key(arm)].append(self.visit(arm, None, "check", checks)["id"])
+                            self.save()
+                            if why := self.wrong(arm):
+                                return self.fail(arm, why)
+                            crashed_in_arm = True
+                crashed_in_arm = False
+                after = self.measure_control(arm, speed) if speed else None
+                if speed and arm.runtime and before["boot_id"] != after["boot_id"]:
+                    self.say("  the engine was restarted inside the block, measuring it again")
+                    continue
+                self.st["blocks"].append({"arm": arm.name, "block": b, "before": before and before["id"], "arms": mine, "after": after and after["id"]})
+                self.save()
+                return None
+            except Down as e:
+                self.last_control = None if arm.runtime else self.last_control
+                who = arm.name if crashed_in_arm else BASE
+                n = self.st["crashes"][who] = self.st["crashes"].get(who, 0) + 1
+                self.save()
+                self.say(f"  {who}: the engine was lost: {e}")
+                if crashed_in_arm and n >= 2:
+                    self.fail(arm, f"the engine was lost twice: {e}")
+                elif n >= 5:
+                    raise Give("the engine was lost five times with the control settings") from e
+        return None
+
+    def wrong(self, arm) -> str:
+        """Why the checks of an arm fail, judged by the records so far."""
+        return report.Result(self.out).check_failure(arm.name)
+
+    def run(self) -> str:
+        """Returns "done" or "paused"."""
+        self.save()
+        todo = [(a, b) for g in self.groups() for b in range(self.m.blocks) for a in (g if b % 2 == 0 else g[::-1])]
+        done = {(x["arm"], x["block"]) for x in self.st["blocks"]}
+        self.prepare([c for a in self.arms for c in suites.expand(a.specs)])
+        try:
+            for a, b in todo:
+                if (a.name, b) in done or a.name in self.st["failed"]:
+                    continue
+                if self.over():
+                    self.say(f"\nthe budget of {self.opts['budget']} minutes is used up")
+                    return "paused"
+                self.block(a, b)
+        finally:
+            self.sampler.close()
+        return "done"
+
+    def solo(self):
+        """Every case of the only arm in one visit, without a control."""
+        self.save()
+        arm = self.arms[0]
+        cases = suites.expand(arm.specs)
+        self.prepare(cases)
+        try:
+            rec = self.visit(arm, None, "solo", cases)
+            rec["memory"] = metrics.quarters(self.sampler.between(rec["t0"], rec["t1"]))
+            write_json(os.path.join(self.out, f"visit-{rec['id']:03d}.json"), rec)
+        except Down as e:
+            self.say(f"  the engine was lost: {e}")
+        finally:
+            self.sampler.close()
+
+    def prepare(self, cases):
+        wants = {k: v for c in cases for k, v in c.wants.items()}
+        wants |= {"warm/prefill": {"kind": "text", "tokens": 16384, "seed": "warm"}, **{f"warm/{i}": {"kind": "chat", "tokens": 400, "seed": f"warm/{i}", "topic": i} for i in range(max(map(width, cases)))}}
+        self.decoder = Prompts(self.opts["settings"], self.out)
+        self.say("building the prompts")
+        self.prompts = self.decoder.build(wants)
+        self.sampler = self.pair.sampler()
+
+    def groups(self) -> list:
+        out: dict = {}
+        for a in self.arms:
+            out.setdefault(a.group, []).append(a)
+        return sorted(out.values(), key=lambda g: not g[0].runtime)      # one start first, restarts later
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Plan
+# ----------------------------------------------------------------------------------------------------------------------
+def estimate(m: mx.Matrix, arms: list) -> dict:
+    seconds, starts, visits, seen = 0.0, 0, 0, {}
+    for a in arms:
+        cases = suites.expand(a.specs)
+        speed = sum(c.seconds * c.reps for c in cases if not c.check)
+        checks = sum(c.seconds for c in cases if c.check)
+        new = a.group not in seen
+        seen[a.group] = True
+        v = (3 * m.blocks + (1 if new else 0)) if speed else 0
+        k = (1 + (2 if new else 0)) if checks else 0
+        visits += v + k
+        starts += (1 if new else 0) if a.runtime else (v or k)
+        seconds += v * (speed + OVERHEAD) + k * (checks + OVERHEAD)
+    return {"visits": visits, "starts": starts, "minutes": (seconds + starts * BOOT_SECONDS) / 60}
+
+
+def show_plan(m: mx.Matrix, arms: list, skipped: list, engine: str) -> str:
+    e = estimate(m, arms)
+    out = [f"{m.name}: {m.about}", f"preset {m.profile}{''.join(f' {k}={v}' for k, v in m.env.items())}, engine {engine}", ""]
+    w = max([len(a.name) for a in arms] + [4])
+    for a in arms:
+        bits = "same tokens" if a.same_bits else "tokens may change"
+        on = f" on top of {' '.join(f'{k}={v}' for k, v in a.base_env.items())}" if a.base_env else ""
+        out.append(f"  {a.name:<{w}}  {'switch ' if a.runtime else 'restart'}  {bits:<17}  {' '.join(f'{k}={v}' for k, v in a.env.items())}{on}")
+    for a in skipped:
+        out.append(f"  {a.name:<{w}}  skipped, this engine has no {', '.join(a.missing)}")
+    specs = {tuple(a.specs): [x.name for x in arms if x.specs == a.specs] for a in arms}
+    out.append("")
+    for s, names in specs.items():
+        out.append(f"cases{'' if len(specs) == 1 else ' of ' + ', '.join(names)}: " + ", ".join(f"{c.name}{f' x{c.reps}' if c.reps > 1 else ''}" for c in suites.expand(list(s))))
+    order = " ".join([BASE, *(x for a in arms[:3] for x in (a.name, a.name, BASE))]) + (" ..." if len(arms) > 3 else "")
+    out += [f"order: {order}{f', {m.blocks} times' if m.blocks > 1 else ''}",
+            f"{e['visits']} visits, {e['starts']} starts of the engine, about {e['minutes'] / 60:.1f} h (estimate from upstream's published speeds)"]
+    return "\n".join(out)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+def registry_path(settings: dict | None) -> str:
+    return settings["registry"] if settings else os.path.join(ROOT, "include", "af_knobs.def")
+
+
+def choose(m: mx.Matrix, a, registry: dict) -> tuple[list, list]:
+    """(arms that run, arms this engine cannot run)"""
+    if a.arms:
+        names = a.arms.split(",")
+        if bad := [n for n in names if n not in [x.name for x in m.arms]]:
+            raise mx.MatrixError(f"no arm {bad[0]!r}, known: {', '.join(x.name for x in m.arms)}")
+        m.arms = [x for x in m.arms if x.name in names]
+    if a.suites:
+        suites.expand(a.suites)
+        for x in m.arms:
+            x.specs = list(a.suites)
+    for kv in a.set or []:
+        n, eq, v = kv.partition("=")
+        arm, colon, name = n.partition(":")
+        if not eq:
+            raise mx.MatrixError(f"--set needs NAME=VALUE or ARM:NAME=VALUE, not {kv}")
+        if not colon:
+            m.env[n] = v
+        elif target := next((x for x in m.arms if x.name == arm), None):
+            target.env[name] = v
+        else:
+            raise mx.MatrixError(f"--set {kv}: no arm {arm}")
+    if a.set:
+        m.missing = mx.check_env(m.env, registry, "--set")
+        for x in m.arms:
+            x.missing = mx.check_env({**x.base_env, **x.env}, registry, f"--set, arm {x.name}")
+            mx.classify(x, registry)
+    if a.blocks:
+        m.blocks = a.blocks
+    if a.restarts:
+        for x in m.arms:
+            x.runtime = False
+    for x in m.arms:
+        x.missing = m.missing + x.missing
+    return [x for x in m.arms if not x.missing], [x for x in m.arms if x.missing]
+
+
+def cmd_check(knobs: str, say=print) -> int:
+    reg = af_config.load_registry(knobs)
+    bad = 0
+    for path in sorted(glob.glob(os.path.join(HERE, "matrix", "*.json"))):
+        name = os.path.basename(path)[:-5]
+        try:
+            m = mx.load(name, reg)
+        except mx.MatrixError as e:
+            say(f"FAIL  {e}")
+            bad += 1
+            continue
+        missing = sorted({n for a in m.arms for n in m.missing + a.missing})
+        say(f"ok    {name}: {len(m.arms)} arms, about {estimate(m, m.arms)['minutes'] / 60:.1f} h (estimate)" + (f", not in this engine: {', '.join(missing)}" if missing else ""))
+        if m.covers:
+            left, extra = mx.uncovered(m, reg)
+            for n in left:
+                say(f"FAIL  {name}: preset {m.covers} sets {n}, no arm turns it off")
+            for n in extra:
+                say(f"FAIL  {name}: an arm changes {n}, which preset {m.covers} does not set")
+            bad += len(left) + len(extra)
+    return 1 if bad else 0
+
+
+def main(argv=None, pair_class=Pair) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=("plan", "run", "solo", "report", "compare", "check"))
+    ap.add_argument("what", nargs="*")
+    ap.add_argument("--arms"); ap.add_argument("--suites", nargs="+"); ap.add_argument("--blocks", type=int); ap.add_argument("--set", action="append")
+    ap.add_argument("--restarts", action="store_true"); ap.add_argument("--skip-missing", action="store_true"); ap.add_argument("--budget", type=float)
+    ap.add_argument("--resume"); ap.add_argument("--out"); ap.add_argument("--all", action="store_true")
+    ap.add_argument("--cool", default="60:60", help="wait before a visit until both GPUs are below C degrees, at most S seconds (C:S)")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "check":
+            return cmd_check(a.what[0] if a.what else registry_path(None))
+        if a.cmd in ("report", "compare"):
+            if len(a.what) != (1 if a.cmd == "report" else 2):
+                ap.error(f"{a.cmd} needs {'one folder' if a.cmd == 'report' else 'two folders'}")
+            print(report.show(report.Result(a.what[0]), a.all) if a.cmd == "report" else report.compare(*(report.Result(x) for x in a.what)))
+            return 0
+        return solo(a, ap, pair_class) if a.cmd == "solo" else plan_or_run(a, ap, pair_class)
+    except (mx.MatrixError, af_config.ConfigError, report.ReportError, ValueError) as e:
+        print(f"ab.py: {e}", file=sys.stderr)
+        return 2
+    except Give as e:
+        print(f"ab.py: {e}", file=sys.stderr)
+        return 1
+
+
+def solo(a, ap, pair_class) -> int:
+    if len(a.what) != 1 or not a.suites:
+        ap.error("solo needs one preset and --suites")
+    preset, env = a.what[0], {}
+    for kv in a.set or []:
+        n, eq, v = kv.partition("=")
+        if not eq:
+            raise mx.MatrixError(f"--set needs NAME=VALUE, not {kv}")
+        env[n] = v
+    if preset not in af_config.preset_names(os.path.join(ARCFLASH, "presets")):
+        raise mx.MatrixError(f"no preset {preset!r}")
+    out = os.path.abspath(a.out or os.path.join(ARCFLASH, "results", f"solo-{preset}-{time.strftime('%Y%m%d-%H%M%S')}"))
+    pair = pair_class(out, print)
+    live = pair.settings(preset, {k: v for k, v in env.items() if k == "AF_ENGINE"})
+    registry = af_config.load_registry(registry_path(live))
+    if missing := mx.check_env(env, registry, "--set"):
+        raise mx.MatrixError(f"this engine has no {', '.join(missing)}")
+    cases = suites.expand(a.suites)
+    print(f"{preset}: {', '.join(c.name for c in cases)}, about {(BOOT_SECONDS + OVERHEAD + sum(c.seconds * c.reps for c in cases)) / 60:.0f} min (estimate)")
+    resolved = pair.settings(preset, bench_env(preset, env, registry))
+    os.makedirs(out, exist_ok=True)
+    m = mx.Matrix(f"solo-{preset}", "", preset, env, [mx.Arm("solo", {}, [], specs=list(a.suites))])
+    c, _, s = a.cool.partition(":")
+    write_json(os.path.join(out, "run.json"), {"schema": 1, "matrix": m.name, "about": "", "profile": preset, "env": env, "engine": live["engine_id"], "started": now_iso(), "arms": {}})
+    print(f"results: {out}")
+    try:
+        Runner(m, m.arms, out, pair, {"settings": resolved["settings"], "registry": registry, "cool_c": float(c), "cool_s": float(s or 60)}).solo()
+    except KeyboardInterrupt:
+        print("\ninterrupted. The pair is still up with benchmark settings")
+        return 130
+    res = report.Result(out)
+    print("\n" + report.show(res))
+    return 0 if all("failed" not in r and not r["problems"] for r in res.visits.values()) else 1
+
+
+def plan_or_run(a, ap, pair_class) -> int:
+    if a.resume:
+        saved = read_json(os.path.join(a.resume, "run.json"))
+        for k, v in saved["args"].items():
+            setattr(a, k, v)
+        out = os.path.abspath(a.resume)
+        a.what = [os.path.join(out, "matrix.json")]         # as it was then
+    elif len(a.what) != 1:
+        ap.error(f"{a.cmd} needs one matrix")
+    else:
+        out = os.path.abspath(a.out or os.path.join(ARCFLASH, "results", f"{os.path.basename(a.what[0]).removesuffix('.json')}-{time.strftime('%Y%m%d-%H%M%S')}"))
+    try:
+        pre = {kv.split("=", 1)[0]: kv.split("=", 1)[1] for kv in a.set or [] if "=" in kv}
+        with open(mx.find(a.what[0]), encoding="utf-8") as f:
+            profile = json.load(f).get("profile", "")
+        live = pair_class(out, print).settings(profile, {k: v for k, v in pre.items() if k == "AF_ENGINE"})
+    except (Give, OSError) as e:
+        if a.cmd == "run":
+            raise
+        print(f"(settings of this machine are not used: {e})\n")
+        live = None
+    registry = af_config.load_registry(registry_path(live))
+    m = mx.load(a.what[0], registry)
+    arms, skipped = choose(m, a, registry)
+    engine = (live or {}).get("engine_id") or "not built"
+    print(show_plan(m, arms, skipped, engine) if arms else
+          "\n".join(["no arm can run with this engine", *(f"  {x.name} needs {', '.join(x.missing)}" for x in skipped)]))
+    if a.cmd == "plan":
+        return 0
+    if skipped and not a.skip_missing:
+        raise Give("some arms need knobs that this engine does not have, see above. --skip-missing leaves them out")
+    if not arms:
+        return 1
+    if ask := [f"--set {x.name}:{k}=..." for x in arms for k, v in x.env.items() if v == "?"]:
+        raise Give(f"this matrix needs {' '.join(ask)}")
+    c, _, s = a.cool.partition(":")
+    pair = pair_class(out, print)
+    resolved = pair.settings(m.profile, bench_env(m.profile, m.env, registry))
+    os.makedirs(out, exist_ok=True)
+    if a.resume:
+        if saved["engine"] != engine:
+            raise Give(f"the run was started with engine {saved['engine']}, now {engine} is selected. Use --set AF_ENGINE={saved['engine']}")
+    else:
+        shutil.copyfile(mx.find(a.what[0]), os.path.join(out, "matrix.json"))
+        keep = ("arms", "suites", "blocks", "set", "restarts", "skip_missing", "cool")
+        write_json(os.path.join(out, "run.json"), {"schema": 1, "matrix": m.name, "about": m.about, "profile": m.profile, "env": m.env, "ablation": bool(m.covers), "engine": engine, "started": now_iso(),
+                   "args": {k: getattr(a, k) for k in keep}, "blocks": m.blocks,
+                   "arms": {x.name: {"env": x.env, "base_env": x.base_env, "touches": x.touches, "about": x.about, "same_bits": x.same_bits, "runtime": x.runtime} for x in arms}})
+    r = Runner(m, arms, out, pair, {"settings": resolved["settings"], "registry": registry, "budget": a.budget, "cool_c": float(c), "cool_s": float(s or 60)})
+    print(f"\nresults: {out}")
+    again = f"python3 arcflash/bench/ab.py run --resume {out}"
+    try:
+        end = r.run()
+    except KeyboardInterrupt:
+        print(f"\ninterrupted. The pair is still up with benchmark settings. Go on with: {again}")
+        return 130
+    except Give as e:
+        print(f"\nstopped: {e}\nGo on after fixing it with: {again}")
+        return 1
+    print("\n" + report.table(report.Result(out)))
+    print("\nThe pair is still up with benchmark settings (local address only). Start a preset or run ./stop-arcflash.sh" if end == "done" else f"\npaused. Go on with: {again}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

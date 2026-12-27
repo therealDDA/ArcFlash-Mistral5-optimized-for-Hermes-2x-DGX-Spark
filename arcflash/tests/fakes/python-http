@@ -9,6 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 STATE = os.environ["FAKE_STATE"]
 if sys.argv[1] == "-c":
     sys.exit("ModuleNotFoundError: No module named 'mistral_common'" if os.path.exists(os.path.join(STATE, "no_packages")) else 0)
+if sys.argv[1].endswith("prompts.py"):       # the benchmark's prompts, without a tokenizer package
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:], "--tokenizer", "words"])
 if os.path.exists(os.path.join(STATE, "http_dies")):
     sys.exit("RuntimeError: cannot load the tokenizer")
 seen = set()

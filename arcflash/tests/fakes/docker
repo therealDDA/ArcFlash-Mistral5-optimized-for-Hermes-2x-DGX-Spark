@@ -21,12 +21,23 @@ def path(name):
     return os.path.join(DIR, "containers", name + ".json")
 
 
+def alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
 def load(name):
     try:
         with open(path(name)) as f:
-            return json.load(f)
+            c = json.load(f)
     except OSError:
         return None
+    if c["State"]["Running"] and c.get("Pid") and not alive(c["Pid"]):      # the fake engine crashed
+        c["State"].update(Running=False, Status="exited", ExitCode=139)
+    return c
 
 
 def save(c):
@@ -143,8 +154,9 @@ def run():
         if fault == f"exit{rank}":
             c["State"].update(Running=False, Status="exited", ExitCode=1)
         elif "--serve-socket" in cmd and fault != "stuck":
-            p = subprocess.Popen([sys.executable, "-IS", os.path.join(HERE, "engine.py"), cmd[cmd.index("--serve-socket") + 1]], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            p = subprocess.Popen([sys.executable, "-IS", os.path.join(HERE, "engine.py"), cmd[cmd.index("--serve-socket") + 1], cmd[cmd.index("--slots") + 1]],
+                                 env={**os.environ, "FAKE_ENV": json.dumps(env)}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
             c["Pid"] = p.pid
     save(c)
     print("f" * 64)

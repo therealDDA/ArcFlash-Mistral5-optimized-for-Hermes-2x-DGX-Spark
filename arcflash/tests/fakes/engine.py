@@ -1,26 +1,293 @@
 #!/usr/bin/python3 -IS
-"""Answers health requests on the engine socket like the daemon does. FAKE_STATE/health.json overrides the reply."""
+"""A fake engine that speaks the protocol of the real socket: health, generation, and the commands of include/af_admin.h. It computes
+nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from FAKE_ENV (JSON of the container's environment).
+
+  scale     real seconds per simulated second (0: answers at once)      stamp      adds the simulated times to the token lines
+  drift     relative change of all speeds per real second, from t0 on   effects    {"AF_X": {"prefill": 0.05, "decode": 0.02, "decode8": 0.1}}
+  tokens    {"AF_X": 17} other tokens from number 17 on                 wobble     tokens differ between runs when several requests are active
+  blind     ["AF_X"] loses one of the hidden codes                      nll        {"AF_X": 0.01} added to every likelihood
+  crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20}        hang       the same, but it only stops answering
+  sticky    clear_prefixes forgets nothing                              foreign    prompt tokens of somebody else per request
+  refuse    ["AF_X"] answers every request with an error
+
+FAKE_STATE/health.json replaces the health reply. One request is prefilled at a time, the others get a token between its chunks."""
+import array
+import hashlib
 import json
 import os
 import socket
 import sys
+import threading
+import time
 
-path = sys.argv[1]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(path)
-s.listen(8)
-s.settimeout(120)
-while True:
+STATE = os.environ["FAKE_STATE"]
+ENV = json.loads(os.environ.get("FAKE_ENV") or "{}")
+BLOCK, CHUNK = 2048, 16384
+NEEDLES = ("AMBER-COMPASS-4129", "TITANIUM-ORCHID-8472", "COBALT-FALCON-9134", "CRIMSON-VECTOR-6219")
+
+
+def load(name, default):
     try:
-        c, _ = s.accept()
-    except TimeoutError:
-        break
-    with c:
-        c.recv(65536)
-        reply = {"status": "ok", "active_sessions": 0, "max_slots": 8, "max_seq_len": 1048576, "generation_tokens_total": 5}
+        with open(os.path.join(STATE, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+SIM = load("sim.json", {})
+word = lambda w: 1000 + int.from_bytes(hashlib.sha256(w.encode()).digest()[:4], "big") % 120000      # as prompts.Words
+CODES = [word(w) for w in NEEDLES]
+
+
+def number(s):
+    try:
+        return int(s, 0)
+    except ValueError:
+        return s
+
+
+class Engine:
+    def __init__(self):
+        self.neutral = ENV.get("AF_NEUTRAL") == "1"
+        self.knobs = {k: number(v) for k, v in ENV.items() if k.startswith("AF_")}
+        self.admin = not self.neutral and not SIM.get("no_admin")
+        self.slots = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+        self.lock = threading.Condition()
+        self.pending, self.lanes, self.jobs = [], [], []
+        self.store = set()
+        self.now = 0.0          # simulated seconds
+        self.epoch = self.prompt = self.cached = self.generated = 0
+
+    # ---- what the knobs do ----
+    def on(self, name):
+        return self.knobs.get(name, 0) not in (0, "")
+
+    def speed(self, what, lanes=1):
+        f = 1.0 + SIM.get("drift", 0) * (time.time() - SIM.get("t0", time.time()))
+        for k, e in SIM.get("effects", {}).items():
+            if self.on(k):
+                f *= 1 + e.get(what, 0) + (e.get(f"decode{lanes}", 0) if what == "decode" else 0)
+        return f * (2877.0 if what == "prefill" else {1: 50.2, 2: 80.0, 3: 98.0, 4: 111.7}.get(lanes, 140.0))
+
+    def fault(self, kind):
+        """True once the current settings have a fault left to happen."""
+        x = SIM.get(kind)
+        if not x or not (self.on(x["knob"]) if x["knob"] != "base" else not any(self.on(k) for k in SIM.get("arms", []))):
+            return None
+        if load(f"{kind}.count", 0) >= x.get("times", 1):
+            return None
+        return x
+
+    def happened(self, kind):
+        n = load(f"{kind}.count", 0) + 1
+        with open(os.path.join(STATE, f"{kind}.count"), "w") as f:
+            f.write(str(n))
+
+    def digest(self):
+        return hashlib.sha256(json.dumps(self.knobs, sort_keys=True).encode()).hexdigest()[:16]
+
+    def health(self):
+        with self.lock:
+            d = {"status": "ok", "device": "FAKE", "sm": "12.1", "vision": True}
+            if self.admin:
+                d |= {"af_admin": 1, "af_progress": self.generated, "af_idle_ms": 0, "af_epoch": self.epoch, "af_runtime_knobs": int(self.on("AF_ALLOW_RUNTIME_KNOBS")),
+                      "af_score": int(self.on("AF_SCORE")), "af_digest": self.digest()}
+            return load("health.json", {**d, "max_slots": self.slots, "active_sessions": len(self.lanes), "pending_requests": len(self.pending), "max_seq_len": 1048576,
+                                        "kv_used_tokens": BLOCK * len(self.store), "prompt_tokens_total": self.prompt, "cached_tokens_total": self.cached,
+                                        "generation_tokens_total": self.generated})
+
+    # ---- socket threads ----
+    def serve(self, c):
+        with c:
+            buf = bytearray()
+            while b"\n" not in buf[-65536:]:
+                b = c.recv(1 << 20)
+                if not b:
+                    return
+                buf += b
+            d = json.loads(bytes(buf).split(b"\n", 1)[0])
+            if "af" in d and not self.neutral and self.admin:
+                self.send(c, self.command(d))
+            elif "health" in d:
+                self.send(c, self.health())
+            else:
+                self.finish(self.enqueue(d, c))
+
+    @staticmethod
+    def send(c, d):
         try:
-            with open(os.path.join(os.environ["FAKE_STATE"], "health.json")) as f:
-                reply = json.load(f)
+            c.sendall(json.dumps(d, separators=(",", ":")).encode() + b"\n")
         except OSError:
             pass
-        c.sendall((json.dumps(reply) + "\n").encode())
+
+    def enqueue(self, d, c):
+        r = {"ids": d["prompt_ids"], "max": d.get("max_tokens", 512), "conn": c, "done": threading.Event(), "n": 0, "score": d.get("score")}
+        with self.lock:
+            r["sent"] = self.now
+            self.pending.append(r)
+            self.lock.notify_all()
+        return r
+
+    @staticmethod
+    def finish(r):
+        r["done"].wait()
+
+    def command(self, d):
+        no = lambda why: {"ok": False, "error": why}
+        name = d["af"]
+        state = lambda: {"ok": True, "epoch": self.epoch, "digest": self.digest()}
+        if name == "knobs" and "set" not in d:
+            return {**state(), "knobs": {k: str(v) for k, v in self.knobs.items()}}
+        if name in ("knobs", "clear_prefixes"):
+            if not self.on("AF_ALLOW_RUNTIME_KNOBS"):
+                return no("needs AF_ALLOW_RUNTIME_KNOBS=1 at the start")
+            job = {"set": d.get("set"), "done": threading.Event()}
+            with self.lock:
+                self.jobs.append(job)
+                self.lock.notify_all()
+            job["done"].wait()
+            return {**state(), "cleared": job["cleared"]}
+        if name == "drain":
+            end = time.time() + d.get("seconds", 30)
+            while (self.lanes or self.pending) and time.time() < end:
+                time.sleep(0.02)
+            return {"ok": True, "idle": not (self.lanes or self.pending), "refusing": False}
+        if name == "score":
+            if not self.on("AF_SCORE"):
+                return no("needs AF_SCORE=1 at the start")
+            r = self.enqueue({"prompt_ids": d["ids"], "max_tokens": 1, "score": True}, None)
+            r["done"].wait()
+            if r["cached"]:
+                return no(f"{r['cached']} prompt tokens came from a stored prefix")
+            add = sum(v for k, v in SIM.get("nll", {}).items() if self.on(k))
+            nll = [round((i * 7919 % 1000) / 250 + add, 6) for i in range(len(d["ids"]) - 1)]
+            return {"ok": True, "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": [i % 500 for i in range(len(nll))]}
+        return no(f"unknown command {name}")
+
+    # ---- scheduler ----
+    def spend(self, seconds):
+        self.now += seconds
+        if scale := SIM.get("scale", 0):
+            time.sleep(seconds * scale)
+
+    def blocks(self, ids):
+        """Hash of every prefix that ends at a multiple of BLOCK"""
+        raw, h, out = array.array("i", ids).tobytes(), hashlib.sha256(), []
+        for i in range(0, len(ids) // BLOCK):
+            h.update(raw[i * BLOCK * 4:(i + 1) * BLOCK * 4])
+            out.append(h.hexdigest())
+        return out
+
+    def token(self, r, i):
+        if i < len(r["say"]):
+            return r["say"][i]
+        salt = "".join(k for k, at in SIM.get("tokens", {}).items() if self.on(k) and i >= at)
+        if SIM.get("wobble") and len(self.lanes) > 1:
+            salt += str(time.time_ns())
+        return 5 + int.from_bytes(hashlib.sha256(f"{r['key']}{i}{salt}".encode()).digest()[:4], "big") % 100000
+
+    def emit(self, r):
+        d = {"token": self.token(r, r["n"])}
+        if SIM.get("stamp"):
+            d |= {"t": self.now, "sent": r["sent"]}
+        r["n"] += 1
+        self.generated += 1
+        if r["conn"]:
+            self.send(r["conn"], d)
+        if (x := self.fault("crash")) and self.generated >= x.get("tokens", 1):
+            self.happened("crash")
+            os._exit(139)
+        if (x := self.fault("hang")) and self.generated >= x.get("tokens", 1):
+            self.happened("hang")
+            time.sleep(3600)
+        if r["n"] >= r["max"]:
+            self.leave(r)
+
+    def leave(self, r):
+        n = r["n"]
+        with self.lock:
+            self.lanes.remove(r)
+        if r["conn"]:
+            self.send(r["conn"], {"done": True, "prompt_tokens": len(r["ids"]), "cached_tokens": r["cached"], "generated_tokens": n, "prefill_ms": r["ms"],
+                                  "decode_ms": 1000 * (self.now - r["first"]), "mtp_cycles": n // 2, "mtp_drafted": n, "mtp_accepted": n // 2})
+        r["done"].set()
+
+    def step(self):
+        lanes = [r for r in self.lanes if r["n"]]
+        if lanes:
+            self.spend(len(lanes) / self.speed("decode", len(lanes)))
+            for r in lanes:
+                self.emit(r)
+
+    def prefill(self, r):
+        ids = r["ids"]
+        have = self.blocks(ids)
+        k = max((i + 1 for i, h in enumerate(have) if h in self.store and (i + 1) * BLOCK < len(ids)), default=0)
+        r.update(cached=k * BLOCK, key=hashlib.sha256(array.array("i", ids).tobytes()).hexdigest(), say=[])
+        found = [c for c in CODES if c in ids]
+        if len(found) == len(CODES):
+            r["say"] = found[any(self.on(x) for x in SIM.get("blind", [])):]
+        self.prompt += len(ids) + SIM.get("foreign", 0)
+        self.cached += r["cached"]
+        at, t0 = r["cached"], self.now
+        while at < len(ids):
+            n = min(CHUNK, len(ids) - at)
+            self.spend(n / self.speed("prefill"))
+            at += n
+            if at < len(ids):
+                self.step()
+        r["ms"], r["first"] = 1000 * (self.now - t0), self.now
+        self.store.update(have)
+        self.emit(r)
+
+    def run(self):
+        while True:
+            with self.lock:
+                while not (self.pending or self.lanes or self.jobs):
+                    self.lock.wait()
+                n = 0
+                while self.pending and not self.lanes and n != len(self.pending):       # requests sent at once are seen at once
+                    n = len(self.pending)
+                    self.lock.wait_for(lambda: len(self.pending) != n, 0.03)
+                if not self.pending and not self.lanes:
+                    for j in self.jobs:
+                        if j["set"]:
+                            self.knobs.update({k: int(v) for k, v in j["set"].items()})
+                            self.epoch += 1
+                        j["cleared"] = 0 if SIM.get("sticky") else len(self.store)
+                        if not SIM.get("sticky"):
+                            self.store.clear()
+                        j["done"].set()
+                    self.jobs.clear()
+                    continue
+                r = None
+                if self.pending and len(self.lanes) < self.slots:
+                    r = self.pending.pop(0)
+                    self.lanes.append(r)
+                    r["n"] = 0
+            if r is None:
+                self.step()
+            elif any(self.on(k) for k in SIM.get("refuse", [])) and r["conn"]:
+                self.lanes.remove(r)
+                self.send(r["conn"], {"error": "no page for the request"})
+                r["done"].set()
+            else:
+                self.prefill(r)
+
+
+def main():
+    e = Engine()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(sys.argv[1])
+    s.listen(64)
+
+    def accept():
+        while True:
+            c, _ = s.accept()
+            threading.Thread(target=e.serve, args=(c,), daemon=True).start()
+    threading.Thread(target=accept, daemon=True).start()
+    threading.Timer(float(os.environ.get("FAKE_LIFE", "300")), lambda: os._exit(0)).start()       # never outlives a test run by much
+    e.run()
+
+
+main()

@@ -1,0 +1,172 @@
+"""Reads a matrix file and checks it against the engine's knob list and the presets. Pure apart from reading files.
+
+{"name": "decode",
+ "about": "one line for the plan",
+ "profile": "sprint",                       preset of every arm
+ "env": {"AF_X": 1},                        settings of every arm, the control included
+ "suites": ["decode", "prefill 32768x2"],   see suites.py
+ "arms": {
+   "b8": {"env": {"AF_MULTI_B8_TP2": 1},    what this arm changes against the control
+          "touches": ["decode/c8"],         cases it can change. The others show how much the machine drifted
+          "about": "...", "suites": [...],  suites replace those of the matrix for this arm and its controls
+          "after": ["m32"]}},               on top of the settings of these arms, the control has them too
+ "companions": ["AF_Y"],                    ablation only: knobs that mean nothing without another one
+ "covers": "max"}                           ablation only: every engine knob of this preset has to be in an arm or a companion
+
+The control is the arm "base". Arms that differ from it only in RUNTIME knobs share one start of the engine, all others are restarted for
+every visit. "allow_memory_change": true accepts arms with other optional shadow copies.
+"""
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import sys
+from dataclasses import dataclass, field
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ARCFLASH = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ARCFLASH, "lib"))
+sys.path.insert(0, HERE)
+import af_config  # noqa: E402
+import suites  # noqa: E402
+
+BASE = "base"
+KEYS = {"name", "about", "profile", "env", "suites", "arms", "companions", "covers", "allow_memory_change", "blocks"}
+ARM_KEYS = {"env", "touches", "about", "suites", "after"}
+# Launch settings that can change a token. The other ones only change speed or memory.
+NUMERIC_SETTINGS = {"AF_PROFILE", "AF_CHUNK", "AF_MTP", "AF_GDP_QUANT", "AF_TRUNK_QUANT", "AF_LM_HEAD_QUANT", "AF_MODEL_DIR", "AF_PCA_SIDECAR"}
+
+
+class MatrixError(Exception):
+    pass
+
+
+@dataclass
+class Arm:
+    name: str
+    env: dict                       # against the control
+    touches: list
+    about: str = ""
+    specs: list = field(default_factory=list)
+    base_env: dict = field(default_factory=dict)    # settings of its control on top of the matrix
+    runtime: bool = False           # can be switched without a restart
+    same_bits: bool = True          # has to give the control's tokens
+    missing: list = field(default_factory=list)     # knobs this engine does not have
+
+    @property
+    def group(self) -> tuple:
+        """Arms of one group share their controls."""
+        return (not self.runtime, tuple(sorted(self.base_env.items())), tuple(self.specs))
+
+
+@dataclass
+class Matrix:
+    name: str
+    about: str
+    profile: str
+    env: dict
+    arms: list
+    blocks: int = 1
+    allow_memory_change: bool = False
+    companions: list = field(default_factory=list)
+    covers: str = ""
+    missing: list = field(default_factory=list)     # knobs of env that this engine does not have
+
+
+def find(name: str) -> str:
+    path = name if os.path.isfile(name) else os.path.join(HERE, "matrix", name + ".json")
+    if not os.path.isfile(path):
+        known = ", ".join(sorted(f[:-5] for f in os.listdir(os.path.join(HERE, "matrix")) if f.endswith(".json")))
+        raise MatrixError(f"no matrix {name!r}, known: {known}")
+    return path
+
+
+def text_env(env, where) -> dict:
+    if not isinstance(env, dict) or any(not isinstance(v, (str, int, float)) or isinstance(v, bool) for v in env.values()):
+        raise MatrixError(f"{where}: env has to be an object of names and numbers or texts")
+    return {k: str(v) for k, v in env.items()}
+
+
+def check_env(env: dict, registry: dict, where: str) -> list:
+    """Raises for a value that cannot work, returns the knobs this engine does not have."""
+    missing = []
+    for n, v in env.items():
+        if n in registry:
+            k = registry[n]
+            if k.is_int:
+                try:
+                    i = int(v, 0)
+                except ValueError:
+                    raise MatrixError(f"{where}: {n}={v} is not a whole number") from None
+                if not k.lo <= i <= k.hi:
+                    raise MatrixError(f"{where}: {n}={v} is outside [{k.lo}, {k.hi}]")
+        elif n in af_config.LAUNCH:
+            continue
+        elif n.startswith("AF_"):
+            missing.append(n)
+        elif not n.startswith(("NC_", "NCCL_")):
+            raise MatrixError(f"{where}: {n} is no setting of the engine or the launcher")
+    return missing
+
+
+def classify(arm: Arm, registry: dict):
+    arm.runtime = all(n in registry and registry[n].klass == "RUNTIME" and registry[n].is_int for n in arm.env)
+    arm.same_bits = all((registry[n].numerics == "SAME_BITS" or not registry[n].is_int) if n in registry else
+                        n in af_config.LAUNCH and n not in NUMERIC_SETTINGS for n in arm.env)
+
+
+def load(name: str, registry: dict) -> Matrix:
+    path = find(name)
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except ValueError as e:
+        raise MatrixError(f"{path}: {e}") from None
+    if bad := set(d) - KEYS:
+        raise MatrixError(f"{path}: unknown field {sorted(bad)[0]}")
+    label = os.path.basename(path)
+    m = Matrix(d.get("name") or label[:-5], d.get("about", ""), d.get("profile", ""), text_env(d.get("env", {}), label), [], int(d.get("blocks", 1)),
+               bool(d.get("allow_memory_change")), list(d.get("companions", [])), d.get("covers", ""))
+    if not m.profile or m.profile not in af_config.preset_names(os.path.join(ARCFLASH, "presets")):
+        raise MatrixError(f"{label}: profile {m.profile!r} does not exist")
+    m.missing = check_env(m.env, registry, label)
+    raw = d.get("arms") or {}
+    if not raw or BASE in raw:
+        raise MatrixError(f"{label}: needs arms, and none of them may be called {BASE}")
+    own: dict[str, dict] = {}
+    for n, a in raw.items():
+        where = f"{label}, arm {n}"
+        if bad := set(a) - ARM_KEYS:
+            raise MatrixError(f"{where}: unknown field {sorted(bad)[0]}")
+        arm = Arm(n, text_env(a.get("env", {}), where), list(a.get("touches", ["*"])), a.get("about", ""), list(a.get("suites") or d.get("suites") or []))
+        for prior in a.get("after", []):
+            if prior not in own:
+                raise MatrixError(f"{where}: comes after {prior}, which is not an earlier arm")
+            arm.base_env.update(own[prior])
+        own[n] = {**arm.base_env, **arm.env}
+        if not arm.env or all(({**m.env, **arm.base_env}).get(k) == v for k, v in arm.env.items()):
+            raise MatrixError(f"{where}: changes nothing")
+        arm.missing = check_env({**arm.base_env, **arm.env}, registry, where)
+        try:
+            cases = suites.expand(arm.specs)
+        except ValueError as e:
+            raise MatrixError(f"{where}: {e}") from None
+        if not cases:
+            raise MatrixError(f"{where}: no suites")
+        known = [c.name for s in suites.SPEED for c in suites.expand([s])] + [c.name for c in cases]
+        for t in arm.touches:
+            if t != "memory" and not any(suites.matches(c, [t]) for c in known):
+                near = difflib.get_close_matches(t, known, 1)
+                raise MatrixError(f"{where}: touches {t!r}, no case is called so{', did you mean ' + near[0] if near else ''}")
+        classify(arm, registry)
+        m.arms.append(arm)
+    return m
+
+
+def uncovered(m: Matrix, registry: dict) -> tuple[list, list]:
+    """For an ablation: (engine knobs of the preset that no arm turns off, arms that change something the preset does not set)."""
+    p = af_config.load_preset(os.path.join(ARCFLASH, "presets"), m.covers)
+    knobs = {n for n in p.values if n.startswith("AF_") and n not in af_config.LAUNCH and n != "AF_NEUTRAL"}
+    switched = {n for a in m.arms for n in a.env}
+    return sorted(knobs - switched - set(m.companions)), sorted(n for n in switched - knobs if n not in af_config.LAUNCH)
