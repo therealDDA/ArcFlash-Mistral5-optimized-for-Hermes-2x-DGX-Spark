@@ -1,0 +1,17 @@
+{
+ "name": "mem",
+ "about": "memory knobs at the full pool, run it after the kv matrix",
+ "profile": "turbo",
+ "env": {"AF_MEM_REPORT": 1},
+ "allow_memory_change": true,
+ "suites": ["prefill 32768x2 131072x1", "decode c1x1 c8x1", "exact 100 2049 16385 turns"],
+ "arms": {
+  "arena": {"env": {"AF_SCRATCH_ARENA": 1}, "touches": ["*", "memory"], "about": "phase bound buffers share one allocation. Freed memory can admit more shadows, so speed can change"},
+  "ws-lazy": {"env": {"AF_FITQ_WS_LAZY": 1}, "touches": ["*", "memory"], "about": "two workspaces instead of four"},
+  "vision": {"env": {"AF_VISION_COMPACT": 1, "AF_VISION_ARENA_ALIAS": 1}, "touches": ["*", "memory"], "about": "vision buffers inside the arena", "after": ["arena"]},
+  "u8-first": {"env": {"AF_SHADOW_ORDER": "u8,bf16,optc"}, "touches": ["*", "memory"], "about": "LM head shadow before the MTP shadow"},
+  "symmetric": {"env": {"AF_SHADOW_SYMMETRIC": 1}, "touches": ["*", "memory"], "about": "same shadows on both ranks"},
+  "debt": {"env": {"AF_MEM_DEBT": 1}, "touches": ["*", "memory"], "about": "later allocations are counted before shadows are admitted"},
+  "together": {"env": {"AF_SCRATCH_ARENA": 1, "AF_VISION_ARENA_ALIAS": 1, "AF_VISION_COMPACT": 1, "AF_FITQ_WS_LAZY": 1, "AF_MEM_DEBT": 1, "AF_SHADOW_ORDER": "u8,bf16,optc", "AF_SHADOW_SYMMETRIC": 1}, "touches": ["*", "memory"], "about": "as in max.conf"}
+ }
+}

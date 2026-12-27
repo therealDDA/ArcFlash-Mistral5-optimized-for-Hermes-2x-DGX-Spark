@@ -1,0 +1,13 @@
+{
+ "name": "kv",
+ "about": "split KV pool against the replicated one",
+ "profile": "sprint",
+ "allow_memory_change": true,
+ "suites": ["prefill 32768x2 131072x1 262144x1", "decode c1x2 c4x1 c8x1 c1@131072x1", "exact 100 2048 2049 16385 32801 repeat turns", "needle 32768 131072", "score"],
+ "arms": {
+  "split": {"env": {"AF_KV_SPLIT": 2}, "touches": ["*", "memory"], "about": "same number of tokens, half the memory"},
+  "split-4m": {"env": {"AF_KV_SPLIT": 2, "AF_POOL_TOKENS": 4194304, "AF_RESERVE_GIB": 4}, "touches": ["*", "memory"], "about": "the target size"},
+  "split-inline": {"env": {"AF_KV_SPLIT_PRELAUNCH": 0}, "touches": ["prefill/*"], "about": "how much of the gather is hidden", "after": ["split"]},
+  "split-moe-scratch": {"env": {"AF_KV_SPLIT_SCRATCH": "moe"}, "touches": ["prefill/*", "memory"], "about": "no gather buffer of its own", "after": ["split"]}
+ }
+}
