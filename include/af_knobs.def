@@ -1,0 +1,26 @@
+// ArcFlash engine knob registry. One line per knob, sorted by owner block. Read by C++ (include/af_knobs.h) and by Python
+// (arcflash/lib/af_config.py), so keep every entry on ONE line. Merges use the union driver.
+//
+// AF_KNOB(name, class, numerics, off, default, min, max, "help")
+//   class     BOOT     read at init or allocation time
+//             GRAPH    captured in CUDA graphs, needs a restart
+//             RUNTIME  read on every use through af(NAME); never cache it in a static
+//   numerics  SAME_BITS    output is bit identical to upstream
+//             PREFILL_NUM  can change prefill numerics (keeps prefix caches apart)
+//             DECODE_NUM   can change decode numerics or draft proposals
+//             FIX          corrects an upstream defect, on by default
+//   off       value that reproduces upstream behaviour exactly (used by AF_NEUTRAL=1)
+//   default   value used when the variable is unset
+// AF_SKNOB(name, class, "default", "help") declares a string knob.
+#ifndef AF_KNOB
+#define AF_KNOB(name, klass, numerics, off, def, lo, hi, help)
+#endif
+#ifndef AF_SKNOB
+#define AF_SKNOB(name, klass, def, help)
+#endif
+
+// --- foundation ---
+AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differs from its off value at startup")
+
+#undef AF_KNOB
+#undef AF_SKNOB

@@ -53,6 +53,10 @@ KERNEL_SRCS := \
 	src/kernels/rdma_collectives.cu
 
 KERNEL_OBJS := $(patsubst src/kernels/%.cu,$(BUILD_DIR)/k_%.o,$(KERNEL_SRCS))
+# ArcFlash sources: every src/af/*.cu and src/af/*.cpp is built and linked automatically
+AF_CU_SRCS  := $(sort $(wildcard src/af/*.cu))
+AF_CPP_SRCS := $(sort $(wildcard src/af/*.cpp))
+AF_OBJS     := $(patsubst src/af/%.cu,$(BUILD_DIR)/af_%.cu.o,$(AF_CU_SRCS)) $(patsubst src/af/%.cpp,$(BUILD_DIR)/af_%.cpp.o,$(AF_CPP_SRCS))
 LOADER_OBJ  := $(BUILD_DIR)/weight_loader.o
 TP_OBJ      := $(BUILD_DIR)/tp_comm.o
 RDMA_OBJ    := $(BUILD_DIR)/rdma_mesh.o
@@ -63,6 +67,8 @@ MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
 HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget
+# ArcFlash host tests: tests/test_af_*.cpp, linked with the host-only sources in src/af/*.cpp
+AF_HOST_TESTS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%,$(sort $(wildcard tests/test_af_*.cpp)))
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
@@ -73,6 +79,12 @@ $(BUILD_DIR):
 
 $(BUILD_DIR)/k_%.o: src/kernels/%.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(BUILD_DIR)/af_%.cu.o: src/af/%.cu | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(BUILD_DIR)/af_%.cpp.o: src/af/%.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
 $(LOADER_OBJ): src/weight_loader.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
@@ -98,16 +110,19 @@ $(MAIN_OBJ): src/main.cpp | $(BUILD_DIR)
 $(TEST_OBJ): tests/test_kernels.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
-$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
+$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
+$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
 $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
-test-host: $(HOST_TESTS)
+$(AF_HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp $(patsubst src/af/%.cpp,$(BUILD_DIR)/af_%.cpp.o,$(AF_CPP_SRCS)) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $(filter %.cpp,$^) $(filter %.o,$^) -o $@
+
+test-host: $(HOST_TESTS) $(AF_HOST_TESTS)
 	@set -e; for t in $^; do echo "$$t"; ./$$t; done
 
 test: test-host $(BUILD_DIR)/test_kernels

@@ -8,3 +8,5 @@
 *.cu  text eol=lf
 *.cuh text eol=lf
 *.h   text eol=lf
+# Parallel branches add knobs side by side
+include/af_knobs.def merge=union
