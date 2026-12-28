@@ -193,12 +193,12 @@ $AB run stack --arms max
 ### 7. One part off at a time
 
 ```bash
-RUNTIME=no-m128,no-train,no-early,no-pipe2,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-epi,no-yield,no-order
+RUNTIME=no-m128,no-train,no-early,no-pipe2,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-yield,no-order
 $AB run ablation --arms $RUNTIME --budget 180
 ```
 
 These switch without a restart. The parts that need restarts take about 6 hours more, so choose the ones that matter, about 25 minutes
-each: `$AB run ablation --arms no-seq,no-b8,no-wide8,no-arena --budget 100`.
+each: `$AB run ablation --arms no-epi,no-seq,no-b8,no-wide8,no-arena --budget 125`.
 
 The result speaks about the part that was off: `NEEDED` earns its place, `NO EFFECT` can go, `DROP` makes things worse.
 Then test the reduced set together, because gains do not add up:
@@ -245,7 +245,7 @@ a time against `sprint` takes about 19 hours in all, which is two or three night
 
 | Matrix | `kv` | `moe` | `trunk` | `seq` | `decode` | `sessions` | `mem` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Hours | 2.7 | 2.1 | 1.9 | 2.4 | 5.5 | 1.6 | 2.4 |
+| Hours | 2.7 | 2.3 | 2.0 | 2.4 | 5.6 | 1.7 | 2.4 |
 
 ```bash
 $AB run moe                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
@@ -289,22 +289,29 @@ Nothing of the other model is changed during the day: its files, images and unit
 `$AB run --resume FOLDER` goes on after an interruption, a crash of the machine or a used up budget.
 
 The order is control, arm, arm, control. Both controls around an arm show how far the machine drifted, and every arm visit is compared with the
-control value at its own moment.
+control value at its own moment. Knobs that switch without a restart share one engine. Its first round is measured but not counted, because it is slower
+than the later ones with any settings.
+
+A change counts when it is larger than three things: 1%, the difference between the two controls, and three times the typical difference between
+two equal visits of the whole run (less with more blocks). Without the last rule two controls that agree by luck would make a result out of
+noise. With it, about one in a hundred cases without any effect still looks like one, and a night has some hundred cases. So a `KEEP` is a candidate until
+it won again together with the others.
 
 | Result | Meaning | Do |
 |---|---|---|
-| `KEEP` | faster by more than 1% and more than twice the difference between the controls, in both visits, nothing slower | candidate, test it with the others |
-| `NO GAIN` | nothing that can be told from the machine | leave it off |
+| `KEEP` | faster in a case that counts, in both visits, nothing slower | candidate, test it with the others |
+| `NO GAIN` | no change. The reason names the smallest one that this run could have shown | leave it off |
 | `HURTS` | slower by the same rule | leave it off |
 | `MIXED` | some cases faster, others slower | decide by what is served |
-| `OPEN` | the controls differ by more than 2%, it was not measured, or its tokens or quality were not checked well enough. The reason is in the table | run again with `--blocks 2` after looking at temperature, or with the missing suite |
+| `OPEN` | this run cannot tell: the noise hides a change of 2% or the one that was measured, a visit was disturbed in every attempt, it was not measured, or its tokens or quality were not checked well enough. The reason is in the table | run again with `--blocks 2` or 3 after looking at temperature, or with the missing suite |
 | `FAILED` | other tokens where none may change, a lost code, a worse score, or two crashes | off, and fix it |
 | `SAME`, `MOVED` | only for arms that must not change anything | `MOVED` needs an explanation |
 | `NEEDED`, `NO EFFECT`, `DROP` | only in `ablation`, about the part that was off | keep, simplify, remove |
 
 In the tables:
 
-- `controls differ` is the noise. A change is worth reading only if it is more than twice as large.
+- `controls differ` is the largest difference between two controls next to each other, `counts above` the limit from the three rules above. A change
+  inside it is not shown, whatever its sign.
 - `NOT SHOWN`: cases that this knob cannot touch moved just as much, so it was the machine.
 - `exact`: tokens of greedy replies. Knobs of class `SAME_BITS` have to give all of them. `Not compared` counts the replies where the control does not repeat
   itself, which is normal with several clients. If that is more than half, the knob is `OPEN`: nothing was different, but too little was compared. Upstream's
@@ -314,7 +321,7 @@ In the tables:
 - `agree`: how many tokens of greedy replies are also the first choice of the prefill path, for the arm and in brackets for the control. It finds a decode path
   that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
 - `lowest free memory` per rank. Below 3 GiB a preset is not fit to serve.
-- `NOTE, disturbed in every attempt`: heat, another process or another client. Do not use that row.
+- `NOTE, disturbed in every attempt`: heat, another process, another client, or a different number of optional shadows. The arm is `OPEN` then.
 - `settings of all KEEP arms` is a candidate, not a result, until it ran as one arm.
 
 Only a result with its folder goes into [RESULTS.md](RESULTS.md), and only its measured numbers are ever quoted.
