@@ -581,8 +581,8 @@ void NemoChonkEngine::af_disk_round(int active_sessions, int owed_pages, uint64_
         const uint64_t epoch = d.tier->epoch();
         if (a.state == State::OPEN && a.tier_epoch == epoch && a.ram_epoch == af_prefix_epoch_) continue;
         if (a.state == State::WAIT && !room) {
-            // Only reads that were given up are left, so the disk hangs
-            if (d.reads.empty() && now - std::max(a.since, d.read_gone) > std::chrono::seconds(1)) a.state = State::DONE;
+            // Only reads that were given up are left, so the disk hangs. One that has just ended is still busy with the manifest.
+            if (d.reads.empty() && now - std::max({a.since, d.read_gone, d.read_end}) > std::chrono::seconds(1)) a.state = State::DONE;
             continue;
         }
         const bool full = now < d.quiet_until || in_line > af(AF_ADMIT_BYPASS);

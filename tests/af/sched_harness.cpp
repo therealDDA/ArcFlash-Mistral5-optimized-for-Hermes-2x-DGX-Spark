@@ -841,6 +841,7 @@ static std::vector<Case>& cases() {
         {"-disk_first_eight", nullptr, DISK "NC_PREFIX_GLOBAL_LRU=24", "", disk_first_eight},
         {"disk_eight_slots", nullptr, DISK "NC_KV_POOL_PAGES=64 AF_SESSION_RESTORE_MS=300 NC_PREFIX_GLOBAL_LRU=24", "", disk_eight_slots},
         {"disk_queue", nullptr, DISK "NC_KV_POOL_PAGES=256 AF_SESSION_RESTORE_MS=600 NC_PREFIX_GLOBAL_LRU=24", "", disk_queue},
+        {"disk_queue_of_one", nullptr, DISK "NC_KV_POOL_PAGES=256 AF_SESSION_RESTORE_MS=2000 AF_SESSION_MAX_RESTORES=1 NC_PREFIX_GLOBAL_LRU=24", "", disk_queue},
         {"disk_mixed_load", nullptr, DISK "AF_SESSION_KEEP=all AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=80 AF_PARK=1 AF_ADMIT_OUT=16", "", mixed_load},
         {"disk_soak_1", nullptr, DISK "AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=64 AF_PARK=1 AF_ADMIT_OUT=32 TOY_SEED=1", "", disk_soak},
         {"disk_soak_2", nullptr, DISK "AF_SESSION_KEEP=all AF_SESSION_DEDUP=2 AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=48 NC_PREFIX_GLOBAL_LRU=12 TOY_SEED=2", "", disk_soak},

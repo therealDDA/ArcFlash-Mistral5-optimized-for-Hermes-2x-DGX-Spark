@@ -627,6 +627,7 @@ static void disk_eight_slots() {
 }
 
 // Eight long prefixes come from a slow disk one after the other. All of that takes longer than AF_SESSION_RESTORE_MS, no single one does.
+// After each read the store syncs its manifest, which is slow too. The next read cannot begin before that.
 static void disk_queue() {
     first_life("-disk_first_eight");
     auto t = eight_talks();
@@ -635,6 +636,7 @@ static void disk_queue() {
     std::atomic<bool> slow{false};
     toy_on_disk = [&](bool write, int r, const std::string& path) {
         if (slow && !write && r == 0 && path.find("/ckpt/") != std::string::npos) usleep(40000);
+        if (slow && write && r == 0 && path.find("MANIFEST") != std::string::npos) usleep(60000);
         return 0;
     };
     Bench b(8);
