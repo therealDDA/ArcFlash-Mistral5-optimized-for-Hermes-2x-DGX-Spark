@@ -195,6 +195,8 @@ static void run_case(const Case& c, int trials) {
                 float e = U(0.3f, 0.95f); for (int d = 0; d < 4; ++d) { f.sw_ema[b][d] = e; e *= U(0.7f, 1.0f); f.draft_temp[b][d] = c.lanes[b].temp * U(0.8f, 1.2f); f.draft_minp[b][d] = 0.02f; }
                 f.target_temp[b] = c.lanes[b].temp; f.target_minp[b] = c.lanes[b].minp;
                 f.rng_key[b] = 1000003ull * (b + 1); f.rng_step[b] = tr;
+                f.mtp_base_pos[b] = 1000 * b + tr; f.kv_cache[b] = reinterpret_cast<uint8_t*>(0x1000ull * (b + 1));    // only copied, never read
+                f.idx_cache[b] = f.kv_cache[b] + 1; f.page_table[b] = reinterpret_cast<uint32_t*>(0x100000ull * (b + 1));
                 w[b * 8] = tok[b] = b % V;
                 if (kk == afm::KIND_COPY) {     // the host copies tokens without looking at this step's randomness
                     f.af_copy_k[b] = f.k_max[b] = 1 + (tr + b) % 3;
@@ -229,6 +231,15 @@ static void run_case(const Case& c, int trials) {
                 r0 += kk[b] + 1; mx = std::max(mx, kk[b] + 1);
             }
             bad_desc += sb[0].total_rows != R || sb[0].max_rows != mx;
+            // Attention descriptors of the draft waves that ran: one row per active lane, at its own position in its own cache
+            const auto ws = down(k.smqa, 4); const auto hst = down(k.state, 1);
+            const int nw[4] = {0, hst[0].m1, hst[0].m1 > 0 ? hst[0].m2 : 0, (hst[0].m1 > 0 && hst[0].m2 > 0 && hst[0].m2 < B) ? hst[0].m3 : 0};
+            const int32_t* act[4] = {nullptr, hst[0].active_d1, hst[0].active_d2, hst[0].active_d3};
+            for (int d = 1; d < 4; ++d) for (int a = 0; a < nw[d]; ++a) {
+                const SmqaLaneBatch& q = ws[d]; const int b = act[d][a];
+                bad_desc += q.num_lanes != nw[d] || q.total_rows != nw[d] || q.max_rows != 1 || q.row0[a] != a || q.rows[a] != 1 || kk[b] < d + 1 ||
+                            q.start_pos[a] != f.mtp_base_pos[b] + d || q.kv_cache[a] != f.kv_cache[b] || q.idx_cache[a] != f.idx_cache[b] || q.page_table[a] != f.page_table[b];
+            }
             if (rank != 0) continue;
             full += R == 4 * B;
             const auto acc = down(k.acc, B), nxt = down(k.nxt, B), wn = down(k.win, B * 8);
