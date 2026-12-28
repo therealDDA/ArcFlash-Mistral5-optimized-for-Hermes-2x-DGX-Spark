@@ -887,6 +887,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
 
     // Initialize TP=4/TP=2 NCCL communicator & CX7 TCP/RDMA full-mesh BEFORE loading weights!
     if (rt.tp_world > 1) {
+        af_pair_prepare(rt); // [AF:PAIR_CHECK] [/AF]
         if (!tp_.init(rt.tp_world, rt.tp_rank, rt.tp_master, rt.tp_master_port)) {
             return false;
         }
@@ -12782,6 +12783,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     // [/AF]
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
+        // [AF:ADMIN] knob changes and the like run between requests. Queued requests wait for them
+        if (af_admin_.pending() && std::none_of(active.begin(), active.end(), [](const auto& a) { return a != nullptr; })) af_run_admin();
+        // [/AF]
         // 1. Admit pending requests into free slots with Mistral Hybrid Prefix Affinity!
         {
             std::unique_lock<std::mutex> lk(queue_mu_);
@@ -12798,9 +12802,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             // [/AF]
             if (n_active == 0 && pending_queue_.empty()) {
                 queue_cv_.wait(lk, [&]() {
-                    return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty();
+                    return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty() || af_admin_.pending(); // [AF:ADMIN] [/AF]
                 });
                 if (stop_flag.load(std::memory_order_relaxed)) break;
+                if (af_admin_.pending()) continue; // [AF:ADMIN] [/AF]
 
                 // Round 8 W1A: Adaptive burst coalescing for simultaneous short-prompt arrivals!
                 //   - Lone request: <= 2 ms (0 ms for long prompts > max_lane_len or vision)
@@ -13501,6 +13506,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
 
             if (cur_len > 0) {
+                if (sess.req.af_score) af_score_rows(sess.req, pos, 0, cur_len); // [AF:SCORE] [/AF]
                 if (max_mtp_k > 0 && sess.mtp_synced) {
                     static const bool env_mtp_cache_only_pf = []() {
                         const char* e = std::getenv("NC_MTP_CACHE_ONLY");
@@ -13923,6 +13929,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     auto& st = slots_[s];
                     int pos = pf_lanes[l].start_pos;
                     int rem = pf_lanes[l].rows;
+                    if (sess.req.af_score) af_score_rows(sess.req, pos, pf_lanes[l].row0, rem); // [AF:SCORE] [/AF]
                     const __nv_bfloat16* last_h =
                         scratch_.final_hidden + static_cast<size_t>(pf_lanes[l].row0 + rem - 1) * D;
                     NC_CUDA_CHECK(cudaMemcpyAsync(
@@ -16476,6 +16483,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
             break;
         }
 
+        if (af_worker_command(hdr, payload)) continue; // [AF:ADMIN] [/AF]
         switch (op) {
             case TpOp::RESET_SLOT: {
                 af_request_start(); // [AF:MEM] [/AF]
@@ -16961,6 +16969,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
             }
             default:
                 std::fprintf(stderr, "[tp] Worker rank %d unknown TpOp %u\n", tp_.rank(), hdr.op);
+                if (af(AF_PAIR_CHECK)) std::_Exit(70); // [AF:PAIR_CHECK] rank 0 would wait for a collective that never comes [/AF]
                 break;
         }
     }

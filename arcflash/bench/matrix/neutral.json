@@ -1,0 +1,9 @@
+{
+ "name": "neutral",
+ "about": "this source tree with every knob off against an engine built from upstream",
+ "profile": "upstream",
+ "suites": ["quick", "exact"],
+ "arms": {
+  "arcflash": {"env": {"AF_ENGINE": "?"}, "touches": [], "about": "every case is untouched, so every difference is a mistake or the machine"}
+ }
+}

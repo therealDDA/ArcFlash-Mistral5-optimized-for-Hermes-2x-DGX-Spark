@@ -1,0 +1,13 @@
+{
+ "name": "sessions",
+ "about": "many clients: prefixes, admission, order",
+ "profile": "sprint",
+ "suites": ["sessions", "fanout 4 8", "late 131072", "prefill 131072x1", "decode c1x1 c8x1", "exact 100 2048 repeat turns"],
+ "arms": {
+  "yield4": {"env": {"AF_PREFILL_YIELD": 4}, "touches": ["late/*", "prefill/*"], "about": "short requests run between groups of 4 blocks", "suites": ["late 131072x2", "prefill 131072x2", "decode c1x1", "needle 32768", "score"]},
+  "yield2": {"env": {"AF_PREFILL_YIELD": 2}, "touches": ["late/*", "prefill/*"], "about": "groups of 2", "suites": ["late 131072x2", "prefill 131072x2", "decode c1x1", "needle 32768", "score"]},
+  "order": {"env": {"AF_PREFILL_ORDER": 1}, "touches": ["fanout/*", "sessions/*", "late/*"], "about": "shortest remaining prompt first"},
+  "bypass": {"env": {"AF_ADMIT_BYPASS": 8}, "touches": ["fanout/*", "sessions/*"], "about": "smaller requests may pass one that does not fit"},
+  "fixes-off": {"env": {"AF_ORDERED_UPLOAD": 0, "AF_KV_TXN": 0, "AF_COW_STRICT": 0, "AF_EVICT_POLICY": 0, "AF_TURN_CKPT": 0, "AF_STOP_CATCHUP": 0}, "touches": ["*"], "about": "what the corrections cost. They stay on whatever this says"}
+ }
+}

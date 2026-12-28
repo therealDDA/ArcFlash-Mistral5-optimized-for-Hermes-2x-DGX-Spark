@@ -1,0 +1,20 @@
+#!/usr/bin/python3 -IS
+"""Runs the remote command on this machine as node 1: other home, other Docker state, and none of the caller's settings."""
+import os
+import subprocess
+import sys
+
+STATE = os.environ["FAKE_STATE"]
+argv = sys.argv[1:]
+with open(os.path.join(STATE, "calls"), "ab") as f:
+    f.write(b"\0".join(x.encode() for x in ["0", "ssh", *argv]) + b"\n\0\n")
+rest = argv[argv.index("--") + 1:] if "--" in argv else [a for a in argv if not a.startswith("-")]
+target, cmd = rest[0], " ".join(rest[1:])
+with open(os.path.join(STATE, "targets"), "a") as f:
+    f.write(target + "\n")
+if os.path.exists(os.path.join(STATE, "ssh_down")):
+    sys.exit("ssh: connect to host worker.invalid port 22: Connection timed out")
+node = os.path.join(STATE, "node1")
+env = {"PATH": os.environ["PATH"], "FAKE_STATE": STATE, "FAKE_NODE": "1", "HOME": os.path.join(node, "home"), "ARCFLASH_SYSFS": os.path.join(node, "sys"),
+       "ARCFLASH_MEMINFO": os.path.join(node, "meminfo"), "ARCFLASH_ZONEINFO": "/dev/null", "ARCFLASH_DEV": os.path.join(node, "dev"), "LC_ALL": "C.UTF-8"}
+sys.exit(subprocess.run(["bash", "-c", cmd], env=env, cwd=env["HOME"], stdin=subprocess.DEVNULL if "-n" in argv else None).returncode)

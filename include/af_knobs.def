@@ -131,6 +131,12 @@ AF_KNOB(AF_VISION_STATUS, BOOT, FIX, 0, 1, 0, 1, "rank 1 reports whether an imag
 AF_SKNOB(AF_VISION_RESIDENCY, BOOT, "resident", "encoder layers of the vision tower (3.05 GiB): resident = always in memory, stream = read from disk for every image, cached = like stream, but kept while there is free memory and images keep coming")
 AF_KNOB(AF_VISION_IDLE_S, BOOT, SAME_BITS, 60, 60, 0, 86400, "with AF_VISION_RESIDENCY=cached: seconds after the last image until the first request that frees the layers")
 AF_KNOB(AF_IMG_EMBED_WINDOW, BOOT, SAME_BITS, 0, 0, 0, 1, "encode images shortly before the prefill reaches them and keep only the embeddings that one chunk can touch, instead of all images of the prompt")
+// --- pkg ---
+AF_KNOB(AF_PAIR_CHECK, BOOT, SAME_BITS, 0, 0, 0, 1, "before the weights are loaded, compare engine file, settings and environment of both ranks and stop with the differing lines. Same value on both ranks. arcflash/start-arcflash.sh sets it")
+AF_KNOB(AF_HEALTH, RUNTIME, SAME_BITS, 0, 0, 0, 1, "health reply gets af_progress, af_idle_ms, af_epoch and af_digest, and reports vision correctly when the encoder is on rank 1. arcflash/start-arcflash.sh sets it")
+AF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "keep the last 512 commands between the ranks, SIGUSR2 prints them. arcflash/start-arcflash.sh sets it, arcflash/hang-capture.sh reads it")
+AF_KNOB(AF_ALLOW_RUNTIME_KNOBS, BOOT, SAME_BITS, 0, 0, 0, 1, "accept knob changes and clear_prefixes on the local socket while no request is active. For arcflash/bench/ab.py")
+AF_KNOB(AF_SCORE, BOOT, SAME_BITS, 0, 0, 0, 1, "accept the score command on the local socket: negative log likelihood of every prompt token. For arcflash/bench/ab.py")
 
 #undef AF_KNOB
 #undef AF_SKNOB

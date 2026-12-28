@@ -1,0 +1,47 @@
+# Credits
+
+ArcFlash is a set of changes on top of another project's engine. Most of what runs here was written by the people below.
+`NOTICE` has the legal part. This file says where ideas came from and which switch turns each of them on.
+
+## The engine
+
+| Who | What |
+|---|---|
+| [MiaAI-Lab](https://github.com/MiaAI-Lab) | [NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine), Apache-2.0: the whole engine, its kernels, the RDMA collectives, the HTTP server and the launchers. All 14 commits up to the base revision `8300e53` are theirs. Also the FITQ2 checkpoint that this project serves |
+| Ash Hart and the [TensorFold](https://github.com/ashhart/TensorFold) contributors | The roofline idea of the multi-stream draft-depth allocator, credited by upstream. `AF_ALLOC_TP2_CAL`, `AF_MULTI_B8_TP2` and `AF_MULTI_K0` tune and extend that allocator |
+| [Mistral AI](https://mistral.ai/) | The model and `mistral_common` |
+| [Morrowmake](https://github.com/Morrowmake/fitq) | FITQ, the 3.5 bit weight format. `AF_MOE_M128`, `AF_MOE_EPI_FAST`, `AF_MOE_CHASE` and `AF_LMHEAD_M32` are new kernels for that format |
+
+## Ideas from other two-Spark projects
+
+An idea is listed only when it is in the code. No source file of these projects is included.
+
+| Project | Idea | Here |
+|---|---|---|
+| [PlusTen-AI/Mistral-5-Flash-TP2](https://github.com/PlusTen-AI/Mistral-5-Flash-TP2) @ `49b57c5f`, Apache-2.0 | K/V rows split between the ranks by position, owner = bit 8 of the position, so that both ranks scan half of the index | `AF_KV_SPLIT=2` |
+| same | both ranks compare a digest of their settings, and a watch for stalled steps | `AF_LOG_KNOBS`, `AF_STALL_SEC` |
+
+## Launcher
+
+| Source | Used for |
+|---|---|
+| [NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) | `scripts/tp4_cluster.sh` is called for the NFS weight volume. Every engine setting of `start-flash-fitq-tp2.sh` is kept, and a test compares both launchers |
+| [DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) by MiaAI-Lab, with a fix by krunkosaurus | memory guard and free memory count |
+| [pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4), hang capture by @njs-io | `arcflash/hang-capture.sh` |
+| [ArcFlash-DSV41-1214-4M-2x-Spark](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark) | presets, preset switch, systemd supervisor, fleet doctor table |
+
+## Negative results that saved work
+
+Published by others, so ArcFlash does not try them again without a new reason. Not repeated here on hardware.
+
+| Finding | From |
+|---|---|
+| A fourth draft token with one client costs more than it brings | [ericlewis/spark-nemochonk](https://github.com/ericlewis/spark-nemochonk) @ `6c64ccfe`, `docs/GB10_OPTIMIZATION_GUIDE.md` (eight Sparks) |
+| The compact GDP prefill form loses on small batches, below 1,024 rows on two ranks | same |
+| Extra MXFP8 copies of the prefill weights do not fit on two Sparks | same |
+| A larger cache for converted prefill weights (2 GiB instead of 1 GiB) helps short prompts a little and costs memory and throughput | [palmsnipe/NemoChonk-Flash-422B-2x-DGX-Sparks](https://github.com/palmsnipe/NemoChonk-Flash-422B-2x-DGX-Sparks) @ `4b3fd172`, `benchmarks/projection-cache` |
+
+## ArcFlash
+
+Robert Wojciechowski ([@wojo](https://github.com/wojo)): the 4,194,304 token configuration, the `AF_` switches with their kernels and
+fixes, the launcher in `arcflash/`, and the tests.

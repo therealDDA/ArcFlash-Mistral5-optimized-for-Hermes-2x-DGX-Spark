@@ -1,0 +1,737 @@
+"""The A/B harness: its statistics, its matrices, and whole runs against a fake engine behind a real socket (fakes/engine.py).
+
+The runs of FakePair skip the launcher and use the simulated times of the fake engine, so their numbers are exact on a busy machine.
+Through the launcher does the same with everything real except docker, ssh and the engine.
+"""
+import contextlib
+import glob
+import io
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(REPO, "arcflash/bench"))
+import ab  # noqa: E402
+import af_config  # noqa: E402
+import engine_client as ec  # noqa: E402
+import matrix as mx  # noqa: E402
+import metrics  # noqa: E402
+import prompts  # noqa: E402
+import report  # noqa: E402
+import stats  # noqa: E402
+import suites  # noqa: E402
+
+KNOBS = """
+AF_KNOB(AF_ALLOW_RUNTIME_KNOBS, BOOT, SAME_BITS, 0, 0, 0, 1, "bench")
+AF_KNOB(AF_SCORE, BOOT, SAME_BITS, 0, 0, 0, 1, "bench")
+AF_KNOB(AF_FAST, RUNTIME, SAME_BITS, 0, 0, 0, 4, "5% prefill")
+AF_KNOB(AF_NOTHING, RUNTIME, SAME_BITS, 0, 0, 0, 1, "no effect")
+AF_KNOB(AF_WIDE, RUNTIME, PREFILL_NUM, 0, 0, 0, 1, "8% prefill, other tokens")
+AF_KNOB(AF_BOOT, BOOT, SAME_BITS, 0, 0, 0, 1, "decode, needs a restart")
+AF_KNOB(AF_LANES, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "decode, other tokens")
+AF_SKNOB(AF_ORDER, BOOT, "a", "text")
+"""
+
+
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+class Statistics(unittest.TestCase):
+    @staticmethod
+    def block(t0, step, effect, drift, base=100.0):
+        """Control, arm, arm, control with a linear drift of the logarithm."""
+        v = lambda i, e: (t0 + i * step, math.log(base) + drift * i + e)
+        return v(0, 0), [v(1, effect), v(2, effect)], v(3, 0)
+
+    def test_linear_drift_cancels(self):
+        for drift in (-0.004, 0.0, 0.004):
+            e = stats.combine([self.block(0, 60, math.log(1.05), drift)])
+            self.assertAlmostEqual(e.percent, 5.0, places=9)
+            self.assertAlmostEqual(e.spread, 3 * abs(drift), places=9)
+            self.assertEqual(e.verdict, "WIN")
+            self.assertEqual(stats.combine([self.block(0, 60, 0.0, drift)]).verdict, "FLAT")
+
+    def test_two_percent_need_calm_controls(self):
+        self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.003)]).verdict, "WIN")
+        self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.005)]).verdict, "FLAT")
+        self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.008)]).verdict, "NOISY")
+        self.assertEqual(stats.combine([self.block(0, 60, -0.03, 0.003)]).verdict, "LOSS")
+        self.assertEqual(stats.combine([self.block(0, 60, 0.008, 0.0)]).verdict, "FLAT", "below 1%")
+
+    def test_halves_have_to_agree(self):
+        b, (x, y), a = self.block(0, 60, 0.0, 0.0)
+        e = stats.combine([(b, [(x[0], x[1] + 0.06), (y[0], y[1] - 0.01)], a)])
+        self.assertGreater(e.effect, 0.02)
+        self.assertEqual(e.verdict, "FLAT")
+
+    def test_untouched_cases_set_the_floor(self):
+        e = lambda x: stats.combine([self.block(0, 60, x, 0.0)])
+        got = stats.shown({"a": e(0.03), "b": e(0.06)}, {"c": e(-0.04)})
+        self.assertEqual(got, {"a": "NOT SHOWN", "b": "WIN"})
+
+    def test_bad_blocks(self):
+        b, arms, a = self.block(0, 60, 0.0, 0.0)
+        with self.assertRaises(ValueError):
+            stats.block_effect(a, arms, b)
+        with self.assertRaises(ValueError):
+            stats.block_effect(b, [(999, 1.0)], a)
+        self.assertEqual(stats.Effect().verdict, "INCOMPLETE")
+        with self.assertRaises(ValueError):
+            stats.log_better(0.0, "higher")
+
+    def test_decode_window_counts_only_the_overlap(self):
+        a, b = [i * 0.1 for i in range(100)], [5 + i * 0.1 for i in range(100)]
+        w = stats.decode_window([a, b])
+        self.assertAlmostEqual(w["tok_s"], 20, delta=0.5)
+        self.assertAlmostEqual(w["window_s"], 4.9, places=6)
+        with self.assertRaises(ValueError):
+            stats.decode_window([[0, 1], [2, 3]])
+
+    def test_first_difference(self):
+        self.assertEqual(stats.first_difference([1, 2, 3], [1, 2, 4]), 2)
+        self.assertEqual(stats.first_difference([1, 2], [1, 2, 4]), 2)
+        self.assertIsNone(stats.first_difference([1], [1]))
+        self.assertIsNone(stats.stable(["a"]))
+        self.assertFalse(stats.stable(["a", "b"]))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+class Samples(unittest.TestCase):
+    @staticmethod
+    def of(line, n=5):
+        return [metrics.parse(line, float(i)) for i in range(n)]
+
+    def test_parse(self):
+        s = metrics.parse("1 8388608 61 2400 97 81.5 0x0000000000000020 1", 5.0)
+        self.assertEqual((s.rank, s.temp, s.clock, s.throttle, s.processes), (1, 61.0, 2400.0, 0x20, 1))
+        self.assertIsNone(metrics.parse("garbage", 0))
+        self.assertIsNone(metrics.parse("7 1 2 3 4 5 0x0 1", 0))
+        self.assertIsNone(metrics.parse("0 x x x x x 0x0 x", 0.0).mem_kb)
+
+    def test_what_disturbs(self):
+        calm = metrics.summary(self.of("0 8388608 61 2400 97 81.5 0x4 1") + self.of("1 9437184 60 2390 97 81.5 0x1 1"))
+        self.assertEqual(metrics.disturbed(calm), [])
+        self.assertEqual((calm["rank0"]["mem_avail_min_gib"], calm["rank1"]["mem_avail_min_gib"]), (8.0, 9.0))
+        hot = metrics.summary(self.of("0 8388608 90 2400 97 81.5 0x20 1") + self.of("1 9437184 60 2390 97 81.5 0x1 2"))
+        self.assertEqual(metrics.disturbed(hot), ["rank0: the GPU was held back (software thermal)", "rank1: 2 compute processes on the GPU, expected one"])
+        slow = metrics.summary(self.of("0 8388608 61 2200 97 81.5 0x4 1") + self.of("1 9437184 60 2390 97 81.5 0x1 1"))
+        self.assertEqual(metrics.disturbed(slow, calm), ["rank0: the GPU ran at 2200 MHz, in the control at 2400 MHz"])
+        idle = metrics.summary(self.of("0 8388608 61 300 2 9 0x1 1") + self.of("1 9437184 60 2390 97 81.5 0x1 1"))
+        self.assertEqual(metrics.disturbed(idle, calm), [], "the clock of an idle GPU says nothing")
+        self.assertEqual(metrics.disturbed(metrics.summary([])), [])
+
+    def test_quarters(self):
+        s = [metrics.parse(f"0 {(20 - i // 4) * 1048576} 61 2400 97 81.5 0x4 1", float(i)) for i in range(16)]
+        self.assertEqual(metrics.quarters(s), {"rank0": [20.0, 19.0, 18.0, 17.0]})
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+class Suites(unittest.TestCase):
+    def test_expand(self):
+        c = suites.expand(["prefill 100x2 200", "decode c1 c4x2 c4@8192x1"])
+        self.assertEqual([(x.name, x.reps) for x in c], [("prefill/100", 2), ("prefill/200", 1), ("decode/c1", 1), ("decode/c4", 2), ("decode/c4@8192", 1)])
+        self.assertEqual([ab.width(x) for x in c], [1, 1, 1, 4, 4])
+        self.assertEqual([x.name for x in suites.expand(["score 100 100@3", "agree 1 8 4@8192"])], ["score/100", "score/100@3", "agree/1", "agree/8", "agree/4@8192"])
+        for bad in ("prefill c1", "decode 4", "nonsense", "agree c1", "prefill 0", "prefill 8@9", "exact 100 other", "exact 100 repeat"):
+            with self.assertRaises(ValueError, msg=bad):
+                suites.expand([bad])
+        for s in suites.DEFAULTS:
+            self.assertTrue(suites.expand([s]), s)
+            self.assertTrue(s in suites.MAIN or s in suites.CHECKS, s)
+
+    def test_prompts_are_exact_and_different(self):
+        t = prompts.Words()
+        for n in (200, 2048, 16385):
+            self.assertEqual(len(prompts.build(t, {"kind": "text", "tokens": n, "seed": "s"})), n)
+        a, b = (prompts.build(t, {"kind": "text", "tokens": 3000, "seed": s}) for s in ("x/0", "x/1"))
+        self.assertNotEqual(a[1:3], b[1:3], "two cold prompts must not share a prefix")
+        self.assertEqual(a, prompts.build(prompts.Words(), {"kind": "text", "tokens": 3000, "seed": "x/0"}))
+        ids = prompts.build(t, {"kind": "needle", "tokens": 4000, "seed": "n"})
+        where = [ids.index(t.encode_text(x)[0]) / len(ids) for x in prompts.NEEDLES]
+        for w, d in zip(where, prompts.DEPTHS):
+            self.assertAlmostEqual(w, d, delta=0.03)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+class Matrices(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="af-ab-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        write(f"{self.dir}/knobs.def", KNOBS)
+        self.reg = af_config.load_registry(f"{self.dir}/knobs.def")
+
+    def load(self, **d):
+        base = {"profile": "sprint", "suites": ["prefill 100", "decode c1"], "arms": {"a": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}}}
+        write(f"{self.dir}/m.json", json.dumps({**base, **d}))
+        return mx.load(f"{self.dir}/m.json", self.reg)
+
+    def test_the_shipped_matrices_fit_the_presets(self):
+        """Values, names of cases and the coverage of max.conf. Which knobs exist depends on the source tree."""
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            code = ab.main(["check"])
+        self.assertEqual(code, 0, text.getvalue())
+        names = {f[:-5] for f in os.listdir(os.path.join(REPO, "arcflash/bench/matrix"))}
+        self.assertLessEqual({"kv", "moe", "trunk", "seq", "mem", "decode", "sessions", "full", "ablation", "neutral"}, names)
+        for n in names:
+            self.assertIn(f"ok    {n}:", text.getvalue())
+
+    def test_classes(self):
+        m = self.load(arms={"run": {"env": {"AF_FAST": 1}}, "num": {"env": {"AF_WIDE": 1}}, "boot": {"env": {"AF_BOOT": 1}}, "text": {"env": {"AF_ORDER": "b"}},
+                            "slots": {"env": {"AF_SLOTS": 4}}, "raw": {"env": {"NC_MSCCLPP": 0}}, "preset": {"env": {"AF_PROFILE": "turbo"}},
+                            "engine": {"env": {"AF_ENGINE": "abc"}}, "on": {"env": {"AF_NOTHING": 1}, "after": ["run"]}})
+        got = {a.name: (a.runtime, a.same_bits) for a in m.arms}
+        self.assertEqual(got, {"run": (True, True), "num": (True, False), "boot": (False, True), "text": (False, True), "slots": (False, True), "raw": (False, False),
+                               "preset": (False, False), "engine": (False, True), "on": (True, True)})
+        self.assertEqual(m.arms[-1].base_env, {"AF_FAST": "1"})
+        self.assertNotEqual(m.arms[-1].group, m.arms[0].group)
+
+    def test_mistakes(self):
+        arm = lambda **a: {"arms": {"a": {"env": {"AF_FAST": 1}, **a}}}
+        for d, want in (({"profil": 1}, "unknown field"), ({"profile": "fast"}, "does not exist"), (arm(touches=["prefil/*"]), "did you mean"),
+                        (arm(env={"AF_FAST": 9}), r"outside \[0, 4\]"), (arm(env={"AF_FAST": "x"}), "whole number"), (arm(env={"PATH": "x"}), "no setting"),
+                        (arm(env={}), "changes nothing"), ({**arm(), "env": {"AF_FAST": 1}}, "changes nothing"), (arm(after=["b"]), "not an earlier arm"),
+                        ({"suites": ["prefill c1"]}, "cannot read"), ({"suites": ["agree"], "profile": "upstream"}, "upstream's behaviour"),
+                        ({"suites": ["score"], "arms": {"a": {"env": {"AF_NEUTRAL": 1}}}}, "upstream's behaviour"), ({"arms": {"base": {}}}, "base"), (arm(env={"AF_FAST": True}), "numbers or texts")):
+            with self.assertRaisesRegex(mx.MatrixError, want, msg=str(d)):
+                self.load(**d)
+
+    def test_quality_that_a_class_needs(self):
+        m = self.load(suites=["prefill 100", "score 100"], arms={"wide": {"env": {"AF_WIDE": 1}}, "lanes": {"env": {"AF_LANES": 1}}, "fast": {"env": {"AF_FAST": 1}},
+                                                                 "off": {"env": {"AF_LANES": 0, "AF_FAST": 2}}, "max": {"env": {"AF_PROFILE": "max"}}})
+        self.assertEqual([a.untested() for a in m.arms[:4]], [["needle"], ["agree"], ["exact"], []])
+        self.assertEqual([a.classes for a in m.arms[:4]], [["PREFILL_NUM"], ["DECODE_NUM"], ["SAME_BITS"], ["DECODE_NUM", "SAME_BITS"]])
+        self.assertEqual(m.arms[1].changes, ["AF_LANES=1 (DECODE_NUM)"])
+
+    def test_missing_knobs_are_named(self):
+        m = self.load(arms={"a": {"env": {"AF_FAST": 1}}, "b": {"env": {"AF_OTHER": 1}}})
+        self.assertEqual([a.missing for a in m.arms], [[], ["AF_OTHER"]])
+
+    def test_plan_counts(self):
+        m = self.load(arms={"a": {"env": {"AF_FAST": 1}}, "b": {"env": {"AF_NOTHING": 1}}, "c": {"env": {"AF_BOOT": 1}}}, suites=["prefill 100", "exact 100"])
+        e = ab.estimate(m, m.arms)
+        self.assertEqual((e["visits"], e["starts"]), ((3 + 3 + 1) + (1 + 1 + 2) + (3 + 1) + (1 + 2), 1 + 4))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+class FakePair(ab.Pair):
+    """Starts the fake engine directly. `script` changes the samples of a visit, `boots` records every start."""
+    top = ""
+    boots: list = []
+    captures: list = []
+    lines: dict = {}
+    children: list = []
+    engine = "engine-1"
+
+    def settings(self, profile, env):
+        python = f"{self.top}/python"
+        return {"registry": f"{self.top}/knobs.def", "engine_dir": self.top, "engine_id": self.engine, "state": self.top, "ok": True, "errors": [],
+                "settings": {"AF_PYTHON": python, "AF_MODEL_DIR": self.top},
+                "knobs": {k: env.get(k, v.default) for k, v in af_config.load_registry(f"{self.top}/knobs.def").items()}}
+
+    def boot(self, profile, env, smoke):
+        FakePair.kill()
+        reg = af_config.load_registry(f"{self.top}/knobs.def")
+        self.boots.append((env.get("AF_PROFILE", profile), {k: v for k, v in env.items() if k in reg and k not in af_config.BENCH_KNOBS}, smoke))
+        if self.boots[-1][0] == "upstream":
+            env = {**env, "AF_NEUTRAL": "1"}
+        n = len(self.boots)
+        sock = f"{self.top}/r{n}"
+        os.mkdir(sock)
+        p = subprocess.Popen([sys.executable, "-IS", os.path.join(HERE, "fakes/engine.py"), f"{sock}/engine.sock"], stdout=subprocess.DEVNULL,
+                             env={**os.environ, "FAKE_STATE": self.top, "FAKE_ENV": json.dumps(env)})
+        self.children.append(p)
+        end = time.time() + 20
+        while ec.health(f"{sock}/engine.sock") is None:
+            if time.time() > end or p.poll() is not None:
+                raise ab.Down("the fake engine did not start")
+            time.sleep(0.02)
+        knobs = {k: {"value": env.get(k, v.default), "off": v.off, "source": "x"} for k, v in reg.items()}
+        return {"engine": self.engine, "image": "i", "env_digest": "d", "started": f"boot {n}", "facts": {"rank0": {"rails": 2}, "rank1": {"rails": 2}}, "smoke_failed": False,
+                "plan": {"settings": {"AF_RUN_DIR": {"value": sock, "source": "x"}, "AF_PROFILE": {"value": profile, "source": "x"}}, "knobs": knobs}}
+
+    @classmethod
+    def kill(cls):
+        while cls.children:
+            p = cls.children.pop()
+            p.kill()
+            p.wait()
+
+    def capture(self, name):
+        self.captures.append(name)
+        return os.path.join(self.out, name)
+
+    def sampler(self):
+        pair = self
+
+        class S(metrics.Sampler):
+            def between(self, t0, t1):
+                if t1 - t0 >= 9.9 and time.time() - t1 < 1:      # hottest()
+                    return []
+                pair.lines["n"] = pair.lines.get("n", 0) + 1
+                line = pair.lines.get(pair.lines["n"], "{} 8388608 61 2400 97 81 0x0 1")
+                return [metrics.parse(line.format(r), t0) for r in (0, 1)]
+        return S(None)
+
+    def guard_lines(self):
+        return 0
+
+
+class Runs(unittest.TestCase):
+    """Whole runs: ab.py, real prompts, a real socket, an engine process that can crash."""
+    SUITES = ["prefill 4096 16384", "decode c1 c4", "exact 100 2048 repeat turns", "needle 4096", "score 3000"]
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="af-ab-", dir="/tmp")        # short enough for a socket path
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.addCleanup(FakePair.kill)
+        FakePair.top, FakePair.boots, FakePair.captures, FakePair.lines, FakePair.engine = self.dir, [], [], {}, "engine-1"
+        write(f"{self.dir}/knobs.def", KNOBS)
+        write(f"{self.dir}/python", f'#!/bin/sh\nexec "{sys.executable}" "$@" --tokenizer words\n')
+        os.chmod(f"{self.dir}/python", 0o755)
+
+        def when(stream, m, now):
+            stream.sent = m["sent"]
+            return m["t"]
+        self.swap(ec.Stream, "when", when)
+        self.swap(suites.Case, "limit", property(lambda c: 15.0))
+        self.swap(ab, "WARM_LIMIT", 15)
+        self.sim()
+
+    def swap(self, obj, name, value):
+        old = obj.__dict__[name]
+        setattr(obj, name, value)
+        self.addCleanup(setattr, obj, name, old)
+
+    def sim(self, **d):
+        write(f"{self.dir}/sim.json", json.dumps({"stamp": True, "t0": time.time(), "arms": ["AF_FAST", "AF_NOTHING", "AF_WIDE", "AF_BOOT"],
+                                                  "effects": {"AF_FAST": {"prefill": 0.05}, "AF_WIDE": {"prefill": 0.08}, "AF_BOOT": {"decode4": 0.1}}, "tokens": {"AF_WIDE": 40}, **d}))
+
+    ARMS = {"fast": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}, "nothing": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"]}}
+    BOOT = {"boot": {"env": {"AF_BOOT": 1}, "touches": ["decode/c4"]}}
+
+    def go(self, *args, arms=None, cmd="run", expect=0, **matrix):
+        write(f"{self.dir}/m.json", json.dumps({"name": "m", "profile": "sprint", "suites": self.SUITES, "arms": arms or self.ARMS, **matrix}))
+        self.out = f"{self.dir}/out"
+        text = io.StringIO()
+        what = [] if "--resume" in args else [f"{self.dir}/m.json", "--out", self.out]
+        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+            code = ab.main([cmd, *what, "--cool", "60:0", *args], pair_class=FakePair)
+        self.text = text.getvalue()
+        self.assertEqual(code, expect, self.text)
+        return report.Result(self.out) if os.path.exists(f"{self.out}/run.json") else None
+
+    @staticmethod
+    def order(res, kind=None):
+        return [r["arm"] for _, r in sorted(res.visits.items()) if kind in (None, r["kind"])]
+
+    def test_order_switching_and_decisions(self):
+        res = self.go(arms={**self.ARMS, **self.BOOT})
+        self.assertEqual(self.order(res, "speed"), ["base", "fast", "fast", "base", "nothing", "nothing", "base", "base", "boot", "boot", "base"])
+        self.assertEqual(sorted(self.order(res, "check")), ["base"] * 4 + ["boot", "fast", "nothing"])
+        self.assertEqual([b[1] for b in FakePair.boots], [{}, {}, {"AF_BOOT": "1"}, {"AF_BOOT": "1"}, {}], "one start for all runtime arms, a restart for every other visit")
+        self.assertEqual([b[2] for b in FakePair.boots], [True, False, False, False, False], "one smoke test")
+        self.assertEqual({a: res.decision(a)[0] for a in res.run["arms"]}, {"fast": "KEEP", "nothing": "NO GAIN", "boot": "KEEP"}, self.text)
+        self.assertIn("prefill/4096 +5.0%", res.decision("fast")[1])
+        self.assertEqual(res.decision("boot")[1], "decode/c4 +10.0%")
+        self.assertIn("settings of all KEEP arms, still to be tested together: AF_FAST=1 AF_BOOT=1", self.text)
+        fast = [r for r in res.visits.values() if r["arm"] == "fast"]
+        self.assertTrue(all(r["knobs"].get("AF_FAST") == "1" and r["epoch"] == 2 for r in fast), [(r["knobs"], r["epoch"]) for r in fast])
+        x = res.exact("fast")
+        self.assertEqual((x["equal"], x["stable"], x["unstable"], x["different"]), (4, 4, [], []))
+        self.assertEqual(res.needles("fast"), [("needle/4096", 4, 4, 4)])
+        self.assertEqual([s["mean"] for s in res.score("fast")], [0])
+        self.assertIn("fast", report.table(res, True))
+
+    def test_blocks_alternate(self):
+        res = self.go("--blocks", "2", "--suites", "prefill 4096")
+        self.assertEqual(self.order(res), "base fast fast base nothing nothing base nothing nothing base fast fast base".split())
+        self.assertEqual(res.effects("fast")[("prefill/4096", "tok_s")][2].blocks, 2)
+
+    def test_slow_drift_is_removed_and_fast_drift_is_admitted(self):
+        self.sim(drift=-0.0015)
+        res = self.go("--suites", "prefill 4096x3")
+        a, _, e = res.effects("fast")[("prefill/4096", "tok_s")]
+        self.assertAlmostEqual(e.percent, 5.0, delta=1.0)
+        self.assertEqual(res.decision("nothing")[0], "NO GAIN", self.text)
+        shutil.rmtree(self.out)
+        self.swap(metrics.Sampler, "hottest", lambda s: time.sleep(0.4))      # makes the visits long enough for a drift of 4% between controls
+        self.sim(drift=0.04)
+        res = self.go("--suites", "prefill 4096x3")
+        self.assertEqual({res.decision(a)[0] for a in self.ARMS}, {"OPEN"}, self.text)
+        self.assertIn("the controls differ too much", self.text)
+
+    def test_drift_in_cases_the_arm_cannot_touch(self):
+        self.sim(effects={"AF_FAST": {"prefill": 0.03, "decode1": -0.05}})
+        res = self.go("--suites", "prefill 4096", "decode c1")
+        self.assertEqual(res.decision("fast")[0], "NO GAIN", self.text)
+        self.assertIn("cases it cannot change moved as much", self.text)
+        self.assertIn("moved, not touched", self.text)
+
+    def test_other_tokens(self):
+        self.sim(tokens={"AF_FAST": 17})
+        res = self.go()
+        what, why = res.decision("fast")
+        self.assertEqual(what, "FAILED")
+        self.assertIn("exact/100 gives other tokens than the control from token 17 on (4 of 4 cases differ)", why)
+        self.assertEqual(self.order(res).count("fast"), 2, "one speed visit and one check, then the arm is given up")
+        self.assertEqual(res.decision("nothing")[0], "NO GAIN", "the next arm is measured as usual")
+        self.assertEqual(self.order(res, "check").count("base"), 3, "the control was asked once more before the arm was blamed")
+
+    def test_numeric_arm_is_judged_by_likelihood_and_needles(self):
+        arms = {"wide": {"env": {"AF_WIDE": 1}, "touches": ["prefill/*"]}}
+        self.sim(nll={"AF_WIDE": 0.0005})
+        res = self.go(arms=arms)
+        self.assertEqual(res.decision("wide")[0], "KEEP", self.text)
+        self.assertIn("0 of 4 compared cases have the control's tokens, first difference exact/100 at token 40", self.text)
+        self.assertAlmostEqual(res.score("wide")[0]["mean"], 0.0005, places=6)
+        for sim, want in (({"nll": {"AF_WIDE": 0.01}}, r"\+0.01000 nats per token less likely"), ({"blind": ["AF_WIDE"]}, "found 3 of 4 codes, the control 4")):
+            shutil.rmtree(self.out)
+            self.sim(**sim)
+            res = self.go(arms=arms)
+            self.assertEqual(res.decision("wide")[0], "FAILED", self.text)
+            self.assertRegex(res.decision("wide")[1], want)
+
+    def test_agreement_judges_knobs_of_the_decode_path(self):
+        """Replies of such an arm differ from the control's. What counts is how often a token is the first choice of the prefill path."""
+        arms = {"lanes": {"env": {"AF_LANES": 1}, "touches": ["decode/*"]}}
+        run = lambda *more: self.go("--suites", "decode c4", "exact 100", "agree 1 8 2@5000", "score 3000 3000@3", *more, arms=arms)
+        sim = {"effects": {"AF_LANES": {"decode": 0.06}}}
+        self.sim(**sim, tokens={"AF_LANES": 0.004})
+        res = run()
+        self.assertEqual(res.decision("lanes")[0], "KEEP", self.text)
+        got = {c: (round(a, 2), b) for c, a, b, _ in res.agree("lanes")}
+        self.assertEqual(got, {"agree/1": (99.22, 100.0), "agree/8": (99.22, 100.0), "agree/2@5000": (99.22, 100.0)})
+        self.assertEqual([s["case"] for s in res.score("lanes")], ["score/3000", "score/3000@3"])
+        self.assertIn("agree/8: 99.22% of the reply is the first choice of the prefill path, control 100.00%", self.text)
+        self.assertIn("can change tokens: AF_LANES=1 (DECODE_NUM)", self.text)
+        shutil.rmtree(self.out)
+        self.sim(**sim, tokens={"AF_LANES": 0.05})
+        res = run()
+        self.assertEqual(res.decision("lanes")[0], "FAILED", self.text)
+        self.assertRegex(res.decision("lanes")[1], r"agree/1: 94.92% .* the control has 100.00%, allowed are 1.\d points less")
+
+    def test_a_gain_without_a_quality_test_is_no_keep(self):
+        self.sim(effects={"AF_LANES": {"decode": 0.06}, "AF_WIDE": {"prefill": 0.08}})
+        arms = {"lanes": {"env": {"AF_LANES": 1}, "touches": ["decode/*"]}, "wide": {"env": {"AF_WIDE": 1}, "touches": ["prefill/*"], "suites": ["prefill 4096", "score 3000"]}}
+        res = self.go(arms=arms)
+        self.assertEqual({a: res.decision(a)[0] for a in arms}, {"lanes": "OPEN", "wide": "OPEN"}, self.text)
+        self.assertRegex(res.decision("lanes")[1], "quality was not tested here: agree$")
+        self.assertRegex(res.decision("wide")[1], "quality was not tested here: needle$")
+
+    def test_sheet_has_a_row_per_knob(self):
+        self.go(arms={**self.ARMS, "wide": {"env": {"AF_WIDE": 1}, "touches": ["prefill/*"]}})
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            self.assertEqual(ab.main(["sheet", self.out]), 0)
+        rows = text.getvalue().split("\n\n")
+        self.assertEqual(len(rows), 4)
+        for want in (r"knob: +AF_WIDE=1\n", r"class: +PREFILL_NUM\n", r"speed: +prefill/4096 \+8.0%", r"quality: +tokens 0 of 4 equal, score/3000 \+0.00000, needle/4096 4/4\n", r"result: +KEEP"):
+            self.assertRegex(rows[2], want)
+        self.assertRegex(rows[1], r"(?s)class: +SAME_BITS\n.*speed: +nothing shown.*tokens 4 of 4 equal.*result: +NO GAIN")
+
+    def test_runtime_arm_on_top_of_one_that_needs_a_start(self):
+        """Switching alone would measure the second knob without the first."""
+        self.sim(effects={"AF_NOTHING": {"prefill": 0.05}, "AF_FAST": {"prefill": 0.05}}, needs={"AF_NOTHING": "AF_BOOT"})
+        res = self.go("--suites", "prefill 4096", "exact 100", arms={**self.ARMS, **self.BOOT, "on": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"], "after": ["boot"]},
+                                                        "both": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"], "after": ["fast"]}})
+        self.assertEqual({a: res.decision(a)[0] for a in res.run["arms"]}, {"fast": "KEEP", "nothing": "NO GAIN", "boot": "NO GAIN", "on": "KEEP", "both": "NO GAIN"}, self.text)
+        self.assertEqual([b[1] for b in FakePair.boots], [{}, {"AF_BOOT": "1"}, {}, {"AF_BOOT": "1"}, {"AF_BOOT": "1"}, {}])
+        both = [r for r in res.visits.values() if r["arm"] == "both"]
+        self.assertTrue(all((r["knobs"].get("AF_FAST"), r["knobs"].get("AF_NOTHING")) == ("1", "1") for r in both), both)
+        control = [r for r in res.visits.values() if r["arm"] == "base" and r["group"] == both[0]["group"]]
+        self.assertGreater(control[0]["runs"][0]["metrics"]["tok_s"], 3000, "the control of an arm has the settings below it")
+
+    def test_control_that_varies_is_not_held_against_the_arm(self):
+        self.sim(wobble=True)
+        res = self.go("--suites", "prefill 4096", "exact 100 eight")
+        self.assertEqual(res.exact("fast")["unstable"], ["exact/eight"])
+        self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
+        self.assertIn("Not compared: 1, there the control itself varies: exact/eight", self.text)
+
+    def test_too_few_comparable_replies(self):
+        """Nothing was different, but nearly nothing was compared, so SAME_BITS is not shown."""
+        self.sim(wobble="always")
+        res = self.go("--suites", "prefill 4096", "exact 100 2048 eight")
+        self.assertEqual(res.exact("fast")["stable"], 0, self.text)
+        self.assertEqual(res.decision("fast")[0], "OPEN", self.text)
+        self.assertRegex(res.decision("fast")[1], r"prefill/4096 \+\d.*only 0 of 4 replies could be compared")
+        self.assertIn("(4 not comparable)", report.sheet([res]))
+
+    def test_one_crash_is_repeated_two_end_the_arm(self):
+        self.sim(crash={"knob": "AF_FAST", "times": 1, "tokens": 300})
+        res = self.go()
+        self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
+        self.assertEqual(len(FakePair.captures), 1)
+        self.assertEqual(len(FakePair.boots), 2)
+        lost = [r for r in res.visits.values() if "failed" in r]
+        self.assertIn("the engine closed the connection", lost[0]["failed"])
+        self.assertIn(f"visit {lost[0]['id']} (fast) was lost", self.text)
+        for b in res.state["blocks"]:
+            self.assertEqual(len({res.visits[i]["boot_id"] for i in (b["before"], *b["arms"], b["after"])}), 1, "a block never spans two starts of the engine")
+        shutil.rmtree(self.out)
+        os.unlink(f"{self.dir}/crash.count")
+        self.sim(crash={"knob": "AF_FAST", "times": 9, "tokens": 300})
+        res = self.go()
+        self.assertEqual(res.decision("fast")[0], "FAILED")
+        self.assertIn("the engine was lost twice", res.decision("fast")[1])
+        self.assertEqual(res.decision("nothing")[0], "NO GAIN", self.text)
+
+    def test_crash_and_hang_of_the_control(self):
+        self.sim(crash={"knob": "base", "times": 1, "tokens": 200})
+        res = self.go("--suites", "prefill 4096", "decode c1", "exact 100")
+        self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
+        shutil.rmtree(self.out)
+        self.sim(hang={"knob": "AF_NOTHING", "times": 1, "tokens": 700})
+        res = self.go("--suites", "prefill 4096", "decode c1", "exact 100")
+        self.assertIn("EngineStuck: no complete reply after 15 s", [r for r in res.visits.values() if "failed" in r][0]["failed"])
+        self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
+
+    def test_control_that_always_crashes_ends_the_run(self):
+        self.sim(crash={"knob": "base", "times": 99, "tokens": 10})
+        self.go("--suites", "prefill 4096", expect=1)
+        self.assertIn("stopped: the control failed three times", self.text)
+        self.assertIn("run --resume", self.text)
+
+    def test_disturbed_visits_are_repeated(self):
+        FakePair.lines = {2: "{} 8388608 88 2400 97 81 0x20 1", 4: "{} 8388608 61 2400 97 81 0x0 2", 6: "{} 8388608 61 2100 97 81 0x0 1"}
+        res = self.go("--suites", "prefill 4096")
+        text = "\n".join(x for r in res.visits.values() for x in r["disturbed"])
+        for want in ("held back (software thermal)", "2 compute processes", "ran at 2100 MHz, in the control at 2400"):
+            self.assertIn(want, text)
+        self.assertEqual(len(self.order(res)), 7 + 3)
+        self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "OPEN", "nothing": "NO GAIN"}, self.text)
+        self.assertIn("Its tokens were not compared here: exact", res.decision("fast")[1])
+        self.assertNotIn("NOTE", self.text)
+
+    def test_somebody_else_uses_the_engine(self):
+        self.sim(foreign=1000)
+        res = self.go("--suites", "prefill 4096")
+        self.assertIn("somebody else used it", self.text)
+        self.assertIn("NOTE, disturbed in every attempt", self.text)
+        self.assertEqual(self.order(res).count("fast"), 6, "two visits with two repeats each")
+
+    def test_stored_prefix_in_a_cold_test(self):
+        self.sim(sticky=True)
+        self.go("--suites", "prefill 4096", expect=1)
+        self.assertIn("tokens came from a stored prefix in a cold test", self.text)
+
+    def test_refused_requests(self):
+        self.sim(refuse=["AF_FAST"])
+        res = self.go("--suites", "prefill 4096")
+        self.assertIn("the engine refused a request: no page for the request", res.decision("fast")[1])
+        self.assertEqual(res.decision("nothing")[0], "NO GAIN", self.text)
+
+    def test_interrupted_and_resumed(self):
+        old = ab.Runner.block
+        calls = []
+
+        def block(r, arm, b):
+            calls.append(arm.name)
+            if len(calls) == 2:
+                r.visit(arm, arm, "speed", suites.expand(["prefill 4096"]))
+                raise KeyboardInterrupt
+            return old(r, arm, b)
+        self.swap(ab.Runner, "block", block)
+        self.go("--suites", "prefill 4096", "exact 100", arms={**self.ARMS, **self.BOOT}, expect=130)
+        before = {k: v["t0"] for k, v in report.Result(self.out).visits.items()}
+        FakePair.engine = "engine-2"
+        self.go("--resume", self.out, expect=1)
+        self.assertIn("the run was started with engine engine-1, now engine-2 is selected", self.text)
+        FakePair.engine = "engine-1"
+        res = self.go("--resume", self.out)
+        self.assertEqual([b["arm"] for b in res.state["blocks"]], ["fast", "nothing", "boot"])
+        self.assertEqual({k: res.visits[k]["t0"] for k in before}, before, "old records are kept")
+        self.assertEqual(self.order(res, "check").count("fast"), 1, "checks are not repeated")
+        self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
+
+    def test_budget(self):
+        res = self.go("--suites", "prefill 4096", "exact 100", "--budget", "0.0001")
+        self.assertIn("is used up", self.text)
+        self.assertEqual(res.decision("fast"), ("OPEN", "not measured yet"))
+        res = self.go("--resume", self.out)
+        self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
+
+    def test_engine_without_commands(self):
+        """Upstream's engine: every visit starts it again, no knob is sent, nothing is asked that it does not have."""
+        res = self.go("--suites", "prefill 4096", "exact 100", profile="upstream", suites=["exact 100"], arms={"other": {"env": {"AF_ENGINE": "?"}, "touches": []}}, expect=1)
+        self.assertIsNone(res)
+        self.assertIn("needs --set other:AF_ENGINE=...", self.text)
+        res = self.go("--suites", "prefill 4096", "exact 100", "--set", "other:AF_ENGINE=abc", profile="upstream", suites=["exact 100"],
+                      arms={"other": {"env": {"AF_ENGINE": "?"}, "touches": []}})
+        self.assertEqual(self.order(res, "speed"), ["base", "other", "other", "base"])
+        self.assertTrue(all(b[1] == {} for b in FakePair.boots), FakePair.boots)
+        self.assertEqual(len(FakePair.boots), 5, "the second check of the control needs an empty engine")
+        self.assertEqual(res.decision("other"), ("SAME", "no speed differs"), self.text)
+        shutil.rmtree(self.out)
+        self.sim(effects={"AF_ENGINE": {"prefill": -0.05}})
+        res = self.go("--suites", "prefill 4096", "--set", "other:AF_ENGINE=abc", profile="upstream", suites=["exact 100"], arms={"other": {"env": {"AF_ENGINE": "?"}, "touches": []}})
+        self.assertEqual(res.decision("other"), ("MOVED", "no speed should differ: prefill/4096 -5.0%"), self.text)
+
+    def test_ablation_speaks_about_the_part(self):
+        self.sim(effects={"AF_FAST": {"prefill": 0.05}, "AF_WIDE": {"prefill": -0.05}}, tokens={})
+        res = self.go("--suites", "prefill 4096", profile="sprint", env={"AF_FAST": 1, "AF_WIDE": 1, "AF_NOTHING": 1}, covers="max",
+                      arms={"no-fast": {"env": {"AF_FAST": 0}}, "no-wide": {"env": {"AF_WIDE": 0}}, "no-nothing": {"env": {"AF_NOTHING": 0}}})
+        self.assertIn("on in the control too, can change tokens: AF_WIDE=1 (PREFILL_NUM)", self.text)
+        self.assertEqual({a: res.decision(a)[0] for a in res.run["arms"]}, {"no-fast": "NEEDED", "no-wide": "DROP", "no-nothing": "NO EFFECT"}, self.text)
+        self.assertIn("settings of all DROP arms, still to be tested together: AF_WIDE=0", self.text)
+
+    def test_presets_as_arms(self):
+        self.go(profile="upstream", suites=["prefill 4096"], arms={"sprint": {"env": {"AF_PROFILE": "sprint"}}})
+        self.assertEqual([b[0] for b in FakePair.boots], ["upstream", "sprint", "sprint", "upstream"])
+
+    def test_missing_knob(self):
+        arms = {**self.ARMS, "new": {"env": {"AF_FUTURE": 1}}}
+        self.go("--suites", "prefill 4096", arms=arms, expect=1)
+        self.assertIn("skipped, this engine has no AF_FUTURE", self.text)
+        self.assertEqual(FakePair.boots, [])
+        self.go("--arms", "new", arms=arms, cmd="plan")
+        self.assertIn("  new needs AF_FUTURE", self.text)
+        self.go("--suites", "prefill 4096", "--skip-missing", arms=arms)
+        self.go("--set", "AF_FAST=77", arms=arms, expect=2)
+        self.assertIn("outside [0, 4]", self.text)
+
+    def test_every_speed_suite(self):
+        """The cases with several clients: that they run, count their tokens right and give usable numbers."""
+        self.swap(suites, "PREFIX", 4096)
+        res = self.go("--suites", "mixed 20000", "late 40000", "fanout 2 4", "sessions 2", "decode c2@6000", "--arms", "nothing")
+        rec = next(r for r in res.visits.values() if r["arm"] == "nothing")
+        self.assertEqual([r["case"] for r in rec["runs"]], ["mixed/20000", "late/40000", "fanout/2", "fanout/4", "sessions/2", "decode/c2@6000"])
+        self.assertEqual((rec["problems"], rec["disturbed"]), ([], []))
+        by = {r["case"]: r for r in rec["runs"]}
+        self.assertEqual(by["fanout/4"]["cached_tokens"], 3 * 4096)
+        self.assertGreater(by["sessions/2"]["cached_tokens"], 6 * 10000)
+        self.assertEqual(by["decode/c2@6000"]["cached_tokens"], 2 * 4096)
+        self.assertEqual(res.decision("nothing")[0], "NO GAIN", self.text)
+
+    def solo(self, *args, expect=0):
+        self.out = f"{self.dir}/out"
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+            code = ab.main(["solo", *args, "--cool", "60:0", "--out", self.out], pair_class=FakePair)
+        self.text = text.getvalue()
+        self.assertEqual(code, expect, self.text)
+
+    def test_solo(self):
+        self.solo("turbo", "--suites", "long 20000", "decode c4", "mixed 20000", "--set", "AF_FAST=1")
+        self.assertEqual(FakePair.boots, [("turbo", {"AF_FAST": "1"}, True)])
+        self.assertIn("long/20000: 4 of 4 codes", self.text)
+        self.assertRegex(self.text, r"decode/c4 +tok_s +111.7")
+        self.assertNotIn("FAIL", self.text)
+        shutil.rmtree(self.out)
+        self.sim(crash={"knob": "base", "times": 1, "tokens": 100})
+        self.solo("turbo", "--suites", "decode c4", expect=1)
+        self.assertIn("FAIL  EngineDown", self.text)
+        self.solo("nonsense", "--suites", "decode c4", expect=2)
+        self.solo("turbo", "--suites", "decode c4", "--set", "AF_FUTURE=1", expect=2)
+
+    def test_long_check(self):
+        res = self.go("--suites", "long 20000")
+        self.assertEqual(res.decision("fast")[0], "PASSED", self.text)
+
+    def test_compare(self):
+        self.go("--suites", "prefill 4096")
+        shutil.move(self.out, f"{self.dir}/one")
+        self.go("--suites", "prefill 4096 8192")
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            self.assertEqual(ab.main(["compare", f"{self.dir}/one", self.out]), 0)
+        self.assertRegex(text.getvalue(), r"prefill/4096 +tok_s +2,877.0 +2,877.0 +\+0.0%")
+        self.assertNotIn("8192", text.getvalue())
+        with contextlib.redirect_stderr(text):
+            self.assertEqual(ab.main(["report", self.dir]), 2)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("flock") and shutil.which("setsid"), "needs Linux")
+class ThroughTheLauncher(unittest.TestCase):
+    """ab.py as a command on the fake pair of lab.py: start-arcflash.sh, env.sh, hang-capture.sh and prompts.py are the real ones."""
+    def setUp(self):
+        import lab
+        self.lab = lab.Lab()
+        self.addCleanup(self.lab.close)
+        shutil.rmtree(self.lab.engine)
+        knobs = KNOBS + 'AF_KNOB(AF_LOG_KNOBS, BOOT, FIX, 0, 1, 0, 1, "print knobs")\nAF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "set by the launcher")\n'
+        self.lab.engine = lab.make_dist(os.path.join(self.lab.repo, "arcflash/dist"), knobs=knobs)
+        write(f"{self.lab.repo}/include/af_knobs.def", knobs)
+        for r in (0, 1):
+            write(f"{self.lab.state}/node{r}/processes", "4242\n")
+
+    def sim(self, **d):
+        self.lab.flag("sim.json", json.dumps({"scale": 0.01, "arms": ["AF_FAST", "AF_BOOT"], "effects": {"AF_FAST": {"prefill": 0.3}}, **d}))
+
+    def ab(self, *args, expect=0, **kw):
+        p = subprocess.run([sys.executable, f"{self.lab.repo}/arcflash/bench/ab.py", *args], env=self.lab.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=400, **kw)
+        self.text = p.stdout
+        if p.returncode != expect:
+            for x in sorted(glob.glob(f"{self.lab.repo}/arcflash/results/*/start-*.txt"))[-1:]:
+                with open(x) as f:
+                    self.text += f.read()[-3000:]
+        self.assertEqual(p.returncode, expect, self.text)
+        got = sorted(glob.glob(f"{self.lab.repo}/arcflash/results/*/run.json"))
+        return report.Result(os.path.dirname(got[-1])) if got else None
+
+    def matrix(self, arms, **d):
+        write(f"{self.lab.dir}/m.json", json.dumps({"name": "m", "profile": "sprint", "suites": ["prefill 16384x2", "decode c4", "exact 100 2048 repeat", "needle 4096", "score 3000"], "arms": arms, **d}))
+        return f"{self.lab.dir}/m.json"
+
+    def test_run(self):
+        self.sim(crash={"knob": "AF_BOOT", "times": 1, "tokens": 400})
+        m = self.matrix({"fast": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}, "boot": {"env": {"AF_BOOT": 1}, "touches": ["decode/*"], "suites": ["prefill 16384", "decode c4"]}})
+        self.ab("plan", m)
+        self.assertIn("about", self.text)
+        self.assertEqual(self.lab.runs(), [], "a plan starts nothing")
+        res = self.ab("run", m, "--cool", "60:5")
+        self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
+        self.assertRegex(self.text, r"visit \d+ \(boot\) was lost: EngineDown")
+        lost = next(r for r in res.visits.values() if "failed" in r)
+        self.assertTrue(os.path.exists(f"{res.folder}/{lost['capture']}/summary.txt"), os.listdir(res.folder))
+        rec = next(r for r in res.visits.values() if r["arm"] == "fast")
+        self.assertEqual((rec["settings"]["AF_HOST"], rec["settings"]["AF_WATCHDOG"], rec["knobs"]["AF_FAST"]), ("127.0.0.1", "0", "1"))
+        self.assertEqual(rec["problems"] + rec["disturbed"], [])
+        self.assertEqual((rec["host"]["rank0"]["gpu_mhz_p50"], rec["host"]["rank1"]["processes"]), (2400, 1), rec["host"])
+        self.assertGreater(rec["host"]["rank1"]["mem_avail_min_gib"], 100)
+        self.assertTrue(rec["boot"]["rank0"], "the facts of the start are in the record")
+        sent = [a for _, a in self.lab.runs()]
+        self.assertTrue(all("AF_ALLOW_RUNTIME_KNOBS=1" in a and "AF_SCORE=1" in a for a in sent))
+        self.assertEqual(sum("AF_FAST=1" in a for a in sent), 0, "a runtime knob is switched, not started")
+        self.assertEqual({n for n, a in self.lab.runs() if "AF_BOOT=1" in a}, {0, 1})
+        self.ab("report", res.folder, "--all")
+        self.assertIn("ttft_ms", self.text)
+
+    def test_presets_and_interruption(self):
+        self.sim()
+        m = self.matrix({"sprint": {"env": {"AF_PROFILE": "sprint"}, "touches": ["*"]}}, profile="upstream", suites=["prefill 16384", "decode c1", "exact 100"])
+        p = subprocess.Popen([sys.executable, f"{self.lab.repo}/arcflash/bench/ab.py", "run", m], env=self.lab.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        end = time.time() + 120
+        while len(glob.glob(f"{self.lab.repo}/arcflash/results/*/visit-*.json")) < 2 and time.time() < end and p.poll() is None:
+            time.sleep(0.1)
+        p.send_signal(signal.SIGINT)
+        out, _ = p.communicate(timeout=120)
+        self.assertEqual(p.returncode, 130, out)
+        folder = re.search(r"--resume (\S+)", out)[1]
+        res = self.ab("run", "--resume", folder)
+        self.assertEqual([b["arm"] for b in res.state["blocks"]], ["sprint"])
+        neutral = ["AF_NEUTRAL=1" in a for n, a in self.lab.runs() if n == 0]
+        self.assertIn(True, neutral)
+        self.assertIn(False, neutral)
+        self.assertFalse(any("AF_NEUTRAL=1" in a and "AF_SCORE=1" in a for _, a in self.lab.runs()))
+
+
+if __name__ == "__main__":
+    unittest.main()
