@@ -827,6 +827,8 @@ static std::vector<Case>& cases() {
         {"disk_cancel", nullptr, DISK, "", disk_cancel},
         {"disk_cancel_copy", nullptr, DISK, "", disk_cancel_copy},
         {"disk_admin_clear", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1", "", disk_admin<false>},
+        {"-disk_cleared_while_written", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1 NC_KV_POOL_PAGES=64 AF_SESSION_DEDUP=0", "", disk_cleared_while_written},
+        {"disk_clear_writing", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1 NC_KV_POOL_PAGES=64", "", disk_clear_writing},
         {"disk_admin_knob", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1", "", disk_admin<true>},
         {"disk_write_errors_0", nullptr, DISK "TOY_RANK=0", "", disk_write_errors},
         {"disk_write_errors_1", nullptr, DISK "TOY_RANK=1", "", disk_write_errors},

@@ -341,6 +341,43 @@ template <bool KNOB> static void disk_admin() {
     for (auto& x : t) b.expect(x.ask(), *x.r);
 }
 
+// An admin command clears a prefix while it is copied out, and other requests get its pages at once. What goes to disk under its name must
+// not have their rows.
+static Ask cleared_prompt() { Ask a; a.prompt = text(2560, 9000); a.max_tokens = 40; return a; }
+static void disk_cleared_while_written() {
+    Bench b(4);
+    b.start();
+    wait_ready(b);
+    toy_slow_gather_us = 60000;
+    const auto r = b.submit(cleared_prompt());
+    b.wait({r});
+    while (toy_gathers < 3) usleep(100);
+    const int before = toy_gathers;
+    const std::string said = admin(b, "\"clear_prefixes\"");
+    CHECK(has(said, "\"ok\":true"), "%s", said.c_str());
+    std::vector<Talk> more(4);
+    for (int i = 0; i < 4; ++i) more[i].prompt = text(2570 + i, 3000);
+    turn(b, more, true);
+    toy_slow_gather_us = 0;
+    b.finish();
+    std::printf("  cleared after %d copies\n", before);
+    b.expect(cleared_prompt(), *r);
+    for (auto& x : more) b.expect(x.ask(), *x.r);
+}
+static void disk_clear_writing() {
+    first_life("-disk_cleared_while_written");
+    Bench b(4);
+    b.start();
+    wait_ready(b);
+    Talk t;
+    t.prompt = cleared_prompt().prompt;
+    t.next(2580, 200);
+    const auto r = b.submit(t.ask());
+    b.wait({r});
+    b.finish();
+    b.expect(t.ask(), *r);
+}
+
 // Writes fail on one rank, now with a full disk and now with an I/O error. No text changes, and nothing half written is used.
 static void disk_write_errors() {
     const int rank = atoi(getenv("TOY_RANK"));
