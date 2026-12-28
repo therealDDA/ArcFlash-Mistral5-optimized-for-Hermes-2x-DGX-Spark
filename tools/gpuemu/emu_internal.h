@@ -40,7 +40,7 @@ struct Options {
     int order = 0;                   // EMU_ORDER        find conflicting work on streams without an order (emu_order.cpp)
     std::string home, cache, manifest, cxxflags;
 };
-extern Options opt;
+extern Options& opt;
 
 struct Module;
 struct Kernel {
@@ -75,7 +75,7 @@ struct Grid {
     std::function<void()> on_done;               // called without locks held
     struct Foot* foot = nullptr;                 // EMU_ORDER: where the accesses are recorded
     u32 race_id = 0;                             // EMU_RACE: number of this launch in the global shadow, 0 if not checked
-    u64 t0 = 0;
+    u64 t0 = 0, nic0 = 0;                        // nic0: writes that had arrived from other ranks before the start
 };
 
 // core
@@ -90,7 +90,7 @@ u64 rnd(u64& s);
 
 // memory
 void* dev_alloc(size_t n, bool poison, const char* what);
-void race_nic_store(const void* p, size_t n);       // EMU_RACE: a write that arrived from another rank
+void race_nic_store(const void* p, size_t n, u32 qp);      // EMU_RACE: a write arrives from another rank
 void dev_free(void* p);
 bool dev_range_ok(const void* p, size_t n);        // completely inside one live allocation
 bool in_arena(const void* p);

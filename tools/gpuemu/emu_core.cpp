@@ -77,7 +77,7 @@ extern "C" __attribute__((used)) void emu_thread_exit(Thr*);
 extern "C" { u8 *emu_arena, *emu_pg, *emu_fine, *emu_initmap; }
 
 namespace emu {
-Options opt;
+Options& opt = *new Options();               // never destroyed: when two rank threads call exit() at once, one still writes the summary while the other tears down
 std::atomic<u64> n_errors{0}, n_warnings{0}, activity{0};
 
 static constexpr size_t STACK_BYTES = 128 << 10;       // virtual; only touched pages are committed
@@ -100,7 +100,7 @@ void report(int fatal_kind, const char* fmt, ...) {
     if (fatal_kind) {
         u64 n = ++n_errors;
         if (n <= 200) std::fprintf(stderr, "[gpuemu] ERROR %s\n", buf);
-        if (opt.fatal) { std::fflush(stderr); std::_Exit(97); }
+        if (opt.fatal) { std::fflush(stdout); std::fflush(stderr); std::_Exit(97); }
     } else {
         ++n_warnings; std::fprintf(stderr, "[gpuemu] warning %s\n", buf);
     }
@@ -119,7 +119,12 @@ static size_t g_live = 0;
 // store: launch 16 | CTA 20 | barrier interval 12 | a flag 1 | changed nothing 1 | thread 10 | bytes 4
 // load:  launch 16 | CTA 20 | barrier interval 14 | warp 5 | several warps 1 | several CTAs 1 | 0 | bytes 4
 // Loads from buffers above 32 MiB are only noted in 64 KiB blocks that a kernel has written before: weights would triple the host memory.
-constexpr u64 GFLAG = 0x8000, GQUIET = 0x4000, GNIC = 0x4fff;       // GNIC: the network card wrote it, in no launch
+constexpr u64 GFLAG = 0x8000, GQUIET = 0x4000, GNIC = 0x4fff;
+// GNIC: the network card wrote the word, in no launch: 0 16 | number of the write 22 | queue pair 10 | GNIC 16. Queue pairs have no order among
+// each other, so a word may be read when a flag has been seen that came later on the same queue pair, or when it was there before the launch.
+static std::atomic<u64> g_nic_count{0}, g_nic_seen[1024];
+static bool is_nic(u64 w) { return (w & 0xffff) == GNIC && !(w >> 48); }
+static u64 nic_number(u64 w) { const u64 now = g_nic_count; return now - ((now - (w >> 26)) & 0x3fffff); }
 static u64 *g_gw = nullptr, *g_gr = nullptr; static u8* g_gnote = nullptr;
 
 static void arena_init() {
@@ -182,7 +187,15 @@ void dev_free(void* p) {
     if (emu_initmap) memset(emu_initmap + (off >> 3), 0, span >> 3);
     it->second.live = false; g_live -= n;
 }
-void race_nic_store(const void* p, size_t n) { if (opt.race && in_arena(p)) for (u64 x = ((u64)p - (u64)emu_arena) >> 2, e = ((u64)p + n - (u64)emu_arena + 3) >> 2; x < e; x++) __atomic_store_n(&g_gw[x], GNIC, __ATOMIC_RELAXED); }
+void race_nic_store(const void* p, size_t n, u32 qp) {
+    if (!opt.race || !in_arena(p)) return;
+    const u64 w = (++g_nic_count & 0x3fffff) << 26 | (u64)(qp & 1023) << 16 | GNIC;
+    for (u64 x = ((u64)p - (u64)emu_arena) >> 2, e = ((u64)p + n - (u64)emu_arena + 3) >> 2; x < e; x++) __atomic_store_n(&g_gw[x], w, __ATOMIC_RELAXED);
+}
+static void nic_flag_seen(u64 a) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE); const u64 w = __atomic_load_n(&g_gw[(a - (u64)emu_arena) >> 2], __ATOMIC_RELAXED); if (!is_nic(w)) return;
+    auto& seen = g_nic_seen[w >> 16 & 1023]; const u64 k = nic_number(w); u64 o = seen; while (o < k && !seen.compare_exchange_weak(o, k)) {}
+}
 bool dev_range_ok(const void* p, size_t n) {
     std::lock_guard<std::mutex> l(g_mem_mu);
     auto it = g_allocs.upper_bound((u64)p); if (it == g_allocs.begin()) return false; --it;
@@ -459,7 +472,7 @@ void grid_submit(std::shared_ptr<Grid> g) {
     g->ncta = g->g.n(); u32 ssize = g->dynshared ? g->k->info->dyn_shared_off + g->dynshared : g->k->info->static_shared;
     if (g->b.n() == 0 || g->b.n() > 1024) die("invalid block size in %s", describe_kernel(g->k).c_str());
     if (ssize > 232448) die("%s needs %u bytes of shared memory, GB10 has 232448 per SM", describe_kernel(g->k).c_str(), ssize);
-    g->cap = residency(*g, ssize); g->t0 = now_ns();
+    g->cap = residency(*g, ssize); g->t0 = now_ns(); g->nic0 = g_nic_count;
     if (opt.race) {                                              // launch numbers wrap after 65535: forget everything then, a launch that still runs only loses reports
         static std::atomic<u32> next{0}; do { g->race_id = ++next & 0xffff; if (!g->race_id) { madvise(g_gw, ARENA * 2, MADV_DONTNEED); madvise(g_gr, ARENA * 2, MADV_DONTNEED); } } while (!g->race_id);
     }
@@ -652,7 +665,7 @@ static void summary() {
         if (all.size() != n) { std::string t = opt.manifest + "." + std::to_string(getpid()); { std::ofstream f(t); for (auto& s : all) f << s << "\n"; } rename(t.c_str(), opt.manifest.c_str()); }
     }
     if (opt.order) order_summary();
-    if (n_errors) { std::fprintf(stderr, "[gpuemu] %llu checker errors\n", (unsigned long long)n_errors.load()); std::fflush(stderr); std::_Exit(97); }
+    if (n_errors) { std::fprintf(stderr, "[gpuemu] %llu checker errors\n", (unsigned long long)n_errors.load()); std::fflush(stdout); std::fflush(stderr); std::_Exit(97); }
 }
 static int env_pick(const char* n, std::initializer_list<const char*> v, int d) {
     const char* e = getenv(n); if (!e || !*e) return d; int i = 0; for (auto* x : v) { if (!strcmp(x, e)) return i; i++; } die("bad value %s=%s", n, e);
@@ -705,7 +718,7 @@ void emu_sfault(Thr* t, u32 a, u32 n, u32 kind, u32 pc) {
 void emu_unsupported(Thr* t, const char* what, u32 pc) { report(1, "%s\n    %s", what, where(t, pc).c_str()); }
 
 void emu_poll(Thr* t, u64 a, u64 v, u32 pc) {
-    t->pc = pc;
+    t->pc = pc; if (EMU_UNLIKELY(opt.race) && in_arena((const void*)a)) nic_flag_seen(a);
     for (int i = 0; i < 8; i++)
         if (t->poll_a[i] == a) {
             if (t->poll_v[i] == v) { if (++t->spins > 16) t->polled = 1; } else { t->poll_v[i] = v; t->spins = 0; t->polled = 0; t->c->progress++; }
@@ -813,8 +826,10 @@ void emu_grace(Thr* t, u64 a, u32 n, const void* val, u32 pc) {
     for (u32 i = 0; i < n; i += 4) {
         const u64 off = a + i - (u64)emu_arena, x = off >> 2, m = n >= 4 ? 15 : ((1u << n) - 1) << (a & 3), w = __atomic_load_n(&g_gw[x], __ATOMIC_RELAXED);
         const bool wseen = w >> 48 == key >> 48 && (w & m) && !(w & GFLAG);
-        if (EMU_UNLIKELY(!val && t->unacquired) && c->coop && (w == GNIC || (wseen && (w ^ key) >> 28)) && !(a < t->unacq_a + 8 && t->unacq_a < a + n) && warn_once(t, pc, 0x4000))
+        if (EMU_UNLIKELY(!val && t->unacquired) && c->coop && (is_nic(w) || (wseen && (w ^ key) >> 28)) && !(a < t->unacq_a + 8 && t->unacq_a < a + n) && warn_once(t, pc, 0x4000))
             report(opt.race > 1, "data of somebody else is read after a flag was polled without .acquire and without a fence: %s\n    %s", describe_addr(a).c_str(), (where(t, pc) + "\n    flag: " + ins_text(c->g->k, t->unacquired - 1)).c_str());
+        if (EMU_UNLIKELY(!val && is_nic(w))) if (const u64 k = nic_number(w); k > c->g->nic0 && k > g_nic_seen[w >> 16 & 1023] && warn_once(t, pc, 0x6000))
+            report(opt.race > 1, "data from another rank is read before its flag was seen: %s\n    %s\n    it arrived after this kernel had started, and nobody has looked at a flag that came later on the same queue pair", describe_addr(a).c_str(), where(t, pc).c_str());
         if (silent) { if (!wseen) __atomic_store_n(&g_gw[x], key | wep | GQUIET | (u64)t->lin << 4 | m, __ATOMIC_RELAXED); continue; }
         if (wseen && (val || !(w & GQUIET))) {
             const u32 wt = (u32)(w >> 4) & 1023;
@@ -839,7 +854,7 @@ void emu_grace(Thr* t, u64 a, u32 n, const void* val, u32 pc) {
 }
 // The stores that raise flags (.release, .relaxed, .volatile, atomics) are remembered, so that a poll that never had to wait is judged like one that did
 void emu_flag_store(Thr* t, u64 a) { if (const u64 key = t->c->gkey) __atomic_store_n(&g_gw[(a - (u64)emu_arena) >> 2], key | GFLAG | (u64)t->lin << 4 | 15, __ATOMIC_RELAXED); }
-bool emu_flag_other(Thr* t, u64 a) { const u64 key = t->c->gkey, w = key ? __atomic_load_n(&g_gw[(a - (u64)emu_arena) >> 2], __ATOMIC_RELAXED) : 0; return w == GNIC || (w & GFLAG) && w >> 48 == key >> 48 && (w ^ key) >> 28; }
+bool emu_flag_other(Thr* t, u64 a) { const u64 key = t->c->gkey, w = key ? __atomic_load_n(&g_gw[(a - (u64)emu_arena) >> 2], __ATOMIC_RELAXED) : 0; return is_nic(w) || (w & GFLAG) && w >> 48 == key >> 48 && (w ^ key) >> 28; }
 void emu_unfenced(Thr* t, u64 a, u32 pc) {
     if (warn_once(t, pc, 0x5000)) report(opt.race > 1, "%s is written to tell others about earlier stores, but no fence or .release covers those\n    %s", describe_addr(a).c_str(), (where(t, pc) + "\n    store: " + ins_text(t->c->g->k, t->unfenced - 1)).c_str());
 }
