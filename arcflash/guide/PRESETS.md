@@ -71,9 +71,9 @@ comes from. In the presets they are:
 ## Try one switch
 
 ```bash
-./start-arcflash.sh AF_PROFILE=turbo AF_MOE_M128=2                 # one switch on top of turbo
+./start-arcflash.sh AF_PROFILE=turbo AF_MOE_M128=1                 # one switch on top of turbo
 ./start-arcflash.sh AF_PROFILE=max AF_TP2_SEQ_TRUNK=0              # everything except one
-./start-arcflash.sh AF_PROFILE=upstream AF_MOE_M128=2              # one switch on top of the unchanged engine
+./start-arcflash.sh AF_PROFILE=upstream AF_MOE_M128=1              # one switch on top of the unchanged engine
 ```
 
 A start says nothing about speed, because clocks and temperature move results by more than most switches do. `arcflash/bench/ab.py` compares two
