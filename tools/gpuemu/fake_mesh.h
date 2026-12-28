@@ -17,6 +17,12 @@
 
 extern "C" __attribute__((weak)) void gpuemu_set_devices(int);     // only in libgpuemu.so
 
+// Branches with the peer watch (RdmaMesh::arm) report a broken link through a callback; without it the engine only prints.
+template <class Mesh> auto arm_mesh(Mesh& m, int r, int) -> decltype(m.arm(nullptr)) {
+    return m.arm([r](const std::string& why) { std::fprintf(stderr, "rank %d: the mesh failed: %s\n", r, why.c_str()); std::fflush(nullptr); std::_Exit(96); });
+}
+template <class Mesh> void arm_mesh(Mesh&, int, long) {}
+
 inline void run_ranks(int world, const std::function<void(int, int, nc::RdmaMesh&, cudaStream_t)>& fn) {
     if (gpuemu_set_devices) gpuemu_set_devices(world);
     setenv("NC_RDMA_PROXY_CPU", "-1", 0);                           // do not pin every proxy to the same CPU
@@ -29,7 +35,7 @@ inline void run_ranks(int world, const std::function<void(int, int, nc::RdmaMesh
         {
             nc::RdmaMesh mesh;
             if (!mesh.init(world, r, r == 0 ? hub : std::vector<int>{}, leaf[r])) { std::fprintf(stderr, "rank %d: RdmaMesh::init failed\n", r); std::exit(1); }
-            mesh.arm([r](const std::string& why) { std::fprintf(stderr, "rank %d: the mesh failed: %s\n", r, why.c_str()); std::fflush(nullptr); std::_Exit(96); });
+            arm_mesh(mesh, r, 0);
             fn(r, world, mesh, s);
             cudaStreamSynchronize(s);
             char c = 0;                                             // everybody done before anybody tears its slab down
