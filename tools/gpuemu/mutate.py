@@ -100,6 +100,10 @@ HARMLESS = {
     "radix_len_bound": "the extra element already has the lowest key",
     "wait_relaxed": "the fence behind the loop gives the same order",
 }
+# Real mistakes that nothing here can see, with the reason.
+BLIND = {
+    "post_relaxed": "the length in front of the flag is stored with .relaxed too, and which of the two is the flag only the reader knows",
+}
 
 
 def body(src, func):
@@ -196,9 +200,9 @@ def main():
                 r = report(out); same = h == gold[m[1].split("-")[0]]
                 v = "=" if rc == 0 and same and not r else "wrong output" if rc == 0 and not r else "warning" if rc == 0 else {97: "report", 98: "crash", 124: "timeout"}.get(rc, f"exit {rc}")
                 if r and first is None: first = (mode, r[1])
-                wrong |= v == "wrong output"; line.append(f"{mode}: {v}")
-            if first is None: missed.append((m[0], "output only" if wrong else "harmless" if m[0] in HARMLESS else "NOT NOTICED"))
-            print(f"{m[0]:20s} {', '.join(line)}" + (f"\n{'':20s}   {first[1][:240]}" if first else f"\n{'':20s}   {HARMLESS[m[0]]}" if m[0] in HARMLESS else ""), flush=True)
+                wrong |= v == "wrong output" or v.startswith("exit") or v == "timeout"; line.append(f"{mode}: {v}")
+            if first is None: missed.append((m[0], "output only" if wrong else "harmless" if m[0] in HARMLESS else "blind spot" if m[0] in BLIND else "NOT NOTICED"))
+            print(f"{m[0]:20s} {', '.join(line)}" + (f"\n{'':20s}   {first[1][:240]}" if first else f"\n{'':20s}   {(HARMLESS | BLIND)[m[0]]}" if m[0] in HARMLESS | BLIND else ""), flush=True)
     print(f"\n{len(sel)} mutants, {len(sel) - len(missed)} named by a checker. Others: " + (", ".join(f"{n} ({w})" for n, w in missed) or "none")); return 1 if bad else 0
 
 
