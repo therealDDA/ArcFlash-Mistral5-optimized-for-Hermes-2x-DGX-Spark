@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 // Modified for ArcFlash (2026), see NOTICE.
 
@@ -295,6 +296,7 @@ void launch_linear_f32_out(
 // 2B. Native FITQ 2.0 Kernels (src/kernels/fitq_kernels.cu)
 // ============================================================================
 void warmup_fitq_workspace();
+void bind_fitq_workspace(cudaStream_t stream); // [AF:AF_FITQ_WS_LAZY] allocates the workspace set of a stream now [/AF]
 
 void launch_fitq_dequant_unrotate_rows(
     const LinearWeight& W,  // FITQ2 weight with rot_out == 1 (e.g. output.weight)

@@ -8,6 +8,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -17,6 +18,8 @@
 #include "af_kv_split.cuh"
 #include "af_trunk_plan.h" // [AF]
 #include "af_seq_trunk.h"   // [AF:SEQ_TRUNK] [/AF]
+#include "af_mem.h"           // [AF:MEM]
+#include "af_scratch_arena.h" // [/AF]
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -261,6 +264,38 @@ private:
     bool   kvs_lanes_fit(const SpecLane* lanes, int num_lanes) const;
     void   kvs_lanes(int layer, const SpecLane* lanes, SmqaLaneBatch& idx_batch, SmqaLaneBatch& kv_batch);
     void   kvs_unsupported(const char* path) const;                 // aborts when the split is on
+    // [/AF]
+    // [AF:MEM] scratch arena and its debug modes, src/af/mem_arena.cu
+    std::string af_arena_refusal() const;                   // why the arena table does not fit this configuration, or ""
+    bool        af_arena_wanted() const;                    // valid once the weights are loaded, before the arena exists
+    bool        af_arena_begin();                           // true: the buffers of af_arena.def go into the arena
+    void        af_arena_add(AfBuf b, size_t bytes);
+    void        af_arena_commit(const std::function<void*(size_t)>& alloc);
+    // May a RUNTIME switch that needs `feature` (AF_AR_EARLY, AF_AR_PAUSE) be used now? Always without the arena
+    bool        af_arena_allows(uint32_t feature) const { return !af_sa_on_ || (af_sa_.features() & feature) == feature; }
+    size_t      af_vision_work_bytes() const;               // work buffers of the largest image, 0 without a tower on this rank
+    // memory plan, src/af/mem_report.cu
+    void        af_mem_mark(const char* when);              // AF_MEM_REPORT: remembers MemAvailable
+    void        af_mem_begin(const RuntimeConfig& rt);
+    bool        af_mem_admit(const RuntimeConfig& rt, const ModelConfig& cfg, const std::vector<AfTensorSize>& tensors);
+    bool        af_mem_exchange(int64_t mine, int64_t& peer);
+    int         af_shadow_step(int i);
+    size_t      af_shadow_avail(size_t avail) const;        // memory the optional shadows may use, from MemAvailable
+    void        af_mem_note(const char* id, uint64_t bytes);  // memory that only its owner knows, for the report
+    void        af_mem_report(const char* when);
+    void        af_mem_request();
+    // vision tower, src/af/mem_vision.cu
+    void        af_vision_bind();
+    bool        af_vision_worker(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+    bool        af_vision_reply();
+    void        af_request_start();
+    AfPhase     af_mixer_phase(bool gdp, bool precomputed, bool before_attention, bool moe_block) const;
+    void        af_phase(AfPhase ph, int rows) { if (af_dbg_ != 0) af_phase_enter(ph, rows); }
+    void        af_phase_enter(AfPhase ph, int rows);
+    void        af_phase_attention(int rows);
+    // For run_seq_trunk: QE replaces EMB, then per block one call before it starts any work and one behind the launch of its mixer
+    void        af_phase_seq(int block, bool mixer_launched, int rows, bool hist_early = false);
+    std::string af_phase_counts() const;
     // [/AF]
     void prepare_prefill_dense_weights();
 
@@ -770,11 +805,25 @@ private:
         int            vision_embed_cap    = 0;
         int*           vision_img_idx_buf  = nullptr; // [vision_img_idx_cap]
         int            vision_img_idx_cap  = 0;
+        uint8_t*       kvs_hist            = nullptr; // [AF:MEM] arena only: gather scratch of the split KV cache
+        uint8_t*       vision_work         = nullptr; // arena only: work buffers of the vision tower [/AF]
         std::vector<void*> allocs;
         std::vector<void*> host_allocs;
         size_t total_bytes           = 0;
     } scratch_;
     using Scratchpad = Scratch;
+
+    // [AF:MEM]
+    AfScratchArena af_sa_;
+    bool af_sa_on_    = false;                   // the arena holds the buffers of af_arena.def
+    int  af_dbg_      = 0;                       // debug modes, 0 = af_phase() does nothing
+    int  af_dbg_phase_ = -1;                     // phase entered last, -1 = unknown
+    uint64_t af_dbg_steps_[AF_PHASE_COUNT] = {};
+    AfMemItems af_mem_marks_, af_mem_shadows_, af_mem_notes_;
+    int      af_shadow_kinds_[3] = {0, 1, 2};
+    uint64_t af_shadow_cut_ = 0, af_shadow_mark_ = 0;
+    int      af_mem_requests_ = 0;
+    std::string af_vision_error_;               // why encode_vision_image() returned false [/AF]
 };
 
 } // namespace nc

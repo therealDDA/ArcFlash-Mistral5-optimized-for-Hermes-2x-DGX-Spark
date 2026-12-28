@@ -3,6 +3,7 @@
 #include "af_knobs.h"
 #include "af_sha256.h"
 #include "af_trunk.h" // [AF]
+#include "af_img_window.h" // [AF]
 #include "nc_kernels.cuh"
 #include "af_peer.h"
 #include "nc_prefill_chunk.h"
@@ -419,6 +420,15 @@ void NemoChonkEngine::allocate_scratchpads() {
         scratch_.total_bytes += bytes;
         return p;
     };
+    // [AF:AF_SCRATCH_ARENA] alloc_ab: buffers of include/af_arena.def. With the arena on they are only registered here and placed by
+    // af_arena_commit() at the end, so their pointers stay null inside this function
+    const bool af_arena = af_arena_begin();
+    auto alloc_ab = [&](AfBuf b, size_t bytes) -> void* {
+        if (!af_arena) return alloc(bytes);
+        af_arena_add(b, bytes);
+        return nullptr;
+    };
+    // [/AF]
 
     const auto& cfg = weights_.cfg;
     const int tp = weights_.rt.tp_world;
@@ -456,7 +466,7 @@ void NemoChonkEngine::allocate_scratchpads() {
         return e ? (std::atoi(e) != 0) : true;
     }();
     const bool fitq2_tp2_scr_opt = is_fitq2_model && (tp == 2) && env_tp2_scratch_opt;
-    const bool fitq2_tp2_alias   = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && (B >= 2048);
+    const bool fitq2_tp2_alias   = !af_arena && fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && (B >= 2048); // [AF:AF_SCRATCH_ARENA] [/AF]
     const bool env_fuse_conv_wy_alloc = []() {
         const char* e = std::getenv("NC_GDP_WY_FUSE_CONV");
         return e ? (std::atoi(e) != 0) : true;
@@ -499,10 +509,10 @@ void NemoChonkEngine::allocate_scratchpads() {
     const int  fitq2_own_cap    = static_cast<int>(std::max<size_t>(static_cast<size_t>(B / 4 + 128), std::min(B, 2048)));
 
     scratch_.d_tokens       = static_cast<int*>(alloc(B * sizeof(int)));
-    scratch_.wide_streams   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * 3 * D * 2));
-    scratch_.normed_a       = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
+    scratch_.wide_streams   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::wide_streams, static_cast<size_t>(B) * 3 * D * 2));
+    scratch_.normed_a       = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::normed_a, static_cast<size_t>(B) * D * 2));
     const int normed_b_rows = fitq2_tp4_seq ? std::min(B, 2048) : B;
-    scratch_.normed_b       = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(normed_b_rows) * D * 2));
+    scratch_.normed_b       = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::normed_b, static_cast<size_t>(normed_b_rows) * D * 2));
     if (tp == 4 && D == 5632) {
         const size_t max_owned = static_cast<size_t>(B / 4 + 128);
         scratch_.normed_a_owned         = static_cast<__nv_bfloat16*>(alloc(max_owned * D * 2));
@@ -519,23 +529,23 @@ void NemoChonkEngine::allocate_scratchpads() {
     // p2b_base_ok requires T >= 1024 on TP=2 (2 * 512 rows/pair); T in [513, 1023] falls back to scratch_.normed_ffn!
     // Allocate 1024 rows (11.0 MiB, +5.5 MiB vs 512) — fits all T < 1024 safely with zero overflow.
     const int tp2_normed_ffn_rows = tp2_wide_cap ? std::min(B, 1024) : B;
-    scratch_.normed_ffn     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(tp2_normed_ffn_rows) * D * 2));
-    scratch_.mixer_out      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
+    scratch_.normed_ffn     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::normed_ffn, static_cast<size_t>(tp2_normed_ffn_rows) * D * 2));
+    scratch_.mixer_out      = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::mixer_out, static_cast<size_t>(B) * D * 2));
     const bool env_fitq2_overlap_routed_up_alloc = []() {
         const char* e = std::getenv("NC_FITQ2_OVERLAP_ROUTED_UP");
         return e ? (std::atoi(e) != 0) : true;
     }();
     const int routed_out_rows = fitq2_tp4_seq ? (env_fitq2_overlap_routed_up_alloc ? fitq2_own_cap : std::min(B, 2048)) : B;
-    scratch_.routed_out     = fitq2_tp2_alias ? nullptr : static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(routed_out_rows) * D * 2));
-    scratch_.shared_out     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
-    scratch_.final_hidden   = fitq2_tp2_alias ? nullptr : static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
+    scratch_.routed_out     = fitq2_tp2_alias ? nullptr : static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::routed_out, static_cast<size_t>(routed_out_rows) * D * 2));
+    scratch_.shared_out     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::shared_out, static_cast<size_t>(B) * D * 2));
+    scratch_.final_hidden   = fitq2_tp2_alias ? nullptr : static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::final_hidden, static_cast<size_t>(B) * D * 2));
 
     const int gdp_conv_rows = (is_fitq2_tp24 && env_fuse_conv_wy_alloc) ? std::min(B, 2048) : B;
-    scratch_.gdp_qkv_gate   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * std::max(gdp_qkvg_d, max_ffn_d) * 2));
-    scratch_.gdp_qkv_conv   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(gdp_conv_rows) * gdp_conv_d * 2));
-    scratch_.gdp_dec_beta   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * gdp_db_d * 2));
-    scratch_.gdp_attn_out   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * gdp_out_d * 2));
-    scratch_.gdp_norm_out   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * gdp_out_d * 2));
+    scratch_.gdp_qkv_gate   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_qkv_gate, static_cast<size_t>(B) * std::max(gdp_qkvg_d, max_ffn_d) * 2));
+    scratch_.gdp_qkv_conv   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_qkv_conv, static_cast<size_t>(gdp_conv_rows) * gdp_conv_d * 2));
+    scratch_.gdp_dec_beta   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_dec_beta, static_cast<size_t>(B) * gdp_db_d * 2));
+    scratch_.gdp_attn_out   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_attn_out, static_cast<size_t>(B) * gdp_out_d * 2));
+    scratch_.gdp_norm_out   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_norm_out, static_cast<size_t>(B) * gdp_out_d * 2));
 
     auto al1m = [](size_t x) -> size_t { return (x + (1ULL << 20) - 1) & ~((1ULL << 20) - 1); };
     const int idx_q_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : B;
@@ -561,24 +571,24 @@ void NemoChonkEngine::allocate_scratchpads() {
         scratch_.idx_q_fp8     = nullptr;
         scratch_.idx_topk      = nullptr;
     } else {
-        scratch_.smqa_qkv       = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * smqa_qkv_d * 2));
-        scratch_.smqa_attn_out  = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * smqa_q_d * 2));
-        scratch_.idx_q_norm     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(idx_q_rows) * D * 2));
-        scratch_.idx_q_raw      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(idx_q_rows) * dsa_q_d * 2));
-        scratch_.idx_kw_raw     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * dsa_kw_d * 2));
-        scratch_.idx_k_norm     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * cfg.dsa_head_dim * 2));
-        scratch_.idx_q_fp8      = static_cast<uint8_t*>(alloc(static_cast<size_t>(idx_q_rows) * dsa_q_d));
-        scratch_.idx_topk       = static_cast<int32_t*>(alloc(static_cast<size_t>(idx_q_rows) * cfg.dsa_topk * sizeof(int32_t)));
+        scratch_.smqa_qkv       = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::smqa_qkv, static_cast<size_t>(B) * smqa_qkv_d * 2));
+        scratch_.smqa_attn_out  = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::smqa_attn_out, static_cast<size_t>(B) * smqa_q_d * 2));
+        scratch_.idx_q_norm     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::idx_q_norm, static_cast<size_t>(idx_q_rows) * D * 2));
+        scratch_.idx_q_raw      = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::idx_q_raw, static_cast<size_t>(idx_q_rows) * dsa_q_d * 2));
+        scratch_.idx_kw_raw     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::idx_kw_raw, static_cast<size_t>(B) * dsa_kw_d * 2));
+        scratch_.idx_k_norm     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::idx_k_norm, static_cast<size_t>(B) * cfg.dsa_head_dim * 2));
+        scratch_.idx_q_fp8      = static_cast<uint8_t*>(alloc_ab(AfBuf::idx_q_fp8, static_cast<size_t>(idx_q_rows) * dsa_q_d));
+        scratch_.idx_topk       = static_cast<int32_t*>(alloc_ab(AfBuf::idx_topk, static_cast<size_t>(idx_q_rows) * cfg.dsa_topk * sizeof(int32_t)));
     }
-    scratch_.idx_weights    = static_cast<float*>(alloc(static_cast<size_t>(B) * dsa_h * sizeof(float)));
+    scratch_.idx_weights    = static_cast<float*>(alloc_ab(AfBuf::idx_weights, static_cast<size_t>(B) * dsa_h * sizeof(float)));
     scratch_.max_score_rows = 32;
-    scratch_.idx_scores     = static_cast<float*>(alloc(static_cast<size_t>(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float)));
+    scratch_.idx_scores     = static_cast<float*>(alloc_ab(AfBuf::idx_scores, static_cast<size_t>(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float)));
 
     const int router_rows   = fitq2_tp4_seq ? fitq2_own_cap : B;
-    scratch_.moe_router_logits = static_cast<float*>(alloc(static_cast<size_t>(router_rows) * cfg.moe_num_experts * sizeof(float)));
-    scratch_.moe_topk_ids      = static_cast<int32_t*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
-    scratch_.moe_topk_weights  = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
-    scratch_.moe_latent_in     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
+    scratch_.moe_router_logits = static_cast<float*>(alloc_ab(AfBuf::moe_router_logits, static_cast<size_t>(router_rows) * cfg.moe_num_experts * sizeof(float)));
+    scratch_.moe_topk_ids      = static_cast<int32_t*>(alloc_ab(AfBuf::moe_topk_ids, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
+    scratch_.moe_topk_weights  = static_cast<float*>(alloc_ab(AfBuf::moe_topk_weights, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
+    scratch_.moe_latent_in     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_latent_in, static_cast<size_t>(B) * moe_L * 2));
     // Round 21 Bet 1: FITQ2 MoE uses INT8 inter_i8 (1 B/elem) and int32_t tok_to_slot (4 B/slot) in moe_x_grouped;
     // keep >= 32-row BF16 floor for MTP MXFP4 decode (T<=32). Reclaims ~427 MiB at MAX_BATCH=9216..10240!
     const size_t moe_inter_bytes = is_fitq2_model
@@ -616,7 +626,7 @@ void NemoChonkEngine::allocate_scratchpads() {
         const size_t pool_need = std::max(tp2_off_fh + fh_bytes, tp2_off_iqf + iqf_bytes);
         moe_inter_alloc_bytes = std::max(moe_inter_bytes, pool_need);
     }
-    scratch_.moe_inter         = static_cast<__nv_bfloat16*>(alloc(moe_inter_alloc_bytes));
+    scratch_.moe_inter         = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_inter, moe_inter_alloc_bytes));
     if (fitq2_tp2_alias) {
         uint8_t* mp = reinterpret_cast<uint8_t*>(scratch_.moe_inter);
         scratch_.routed_out    = reinterpret_cast<__nv_bfloat16*>(mp + tp2_off_ro);
@@ -629,10 +639,10 @@ void NemoChonkEngine::allocate_scratchpads() {
         std::printf("[fitq2] TP=2 scratch alias pool active (B=%d, moe_inter_pool=%.1f MiB, raw=%.1f MiB)\n",
                     B, moe_inter_alloc_bytes / (1024.0 * 1024.0), moe_inter_bytes / (1024.0 * 1024.0));
     }
-    scratch_.moe_accum_f32     = static_cast<float*>(alloc(static_cast<size_t>(moe_acc_rows) * moe_L * sizeof(float)));
-    scratch_.moe_latent_o      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
-    scratch_.moe_latent_n      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
-    scratch_.moe_x_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_xg_bytes));
+    scratch_.moe_accum_f32     = static_cast<float*>(alloc_ab(AfBuf::moe_accum_f32, static_cast<size_t>(moe_acc_rows) * moe_L * sizeof(float)));
+    scratch_.moe_latent_o      = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_latent_o, static_cast<size_t>(B) * moe_L * 2));
+    scratch_.moe_latent_n      = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_latent_n, static_cast<size_t>(B) * moe_L * 2));
+    scratch_.moe_x_grouped     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_x_grouped, moe_xg_bytes));
     // Round 24 Bet 3: Planar Pre-WHT 10-bit o_grouped uses 1984 B/slot at L=1536 (-106.25 MiB/rank at B=10240)!
     const size_t og10_slot_bytes = (static_cast<size_t>(moe_L >> 7) * 164ULL + 31ULL) & ~31ULL;
     size_t moe_og_bytes = fitq2_tp4_og10
@@ -642,11 +652,11 @@ void NemoChonkEngine::allocate_scratchpads() {
     // [AF:AF_KV_SPLIT_SCRATCH]
     if (kvs_.on && kvs_.cfg.scratch == KVS_SCRATCH_MOE) moe_og_bytes = std::max(moe_og_bytes, KVS_MOE_SKIP_BYTES + kvs_scratch_need());
     // [/AF]
-    scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_og_bytes));
-    scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
-    scratch_.moe_gather_wt     = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
+    scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_o_grouped, moe_og_bytes));
+    scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc_ab(AfBuf::moe_gather_idx, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
+    scratch_.moe_gather_wt     = static_cast<float*>(alloc_ab(AfBuf::moe_gather_wt, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
     scratch_.ffn_inter_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : (tp2_wide_cap ? std::min(B, 512) : B);
-    scratch_.ffn_inter         = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(scratch_.ffn_inter_rows) * max_ffn_d * 2));
+    scratch_.ffn_inter         = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::ffn_inter, static_cast<size_t>(scratch_.ffn_inter_rows) * max_ffn_d * 2));
 
     scratch_.w_dequant_bytes   = 128ULL * 1024 * 1024;
     scratch_.w_dequant         = static_cast<__nv_bfloat16*>(alloc(scratch_.w_dequant_bytes));
@@ -664,10 +674,10 @@ void NemoChonkEngine::allocate_scratchpads() {
     // mtp_concat/mtp_res/mtp_hidden at 2048 rows on FITQ2 TP=4 (forward_mtp_cache_only_layer slices <=2048, -308 MiB).
     const int mtp_slice_rows   = is_fitq2_tp24 ? std::min(B, 2048) : B;
     const int mtp_embed_rows   = fitq2_tp2_scr_opt ? std::min(B, 2048) : B;
-    scratch_.mtp_embed         = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(mtp_embed_rows) * D * 2));
-    scratch_.mtp_concat        = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(mtp_slice_rows) * 2 * D * 2));
+    scratch_.mtp_embed         = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::mtp_embed, static_cast<size_t>(mtp_embed_rows) * D * 2));
+    scratch_.mtp_concat        = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::mtp_concat, static_cast<size_t>(mtp_slice_rows) * 2 * D * 2));
     scratch_.mtp_x             = nullptr;
-    scratch_.mtp_res           = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(mtp_slice_rows) * D * 2));
+    scratch_.mtp_res           = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::mtp_res, static_cast<size_t>(mtp_slice_rows) * D * 2));
     scratch_.mtp_hidden        = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(mtp_slice_rows) * D * 2));
     scratch_.mtp_prev_h        = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(std::max(max_win_slots, 2048)) * D * 2));
     scratch_.prev_chunk_h      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(D) * 2));
@@ -795,6 +805,8 @@ void NemoChonkEngine::allocate_scratchpads() {
             alloc(static_cast<size_t>(scratch_.vision_img_idx_cap) * sizeof(int)));
     }
 
+    af_arena_commit(alloc); // [AF:AF_SCRATCH_ARENA]
+    af_vision_bind();       // [/AF]
     std::printf("[engine] Allocated reusable scratchpads (max_batch=%d, max_slots=%zu): %.2f MiB\n",
                 B, slots_.size(), scratch_.total_bytes / (1024.0 * 1024.0));
 }
@@ -812,6 +824,7 @@ void NemoChonkEngine::free_scratchpads() {
 }
 
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
+    af_mem_mark("start"); // [AF:AF_MEM_REPORT] [/AF]
     device_ = detect_device(0);
     NC_CUDA_CHECK(cudaSetDevice(device_.device_id));
     std::printf("[engine] Target GPU: %s (SM %d.%d, %d SMs, %.1f GiB) -> Profile: %s\n",
@@ -887,9 +900,14 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     }
 
     if (!seq_configure(rt)) return false;   // [AF:SEQ_TRUNK] [/AF]
+    // [AF:AF_MEM_ADMIT]
+    af_mem_mark("connected");
+    af_mem_begin(rt_eff);
+    // [/AF]
     if (!load_nemochonk_weights(rt_eff, weights_, main_stream_)) {
         return false;
     }
+    af_mem_mark("weights"); // [AF:AF_MEM_REPORT] [/AF]
 
     has_vision_    = (weights_.vision && weights_.vision->loaded);
     remote_vision_ = false;
@@ -901,6 +919,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         } wire{};
         if (tp_.rank() == 1) {
             wire.loaded = has_vision_ ? 1 : 0;
+            if (has_vision_ && af(AF_VISION_STATUS) != 0) wire.loaded |= 2; // [AF:AF_VISION_STATUS] rank 0 must expect the same protocol [/AF]
             if (has_vision_) wire.cfg = vision_cfg_;
             if (!tp_.send_to_master(&wire, sizeof(wire))) {
                 std::fprintf(stderr, "[engine] Failed to send Vision probe from rank 1.\n");
@@ -911,6 +930,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
                 std::fprintf(stderr, "[engine] Failed to recv Vision probe from rank 1.\n");
                 return false;
             }
+            // [AF:AF_VISION_STATUS]
+            if (!has_vision_ && wire.loaded != 0 && ((wire.loaded & 2) != 0) != (af(AF_VISION_STATUS) != 0)) {
+                std::fprintf(stderr, "[engine] AF_VISION_STATUS differs between the ranks, both need the same settings.\n");
+                return false;
+            }
+            // [/AF]
             if (!has_vision_ && wire.loaded != 0) {
                 has_vision_    = true;
                 remote_vision_ = true;
@@ -1182,11 +1207,13 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         mtp_cache_only_graph_enabled_ = env_bool("NC_MTP_CACHE_ONLY_GRAPH", trunk_graph_enabled_);
     }
 
+    af_mem_mark("state"); // [AF:AF_MEM_REPORT] [/AF]
     allocate_scratchpads();
     // [AF:AF_KV_SPLIT]
     if (!kvs_attach(reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES, kvs_scratch_need())) return false;
     // [/AF]
     if (!seq_attach()) return false;        // [AF:SEQ_TRUNK] [/AF]
+    af_mem_mark("scratch"); // [AF:AF_MEM_REPORT] [/AF]
     prepare_prefill_dense_weights();
     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
 
@@ -1201,6 +1228,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     std::printf("[engine] Ready! Total resident GPU memory: %.2f GiB (%d concurrent slots, mode_tag=0x%x)\n",
                 total_gib, actual_slots, prefill_numeric_mode_tag_);
     std::fflush(stdout);
+    af_mem_report("ready"); // [AF:AF_MEM_REPORT] [/AF]
     return true;
 }
 
@@ -1214,6 +1242,9 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
     if (weights_.lm_head.mode == WeightQuantMode::FITQ2 ||
         (!weights_.blocks.empty() && weights_.blocks[0].gdp.wqkv_gate.mode == WeightQuantMode::FITQ2)) {
         warmup_fitq_workspace();
+        // [AF:AF_FITQ_WS_LAZY] the two streams that run FITQ2 kernels get their sets before the shadows are sized and before any graph capture
+        if (af(AF_FITQ_WS_LAZY) != 0) for (cudaStream_t s : {main_stream_, moe_stream_}) bind_fitq_workspace(s);
+        // [/AF]
     }
 
     auto register_and_pack_lt = [&](LinearWeight& W, int fam_bit) -> size_t {
@@ -1310,6 +1341,10 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         }
     }
 
+    // [AF:AF_SHADOW_ORDER] the three blocks below, 0 = BF16, 1 = u8, 2 = INT8 matrices, run in this order upstream
+    for (int af_i = 0, af_kind = 0; (af_kind = af_shadow_step(af_i)) >= 0; ++af_i) {
+    if (af_kind == 0) {
+    // [/AF]
     // 2. Round 3 Bet 1A: Strict Bitwise VRAM-Gated BF16 Shadow Residency (default: auto)
     //    Run BEFORE BF16 cuBLAS warmup so warmup exercises resident shadows directly (zero throwaway dequant!).
     const char* env_sh = std::getenv("NC_PREFILL_BF16_SHADOW");
@@ -1339,6 +1374,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                 }
             }
         }
+        avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
         size_t spark_reserve_bytes = 12ULL * 1024 * 1024 * 1024;
         if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
             double rg = std::atof(er);
@@ -1413,6 +1449,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     admitted, admitted_bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
+    } else if (af_kind == 1) { // [AF:AF_SHADOW_ORDER] [/AF]
     // 2B. Round 11 Bet #2: 0-ULP Row-Contiguous uint8_t Shadow for FITQ2 fq6 PCA-256 Rerank (704 MiB/rank)
     if (weights_.lm_head.mode == WeightQuantMode::FITQ2 &&
         weights_.lm_head.fitq_code == FitqCode::FQ6 &&
@@ -1437,6 +1474,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     }
                 }
             }
+            avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
             size_t spark_floor = 11ULL * 1024 * 1024 * 1024 + 512ULL * 1024 * 1024;
             if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
                 double rg = std::atof(er);
@@ -1464,6 +1502,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         }
     }
 
+    } else { // [AF:AF_SHADOW_ORDER] [/AF]
     // 2C. Round 11 Bet #3 Stage 3D: Selective High-ms/GiB Option-C INT8 Shadow Residency for FITQ2 Prefill
     //     Strictly preserves >= 12.2 GiB MemAvailable on Spark (and NC_KV_POOL_PAGES=2048 untouched!).
     //     Non-resident matrices (incl. 40L gdp.wqkv_gate = 82.5 MiB) transiently expand into scratch_.w_dequant (128 MiB)!
@@ -1486,6 +1525,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     }
                 }
             }
+            avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
             size_t spark_reserve = 13ULL * 1024 * 1024 * 1024 + 512ULL * 1024 * 1024;
             if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
                 double rg = std::atof(er);
@@ -1568,6 +1608,9 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                         avail / (1024.0 * 1024.0 * 1024.0), n_admit, bytes_admit / (1024.0 * 1024.0 * 1024.0));
         }
     }
+
+    } // [AF:AF_SHADOW_ORDER]
+    } // [/AF]
 
     // 3. Round 5 v5.0 (Both Track A & Track B): Complete cuBLAS BF16 warmup across ALL distinct
     //    dense (N, K) shape families + MoE router (BF16->F32) at aligned & unaligned M!
@@ -2017,6 +2060,7 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
         // 4. Overlap QKV projection (if needed), FP8 KV write, and dense short-row attention [0..t_short)
         //    on main_stream_ behind DSA top-K AG on rdma_stream_!
+        if (af_dbg_ != 0) af_phase_attention(T); // [AF:MEM] [/AF]
         if (!precomputed_qkv) {
             run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
                                      scratch_.smqa_qkv, T, false, main_stream_);
@@ -2085,6 +2129,7 @@ void NemoChonkEngine::run_sparse_mqa_layer(
         }
 
         // 2. QKV projection (Q sharded by TP, K/V replicated) + write exact 528-byte FP8 KV rows
+        if (af_dbg_ != 0) af_phase_attention(T); // [AF:MEM] [/AF]
         if (!precomputed_qkv) {
             run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
                                      scratch_.smqa_qkv, T, false, main_stream_);
@@ -3009,6 +3054,7 @@ void NemoChonkEngine::forward_trunk_range(
         }
     }
 
+    af_phase(AfPhase::EMB, T); // [AF:MEM] phase marks of the scratch arena's debug modes, see include/af_arena.def [/AF]
     if (start_block == 0) {
         if (has_mm) {
             launch_embed_wide_init_mm(d_token_ids, d_img_embed_idx, weights_.tok_embeddings,
@@ -3217,6 +3263,9 @@ void NemoChonkEngine::forward_trunk_range(
         if (gdp_precomputed)  precomputed_gdp_block = -1;
         if (smqa_precomputed) precomputed_smqa_block = -1;
         if (smqa_qp_active)   qp_smqa_ready_block = -1;
+        // [AF:MEM] must stay in front of everything that starts work for this block
+        if (af_dbg_ != 0) af_phase(af_mixer_phase(blk.spec.mixer == MixerType::GDP, gdp_precomputed || smqa_precomputed, can_pipe_none_smqa, overlap_prefill_rdma), T);
+        // [/AF]
 
         // Round 23 Bet 2: Pre-compute can_qp_next_smqa & can_gdp_owner_wo BEFORE run_gdp_layer
         // so the 12 no-FFN GDP blocks preceding QP_SMQA bypass the 64 MB/L BF16 RS via a
@@ -4901,6 +4950,7 @@ void NemoChonkEngine::forward_trunk_range(
         if (overlap_prefill_rdma) {
             // Window 1: Overlap mixer_out RS+AG (44/88 MiB) on HIGH-prio rdma_stream_ (-5) while routed MoE
             // runs on LOW-prio moe_stream_ (0) so tiny 15 us RDMA pack/reduce/unpack bursts preempt MoE immediately!
+            af_phase(AfPhase::W1, T); // [AF:MEM] [/AF]
             double pf_te0 = pf_sync_ms();
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
             NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, shortcut_ready_ev_, 0));
@@ -4957,6 +5007,7 @@ void NemoChonkEngine::forward_trunk_range(
             // Only defer Window-2 wide_streams write when Window-3 will consume u1 via single-pass fused A8 mixer!
             const bool lazy_wide_moe =
                 env_tp2_wide_lazy && is_fitq2_moe && (tp_.world() == 2) && fuse_wide_shared && use_a8_win3;
+            af_phase(AfPhase::W2, T); // [AF:MEM] [/AF]
             double pf_ts0 = pf_sync_ms();
             if (env_prefill_rdma_win2) {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -5044,6 +5095,7 @@ void NemoChonkEngine::forward_trunk_range(
                     const int rem_rows   = T - split_rows;
                     const bool sub3      = pipe_sub3 && (p_split >= 2);
                     const int  part_rows[3] = {0, sub3 ? p2_rows_per_pair : split_rows, split_rows}; // stripe-0 parts [r0, r1)
+                    af_phase(win3_pipe_gdp ? AfPhase::W3G : AfPhase::W3S, T); // [AF:MEM] [/AF]
 
                     // [AF:AR_TRAIN]
                     if (use_a8_win3 && af_train_into_mixer(
@@ -5300,6 +5352,7 @@ void NemoChonkEngine::forward_trunk_range(
 
                 // FITQ2 Window 3 fallback (last block / partial chunk): Overlap shared_out RS+AG on HIGH-prio rdma_stream_ (-5) while
                 // routed_norm + fq5 routed_up_proj run on LOW-prio moe_stream_ (0) into disjoint routed_out!
+                af_phase(is_yield_boundary ? AfPhase::W3Y : (bi + 1 == n_blocks) ? AfPhase::W3L : AfPhase::W3F, T); // [AF:MEM] [/AF]
                 double pf_te1 = pf_sync_ms();
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, shortcut_ready_ev_, 0));
@@ -5449,6 +5502,7 @@ void NemoChonkEngine::forward_trunk_range(
         }
 
         if (blk.spec.ffn == FfnType::NONE) {
+            af_phase(can_pipe_none_smqa ? AfPhase::NS : (bi + 1 == n_blocks) ? AfPhase::NL : AfPhase::NF, T); // [AF:MEM] [/AF]
             if (can_pipe_none_smqa) {
                 // Round 3 P2B (+ Round 10 FITQ2 TP=2): Continuous 128-row S=2 pipeline for all 12 GDP+NONE -> SMQA+MoE boundaries!
                 int p_split = (env_p2_split_pairs_top > 0)
@@ -5595,6 +5649,7 @@ void NemoChonkEngine::forward_trunk_range(
         } else {
             if (can_pipe_dense_in) {
                 // Round 3 P2B (+ Round 10 FITQ2 TP=2): Continuous 128-row S=2 pipeline for all 4 GDP+Dense blocks!
+                af_phase(AfPhase::DN1, T); // [AF:MEM] [/AF]
                 double pf_td0 = pf_sync_ms();
                 int p_split = (env_p2_split_pairs_top > 0)
                     ? env_p2_split_pairs_top
@@ -5726,6 +5781,7 @@ void NemoChonkEngine::forward_trunk_range(
                     }
                 }
 
+                af_phase(can_pipe_dense_out ? AfPhase::DN2G : (bi + 1 == n_blocks) ? AfPhase::DN2L : AfPhase::DN2F, T); // [AF:MEM] [/AF]
                 // Phase B: Overlap Stripe-0 Wide0 + next_blk.gdp.(wqkv_gate + w_decay_beta) behind Stripe-1 dense_out RS+AG
                 if (can_pipe_dense_out) {
                     // [AF:AR_TRAIN]
@@ -6113,6 +6169,7 @@ void NemoChonkEngine::forward_trunk_range(
         }
     }
 
+    af_phase(end_block == n_blocks ? AfPhase::IDLE : AfPhase::YIELD, T); // [AF:MEM] [/AF]
     if (end_block == n_blocks) {
         st.cur_pos += T;
         // Round 4: Release prefill persisting L2 partition immediately after large prefill chunks so
@@ -10359,6 +10416,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
         }
     }
 
+    af_phase(AfPhase::MTPC, T); // [AF:MEM] [/AF]
     const int tp_w_rp = weights_.rt.tp_world;
     const int q_tail  = row_par ? ((T + tp_w_rp - 1) / tp_w_rp) : T;
     const int rank_id = row_par ? tp_.rank() : 0;
@@ -10460,6 +10518,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
 
         s_off += s_len;
     }
+    af_phase(AfPhase::IDLE, T); // [AF:MEM] [/AF]
 }
 
 void NemoChonkEngine::emit_mtp_cache_only_dev_kernels(
@@ -10715,6 +10774,7 @@ void NemoChonkEngine::tp_sync_slot_table(int slot_idx, int from_page, cudaStream
 }
 
 void NemoChonkEngine::reset_slot_state(int slot_idx) {
+    af_request_start(); // [AF:MEM] [/AF]
     slots_[slot_idx].reset(main_stream_);
     if (tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
@@ -10901,14 +10961,15 @@ void NemoChonkEngine::flush_gdp_pending(int slot_idx) {
 
 bool NemoChonkEngine::encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream) {
     if (!has_vision_) return false;
+    af_vision_error_.clear(); // [AF:MEM] [/AF]
     const auto& vc = vision_cfg_;
     const int n_m = ((img.height / vc.patch_size) / vc.spatial_merge_size) *
                     ((img.width  / vc.patch_size) / vc.spatial_merge_size);
     if (n_m <= 0) return true;
     if (!remote_vision_) {
         if (!weights_.vision || !weights_.vision->loaded) return false;
-        run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_dst, stream);
-        return true;
+        af_vision_error_ = run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_dst, stream); // [AF:MEM] result ignored upstream
+        return af_vision_error_.empty(); // [/AF]
     }
     const size_t rgb_bytes = img.rgb_chw.size() * sizeof(float);
     const size_t emb_bytes = static_cast<size_t>(n_m) * weights_.cfg.dim * sizeof(__nv_bfloat16);
@@ -10920,11 +10981,14 @@ bool NemoChonkEngine::encode_vision_image(const ImageInput& img, __nv_bfloat16* 
     hdr.payload_bytes = static_cast<uint32_t>(rgb_bytes);
     if (!tp_.send_cmd(hdr, img.rgb_chw.data())) {
         std::fprintf(stderr, "[engine] Remote VISION_ENCODE send failed (%dx%d).\n", img.height, img.width);
+        if (af(AF_VISION_STATUS) != 0) af_vision_error_ = "rank 1 cannot be reached"; // [AF:AF_VISION_STATUS] [/AF]
         return false;
     }
+    if (!af_vision_reply()) return false; // [AF:AF_VISION_STATUS] [/AF]
     std::vector<__nv_bfloat16> h_emb(static_cast<size_t>(n_m) * weights_.cfg.dim);
     if (!tp_.recv_from_worker(1, h_emb.data(), emb_bytes)) {
         std::fprintf(stderr, "[engine] Remote VISION_ENCODE recv failed (%zu B).\n", emb_bytes);
+        if (af(AF_VISION_STATUS) != 0) af_vision_error_ = "connection to rank 1 lost"; // [AF:AF_VISION_STATUS] [/AF]
         return false;
     }
     NC_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_emb.data(), emb_bytes, cudaMemcpyHostToDevice, stream));
@@ -10977,6 +11041,14 @@ GenerationStats NemoChonkEngine::generate(
                     img,
                     d_all_img_embeds + static_cast<size_t>(offset) * weights_.cfg.dim,
                     main_stream_);
+                // [AF:AF_VISION_STATUS] never answer a prompt with an image that was not encoded
+                if (!af_vision_error_.empty()) {
+                    std::fprintf(stderr, "[engine] Image not encoded: %s\n", af_vision_error_.c_str());
+                    cudaFree(d_all_img_embeds);
+                    stats.error = "vision: " + af_vision_error_;
+                    return stats;
+                }
+                // [/AF]
                 offset += n_m;
             }
             std::vector<int> h_img_idx(prompt_ids.size(), -1);
@@ -12374,6 +12446,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int total_new_img_tokens        = 0;
         int vision_cached_boundary      = 0;
         bool vision_pending             = false;
+        AfImgWindow af_win;             // [AF:AF_IMG_EMBED_WINDOW] [/AF]
 
         ~ActiveSession() {
             if (owns_img_embeds && d_all_img_embeds) cudaFree(d_all_img_embeds);
@@ -12677,6 +12750,36 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         finish_session(c.slot);
     };
     // [/AF]
+    // [AF:AF_IMG_EMBED_WINDOW] buffers for the image rows that one chunk can touch, instead of all images of the prompt
+    auto af_window_open = [&](int s) -> bool {
+        auto& sess = *active[s];
+        const auto& vc = vision_cfg_;
+        std::vector<int> tokens;
+        for (size_t k : sess.uncached_img_indices) {
+            const auto& img = sess.req.images[k];
+            tokens.push_back(((img.height / vc.patch_size) / vc.spatial_merge_size) * ((img.width / vc.patch_size) / vc.spatial_merge_size));
+        }
+        sess.af_win.start(sess.req.prompt_ids, sess.vision_cached_boundary, vc.image_token_id, tokens, weights_.rt.max_batch_tokens);
+        void *emb = nullptr, *idx = nullptr;
+        const size_t idx_bytes = sess.req.prompt_ids.size() * sizeof(int);
+        if (cudaMalloc(&emb, static_cast<size_t>(sess.af_win.capacity()) * weights_.cfg.dim * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&idx, idx_bytes) != cudaSuccess) {
+            if (emb) cudaFree(emb);
+            sess.af_win = {};
+            return false;
+        }
+        NC_CUDA_CHECK(cudaMemsetAsync(idx, 0xFF, idx_bytes, main_stream_));  // -1: text
+        sess.d_all_img_embeds     = static_cast<__nv_bfloat16*>(emb);
+        sess.d_img_embed_idx_full = static_cast<int*>(idx);
+        sess.owns_img_embeds = sess.owns_img_idx = true;
+        return true;
+    };
+    auto af_window_row = [&](ActiveSession& sess) -> int {
+        const int64_t off = sess.af_win.place(sess.prefill_pos);
+        if (off < 0) throw std::runtime_error("[vision] image window has no room");  // excluded by its capacity
+        return static_cast<int>(off);
+    };
+    // [/AF]
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
         // 1. Admit pending requests into free slots with Mistral Hybrid Prefix Affinity!
@@ -12907,6 +13010,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     } else {
                     // [/AF]
                     tp_sync_slot_table(chosen_slot, 0, main_stream_);
+                    af_request_start(); // [AF:MEM] [/AF]
 
                     st.restore_checkpoint(gp, sess->d_prev_chunk_h, weights_.cfg.dim, main_stream_);
                     if (tp_.active() && tp_.is_master()) {
@@ -13262,6 +13366,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const bool can_run_adm = (cnt_decoding == 0) || (adm_credit_ms >= 0.0);
         bool ran_adm_quantum = false;
 
+        // [AF:AF_IMG_EMBED_WINDOW] the next chunk of a prompt needs images that are not encoded yet
+        for (int s = 0; s < num_slots; ++s) {
+            if (active[s] && !active[s]->prefill_done && active[s]->af_win.needs(active[s]->prefill_pos)) active[s]->vision_pending = true;
+        }
+        // [/AF]
         // 2.0 Resumable VisionCursor (0 MiB extra scratch, sublayer-yielding under active decode!)
         if (can_run_adm && has_vision_) {
             if (vis_cursor.active && (!active[vis_cursor.slot_id] || !active[vis_cursor.slot_id]->vision_pending)) {
@@ -13272,6 +13381,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     int s = (prefill_rr + k) % num_slots;
                     if (active[s] && !active[s]->prefill_done && active[s]->vision_pending) {
                         auto& sess = *active[s];
+                        // [AF:AF_IMG_EMBED_WINDOW]
+                        if (sess.d_all_img_embeds == nullptr && af(AF_IMG_EMBED_WINDOW) != 0 && !af_window_open(s)) {
+                            sess.stats.error = "vision: no memory for the image embeddings";
+                            finish_session(s);
+                            break;
+                        }
+                        // [/AF]
                         if (sess.d_all_img_embeds == nullptr) {
                             if (vision_slab_owner_slot < 0 && scratch_.vision_embed_slab != nullptr &&
                                 sess.total_new_img_tokens <= scratch_.vision_embed_cap) {
@@ -13289,6 +13405,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         vis_cursor.img_list_pos = 0;
                         vis_cursor.embed_offset = 0;
                         vis_cursor.cur          = {};
+                        // [AF:AF_IMG_EMBED_WINDOW]
+                        if (sess.af_win.on()) {
+                            vis_cursor.img_list_pos = static_cast<size_t>(sess.af_win.next_image());
+                            vis_cursor.embed_offset = af_window_row(sess);
+                        }
+                        // [/AF]
                         break;
                     }
                 }
@@ -13307,6 +13429,30 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     bool img_done = remote_vision_
                         ? encode_vision_image(img, dst, main_stream_)
                         : step_pixtral_vision_encode(lt_handle_, *weights_.vision, img, dst, vis_cursor.cur, main_stream_);
+                    // [AF:MEM] a request whose image cannot be encoded ends with an error
+                    if (const std::string why = remote_vision_ ? af_vision_error_ : vis_cursor.cur.af_error; !why.empty()) {
+                        std::fprintf(stderr, "[engine] Request ended, image not encoded: %s\n", why.c_str());
+                        sess.stats.error = "vision: " + why;
+                        finish_session(vis_cursor.slot_id);
+                        vis_cursor = {};
+                        break;
+                    }
+                    // [/AF]
+                    // [AF:AF_IMG_EMBED_WINDOW]
+                    if (img_done && sess.af_win.on()) {
+                        int first = 0;
+                        std::vector<int> idx;
+                        sess.af_win.placed(vis_cursor.embed_offset, first, idx);
+                        if (!idx.empty()) NC_CUDA_CHECK(cudaMemcpyAsync(sess.d_img_embed_idx_full + first, idx.data(), idx.size() * sizeof(int), cudaMemcpyHostToDevice, main_stream_));
+                        if (sess.af_win.needs(sess.prefill_pos)) {
+                            vis_cursor.img_list_pos++;
+                            vis_cursor.embed_offset = af_window_row(sess);
+                            vis_cursor.cur          = {};
+                        } else {
+                            sess.vision_pending = false;
+                            vis_cursor = {};
+                        }
+                    } else // [/AF]
                     if (img_done) {
                         vis_cursor.embed_offset += n_m;
                         vis_cursor.img_list_pos++;
@@ -16332,6 +16478,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
 
         switch (op) {
             case TpOp::RESET_SLOT: {
+                af_request_start(); // [AF:MEM] [/AF]
                 int s = hdr.a;
                 if (s >= 0 && s < static_cast<int>(slots_.size())) {
                     slots_[s].reset(main_stream_);
@@ -16374,6 +16521,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 break;
             }
             case TpOp::RESTORE_PREFIX: {
+                af_request_start(); // [AF:MEM] [/AF]
                 int s = hdr.a;
                 int gidx = hdr.b;
                 int blen = hdr.c;
@@ -16781,6 +16929,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 break;
             }
             case TpOp::VISION_ENCODE: {
+                if (af_vision_worker(hdr, payload)) break; // [AF:AF_VISION_STATUS] [/AF]
                 ImageInput img{};
                 img.height = hdr.a;
                 img.width  = hdr.b;

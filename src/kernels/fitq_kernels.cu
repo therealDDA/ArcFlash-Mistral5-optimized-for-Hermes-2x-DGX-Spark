@@ -10,6 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <mutex>
+#include <stdexcept> // [AF] [/AF]
 
 namespace nc {
 
@@ -423,8 +424,10 @@ bool g_fitq_ws_ready = false;
 void ensure_fitq_workspaces_locked() {
     if (g_fitq_ws_ready) return;
     const size_t row_scale = static_cast<size_t>((std::max(4096, g_fitq_ws_max_rows) + 4095) / 4096);
+    const bool af_lazy = af(AF_FITQ_WS_LAZY) != 0; // [AF:AF_FITQ_WS_LAZY] only sets that a stream is bound to [/AF]
     for (int i = 0; i < FITQ_MAX_STREAMS; ++i) {
         auto& w = g_fitq_ws[i];
+        if (af_lazy && (!w.in_use || w.d_sk_arrive != nullptr)) continue; // [AF:AF_FITQ_WS_LAZY] [/AF]
         NC_CUDA_CHECK(cudaMalloc(&w.a8_q,          row_scale * (FITQ_A8_MAX_ELEMS / 4) * sizeof(uint32_t)));
         NC_CUDA_CHECK(cudaMalloc(&w.a8_scale,      row_scale * (FITQ_A8_MAX_ELEMS / 128) * sizeof(float)));
         NC_CUDA_CHECK(cudaMalloc(&w.a8_sum,        row_scale * 4096 * sizeof(float)));
@@ -443,7 +446,7 @@ void ensure_fitq_workspaces_locked() {
         NC_CUDA_CHECK(cudaMalloc(&w.d_sk_arrive,   512 * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMemset(w.d_sk_arrive, 0, 512 * sizeof(int32_t)));
     }
-    g_fitq_ws_ready = true;
+    g_fitq_ws_ready = !af_lazy; // [AF:AF_FITQ_WS_LAZY] true upstream [/AF]
 }
 
 FitqStreamWorkspace& get_fitq_ws(cudaStream_t stream) {
@@ -456,9 +459,18 @@ FitqStreamWorkspace& get_fitq_ws(cudaStream_t stream) {
         if (!g_fitq_ws[i].in_use) {
             g_fitq_ws[i].in_use = true;
             g_fitq_ws[i].bound_stream = stream;
+            // [AF:AF_FITQ_WS_LAZY] the engine binds its streams at startup, so this allocates only for a stream it does not know
+            if (!g_fitq_ws_ready) {
+                ensure_fitq_workspaces_locked();
+                std::printf("[fitq2] Workspace set %d allocated for a stream (%d rows).\n", i, g_fitq_ws_max_rows);
+            }
+            // [/AF]
             return g_fitq_ws[i];
         }
     }
+    // [AF:AF_FITQ_WS_LAZY] upstream shares set 0 with the stream that owns it, which corrupts both
+    if (!g_fitq_ws_ready) throw std::runtime_error("[fitq2] more streams than FITQ2 workspaces");
+    // [/AF]
     return g_fitq_ws[0];
 }
 
@@ -8249,6 +8261,16 @@ void warmup_fitq_workspace() {
     ensure_optc_k128_smem_attr();
     ensure_optc_256x128_smem_attr();
 }
+
+// [AF:AF_FITQ_WS_LAZY]
+void bind_fitq_workspace(cudaStream_t stream) { (void)get_fitq_ws(stream); }
+int fitq_workspace_sets() {
+    std::lock_guard<std::mutex> lk(g_fitq_ws_mu);
+    int n = 0;
+    for (const auto& w : g_fitq_ws) n += w.d_sk_arrive != nullptr;
+    return n;
+}
+// [/AF]
 
 void launch_fitq_expand_optc_s8(
     const LinearWeight& W,

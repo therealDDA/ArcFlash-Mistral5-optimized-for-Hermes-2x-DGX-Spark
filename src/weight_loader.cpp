@@ -3,7 +3,8 @@
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
-#include "af_knobs.h"
+#include "af_mem.h" // [AF:MEM]
+#include "af_vision_stream.h" // [/AF]
 
 #include <algorithm>
 #include <cctype>
@@ -332,6 +333,19 @@ public:
         auto it = tensors_.find(name);
         return (it == tensors_.end()) ? nullptr : &it->second;
     }
+
+    // [AF:AF_VISION_RESIDENCY] file of a tensor and its position there
+    int      file(const TensorView& tv) const { return shards_[tv.shard_idx].fd; }
+    uint64_t file_offset(const TensorView& tv) const { return shards_[tv.shard_idx].data_start + tv.data_off; }
+    // [/AF]
+    // [AF:AF_MEM_ADMIT]
+    std::vector<AfTensorSize> sizes() const {
+        std::vector<AfTensorSize> out;
+        out.reserve(tensors_.size());
+        for (const auto& [name, tv] : tensors_) out.push_back({name, tv.data_size, tv.shape.empty() ? 1 : tv.shape[0]});
+        return out;
+    }
+    // [/AF]
 
     const uint8_t* ptr(const TensorView& tv) const {
         const auto& sh = shards_[tv.shard_idx];
@@ -1472,6 +1486,55 @@ DeviceProfile detect_device(int device_id) {
     return p;
 }
 
+// [AF:AF_VISION_RESIDENCY] cached and stream: remember where the encoder layers are in the checkpoint instead of loading them
+bool vision_layers_on_disk(const SafetensorsArchive& arc, VisionWeights& vw) {
+    const std::string& mode = af_str(AF_VISION_RESIDENCY);
+    if (mode == "resident") return false;
+    if ((mode != "cached" && mode != "stream") || af(AF_VISION_STATUS) == 0) {
+        std::printf("[loader] AF_VISION_RESIDENCY=%s %s, the vision tower stays in memory.\n", mode.c_str(),
+                    af(AF_VISION_STATUS) == 0 ? "needs AF_VISION_STATUS=1" : "is not resident, cached or stream");
+        return false;
+    }
+    const auto     at = AfVisionLayerLayout::of(vw.cfg.hidden_size, vw.cfg.intermediate_size);
+    const uint64_t D = static_cast<uint64_t>(vw.cfg.hidden_size), F = static_cast<uint64_t>(vw.cfg.intermediate_size);
+    std::vector<std::vector<AfVisionPiece>> layers;
+    std::unordered_map<int, int> fds;  // file of the archive, which closes it after loading -> file of the streamer
+    std::string bad;
+    for (int li = 0; li < vw.cfg.num_layers; ++li) {
+        const std::string lp = "vision_encoder.transformer.layers." + std::to_string(li);
+        auto& out = layers.emplace_back();
+        const auto piece = [&](const char* name, uint64_t dst, uint64_t elems) {
+            const TensorView* tv = arc.find(lp + name);
+            if (tv == nullptr || tv->dtype != "BF16" || tv->data_size != elems * 2) { bad = lp + name; return; }
+            const int src = arc.file(*tv);
+            if (fds.find(src) == fds.end()) fds[src] = fcntl(src, F_DUPFD_CLOEXEC, 0);
+            if (fds[src] < 0) bad = lp + name;
+            out.push_back({fds[src], arc.file_offset(*tv), elems * 2, dst});
+        };
+        piece(".attention.wq.weight", at.wqkv, D * D);
+        piece(".attention.wk.weight", at.wqkv + 2 * D * D, D * D);
+        piece(".attention.wv.weight", at.wqkv + 4 * D * D, D * D);
+        piece(".attention.wo.weight", at.wo, D * D);
+        piece(".feed_forward.w1.weight", at.w13, F * D);
+        piece(".feed_forward.w3.weight", at.w13 + 2 * F * D, F * D);
+        piece(".feed_forward.w2.weight", at.w2, D * F);
+        piece(".attention_norm.weight", at.attn_norm, D);
+        piece(".ffn_norm.weight", at.ffn_norm, D);
+    }
+    if (!bad.empty()) {
+        for (const auto& f : fds) if (f.second >= 0) close(f.second);
+        std::printf("[loader] %s is not a complete BF16 matrix, the vision tower stays in memory.\n", bad.c_str());
+        return false;
+    }
+    double reserve = 5.0;
+    if (const char* e = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) if (std::atof(e) >= 2.0 && std::atof(e) <= 64.0) reserve = std::atof(e);
+    vw.af_stream = std::make_shared<AfVisionStreamer>(vw, std::move(layers), mode == "cached", static_cast<double>(af(AF_VISION_IDLE_S)),
+                                                      static_cast<uint64_t>(reserve * 1073741824.0));
+    std::printf("[loader] Vision encoder layers stay on disk (AF_VISION_RESIDENCY=%s).\n", mode.c_str());
+    return true;
+}
+// [/AF]
+
 bool load_pca_sidecar(const std::string& path, ModelWeights& w, cudaStream_t stream,
                       int vocab_row0 = 0, int vocab_local_req = 0, int tile_rows = 1024) {
     if (path.empty()) return false;
@@ -1591,6 +1654,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
 
     SafetensorsArchive arc;
     if (!arc.open_dir(rt.model_dir)) return false;
+    if (g_af_admit && !g_af_admit(cfg, arc.sizes())) return false; // [AF:AF_MEM_ADMIT] nothing is allocated yet [/AF]
 
     const bool is_fitq2 = (arc.find("output.weight.streams") != nullptr);
     if (is_fitq2 && rank == 0) {
@@ -2036,7 +2100,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             arc, w, {"vision_language_adapter.w_out.weight"}, {},
             D, D, WeightQuantMode::BF16, vw.adapter_w_out, staging_bf16, staging_qscale, stream);
 
-        for (int li = 0; li < vw.cfg.num_layers && vis_ok; ++li) {
+        const bool af_on_disk = vis_ok && vision_layers_on_disk(arc, vw); // [AF:AF_VISION_RESIDENCY] false upstream [/AF]
+        for (int li = 0; li < vw.cfg.num_layers && vis_ok && !af_on_disk; ++li) {
             std::string lp = "vision_encoder.transformer.layers." + std::to_string(li);
             auto& vl = vw.layers[li];
             vl.attn_norm = upload_tensor<__nv_bfloat16>(arc, w, lp + ".attention_norm.weight", stream);
