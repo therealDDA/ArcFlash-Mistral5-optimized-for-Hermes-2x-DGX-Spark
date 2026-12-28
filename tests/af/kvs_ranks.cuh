@@ -88,6 +88,8 @@ static void two_ranks(const std::function<void(int, RdmaMesh&, const Wires&)>& f
         {
             RdmaMesh mesh;
             if (!mesh.init(2, r, r == 0 ? std::vector<int>{boot[0]} : std::vector<int>{}, r == 0 ? -1 : boot[1])) { std::fprintf(g_out, "rank %d: RdmaMesh::init failed\n", r); std::exit(1); }
+            // As the engine does after its last vote. Before that a pause of 20 s counts as a dead peer, and the first run translates for longer
+            mesh.arm([r](const std::string& why) { std::fprintf(g_out, "rank %d: %s\n", r, why.c_str()); std::fflush(g_out); std::_Exit(1); });
             fn(r, mesh, w);
             char c = 0; (void)!write(boot[r], &c, 1); (void)!read(boot[r], &c, 1);   // both are done before one takes its slab down
         }
