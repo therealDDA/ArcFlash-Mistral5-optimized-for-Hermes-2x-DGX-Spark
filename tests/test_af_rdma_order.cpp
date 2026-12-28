@@ -1,9 +1,14 @@
 // Host test for the rules of the RDMA channel owner (src/af/af_rdma_order.cpp). The CUDA side is tested by tests/af/rdma_order.cpp.
 #include "af_rdma_order.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -64,7 +69,64 @@ static std::string run(const std::vector<Launch>& plan, bool order, unsigned see
     }
 }
 
+// The functions of a source file that launch a kernel with the channel among its arguments, true = with RdmaUse. A function reaches from a
+// line that starts in column 0 to a closing brace in column 0.
+static std::map<std::string, bool> channel_users(std::string t) {
+    for (size_t i = 0; i + 1 < t.size(); ++i) {                       // blank out comments and strings
+        const bool line = t[i] == '/' && t[i + 1] == '/', block = t[i] == '/' && t[i + 1] == '*', text = t[i] == '"' && (i == 0 || t[i - 1] != '\'');
+        if (!line && !block && !text) continue;
+        const size_t from = i++;
+        if (line)  while (i < t.size() && t[i] != '\n') ++i;
+        if (block) { i = t.find("*/", i + 1); i = i == std::string::npos ? t.size() : i + 2; }
+        if (text)  { while (i < t.size() && t[i] != '"' && t[i] != '\n') i += t[i] == '\\' ? 2 : 1; ++i; }
+        for (size_t k = from; k < std::min(i, t.size()); ++k) if (t[k] != '\n') t[k] = ' ';
+        --i;
+    }
+    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    std::map<std::string, bool> out;
+    for (size_t at = t.find(">>>"); at != std::string::npos; at = t.find(">>>", at + 3)) {
+        size_t a = at + 3;
+        while (a < t.size() && std::isspace(static_cast<unsigned char>(t[a]))) ++a;
+        if (a >= t.size() || t[a] != '(') continue;
+        size_t b = a + 1;
+        for (int depth = 1; b < t.size() && depth > 0; ++b) depth += t[b] == '(' ? 1 : t[b] == ')' ? -1 : 0;
+        const std::string args = t.substr(a, b - a);
+        bool uses = args.find("rdma_dev()") != std::string::npos;
+        for (size_t i = args.find("ch"); i != std::string::npos && !uses; i = args.find("ch", i + 2)) uses = !word(args[i - 1]) && (args[i + 2] == ',' || args[i + 2] == ')');
+        if (!uses) continue;
+        size_t head = t.rfind('\n', at);
+        while (head != std::string::npos && head > 0 && !word(t[head + 1])) head = t.rfind('\n', head - 1);
+        head = head == std::string::npos ? 0 : head + 1;
+        const std::string body = t.substr(head, t.find("\n}", at) - head);
+        out[body.substr(0, body.find('\n'))] = body.find("RdmaUse") != std::string::npos;
+    }
+    return out;
+}
+
+static void every_launcher_has_the_owner() {
+    const auto probe = channel_users("void a(const Ch& ch) {\n    RdmaUse use(ch, \"a\", s);\n    k<<<1, 2, 0, s>>>(ch, x);\n}\n// k<<<1>>>(ch)\n"
+                                     "int b() {\n    k<<<f(1), 2, 0, s>>>(\n        x, g(y), ch);\n}\nvoid c() {\n    k<<<1>>>(ch.seq, much);\n}\n");
+    CHECK(probe.size() == 2 && probe.count("int b() {") == 1 && !probe.at("int b() {") && probe.at("void a(const Ch& ch) {"));
+    if (!std::filesystem::is_directory("src")) { std::printf("no src folder here, launchers not checked\n"); return; }
+    size_t users = 0;
+    for (const auto& f : std::filesystem::recursive_directory_iterator("src")) {
+        const std::string e = f.path().extension().string();
+        if (e != ".cu" && e != ".cuh" && e != ".cpp") continue;
+        std::ostringstream text;
+        text << std::ifstream(f.path()).rdbuf();
+        for (const auto& [head, owned] : channel_users(text.str())) {
+            ++users;
+            if (owned || has(head, "launch_test_rdma_pipe_reduce_wide(")) continue;    // the second one runs in tests/test_kernels.cu only
+            if (has(head, "dsa_ag_round(")) continue;                                  // part of launch_rdma_dsa_topk_allgather_packed
+            std::printf("FAIL %s launches a kernel with the RDMA channel and has no RdmaUse (include/af_rdma_order.h): %s\n", f.path().c_str(), head.c_str());
+            ++fails;
+        }
+    }
+    CHECK(users >= 30);
+}
+
 int main() {
+    every_launcher_has_the_owner();
     int a = 0, b = 0;                                        // two streams
     std::string err;
 
