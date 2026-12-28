@@ -29,6 +29,7 @@
   "AF_MEM_ADMIT": "Refuses a start that cannot fit into memory, before anything is loaded.",
   "AF_MEM_DEBT": "Counts memory that will be needed later before optional copies are made.",
   "AF_MEM_DEBT_MIB": "How much memory other programs on the machine will need.",
+  "AF_MOE_CENSUS": "Counts how many experts read each prompt. The count interrupts normal overlap and is for tests only.",
   "AF_MOE_CHASE": "Reading: runs both steps of the expert layers in one go, so data stays in the fast cache.",
   "AF_MOE_CHASE_LAG": "Fine tuning of AF_MOE_CHASE.",
   "AF_MOE_CHASE_RING": "Fine tuning of AF_MOE_CHASE.",
