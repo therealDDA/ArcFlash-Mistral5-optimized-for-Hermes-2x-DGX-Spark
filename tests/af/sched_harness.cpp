@@ -660,6 +660,8 @@ static std::vector<Case>& cases() {
         {"-disk_first_life", nullptr, DISK, "", disk_first_life},
         {"disk_restart", "AF_SESSION_DISK=0", DISK, "every conversation starts from zero after a restart", disk_restart},
         {"disk_shared", nullptr, DISK, "", disk_shared},
+        {"-disk_killed_in_prompt", nullptr, DISK, "", disk_killed_in_prompt},
+        {"disk_long_prompt", "AF_SESSION_CKPT_EVERY=0", DISK "AF_SESSION_CKPT_EVERY=4096", "a long prompt starts from zero after a crash", disk_long_prompt},
         {"disk_damaged_0", nullptr, DISK "TOY_RANK=0", "", disk_damaged},
         {"disk_damaged_1", nullptr, DISK "TOY_RANK=1", "", disk_damaged},
         {"disk_hangs_0", "AF_SESSION_RESTORE_MS=60000", DISK "TOY_RANK=0 AF_SESSION_RESTORE_MS=300", "requests wait for a disk that hangs", disk_hangs},

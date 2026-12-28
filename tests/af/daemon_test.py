@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The real daemon (src/main.cpp) with the toy model of toy_engine.cpp: stop signal, clients that leave, impossible prompts.
+"""The real daemon (src/main.cpp) with the toy model of toy_engine.cpp: stop signal, clients that leave, impossible prompts, and
+session files that outlive the process.
 
 usage: daemon_test.py build/sched/sched_daemon     (see sched.mk)
 Every check runs with its fix off, where it has to fail, and with it on.
@@ -24,12 +25,12 @@ def words(seed, n):
 
 
 class Daemon:
-    def __init__(self, **env):
+    def __init__(self, model="toy", **env):
         self.dir = tempfile.mkdtemp()
         self.path = self.dir + "/s"
         e = dict(os.environ, EMU_STREAMS="async", **env)
         self.log = open(self.dir + "/log", "w+")
-        self.p = subprocess.Popen([BIN, "--model-dir", "toy", "--serve-socket", self.path, "--slots", "2", "--max-seq-len", "16384",
+        self.p = subprocess.Popen([BIN, "--model-dir", model, "--serve-socket", self.path, "--slots", "2", "--max-seq-len", "16384",
                                    "--max-batch", "4096"], stdout=self.log, stderr=subprocess.STDOUT, env=e)
         for _ in range(400):
             try:
@@ -174,5 +175,69 @@ for reader in ("0", "1"):
         d.close()
     bad += not ok
     print(f"{'ok   ' if ok else 'WRONG'} big_request  AF_LINE_READER={reader} {text}")
+
+
+def tokens(s):
+    """All tokens of a reply and its last line."""
+    out, end = [], {}
+    for end in lines(s):
+        if "token" in end:
+            out.append(end["token"])
+    return out, end
+
+
+def restart(disk, how):
+    """Ends the daemon with SIGTERM after a reply, or with SIGKILL while prefixes are written. The next one goes on from the files."""
+    home = tempfile.mkdtemp()
+    os.mkdir(home + "/files")
+    os.mkdir(home + "/model")
+    with open(home + "/model/params.json", "w") as f:
+        f.write("{}")
+    env = {"AF_SESSION_DISK": disk, "AF_SESSION_DIR": home + "/files", "AF_SESSION_DISK_FLOOR_GIB": "0", "AF_SESSION_DISK_GIB": "1"}
+    first, later = [words(20 + i, 6000) for i in range(2)], []
+    d = Daemon(home + "/model", **env)
+    try:
+        if ("session_disk" in d.health()) != (disk == "1"):
+            return False, "the health report is wrong"
+        if how == "term":
+            for p in first:
+                last(d.ask(p))
+            d.p.send_signal(signal.SIGTERM)
+        else:
+            asked = [d.ask(p) for p in first]
+            t0 = time.time()
+            while disk == "1" and d.health()["session_disk"]["jobs"] == 0 and time.time() - t0 < 10:
+                pass
+            d.p.kill()
+            for s in asked:
+                s.close()
+        rc = d.p.wait(25)
+    finally:
+        d.close()
+    if rc != (0 if how == "term" else -9):
+        return False, f"exit status {rc}\n{d.output()}"
+    d = Daemon(home + "/model", **env)
+    try:
+        for i, p in enumerate(first):
+            later.append(tokens(d.ask(p + words(30 + i, 200))))
+        left = [f for _, _, files in os.walk(home + "/files") for f in files if f.endswith((".afs", ".afc"))]
+        report = d.health().get("session_disk", {})
+    finally:
+        d.close()
+    d = Daemon()
+    try:
+        plain = [tokens(d.ask(p + words(30 + i, 200))) for i, p in enumerate(first)]
+    finally:
+        d.close()
+    cached = [e.get("cached_tokens", 0) for _, e in later]
+    same = all(a == b and len(a) > 0 for (a, _), (b, _) in zip(later, plain))
+    good = same and (disk == "0" or how == "kill" or all(c >= 6000 for c in cached)) and (disk == "1" or cached == [0, 0])
+    return good, f"found {cached} of [6200, 6200] tokens, same text: {same}, {len(left)} files, {report.get('checkpoints')} checkpoints"
+
+
+for disk, how in (("0", "term"), ("1", "term"), ("0", "kill"), ("1", "kill"), ("1", "kill"), ("1", "kill")):
+    ok, text = restart(disk, how)
+    bad += not ok
+    print(f"{'ok   ' if ok else 'WRONG'} restart      AF_SESSION_DISK={disk} SIG{how.upper():18} {text}", flush=True)
 print("daemon tests:", "failed" if bad else "passed")
 sys.exit(1 if bad else 0)

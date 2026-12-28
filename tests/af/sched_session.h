@@ -82,6 +82,31 @@ static void disk_shared() {
     CHECK(s.restores == 1, "%llu read", (unsigned long long)s.restores);
 }
 
+// The engine is killed in the middle of a long prompt. AF_SESSION_CKPT_EVERY keeps what was computed until then.
+static Ask long_prompt() { Ask a; a.prompt = text(2250, 14000); a.max_tokens = 20; return a; }
+static void disk_killed_in_prompt() {
+    Bench b(2);
+    toy_slow_us = 40000;  // four chunks of about 1.3 s
+    b.start();
+    const auto r = b.submit(long_prompt());
+    for (int k = 0; k < 400 && disk_stats(b).writes == 0; ++k) usleep(10000);
+    std::printf("  killed after %llu prefixes were written, %zu tokens generated\n", (unsigned long long)disk_stats(b).writes, r->toks.size());
+    CHECK(r->toks.empty());
+    std::fflush(stdout);
+    std::_Exit(g_fails ? 3 : 0);
+}
+static void disk_long_prompt() {
+    first_life("-disk_killed_in_prompt");
+    Bench b(2);
+    b.start();
+    const Ask a = long_prompt();
+    const auto r = b.submit(a);
+    b.wait({r});
+    b.finish();
+    b.expect(a, *r);
+    CHECK(r->st.cached_tokens >= 4096, "%d tokens found", r->st.cached_tokens);
+}
+
 // --- damage ---
 static std::vector<std::string> files_in(const std::string& dir) {
     std::vector<std::string> v;

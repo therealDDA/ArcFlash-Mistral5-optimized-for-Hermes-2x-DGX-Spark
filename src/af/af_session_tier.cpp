@@ -466,7 +466,7 @@ void SessionTier::run_net() {
     uint64_t job;
     std::vector<uint8_t> body;
     while (!stop_ && receive(type, job, body, 0)) handle(type, job, body);
-    if (!stop_) turn_off("the connection to the other rank is lost");
+    if (!stop_) turn_off("the other rank has stopped or closed the connection");
 }
 
 void SessionTier::handle(uint32_t type, uint64_t id, const std::vector<uint8_t>& body) {
