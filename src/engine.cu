@@ -1,5 +1,6 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
+#include "af_cycle_trace.cuh" // [AF:AF_CYCLE_TRACE] [/AF]
 #include "af_knobs.h"
 #include "af_sha256.h"
 #include "af_trunk.h" // [AF]
@@ -769,6 +770,27 @@ void NemoChonkEngine::allocate_scratchpads() {
         scratch_.host_allocs.push_back(p);
         return p;
     };
+    // [AF:AF_CYCLE_TRACE]
+    if (af(AF_CYCLE_TRACE) && is_fitq2_model && tp == 2 && cfg.moe_top_k == afcycle::TOP &&
+        cfg.moe_num_experts <= afcycle::EXPERTS && weights_.blocks.size() <= afcycle::BLOCKS) {
+        afcycle::Shape shape{};
+        shape.blocks = static_cast<int>(weights_.blocks.size());
+        shape.experts = cfg.moe_num_experts;
+        for (int i = 0; i < shape.blocks; ++i) {
+            const auto& block = weights_.blocks[i];
+            shape.sparse[i] = block.spec.mixer == MixerType::SPARSE_MQA;
+            if (block.spec.ffn != FfnType::MOE) continue;
+            shape.hidden[i] = block.moe.experts.hidden_dim;
+            shape.latent[i] = block.moe.experts.latent_dim;
+        }
+        auto* frame = static_cast<afcycle::Frame*>(alloc(sizeof(afcycle::Frame)));
+        auto* pinned = tp_.is_master() ? static_cast<afcycle::Frame*>(alloc_host(sizeof(afcycle::Frame))) : nullptr;
+        NC_CUDA_CHECK(cudaMemsetAsync(frame, 0, sizeof(*frame), main_stream_));
+        af_cycle_.setup(af(AF_CYCLE_TRACE), shape, frame, pinned, tp_.is_master());
+        std::fprintf(stderr, "[af-cycle-on] v=1 mode=%d rank=%d cap=%d step_bytes=%zu diagnostic only, exclude from speed results\n",
+                     af_cycle_.mode, tp_.rank(), afcycle::CAPACITY, sizeof(afcycle::Step));
+    }
+    // [/AF]
     scratch_.h_pin_win         = static_cast<int32_t*>(alloc_host(static_cast<size_t>(max_win_slots) * sizeof(int32_t)));
     scratch_.h_pin_map         = static_cast<int32_t*>(alloc_host(static_cast<size_t>(max_win_slots) * 6 * sizeof(int32_t)));
     scratch_.h_pin_toks        = static_cast<int32_t*>(alloc_host(static_cast<size_t>(max_win_slots) * sizeof(int32_t)));
@@ -6595,6 +6617,13 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     }();
 
     for (int bi = 0; bi < n_blocks; ++bi) {
+        // [AF:AF_CYCLE_TRACE]
+        auto* probe = af_cycle_.gpu ? &af_cycle_.gpu->layer[bi] : nullptr;
+        auto mark = [&](afcycle::Point p) {
+            if (af_cycle_.mode == 2) afcycle::mark(&probe->t[p], main_stream_);
+        };
+        mark(afcycle::INPUT);
+        // [/AF]
         const auto& blk = weights_.blocks[bi];
         const bool is_moe = (blk.spec.ffn == FfnType::MOE);
         const bool overlap_moe_rdma = is_moe && weights_.rt.enable_shortcut_overlap;
@@ -6621,15 +6650,18 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                     (split_ar1 || kvs_open) ? dec_unpack_ev_ : nullptr);
                 if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
                 // [/AF]
+                if (probe) afcycle::routes(probe, scratch_.moe_topk_ids, total_rows, moe_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
                 run_routed_moe_pre_ar(blk.moe, scratch_.normed_b, total_rows, moe_stream_);
+                if (probe) afcycle::routes(probe, scratch_.moe_topk_ids, total_rows, moe_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             }
         }
 
+        mark(afcycle::FORK); // [AF:AF_CYCLE_TRACE] [/AF]
         if (blk.spec.mixer == MixerType::GDP) {
             launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.wqkv_gate, scratch_.gdp_qkv_gate,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
@@ -6699,6 +6731,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         }
 
+        mark(afcycle::MIXED); // [AF:AF_CYCLE_TRACE] [/AF]
         const __nv_bfloat16 *next_r1_logit = nullptr, *next_n1_w = nullptr;
         __nv_bfloat16* next_o1 = nullptr;
         const __nv_bfloat16 *next_r2_logit = nullptr, *next_n2_w = nullptr;
@@ -6836,6 +6869,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 nullptr, 0u, false, &pl_zero,
                 nullptr, fuse_shared_a8 ? &a8_shared : nullptr);
+            mark(afcycle::JOINED); // [AF:AF_CYCLE_TRACE] [/AF]
             NC_CUDA_CHECK(cudaEventRecord(dec_mix_ar_ev_, main_stream_));
 
             // CRITICAL HOST ORDER: main_stream_ MUST wait on moe_done_ev_ (#1: W2 done) BEFORE re-recording!
@@ -6855,6 +6889,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 run_shared_expert(blk.moe, scratch_.normed_ffn, total_rows, scratch_.shared_out, /*defer_allreduce=*/true);
             }
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, moe_done_ev_, 0));
+            mark(afcycle::OUTPUT); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_rdma_fused_allreduce_wide_residual(
                 rdma, scratch_.wide_streams, scratch_.shared_out, scratch_.routed_out, nullptr, 0,
                 blk.ffn_res.write_logit, blk.ffn_res.retention_logit, cfg.wide_max_forget,
@@ -6870,6 +6905,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             } else {
                 run_routed_moe_pre_ar(blk.moe, scratch_.normed_b, total_rows, main_stream_);
             }
+            if (probe && !overlap_moe_rdma) afcycle::routes(probe, scratch_.moe_topk_ids, total_rows, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             const void* pf_sh_ptr = nullptr; uint32_t pf_sh_bytes = 0u;
             pick_pf(blk.moe.shared_w1, pf_sh_ptr, pf_sh_bytes);
             RdmaPfPlan pl_mid = pf_new();
@@ -6901,6 +6937,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 pf_sh_ptr, pf_sh_bytes, false, use_ar_v2 ? &pl_mid : nullptr,
                 skip_f32_cvt_this_blk ? scratch_.moe_accum_f32 : nullptr,
                 fuse_shared_a8 ? &a8_shared : nullptr);
+            mark(afcycle::JOINED); // [AF:AF_CYCLE_TRACE] [/AF]
             if (overlap_moe_rdma) {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
@@ -6920,6 +6957,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 if (shard_up) run_routed_moe_post_ar_sharded(blk.moe, total_rows, scratch_.routed_out, main_stream_);
                 else          run_routed_moe_post_ar(blk.moe, total_rows, scratch_.routed_out, main_stream_);
             }
+            mark(afcycle::OUTPUT); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_rdma_fused_allreduce_wide_residual(
                 rdma, scratch_.wide_streams, scratch_.shared_out, scratch_.routed_out, nullptr, 0,
                 blk.ffn_res.write_logit, blk.ffn_res.retention_logit, cfg.wide_max_forget,
@@ -8278,6 +8316,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         auto capture_mtp_step = [&](int d_abs) -> cudaGraph_t {
             cudaGraph_t cap = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
+            if (af_cycle_.gpu) afcycle::wave_start(af_cycle_.gpu, d_abs, 1, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             const int map_slot  = (d_abs == 4) ? Scratchpad::MTP_D4_MAP_SLOT  : d_abs;
             const int smqa_slot = (d_abs == 4) ? Scratchpad::SMQA_MTP_D4_SLOT : d_abs;
             if (d_abs > 0) {
@@ -8293,6 +8332,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                     cudaMemcpyDeviceToHost, main_stream_));
             }
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs;
+            if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->wave[d_abs].pca, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_pca_draft_dist_local(
                 scratch_.mtp_hidden, 1, weights_.pca_draft_head, weights_.lm_head,
                 d_dd, max_local_k,
@@ -8307,6 +8347,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
             launch_dist_pca_draft_finalize(
                 d_dd, 1, scratch_.draft_arena, scratch_.d_verify_window, main_stream_,
                 scratch_.d_draft_stats);
+            if (af_cycle_.gpu) afcycle::wave_end(af_cycle_.gpu, d_abs, 1, d_dd, scratch_.d_draft_stats, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &cap));
             return cap;
         };
@@ -8314,9 +8355,12 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         auto capture_trunk_verify = [&](int R) -> cudaGraph_t {
             cudaGraph_t cap = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
+            if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::TRUNK], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
             emit_trunk_dev_kernels_flash_tp(1, R, R, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
+            if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::HEAD], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
+            if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::VERIFY], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_rdma_dist_global_max_f32(
                 tp_.rdma_dev(), scratch_.logits_local_f32, R, cols_local,
                 scratch_.pv_scratch.tile_max, scratch_.pv_scratch.tile_argmax,
@@ -8345,6 +8389,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                     scratch_.d_pv_accepted, scratch_.d_pv_next_tok,
                     /*use_block_verify=*/true, main_stream_, scratch_.d_pv_sw, nullptr, max_k_g);
             }
+            if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::END], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &cap));
             return cap;
         };
@@ -8543,6 +8588,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
     af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     if (dump_mtp_h && s_dump_fp != nullptr && s_dump_rows < env_dump_mtp_h_max) s_dump_armed = true;
     if (split_trunk) {
+        if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::DRAFT_END], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
         NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
                                       sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
@@ -9253,10 +9299,13 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         const int B = af_trunk_lanes; // [AF:AF_GRAPH_CANON] kernels of lanes >= batch.num_lanes return at once
         cudaGraph_t cap = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
+        if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::TRUNK], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
         emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/af_trunk_rows, R, long_ctx, // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
                                         scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
+        if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::HEAD], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
+        if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::VERIFY], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
         launch_rdma_dist_global_max_f32(
             tp_.rdma_dev(), scratch_.logits_local_f32, R, cols_local,
             scratch_.pv_scratch.tile_max, scratch_.pv_scratch.tile_argmax,
@@ -9285,6 +9334,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                 scratch_.d_pv_accepted, scratch_.d_pv_next_tok,
                 /*use_block_verify=*/true, main_stream_, scratch_.d_pv_sw, nullptr, Scratchpad::PROP_STRIDE);
         }
+        if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::END], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
         NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &cap));
         return cap;
     };
@@ -9308,6 +9358,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         auto capture_mtp_wave = [&](int d_abs, int m_act, bool scatter_after) -> cudaGraph_t {
             cudaGraph_t cap = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
+            if (af_cycle_.gpu) afcycle::wave_start(af_cycle_.gpu, d_abs, m_act, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             if (d_abs > 0) {
                 const int32_t* act_idx = (d_abs == 1) ? scratch_.d_multi_state->active_d1
                                        : ((d_abs == 2) ? scratch_.d_multi_state->active_d2
@@ -9320,6 +9371,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
             }
             emit_mtp_dev_kernels_flash_tp(m_act, long_ctx, scratch_.d_smqa_lane_batch + d_abs, /*use_pca=*/true);
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs * num_slots;
+            if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->wave[d_abs].pca, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_pca_draft_dist_local(
                 scratch_.mtp_hidden, m_act, weights_.pca_draft_head, weights_.lm_head,
                 d_dd, max_local_k,
@@ -9334,6 +9386,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
             launch_dist_pca_draft_finalize(
                 d_dd, m_act, scratch_.draft_arena, scratch_.d_verify_window, main_stream_,
                 scratch_.d_draft_stats);
+            if (af_cycle_.gpu) afcycle::wave_end(af_cycle_.gpu, d_abs, m_act, d_dd, scratch_.d_draft_stats, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             if (d_abs == 0) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(
                     scratch_.mtp_prev_h, scratch_.mtp_hidden,
@@ -9536,6 +9589,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     // [/AF]
     af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     if (split_trunk) {
+        if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::DRAFT_END], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
         NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
                                       static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
@@ -12842,6 +12896,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     // [/AF]
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
+        // [AF:AF_CYCLE_TRACE]
+        if (af_cycle_.pending() && std::none_of(active.begin(), active.end(), [](const auto& a) { return a != nullptr; }))
+            af_cycle_.flush(stderr);
+        // [/AF]
         kvs_poll(); // [AF:AF_KV_SPLIT] [/AF]
         // [AF:ADMIN] knob changes and the like run between requests. Queued requests wait for them, but a reply that was requeued by
         // AF_PARK has begun and goes on first, with the knobs and the prefix it started with
@@ -16062,8 +16120,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                           static_cast<size_t>(B * Scratchpad::WIN_STRIDE) * sizeof(int32_t),
                                           cudaMemcpyDeviceToHost, main_stream_));
         }
+        // [AF:AF_CYCLE_TRACE]
+        auto* af_step = af_cycle_.host ? af_cycle_.begin(B, ran_fused_cond_b1 ? 6 : (ran_fused_multi ? 7 : 0)) : nullptr;
+        if (af_step && af_step->graph) {
+            NC_CUDA_CHECK(cudaMemcpyAsync(af_cycle_.host, af_cycle_.gpu, sizeof(afcycle::Frame), cudaMemcpyDeviceToHost, main_stream_));
+        }
+        // [/AF]
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-        auto t_prof_sync = env_step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto t_prof_sync = (env_step_prof || af_step) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; // [AF:AF_CYCLE_TRACE] [/AF]
 
         if (ran_fused_cond_b1) {
             const int k_max_rb = is_fitq2_tp2_dec ? 5 : 4;
@@ -16277,6 +16341,27 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             committed_count[b]  = last_slot + 1;
             lane_stopped[b]     = stopped;
 
+            // [AF:AF_CYCLE_TRACE]
+            if (af_step) {
+                auto& lane = af_step->lane[b];
+                lane.pos = pos_before[b];
+                lane.proposed = k;
+                lane.accepted = accepted;
+                lane.slot = s;
+                lane.tau = tau;
+                lane.temperature = params.temperature;
+                lane.min_p = params.min_p;
+                std::copy_n(sess.sw_ema, afcycle::DEPTH, lane.prior);
+                lane.match = (used_copy_draft[b] || used_hybrid_copy[b]) ? copy_match_lens[b] : 0;
+                lane.kind = !k ? 'z' : used_copy_draft[b] ? 'c' : used_hybrid_copy[b] ? 'h' :
+                            use_stochastic_spec[b] ? 'm' : 'g';
+                lane.stopped = stopped;
+                if (af_step->graph && lane.kind == 'm') {
+                    const int stride = ran_fused_cond_b1 ? 5 : Scratchpad::PROP_STRIDE;
+                    for (int d = 0; d < k && d < stride; ++d) lane.survival[d] = scratch_.h_pin_pv_sw[b * stride + d];
+                }
+            }
+            // [/AF]
             sess.stats.mtp_cycles++;
             if (k > 0) {
                 if (used_copy_draft[b]) {
@@ -16505,6 +16590,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 adm_credit_ms = std::min(40.0, adm_credit_ms + earn);
             }
         }
+        // [AF:AF_CYCLE_TRACE]
+        if (af_step) {
+            auto us = [](auto t) { return std::chrono::duration_cast<std::chrono::microseconds>(t.time_since_epoch()).count(); };
+            // The local catchup path zeroes total_catchup_rows when it takes ownership.
+            af_cycle_.finish(af_step, total_rows, total_newly_emitted, static_cast<int>(h_catchup_toks.size()),
+                             us(t_prof_0), us(t_prof_sync), us(t_prof_end));
+        }
+        // [/AF]
         if (env_step_prof) {
             struct ProfAcc { int64_t n = 0; double gpu_ms = 0.0, post_ms = 0.0, rows = 0.0, tok = 0.0; };
             static ProfAcc pacc[33];
@@ -16526,6 +16619,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
     }
 
+    if (af_cycle_.pending()) af_cycle_.flush(stderr); // [AF:AF_CYCLE_TRACE] [/AF]
     af_admin_.close(af_error_reply("shutting_down: the engine is stopping")); // [AF:ADMIN] nobody runs a command from here on [/AF]
     // [AF:GRACEFUL_STOP] store what is finished, and tell every client
     if (af(AF_GRACEFUL_STOP)) {

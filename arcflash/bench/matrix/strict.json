@@ -58,6 +58,7 @@
   "AF_SLOT_MAX_TOKENS": "refuses long prompts, it computes nothing",
   "AF_SESSION_*": "ab.py stop judges session files",
   "AF_LOG_KNOBS AF_MEM_REPORT AF_HEALTH AF_OP_RING AF_PAIR_CHECK": "only print or compare settings",
+  "AF_CYCLE_TRACE": "diagnostic timings, can change when requests join the same batch",
   "AF_SCORE AF_ALLOW_RUNTIME_KNOBS": "the benchmark itself needs them",
   "AF_SCRATCH_POISON AF_SCRATCH_CANARY": "debug switches for the emulator, very slow",
   "AF_TINY_MODEL AF_E2E_TAP": "tests without the real model"
