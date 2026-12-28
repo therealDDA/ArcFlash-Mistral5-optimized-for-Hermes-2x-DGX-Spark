@@ -83,10 +83,10 @@ static void dsa_rank(int rank, int, RdmaMesh& mesh, cudaStream_t rdma) {
             if (sentinel) want[size_t(r) * topk + (r + 9) % topk] = -1;
         }
         auto* all = up(want, rdma);
-        for (int mode = 0; mode < 3; mode++) {                     // 0 upstream, 1 stream, 2 stream and pack
+        for (int mode = 0; mode < 4; mode++) {                     // 0 upstream, 1 stream, 2 stream and pack, 3 the same with rounds of 512 rows, which take two messages
             auto* idx = dev<int32_t>(want.size()); CK(cudaMemsetAsync(idx, 0x77, want.size() * 4, score));
             std::vector<int> off, len; std::vector<DsaSpRound> rounds;
-            build_dsa_sp_plan_tp2(c.rows, rank, mode == 2, off, len, rounds);
+            build_dsa_sp_plan_tp2(c.rows, rank, mode == 3, off, len, rounds);
             for (size_t i = 0; i < rounds.size(); i++) {
                 const DsaSpRound& rd = rounds[i];                  // the order of run_sparse_mqa_layer: score a round, then gather it
                 if (rd.row_len[rank] > 0) CK(cudaMemcpyAsync(idx + size_t(rd.row_off[rank]) * topk, all + size_t(rd.row_off[rank]) * topk, size_t(rd.row_len[rank]) * topk * 4, cudaMemcpyDeviceToDevice, score));
@@ -97,7 +97,7 @@ static void dsa_rank(int rank, int, RdmaMesh& mesh, cudaStream_t rdma) {
             }
             if (mode == 0) { CK(cudaEventRecord(ready, score)); CK(cudaStreamWaitEvent(rdma, ready, 0)); launch_rdma_dsa_topk_allgather(ch, idx, topk, rounds.data(), int(rounds.size()), false, rdma); }
             CK(cudaEventRecord(done, rdma)); CK(cudaStreamWaitEvent(score, done, 0));
-            check(rank, "dsa rows=" + std::to_string(c.rows) + " end=" + std::to_string(c.end) + (mode == 0 ? " upstream" : mode == 1 ? " stream" : " pack " + std::to_string(16 + af_dsa_high_bits(c.end)) + " bits"), differ(want, down(idx, want.size(), score)));
+            check(rank, "dsa rows=" + std::to_string(c.rows) + " end=" + std::to_string(c.end) + (mode == 0 ? " upstream" : mode == 1 ? " stream" : " pack " + std::to_string(16 + af_dsa_high_bits(c.end)) + " bits" + (mode == 3 ? ", 512-row rounds" : "")), differ(want, down(idx, want.size(), score)));
             CK(cudaFree(idx));
         }
         CK(cudaFree(all));
