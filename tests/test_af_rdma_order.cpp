@@ -1,4 +1,4 @@
-// Host test for the rules of the RDMA channel owner (src/af/af_rdma_order.cpp). The CUDA side is tested by tests/af/rdma_order.cu.
+// Host test for the rules of the RDMA channel owner (src/af/af_rdma_order.cpp). The CUDA side is tested by tests/af/rdma_order.cpp.
 #include "af_rdma_order.h"
 
 #include <cstdio>

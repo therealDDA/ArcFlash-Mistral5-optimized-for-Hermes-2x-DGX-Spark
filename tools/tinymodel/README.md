@@ -41,6 +41,7 @@ scenarios with `-s`.
 | `long` | the same prompt and 80 tokens more | prefill across the limit, DSA selection in decode |
 | `chunks` | the same and 1,200 tokens more, greedy | two chunks entirely behind the DSA limit |
 | `cold` * | 3,300 tokens that nothing has cached | four chunks in one request |
+| `wide` * | 260 tokens, then 2,055 more; needs `-e '--max-batch 2304' -g 8` | one chunk wide enough for `AF_TP2_SEQ_TRUNK` behind a cached prefix |
 | `copy` * | repeated text, greedy and sampled | drafts copied from the prompt |
 | `yield` * | 3,400 tokens, and 60 tokens a moment later | a short request arriving while a long prompt is read |
 | `mix8` * | 8 at once, needs `-e '--slots 8'` | greedy, sampled, repeating and short lanes together, one of them past 2,048 tokens |

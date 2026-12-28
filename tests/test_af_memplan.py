@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -214,6 +215,12 @@ def test_same_layouts_as_the_engine():
         B, f, guard, total, floor, *off = map(int, line.split())
         a = mp.Arena(table, B, f, ext, guard)
         assert (a.total, a.floor) == (total, floor) and [a.off[n] for n in a.names] == off, (B, f, guard)
+
+
+def test_same_switches_as_the_engine():
+    """The settings that leave the pipelined prefill path: AF_ASWITCH in the arena table, which the engine reads"""
+    with open(os.path.join(ROOT, "include", "af_arena.def")) as f:
+        assert re.findall(r"^AF_ASWITCH\((\w+)\)", f.read(), re.M) == mp.SWITCHES
 
 
 def test_same_plan_as_the_engine():

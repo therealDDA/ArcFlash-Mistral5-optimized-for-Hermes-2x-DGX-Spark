@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <unistd.h>
@@ -42,6 +43,8 @@ static size_t edges(cudaGraph_t g) {
 }
 
 int main() {
+    // Only in this mode do the streams run beside each other and beside this thread. In the others the wait for `go` below never ends
+    if (const char* e = std::getenv("EMU_STREAMS"); e == nullptr || std::string(e) != "async") { std::printf("needs EMU_STREAMS=async\n"); return 2; }
     cudaStream_t s[3];
     for (auto& x : s) NC_CUDA_CHECK(cudaStreamCreateWithFlags(&x, cudaStreamNonBlocking));
     cudaEvent_t ev;
