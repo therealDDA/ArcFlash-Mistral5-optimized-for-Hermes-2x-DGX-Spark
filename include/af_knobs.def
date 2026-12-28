@@ -61,7 +61,7 @@ AF_KNOB(AF_GRAPH_CANON, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: one set of 
 AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: capture the multi lane graphs while the engine is idle")
 // --- starts of short prompts ---
 AF_KNOB(AF_PF_BURST_HOLD_MS, RUNTIME, PREFILL_NUM, 0, 0, 0, 60000, "short prompts that arrive together while no reply runs are all read before the first of them goes on writing. Longest time without a decode step in ms, for example 4000, 0 = off")
-AF_KNOB(AF_PF_SHORT_SHARE, RUNTIME, PREFILL_NUM, 0, 0, 0, 95, "percent of the time for prefill beside running replies while a prompt waits that was short when it was admitted (at most one cursor buffer, 2048 or 4096 tokens), for example 80. 0 = upstream's share")
+AF_KNOB(AF_PF_SHORT_SHARE, RUNTIME, PREFILL_NUM, 0, 0, 0, 95, "percent of the time for prefill beside running replies while a prompt waits that was short when it was admitted (at most one cursor buffer, 2048 or 4096 tokens). That prompt runs next. For example 80, 0 = upstream's share")
 AF_KNOB(AF_PF_SHORT_MS, RUNTIME, PREFILL_NUM, 125, 125, 16, 500, "AF_PF_SHORT_SHARE: longest prefill slice between two decode steps in ms")
 // --- rdma ---
 AF_KNOB(AF_RDMA_ORDER, BOOT, FIX, 0, 1, 0, 2, "order collectives of different streams on the RDMA channel, which carries one at a time; 2 = also stop with both names when a second one opens; 0 = upstream (AF_KV_SPLIT turns 1 on)")

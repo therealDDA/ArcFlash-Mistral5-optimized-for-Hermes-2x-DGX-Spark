@@ -1087,6 +1087,75 @@ struct Chunks {
     ~Chunks() { toy_on_block = nullptr; }
 };
 
+// A long prompt has waited so long that AF_PREFILL_ORDER puts it in front of everything (1,500 tokens per second of waiting). A short prompt
+// beside it runs after the chunk that is under way: the larger share is there for the short one, not for the rest of the long one.
+static void share_behind_long() {
+    Chunks c;
+    Bench b(4);
+    auto olds = shorts(2330, 2, 400, 100);
+    Ask big, small;
+    big.prompt = text(2332, 9000);
+    small.prompt = text(2333, 983);
+    big.max_tokens = small.max_tokens = 4;
+    std::shared_ptr<Reply> r1, r2;
+    size_t at = 0;
+    olds[0].hook = [&] { r1 = b.submit(big); };
+    olds[0].hook_at = 5;
+    olds[1].hook = [&] {
+        usleep(6000000);  // worth 9,000 tokens
+        std::lock_guard<std::mutex> l(c.m);
+        at = c.order.size();
+        r2 = b.submit(small);
+    };
+    olds[1].hook_at = 20;
+    const auto rs = submit_all(b, olds);
+    b.start();
+    b.wait(rs);
+    b.wait({r1, r2});
+    b.finish();
+    for (int i = 0; i < 2; ++i) b.expect(olds[i], *rs[i]);
+    b.expect(big, *r1);
+    b.expect(small, *r2);
+    std::string late = c.order.substr(at);
+    std::printf("  chunks before it: %s, then:%s\n", c.order.substr(0, at).c_str(), late.c_str());
+    const size_t first = late.find("+983");
+    CHECK(at > 0 && first != std::string::npos && std::count(late.begin(), late.begin() + first, '+') <= 1);
+    CHECK(std::count(late.begin(), late.end(), '+') >= 4, "the long prompt was too far");
+}
+
+// Short prompts in two of four slots, a new one for each that has started. The long prompt in the third slot still gets its turns.
+static void share_stream() {
+    Chunks c;
+    Bench b(4);
+    auto old = shorts(2340, 1, 3000, 100)[0];
+    Ask big;
+    big.prompt = text(2341, 5000);
+    big.max_tokens = 4;
+    auto asks = shorts(2342, 30, 1, 600);
+    std::shared_ptr<Reply> r;
+    std::vector<std::shared_ptr<Reply>> rs(asks.size());
+    for (size_t i = 0; i + 2 < asks.size(); ++i) asks[i].hook = [&b, &rs, &asks, i] { rs[i + 2] = b.submit(asks[i + 2]); };
+    old.hook = [&] { r = b.submit(big); rs[0] = b.submit(asks[0]); rs[1] = b.submit(asks[1]); };
+    old.hook_at = 5;
+    b.start();
+    auto r0 = b.submit(old);
+    b.wait({r0});
+    b.wait({r});
+    b.wait(rs);
+    b.finish();
+    b.expect(old, *r0);
+    b.expect(big, *r);
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    int chunks = 0, between = 0, most = 0;
+    for (size_t p = c.order.find('+', c.order.find("+600") + 1); p != std::string::npos; p = c.order.find('+', p + 1)) {
+        if (c.order.compare(p, 4, "+600") == 0) { ++between; continue; }
+        if (chunks++ > 0) most = std::max(most, between);
+        between = 0;
+    }
+    std::printf("  %d chunks of the long prompt, up to %d short prompts between two of them\n", chunks, most);
+    CHECK(r->t_first < r0->t_done && chunks >= 2 && most >= 1 && most <= 8, "%s", c.order.c_str());
+}
+
 // Two direct answers beside a reply. The first prompt is complete but for its last two tokens when the second one would get its turn.
 static void tail_direct() {
     Chunks c;
@@ -1237,6 +1306,9 @@ static std::vector<Case>& cases() {
         {"share_long_on", nullptr, SHARE "TOY_STEPS=58", "", share_long_prompt},
         {"share_long_v2_off", nullptr, "AF_STRICT_SUMS=1 AF_PF_CURSOR_TP2=1 TOY_STEPS=47", "", share_long_prompt},
         {"share_long_v2_on", nullptr, SHARE "AF_PF_CURSOR_TP2=1 TOY_STEPS=47", "", share_long_prompt},
+        {"share_behind_long", "AF_PF_SHORT_SHARE=0", "AF_PF_SHORT_SHARE=80 AF_PREFILL_ORDER=1", "the short prompt waits for the whole long one", share_behind_long},
+        {"share_stream", nullptr, SHARE, "", share_stream},
+        {"share_stream_v2", nullptr, SHARE "AF_PF_CURSOR_TP2=1", "", share_stream},
         {"share_no_pages", nullptr, SHARE "AF_ADMIT_PAGES=0 NC_KV_POOL_PAGES=12", "", share_no_pages},
 #undef SHARE
 #define TAIL "AF_STRICT_SUMS=1 AF_TURN_TAIL=1"

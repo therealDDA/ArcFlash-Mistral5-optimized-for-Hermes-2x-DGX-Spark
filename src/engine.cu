@@ -12863,6 +12863,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         return false;
     };
+    bool af_short_turn = false;  // the last chunk went to a short prompt because of the larger share
     // [/AF]
     // Expected time for the rest of a short prompt that runs without decode steps
     auto af_rest_ms = [&](int s) {
@@ -14206,6 +14207,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
             }
+            // [AF:PF_SHORT_SHARE] The larger share is there for the short prompt, so it runs next, the first one admitted first. Every second time
+            // the rules below decide, and prefill_rr stays where it was, so that a stream of short prompts does not stop a long one
+            if (pf_slot < 0) {
+                for (int s = 0; s < num_slots && af_share > 0 && !af_short_turn; ++s) {
+                    if (active[s] && !active[s]->prefill_done && active[s]->af_short &&
+                        (pf_slot < 0 || active[s]->af_admit_seq < active[pf_slot]->af_admit_seq) && af_has_pages(s)) pf_slot = s;
+                }
+                af_short_turn = pf_slot >= 0;
+            }
+            // [/AF]
             // [AF:PREFILL_ORDER]
             if (pf_slot < 0 && af(AF_PREFILL_ORDER)) {
                 std::vector<PrefillCand> fits, all;
