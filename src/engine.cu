@@ -8718,6 +8718,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         }
     }
 
+    // [AF:AF_GRAPH_PREWARM] The pinned buffers below may still be in use by copies of the last request.
+    if ((af_fl & afm::F_PREWARM) != 0) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+    // [/AF]
     const int num_slots  = static_cast<int>(slots_.size());
     const int stride_map = scratch_.max_win_slots;
     const size_t dim_bytes = static_cast<size_t>(cfg.dim) * sizeof(__nv_bfloat16);
@@ -9143,7 +9146,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         if (tp_.is_master()) {
             std::printf("[graph] Captured 4-rank Flash MULTI-LANE FUSED CONDITIONAL SPEC Graph (B=%d, %s R=%d..%d, k4=%d, long=%d, kloc=%d)\n",
                         B, split_trunk ? (B <= 4 ? "SPLIT-STATIC-TRUNK" : "LAZY-SPLIT-TRUNK") : "SWITCH",
-                        2 * B, 4 * B, allow_multi_k4 ? 1 : 0, long_ctx ? 1 : 0, max_local_k);
+                        af_r0, 4 * B, allow_multi_k4 ? 1 : 0, long_ctx ? 1 : 0, max_local_k);
             std::fflush(stdout);
         }
     }
@@ -15683,6 +15686,13 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     std::memcpy(&cur_pos_wire, payload.data(), sizeof(cur_pos_wire));
                     slots_[s].cur_pos = cur_pos_wire;
                 }
+                // [AF:AF_PF_CURSOR_TP2] The size of this buffer depends on the knob, and rank 0 chooses the chunk.
+                if (use_cursor && T > scratch_.cursor_max_t) {
+                    std::fprintf(stderr, "[tp] Fatal: prefill chunk of %d tokens, this rank has room for %d. Are the AF_ settings equal on both ranks?\n",
+                                 T, scratch_.cursor_max_t);
+                    std::abort();
+                }
+                // [/AF]
                 __nv_bfloat16* wide_buf = use_cursor ? scratch_.cursor_wide_streams : scratch_.wide_streams;
                 const int* tok_ptr = nullptr;
                 if (start_blk == 0) {
