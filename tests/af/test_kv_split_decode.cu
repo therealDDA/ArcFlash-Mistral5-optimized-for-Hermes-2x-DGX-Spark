@@ -14,6 +14,7 @@
 // with a reference over that union as well as the replicated engine agrees with it over its own list.
 #include "kvs_ranks.cuh"
 #include "af_kvs_decode.cuh"
+#include "af_rdma_order.h"
 
 #include <cmath>
 #include <pthread.h>
@@ -250,7 +251,7 @@ static void graph_rank(int rank, RdmaMesh& m, const Wires& w) {
             } else if (T != T0 || Bench::is_long(c) != lng0) { std::fprintf(g_out, "  the replay has another shape\n"); failed(); }
             t.inputs(c, T);
             for (int l : {0, last}) { t.layer = l; t.run_a(c); }              // scratch keeps the results of the last layer
-            t.sync(); CK(cudaGraphLaunch(x, s)); t.verify(c); first = false;
+            t.sync(); rdma_graph_launch(m.dev(), "decode graph", x, s); t.verify(c); first = false;
         }
         CK(cudaGraphExecDestroy(x)); CK(cudaGraphDestroy(g));
     }
