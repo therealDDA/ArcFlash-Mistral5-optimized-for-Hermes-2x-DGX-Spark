@@ -13,7 +13,7 @@ import fnmatch, os, re, subprocess, sys, time
 
 B = os.environ.get("EMU_BUILD", "build/emu"); M = f"{B}/mut"
 T, C = "src/af/seq_trunk.cu", "src/kernels/rdma_collectives.cu"
-TRUNK = ("seq_trunk", ["--T", "1283", "--B", "2304", "--quick", "--stripes", "1,2"], {"EMU_ORDER": "1", "EMU_ON_ERROR": "abort"})
+TRUNK = ("seq_trunk", ["--T", "2303", "--B", "2304", "--quick", "--stripes", "1,2"], {"EMU_ORDER": "1", "EMU_ON_ERROR": "abort"})
 COLL = ("seq_collectives", ["--only", "1290,1291"], {"EMU_ORDER": "1", "EMU_ON_ERROR": "abort"})
 RACE = ("seq_collectives", ["--only", "1290,1291"], {"EMU_RACE": "2", "EMU_WIRE_US": "200", "EMU_STREAMS": "async", "EMU_ON_ERROR": "abort"})
 A8 = "void launch_rdma_allreduce_bf16_rs_ag_wide_a8("

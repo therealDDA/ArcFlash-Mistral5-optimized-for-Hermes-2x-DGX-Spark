@@ -41,7 +41,7 @@ scenarios with `-s`.
 | `long` | the same prompt and 80 tokens more | prefill across the limit, DSA selection in decode |
 | `chunks` | the same and 1,200 tokens more, greedy | two chunks entirely behind the DSA limit |
 | `cold` * | 3,300 tokens that nothing has cached | four chunks in one request |
-| `cold2` * | 4,400 tokens that nothing has cached | with `-g 8 -e '--max-batch 2304'` two chunks of 2,304 and 2,096 rows, the second with history: `AF_TP2_SEQ_TRUNK=1` takes both |
+| `cold2` * | 4,400 tokens that nothing has cached | with `-g 8 -e '--max-batch 2304'` two chunks of 2,304 and 2,096 rows, the second with history: `AF_TP2_SEQ_TRUNK=1` takes both. The preset `small` then needs more than the 4 GB of the container, a shorter pattern such as `-M '--pattern M*EM-'` needs less |
 | `wide` * | 260 tokens, then 2,055 more; needs `-e '--max-batch 2304' -g 8` | one chunk wide enough for `AF_TP2_SEQ_TRUNK` behind a cached prefix |
 | `copy` * | repeated text, greedy and sampled | drafts copied from the prompt |
 | `yield` * | 3,400 tokens, and 60 tokens a moment later | a short request arriving while a long prompt is read |
