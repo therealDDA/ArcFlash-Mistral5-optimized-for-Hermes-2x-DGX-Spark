@@ -385,6 +385,7 @@ Nothing of the other model is changed during the day: its files, images and unit
 
 `$AB report FOLDER` prints the tables again, `--all` with every metric. `$AB plan MATRIX` shows what a run would do and how long it takes.
 `$AB run --resume FOLDER` goes on after an interruption, a crash of the machine or a used up budget.
+It sends the cases the run was begun with, also when an update has changed what the names `defaults` and `full` stand for.
 
 The order is control, arm, arm, control. Both controls around an arm show how far the machine drifted, and every arm visit is compared with the
 control value at its own moment. Knobs that switch without a restart share one engine. Its first round is measured but not counted, because it is slower
@@ -398,8 +399,8 @@ it won again together with the others.
 `decode` has two numbers. `tok_s` is the rate while all clients write at the same moment. `whole_tok_s` is all tokens divided by the time from the first request
 to the last token, so reading the prompts and replies that start late count in it. With eight clients the first reply can end before the last one has begun.
 Then there is no `tok_s`, and only `whole_tok_s` is judged. A number that is missing in one repetition, or that comes from a moment shorter than a
-quarter of a reply, is not compared at all: the table shows it as `not judged` with the reason. If nothing usable is left of a case that the arm can change,
-the result is `OPEN`.
+quarter of a reply, is not compared at all: the table shows it as `not judged` with the reason and with the side on which it was missing. If nothing
+usable is left of a case that the arm can change, the result is `OPEN`.
 
 | Case | What it sends |
 |---|---|

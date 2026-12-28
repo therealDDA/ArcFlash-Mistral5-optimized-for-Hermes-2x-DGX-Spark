@@ -413,10 +413,11 @@ class Launcher(unittest.TestCase):
         lab.flag("no_cv2")
         self.ok(lab.start("--check"))
         self.assertRegex(lab.out, r"WARN +http.*every request with a picture will fail: ModuleNotFoundError: No module named 'cv2'")
-        # A slow disk says nothing about the packages
+        # A slow disk says nothing about the packages, and the pair starts
         lab.flag("slow_tokenizer", "60")
-        self.ok(lab.start("--check", env={"ARCFLASH_TOKENIZER_WAIT": "2"}))
+        self.ok(lab.start("--no-smoke", env={"ARCFLASH_TOKENIZER_WAIT": "2"}))
         self.assertRegex(lab.out, r"WARN +http +the check of the tokenizer was not done after 2 s, so nothing is known about it")
+        self.assertTrue(os.path.exists(f"{lab.state}/http"))
         lab.flag("python_dies")
         self.ok(lab.start("--check"), 1)
         self.assertRegex(lab.out, r"FAIL +http .*ended with code 139 in the check of the server's packages: Segmentation fault")

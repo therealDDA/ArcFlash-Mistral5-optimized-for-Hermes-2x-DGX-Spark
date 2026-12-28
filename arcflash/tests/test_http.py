@@ -127,6 +127,7 @@ class Check(Case):
 
     def test_what_it_finds(self):
         for fault, allowed, kind, text in ((None, "", "PASS", "writes this model's prompts, with tools and reasoning"),
+                                           ("other_json", "", "PASS", "writes this model's prompts, with tools and reasoning"),
                                            ("no_packages", "", "FAIL", "cannot run the server: ModuleNotFoundError: No module named 'mistral_common'. See guide/INSTALL.md"),
                                            ("no_packages", "1", "WARN", "The server uses the replacement and gives worse answers"),
                                            ("old_tokenizer", "", "FAIL", r"cannot read /models/m/tekken.json: .*Unknown version: v15\). Install 'mistral-common"),

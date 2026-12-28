@@ -1,5 +1,6 @@
 """Stands in for mistral-common, so that server/http_server.py and lib/af_tokenizer.py run in the tests without any package. One token per character.
-Files in $FAKE_STATE are the faults: no_packages, old_tokenizer (cannot read the model), no_effort (a package that leaves it out), slow_tokenizer (seconds)."""
+Files in $FAKE_STATE are the faults: no_packages, old_tokenizer (cannot read the model), no_effort (a package that leaves it out), slow_tokenizer (seconds),
+other_json (a package that writes the keys in another order and without spaces)."""
 import json
 import os
 import sys
@@ -12,6 +13,7 @@ for name in ("protocol", "protocol.instruct", "protocol.instruct.chunk", "protoc
              "tokens", "tokens.tokenizers", "tokens.tokenizers.base", "tokens.tokenizers.mistral"):
     sys.modules[f"{__name__}.{name}"] = sys.modules[__name__]
 
+dumps = lambda x: json.dumps(x, **({"sort_keys": True, "separators": (",", ":")} if os.path.exists(flag("other_json")) else {}))
 SPECIAL = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
            "[ARGS]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
 
@@ -76,9 +78,9 @@ class MistralTokenizer:
             if not begun and not isinstance(m, SystemMessage):
                 begun = True
                 if req.tools:
-                    put("[AVAILABLE_TOOLS]", json.dumps(req.tools), "[/AVAILABLE_TOOLS]")
+                    put("[AVAILABLE_TOOLS]", dumps(req.tools), "[/AVAILABLE_TOOLS]")
                 if req.model_settings:
-                    put("[MODEL_SETTINGS]", json.dumps({"reasoning_effort": req.model_settings.reasoning_effort}), "[/MODEL_SETTINGS]")
+                    put("[MODEL_SETTINGS]", dumps({"reasoning_effort": req.model_settings.reasoning_effort}), "[/MODEL_SETTINGS]")
             before, after = {"SystemMessage": ("[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"), "UserMessage": ("[INST]", "[/INST]"), "ToolMessage": ("[TOOL_RESULTS]", "[/TOOL_RESULTS]"),
                              "AssistantMessage": ("", "</s>")}[type(m).__name__]
             put(before)

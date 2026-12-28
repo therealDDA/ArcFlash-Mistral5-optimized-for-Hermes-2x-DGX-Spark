@@ -14,6 +14,7 @@ import contextlib
 import importlib
 import io
 import os
+import re
 import sys
 
 PACKAGE = "Install 'mistral-common[opencv]>=1.13.1', see guide/INSTALL.md"
@@ -23,10 +24,11 @@ CHAT = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": 
         {"role": "assistant", "content": "", "reasoning_content": "The tool knows it.", "tool_calls": [CALL]},
         {"role": "tool", "tool_call_id": "call00001", "content": "sunny"},
         {"role": "assistant", "content": "Sunny.", "reasoning_content": "Now I know."}, {"role": "user", "content": "And in Oslo?"}]
-# What has to stand in the prompt, without spaces. An old package can leave a part out without a word
-PARTS = {"the system prompt": "[SYSTEM_PROMPT]Bebrief.[/SYSTEM_PROMPT]", "the tools": '[AVAILABLE_TOOLS][{"type":"function"', "the reasoning effort": '[MODEL_SETTINGS]{"reasoning_effort":"high"}',
-         "the tool call": '[TOOL_CALLS]weather[ARGS]{"city":"Rome"}', "its result": "[TOOL_RESULTS]sunny", "the reasoning before a tool call": "[THINK]Thetoolknowsit.[/THINK][TOOL_CALLS]",
-         "the reasoning of an earlier turn": "[THINK]NowIknow.[/THINK]Sunny."}
+# What has to stand in the prompt, without spaces. An old package can leave a part out without a word. How the JSON is written is up to the package, so that a
+# newer one does not stop a start
+PARTS = {"the system prompt": r"\[SYSTEM_PROMPT\]Bebrief\.", "the tools": r"\[AVAILABLE_TOOLS\].*weather.*\[/AVAILABLE_TOOLS\]", "the reasoning effort": r"\[MODEL_SETTINGS\][^\[]*high",
+         "the tool call": r"\[TOOL_CALLS\]weather.*Rome", "its result": r"\[TOOL_RESULTS\].*sunny", "the reasoning before a tool call": r"\[THINK\]Thetoolknowsit\.\[/THINK\]\[TOOL_CALLS\]",
+         "the reasoning of an earlier turn": r"\[THINK\]NowIknow\.\[/THINK\]Sunny\."}
 
 
 def words(e) -> str:
@@ -55,7 +57,7 @@ def check(model: str, allowed: bool) -> tuple[str, str]:
         text = "".join(tok.decode_ids(ids, skip_special=False).split())
     except Exception as e:
         return "FAIL", f"mistral-common of {sys.executable} cannot write a chat with tools and reasoning: {words(e)}. {PACKAGE}"
-    if lost := [name for name, part in PARTS.items() if part not in text]:
+    if lost := [name for name, part in PARTS.items() if not re.search(part, text)]:
         return "FAIL", f"mistral-common of {sys.executable} leaves out {', '.join(lost)} of a chat. {PACKAGE}"
     try:
         importlib.import_module("cv2")
