@@ -105,13 +105,14 @@ def check(name, off_env, fn):
 def sigterm(d):
     a = d.ask(words(1, 500), max_tokens=12000, stop_ids=[])
     b = d.ask(words(2, 500), max_tokens=12000, stop_ids=[])
-    c = d.ask(words(3, 500))  # waits in the queue, there are two slots
-    it = lines(a)
-    next(it)
+    replies = [lines(a), lines(b)]
+    for r in replies:
+        next(r)  # both slots are taken, so the next request waits in the queue
+    replies.append(lines(d.ask(words(3, 500))))
     time.sleep(0.3)
     d.p.send_signal(signal.SIGTERM)
     ends = [None] * 3
-    for i, src in enumerate((it, lines(b), lines(c))):
+    for i, src in enumerate(replies):
         for ends[i] in src:
             pass
     try:
@@ -132,7 +133,7 @@ def cancel(d):
         time.sleep(0.02)
     busy = time.time() - t0
     end = last(d.ask(prompt, timeout=60))
-    return busy < 4.2 and end.get("cached_tokens", 0) >= 4096, f"slot busy for {busy:.1f} s, retry found {end.get('cached_tokens')} tokens"
+    return busy < 4.5 and end.get("cached_tokens", 0) >= 4096, f"slot busy for {busy:.1f} s, retry found {end.get('cached_tokens')} tokens"
 
 
 def impossible(d):

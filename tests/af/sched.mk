@@ -18,7 +18,8 @@ WEAK := $(foreach s,$(REPLACED),--weaken-symbol='$(E)$(s)*')
 
 AF := $(patsubst src/af/%.cpp,$(B)/af_%.o,$(wildcard src/af/*.cpp)) $(patsubst src/af/%.cu,$(B)/af_%.o,$(wildcard src/af/*.cu))
 COMMON := $(B)/engine_weak.o $(B)/toy_engine.o $(AF)
-RT := $(B)/emu_core.o $(B)/emu_cuda.o $(B)/emu_blas.o $(B)/emu_verbs.o
+# every part of the emulator runtime except its libnccl replacement, which is a library of its own
+RT := $(patsubst $(EMU)/%.cpp,$(B)/%.o,$(filter-out %/emu_nccl.cpp,$(wildcard $(EMU)/emu_*.cpp)))
 LINK = $(CXX) -o $@ $(filter %.o,$^) -L$(B) -lgpuemu -Wl,-rpath,'$$ORIGIN' -Wl,--unresolved-symbols=ignore-all -pthread -lrt -ldl
 
 all: $(B)/sched_harness $(B)/sched_daemon
@@ -47,7 +48,7 @@ $(B)/%.o: tests/af/%.cpp | $(B)
 $(B)/emu_%.o: $(EMU)/emu_%.cpp | $(B)
 	$(CCACHE) $(CXX) -O2 -g1 -std=c++17 -march=native -fPIC -pthread -Wall -Wno-misleading-indentation -Wno-sign-compare $(INC) -I$(EMU) -MMD -MP -c $< -o $@
 $(B)/libgpuemu.so: $(RT)
-	$(CXX) -shared -o $@ $(RT) -pthread -ldl
+	$(CXX) -shared -Wl,-z,defs -o $@ $(RT) -pthread -lrt -ldl
 $(B):
 	mkdir -p $@
 -include $(wildcard $(B)/*.d)
