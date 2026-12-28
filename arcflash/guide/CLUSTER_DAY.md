@@ -323,7 +323,7 @@ a time against `sprint` takes about 20 hours in all, which is two or three night
 
 | Matrix | `kv` | `moe` | `trunk` | `seq` | `decode` | `sessions` | `mem` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Hours | 3.2 | 2.3 | 2.0 | 2.4 | 5.9 | 2.0 | 2.4 |
+| Hours | 3.2 | 2.3 | 2.0 | 2.4 | 6.0 | 2.1 | 2.4 |
 
 ```bash
 $AB run moe                                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
@@ -394,6 +394,20 @@ A change counts when it is larger than three things: 1%, the difference between 
 two equal visits of the whole run (less with more blocks). Without the last rule two controls that agree by luck would make a result out of
 noise. With it, about one in a hundred cases without any effect still looks like one, and a night has some hundred cases. So a `KEEP` is a candidate until
 it won again together with the others.
+
+`decode` has two numbers. `tok_s` is the rate while all clients write at the same moment. `whole_tok_s` is all tokens divided by the time from the first request
+to the last token, so reading the prompts and replies that start late count in it. With eight clients the first reply can end before the last one has begun.
+Then there is no `tok_s`, and only `whole_tok_s` is judged. A number that is missing in one repetition, or that comes from a moment shorter than a
+quarter of a reply, is not compared at all: the table shows it as `not judged` with the reason. If nothing usable is left of a case that the arm can change,
+the result is `OPEN`.
+
+| Case | What it sends |
+|---|---|
+| `decode/c8` | eight clients at once, 1,000 tokens of question each, answers of 512 tokens |
+| `decode/c4+direct`, `decode/c8+direct` | the same as the HTTP server sends it for an answer without thinking, 256 tokens |
+| `decode/c8+short` | the same with questions of 200 tokens, 128 tokens |
+| `decode/c8+system` | a system prompt of about 600 tokens in front, behind which `AF_TURN_CKPT` cuts the prompt, 256 tokens |
+| `burst/5` | three replies are running, five short questions arrive together: the last first token (`last_ttft_ms`) and the longest pause of the running replies (`pause_ms`) |
 
 | Result | Meaning | Do |
 |---|---|---|

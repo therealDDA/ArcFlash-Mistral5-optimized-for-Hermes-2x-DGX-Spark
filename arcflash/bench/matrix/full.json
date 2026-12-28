@@ -4,7 +4,7 @@
  "profile": "upstream",
  "env": {"AF_SLOTS": 8},
  "allow_memory_change": true,
- "suites": ["prefill", "decode", "mixed", "late", "fanout", "sessions", "exact", "needle"],
+ "suites": ["prefill", "decode", "mixed", "late", "burst", "fanout", "sessions", "exact", "needle"],
  "arms": {
   "sprint": {"env": {"AF_PROFILE": "sprint"}, "touches": ["*", "memory"], "about": "corrections on, no speed knob"},
   "turbo": {"env": {"AF_PROFILE": "turbo"}, "touches": ["*", "memory"], "about": "with the split pool of 4,194,304 tokens"},
