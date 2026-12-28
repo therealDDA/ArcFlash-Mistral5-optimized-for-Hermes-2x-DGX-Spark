@@ -25,7 +25,7 @@ both() { bash -c "$1"; ssh -n "$W" "$1"; }        # the same command on both nod
 | How does one see that a benchmark or another long job uses it? | `ps -eo etime,args \| grep -i bench` during one, on the machine that runs it | `AF_OTHER_BUSY` |
 | Does `sudo` work without a password for these commands? | `sudo -n -l` | a password means: the swap cannot use them |
 | What is free on the internal NVMe disk of both nodes? | `both 'lsblk -o NAME,TRAN,SIZE,MOUNTPOINT; df -h ~; du -sh ~/models/* 2>/dev/null'` | the next question |
-| May both models stay on the internal disk? | the owner decides. ArcFlash needs about 185 GiB on each node, and 40 GiB have to stay free | without a yes: no copy, no day |
+| May both models stay on the internal disk? | the owner decides. ArcFlash needs about 170 GiB on each node, and 40 GiB have to stay free | without a yes: no copy, no day |
 | What does the other server say to a wrong model name? | `curl -s http://127.0.0.1:8888/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "not-loaded", "max_tokens": 1, "messages": [{"role": "user", "content": "Hi"}]}'`, one short request to the running model | if it answers, clients with a wrong name do not notice a swap |
 
 `arcflash/swap.sh status` and `arcflash/swap.sh mistral --dry-run` check most of this again without changing anything.
@@ -36,7 +36,8 @@ Paste this into every new shell. Adapt the first three lines.
 
 ```bash
 W=user@spark-2                                    # rank 1, as in arcflash/local.sh
-OLD_START="sudo spark-model deepseek"             # the command that starts the other model
+OLD_START="cd ~/ArcFlash-v150-final && PREPARE=0 ./start.sh"       # the command that starts the other model, AF_OTHER_START of arcflash/local.sh
+OLD_STOP="cd ~/ArcFlash-v150-final && ./stop.sh"                   # and stops it, AF_OTHER_STOP
 OLD_URL=http://127.0.0.1:8888                     # where it answers
 DAY=~/cluster-day; mkdir -p "$DAY"
 AB="python3 arcflash/bench/ab.py"
@@ -54,7 +55,7 @@ Allow half a day, mostly for copying. Read the operating notes of these machines
 | a | On the build machine: `make test-host` and `arcflash/tests/run.sh` for the exact commit | both pass |
 | b | `$AB check` | every line says `ok`, and none says `not in this engine` |
 | c | Build both engines, see below | two ids are written down |
-| d | `both 'df -h ~'` first, on **both** nodes, then weights and `nc_pca256.bin`, about 185 GiB each: [INSTALL.md](INSTALL.md), section 2 | 225 GiB free on both before the copy, 40 GiB after it |
+| d | `both 'df -h ~'` first, on **both** nodes, then weights and `nc_pca256.bin`, about 170 GiB each: [INSTALL.md](INSTALL.md), section 2 | 210 GiB free on both before the copy, 40 GiB after it |
 | e | `arcflash/local.sh` holds `AF_PORT=8890` | clients of the other model never meet this server |
 | f | `./start-arcflash.sh --check` | the only `FAIL` lines are the other model's container and the memory it uses |
 | g | Write down how the other model runs, see below | the files are in `$DAY` |
@@ -115,11 +116,12 @@ Set the two ids first: `U=...` (upstream) and `A=...` (this build), then `echo "
 ### 0. Stop the other model
 
 ```bash
-sudo systemctl stop UNIT.timer UNIT.service       # the names from before.txt, watchdog first
+sudo systemctl stop UNIT.timer UNIT.service       # only if before.txt has any, watchdog first
+bash -c "$OLD_STOP"
 both 'docker ps; nvidia-smi --query-compute-apps=pid,name --format=csv'; free_gib
 ```
 
-Clear that engine's spill folders as its notes say.
+Clear that engine's spill folders as its notes say. Also stop dashboards that poll these two machines from elsewhere, and write down how to start them again.
 **Go** if no container and no compute process is left and both nodes have more than 110 GiB available.
 **No-go**: find what holds the memory. Do not start anything next to it.
 
@@ -265,7 +267,7 @@ About 10 minutes, possible at any time, also in the middle of a benchmark (Ctrl-
 ./stop-arcflash.sh
 both 'docker ps -a --format "{{.Names}} {{.Status}}" | grep arcflash-m5'          # has to print nothing
 free_gib                                                                          # as in step 0
-$OLD_START
+bash -c "$OLD_START"
 until curl -sf "$OLD_URL/health"; do sleep 10; done
 models "$OLD_URL" | diff - "$DAY/before-model.txt" && echo same model
 both 'docker ps --format "{{.Names}} {{.Image}} {{.Status}}"'                     # compare with before.txt
@@ -275,9 +277,9 @@ Once ArcFlash is on port 8888 and `arcflash/local.sh` has the confirmed `AF_OTHE
 `arcflash/swap.sh other`. It ends with 0, or it says what to do. `arcflash/swap.sh status` shows what serves.
 
 1. If `./stop-arcflash.sh` fails: `both 'docker rm -f arcflash-m5'`.
-2. If an image was built on rank 0 today: `sudo systemctl restart docker` before `$OLD_START`.
+2. If an image was built or loaded today: `both 'sudo -n systemctl restart docker'` before `$OLD_START`, while nothing runs.
 3. If `$OLD_START` bypasses the switch command of these machines, clear the spill folders on both nodes first and start the watchdog timer again.
-4. Send one real request and run the short benchmark from the day before. Its numbers have to match.
+4. Send one real request, run the command of `AF_OTHER_CHECK` from `arcflash/local.sh`, then the short benchmark from the day before. Its numbers have to match.
 
 Nothing of the other model is changed during the day: its files, images and units stay where they are. Results stay in `arcflash/results`.
 
