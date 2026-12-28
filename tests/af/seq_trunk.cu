@@ -12,7 +12,7 @@
 //   A  serial, same arithmetic as the trunk (routed_up on half of the latent columns, added before the reduction)
 //      expected: identical bits in every output on every row, for every stripe and unit size
 //   B  serial, arithmetic of upstream (reduced latents, routed_up on all columns as a second update of the wide stream)
-//      expected: BF16 rounding differences, printed next to three controls: upstream with its own vec4 kernels (another order
+//      expected: BF16 rounding differences, printed next to two controls: upstream with its own vec4 kernels (another order
 //      of the RMSNorm sum), and upstream with every input value moved by one BF16 step
 //
 // The second projection of an FFN is FQ6 here, because upstream is not reproducible with FQ5 there: the hidden blocks of a row
