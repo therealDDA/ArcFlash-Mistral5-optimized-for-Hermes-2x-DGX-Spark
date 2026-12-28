@@ -110,7 +110,7 @@ def quality(res, arm: str) -> list:
         wrong = sum(len(r["wrong"]) for r in burst)
         out.append(("bad" if wrong else "ok", f"many requests at once: {sum(r['right'] for r in burst)} of {sum(r['asked'] for r in burst)} have their own code word" + (f", {wrong} WRONG" if wrong else "")))
     out += [("ok" if abs(r["shift"]) <= res.pause_limit(ref) else "bad", f"likelihood of a {size(int(r['case'].split('/')[1]))} prompt read with pauses " + (f"{r['shift']:+.5f}" if r["shift"] else "unchanged"))
-            for r, ref in res.talks(arm) if "shift" in r]
+            for r, ref in res.talks(arm) if "shift" in r and (all(r["during"]) or abs(r["shift"]) > res.pause_limit(ref))]          # without a pause it says nothing
     if why := res.unclear(arm):
         out.append(("open", why))
     why = res.state["failed"].get(arm) or res.check_failure(arm)

@@ -447,6 +447,8 @@ def crosstalk(names: list) -> Case:
     if any(k == "queued" for _, k in plans):
         want(opener, OPENER)
         sources[opener] = [opener]
+    if len(set(words.values())) < len(words):
+        raise ValueError(f"crosstalk: {len(words)} prompts are more than there are code words")
 
     def stream(c, key, files):
         p = c.prompts[key]

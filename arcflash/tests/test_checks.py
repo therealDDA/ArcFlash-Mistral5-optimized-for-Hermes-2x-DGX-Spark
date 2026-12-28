@@ -40,7 +40,7 @@ class CodeWords(unittest.TestCase):
         self.assertGreater(max(sizes), 2900)
 
     def test_words_of_the_suites(self):
-        for bad in ("crosstalk prefix", "crosstalk 1", "crosstalk 8 other", "crosstalk 65", "paused c1", "paused 100@3"):
+        for bad in ("crosstalk prefix", "crosstalk 1", "crosstalk 8 other", "crosstalk 65", "crosstalk 64 63 62 61 60 59 58 57", "paused c1", "paused 100@3"):
             with self.assertRaises(ValueError, msg=bad):
                 suites.expand([bad])
         self.assertEqual(ab.width(suites.expand(["crosstalk 24"])[0]), 8)
@@ -74,6 +74,11 @@ class Crosstalk(test_ab.Bench):
         self.assertRegex(why, r"^crosstalk/8: PROMPTS MIXED, \d+ of 24 replies have a wrong code word. The first: burst \d, request \d \(\d+ tokens\) should say \S+ and has the word of request \d$")
         self.assertNotIn("THE CONTROL MIXES PROMPTS", self.text)
         self.assertEqual(self.order(res, "check"), ["base", "base", "nothing", "base"], "the control is asked again before the arm is blamed")
+
+    def test_mixed_pictures_are_found(self):
+        self.sim(swapped="AF_NOTHING")
+        res = self.go("--suites", "crosstalk 8 image")
+        self.assertRegex(" ".join(res.decision("nothing")), r"^FAILED crosstalk/8\+image: PROMPTS MIXED, \d+ of 24 replies .* should say \S+ (\w+) and has '\S+ (?!\1)\w+", self.text)
 
     def test_other_tokens_with_the_right_word_prove_nothing(self):
         self.sim(wobble=True)
@@ -134,6 +139,7 @@ class Paused(test_ab.Bench):
         self.sim(paused={"nll": 0.01, "tokens": 5})
         res = self.go()
         self.assertEqual(res.decision("yield"), ("FAILED", "paused/60000: read with pauses the text got +0.01000 nats per token less likely than undisturbed, allowed is 0.002"), self.text)
+        self.assertEqual(sheet.quality(res, "yield"), [("bad", "likelihood of a 60,000 prompt read with pauses +0.01000")])
         shutil.rmtree(self.out)
         self.sim(paused={"nll": 0.0005, "tokens": 5})
         res = self.go()
@@ -144,6 +150,7 @@ class Paused(test_ab.Bench):
         self.sim(**{"yield": "AF_WIDE"})
         res = self.go()
         self.assertEqual(res.decision("yield"), ("OPEN", "paused/60000 shows nothing, no short request was answered while the prompt was being read"), self.text)
+        self.assertEqual(sheet.quality(res, "yield"), [("open", "paused/60000 shows nothing, no short request was answered while the prompt was being read")])
 
     def test_a_gain_needs_this_check(self):
         self.sim(scale=0, effects={"AF_PREFILL_YIELD": {"prefill": 0.05}})

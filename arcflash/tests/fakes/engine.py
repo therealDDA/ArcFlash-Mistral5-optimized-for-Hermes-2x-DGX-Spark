@@ -15,6 +15,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
             Not when its whole prompt is stored, because then nothing of it is read
   in_pieces true: `mixed` acts only on a prompt that is read in more than one piece, as in upstream's issue 38: a part of it is stored or it
             is longer than a chunk
+  swapped   "AF_X": every request with a picture gets the picture of the next one that waits, with its own text
   yield     "AF_X" answers short requests between the chunks of a long prompt. Such a prompt gets {"paused": {"nll": 0.01, "tokens": 5}}: worse
             likelihoods, other tokens from number 5 on
   noise     1e-6: likelihoods that differ by this from run to run, while AF_STRICT_SUMS is off or, with "restless", always
@@ -470,6 +471,8 @@ class Engine:
                 self.met += 1
                 if self.met % 3 == 0:
                     r["mixed"] = self.pending[0]["ids"]
+            if self.on(SIM.get("swapped")) and self.pending and self.pending[0]["colours"]:
+                r["colours"] = self.pending[0]["colours"]
         r["n"] = 0
         return r
 
