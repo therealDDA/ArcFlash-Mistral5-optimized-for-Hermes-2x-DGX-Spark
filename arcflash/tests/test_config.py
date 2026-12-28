@@ -166,6 +166,16 @@ class Presets(unittest.TestCase):
         env = dict(C.rank_env(plan(cli={"AF_PROFILE": "upstream", "AF_AR_TRAIN": "1"}), 0, LINKS))
         self.assertEqual(env["AF_AR_TRAIN"], "1", "one knob on top of neutral, for single-knob runs")
 
+    def test_neutral_works_with_every_preset(self):
+        """--neutral is the first thing to try when an answer looks wrong. A 4M pool of the preset only fits as a split one."""
+        for name in C.preset_names(PRESETS):
+            p = plan(cli={"AF_NEUTRAL": "1", "AF_PROFILE": name})
+            self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"], dict(C.rank_env(p, 0, LINKS))["NC_KV_POOL_PAGES"]), ([], "1638400", "6400"), name)
+        self.assertTrue(any("instead of 4194304 from the preset" in n for n in plan(cli={"AF_NEUTRAL": "1"})["notes"]))
+        p = plan(cli={"AF_NEUTRAL": "1", "AF_KV_SPLIT": "2"})
+        self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"]), ([], "4194304"))
+        self.assertTrue(plan(cli={"AF_NEUTRAL": "1"}, local={"AF_POOL_TOKENS": "4194304"})["errors"], "the user's own value is not replaced")
+
     def test_preset_files_are_data(self):
         with tempfile.TemporaryDirectory() as d:
             for name, text, why in (("a", "@include a", "includes itself"), ("b", "AF_SLOTS=$(id)", None), ("c", "touch x", "expected NAME=value"),

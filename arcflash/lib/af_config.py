@@ -495,6 +495,11 @@ def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], preset
             errors.append(f"{msg} ({r['source']})")
             if lenient:
                 r["value"] = k.default
+    pool = settings["AF_POOL_TOKENS"]
+    if neutral == "1" and "AF_KV_SPLIT" in dropped and "AF_KV_SPLIT" not in names and pool["source"] == "preset":
+        small = LAUNCH["AF_POOL_TOKENS"].default              # the preset's pool only fits as a split one
+        notes.append(f"neutral mode has no split pool, so AF_POOL_TOKENS is upstream's {small} instead of {pool['value']} from the preset")
+        settings["AF_POOL_TOKENS"] = {"value": small, "source": "derived", "lost": []}
     for n in sorted(names):
         if n.startswith(("NC_", "NCCL_", "CUDA_")) and n not in HTTP_ONLY:
             r = settle(n, "")
