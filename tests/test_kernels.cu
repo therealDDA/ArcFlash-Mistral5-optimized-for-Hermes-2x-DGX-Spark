@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_rdma.h"
