@@ -398,23 +398,23 @@ static void recomputed() {
 }
 
 // One conversation that fills the budget by itself. Its old turns go, and the pages they share with the new one stay.
-static void one_long_session() {
+static void one_long_session(int turns, uint64_t budget) {
     Pair p;
-    p.tweak = [](TierConfig& c) { c.budget = 600000; };
+    p.tweak = [budget](TierConfig& c) { c.budget = budget; };
     p.start();
     CHECK(p.d->wait_ready());
     auto t = prompt(1, 200);
     int e = p.d->compute(t);
-    for (int turn = 0; turn < 20; ++turn) {
+    for (int turn = 0; turn < turns; ++turn) {
         CHECK(p.d->persist(e) && p.d->settle());
         t = plus(t, 100 + turn, 20);
         const int next = p.d->compute(t, e);
         p.d->clear(e, true);
         e = next;
     }
-    CHECK(p.d->n_stored == 20 && p.d->n_not_stored == 0);
+    CHECK(p.d->n_stored == turns && p.d->n_not_stored == 0);
     const auto s = p.d->me->tier.stats();
-    CHECK(s.evicted > 5 && s.bytes <= 600000 && p.tidy(static_cast<int>(s.checkpoints + s.segments)));
+    CHECK(s.evicted > 5 && s.bytes <= budget && p.tidy(static_cast<int>(s.checkpoints + s.segments)));
     for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
     CHECK(p.d->restore(t) >= 0 && p.d->settle() && p.d->n_restored == 1);
     p.verify();
@@ -931,7 +931,7 @@ int main(int argc, char** argv) {
     part("two ranks", [] { basic(2); });
     part("late rank", late_rank);
     part("recomputed", recomputed);
-    part("long session", one_long_session);
+    part("long session", [] { one_long_session(20, 600000); one_long_session(10, 300000); });  // the second one has room for one turn
     part("asymmetric", asymmetric);
     part("full disk", full_disk);
     part("cancels", cancels);
