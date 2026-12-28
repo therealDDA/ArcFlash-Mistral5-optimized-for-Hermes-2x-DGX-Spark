@@ -78,7 +78,7 @@ SETS = {     # names for several suites
 # The numbers a verdict is made from: name of the metric and which direction is better
 MAIN = {"prefill": [("tok_s", "higher")], "decode": [("tok_s", "higher")], "mixed": [("stream_tok_s", "higher"), ("prefill_tok_s", "higher")],
         "late": [("short_ttft_ms", "lower"), ("prefill_tok_s", "higher")], "fanout": [("last_ttft_ms", "lower")], "sessions": [("turn_ttft_ms", "lower")]}
-MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("user_tok_s", "higher"), ("ttft_ms", "lower"), ("gap_p95_ms", "lower"), ("accept_pct", "higher")],
+MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("whole_tok_s", "higher"), ("user_tok_s", "higher"), ("ttft_ms", "lower"), ("last_ttft_ms", "lower"), ("gap_p95_ms", "lower"), ("accept_pct", "higher")],
         "mixed": [("gap_p95_ms", "lower")], "late": [], "fanout": [("median_ttft_ms", "lower"), ("computed", "lower")], "sessions": [("computed", "lower")]}
 
 PREFIX, TAIL = 14848, 1000
@@ -175,11 +175,17 @@ def decode(n: int, reps: int, context=0, tokens=512) -> Case:
         ec.drive(c.sock, ss, case.limit)
         r = result(name, ss, cold=not context)
         r["prompt_tokens"] += first
-        w = stats.decode_window([s.at for s in ss])
         m = r["mtp"]
-        r["metrics"] = {"tok_s": w["tok_s"], "user_tok_s": stats.median([(len(s.at) - 1) / (s.at[-1] - s.at[0]) for s in ss]),
-                        "ttft_ms": stats.median([s.ttft_ms for s in ss]), "gap_p95_ms": w["gap_p95_ms"], "window_s": w["window_s"],
+        # The whole time from the first request to the last token. It always exists, and slow starts of the later clients count in it.
+        r["metrics"] = {"whole_tok_s": sum(len(s.at) for s in ss) / (max(s.at[-1] for s in ss) - min(s.sent for s in ss)),
+                        "user_tok_s": stats.median([(len(s.at) - 1) / (s.at[-1] - s.at[0]) for s in ss]),
+                        "ttft_ms": stats.median([s.ttft_ms for s in ss]), "last_ttft_ms": max(s.ttft_ms for s in ss),
                         "accept_pct": 100 * m["accepted"] / m["drafted"] if m["drafted"] else 0.0}
+        if max(s.at[0] for s in ss) < min(s.at[-1] for s in ss):
+            w = stats.decode_window([s.at for s in ss])
+            r["metrics"] |= {"tok_s": w["tok_s"], "gap_p95_ms": w["gap_p95_ms"], "window_s": w["window_s"]}
+        else:
+            c.warn(f"{name}: the first reply ended before the last one began ({r['metrics']['last_ttft_ms'] / 1000:.1f} s), so there is no common rate")
         return [r]
     chat = {"kind": "chat", "tokens": 1000}
     if context:
