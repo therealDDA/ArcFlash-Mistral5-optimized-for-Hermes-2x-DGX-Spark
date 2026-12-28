@@ -100,6 +100,7 @@ ibv_wc_status deliver(const Wr& w) {
         u64 dst = w.raddr + off; off += n;
         if (pid == getpid()) {
             { std::lock_guard<std::mutex> l(g_mu); auto it = g_mrs.find(w.rkey); if (it == g_mrs.end() || dst < it->second->base || dst + n > it->second->base + it->second->len) { report(1, "RDMA write of %zu bytes to 0x%llx is outside the remote memory region", n, (unsigned long long)dst); return IBV_WC_REM_ACCESS_ERR; } }
+            race_nic_store((const void*)dst, n);
             if (n == 8 && !(dst & 7)) { u64 v; memcpy(&v, src, 8); __atomic_store_n((u64*)dst, v, __ATOMIC_RELEASE); }
             else { memcpy((void*)dst, src, n); __atomic_thread_fence(__ATOMIC_RELEASE); }
             return IBV_WC_SUCCESS;
