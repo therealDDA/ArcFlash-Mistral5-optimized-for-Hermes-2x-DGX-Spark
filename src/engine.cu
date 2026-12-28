@@ -2,11 +2,11 @@
 #include "nc_engine.h"
 #include "af_knobs.h"
 #include "af_sha256.h"
+#include "af_trunk.h" // [AF]
 #include "nc_kernels.cuh"
 #include "af_peer.h"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
-#include "af_knobs.h"
 #include "af_multi_decide.cuh"
 #include "af_multi_decide.h"
 #include "af_pf_quantum.h"
@@ -402,6 +402,10 @@ NemoChonkEngine::~NemoChonkEngine() {
     if (pf_s3_last_pack_ev_) cudaEventDestroy(pf_s3_last_pack_ev_);
     if (dec_unpack_ev_) cudaEventDestroy(dec_unpack_ev_);
     if (dec_mix_ar_ev_) cudaEventDestroy(dec_mix_ar_ev_);
+    // [AF:AR_TRAIN] [AF:MOE_EARLY]
+    for (auto& e : af_train_ev_) if (e) cudaEventDestroy(e);
+    if (af_moe_in_ev_) cudaEventDestroy(af_moe_in_ev_);
+    // [/AF]
     if (rdma_stream_) cudaStreamDestroy(rdma_stream_);
     if (moe_stream_) cudaStreamDestroy(moe_stream_);
     if (main_stream_) cudaStreamDestroy(main_stream_);
@@ -862,6 +866,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     NC_CUDA_CHECK(cudaEventCreateWithFlags(&pf_s3_last_pack_ev_, cudaEventDisableTiming));
     NC_CUDA_CHECK(cudaEventCreateWithFlags(&dec_unpack_ev_, cudaEventDisableTiming));
     NC_CUDA_CHECK(cudaEventCreateWithFlags(&dec_mix_ar_ev_, cudaEventDisableTiming));
+    // [AF:AR_TRAIN] [AF:MOE_EARLY]
+    for (auto& e : af_train_ev_) NC_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    NC_CUDA_CHECK(cudaEventCreateWithFlags(&af_moe_in_ev_, cudaEventDisableTiming));
+    // [/AF]
     cublasLtCreate(&lt_handle_);
 
     // Initialize TP=4/TP=2 NCCL communicator & CX7 TCP/RDMA full-mesh BEFORE loading weights!
@@ -1902,10 +1910,15 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
         // 2. Partition T_long into causal-balanced contiguous <=512-row segments (1/TP DSA compute/rank).
         const bool use_u16 = (start_pos + T <= 65535);
+        // [AF:DSA_AG_PACK] [AF:DSA_AG_STREAM] positions of 65535 and more: send them as 16 + b bits (512-row rounds, which pack
+        // implies), and gather every round behind the scoring of the next one instead of all rounds after the last one
+        const bool af_pack   = !use_u16 && tp_.world() == 2 && af(AF_DSA_AG_PACK) != 0 && af_dsa_high_bits(int64_t(start_pos) + T) >= 0;
+        const bool af_stream = !use_u16 && tp_.world() == 2 && (af_pack || af(AF_DSA_AG_STREAM) != 0);
+        // [/AF]
         std::vector<int> seg_offs, seg_lens;
         std::vector<DsaSpRound> sp_rounds;
         if (tp_.world() == 2) {
-            build_dsa_sp_plan_tp2(T_long, tp_.rank(), use_u16, seg_offs, seg_lens, sp_rounds);
+            build_dsa_sp_plan_tp2(T_long, tp_.rank(), use_u16 || af_pack, seg_offs, seg_lens, sp_rounds); // [AF:DSA_AG_PACK]
         } else {
             build_dsa_sp_plan(T_long, tp_.rank(), use_u16, seg_offs, seg_lens, sp_rounds);
         }
@@ -1932,7 +1945,7 @@ void NemoChonkEngine::run_sparse_mqa_layer(
         // 3. Stream-pipeline per-round DSA scoring (main_stream_) with packed uint16_t AG (rdma_stream_)!
         //    Rounds 0..N-2 AG hide 100% behind scoring of rounds 1..N-1 (even on 16K Chunk 2 where t_short==0!),
         //    and the final round hides behind kv_write + dense_bq8_h8. Preserves rdma_done_ev_ on shortcut_allgather.
-        if (use_u16) {
+        if (use_u16 || af_stream) { // [AF:DSA_AG_STREAM]
             int own_off = 0;
             const int my_r = tp_.rank();
             for (size_t ri = 0; ri < sp_rounds.size(); ++ri) {
@@ -1957,10 +1970,15 @@ void NemoChonkEngine::run_sparse_mqa_layer(
                 }
                 NC_CUDA_CHECK(cudaEventRecord(dsa_local_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, dsa_local_ready_ev_, 0));
+                if (af_pack) launch_af_dsa_topk_allgather_packed( // [AF:DSA_AG_PACK]
+                    tp_.rdma_dev(),
+                    scratch_.idx_topk + static_cast<size_t>(t_short) * dsa_topk,
+                    dsa_topk, sp_rounds[ri], int64_t(start_pos) + T, rdma_stream_);
+                else // [/AF]
                 launch_rdma_dsa_topk_allgather(
                     tp_.rdma_dev(),
                     scratch_.idx_topk + static_cast<size_t>(t_short) * dsa_topk,
-                    dsa_topk, &sp_rounds[ri], 1, true, rdma_stream_);
+                    dsa_topk, &sp_rounds[ri], 1, use_u16, rdma_stream_); // [AF:DSA_AG_STREAM] was true
             }
             NC_CUDA_CHECK(cudaEventRecord(dsa_ag_done_ev_, rdma_stream_));
         } else {
@@ -2352,7 +2370,8 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
     const __nv_bfloat16* shortcut_normed,
     int T,
     cudaStream_t stream,
-    bool* out_deferred_og10)
+    bool* out_deferred_og10,
+    size_t wdq_off) // [AF:MOE_EARLY]
 {
     if (out_deferred_og10 != nullptr) *out_deferred_og10 = false;
     LinearWeight gate_w;
@@ -2371,7 +2390,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
         weights_.cfg.moe_router_bias_logit);
 
     launch_linear(lt_handle_, shortcut_normed, moe.routed_down_proj, scratch_.moe_latent_in,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+                  scratch_.w_dequant + wdq_off / sizeof(*scratch_.w_dequant), scratch_.w_dequant_bytes - wdq_off, T, false, stream); // [AF:MOE_EARLY] offset
 
     launch_moe_mxfp4_latent(
         scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
@@ -3227,6 +3246,27 @@ void NemoChonkEngine::forward_trunk_range(
             ((blk.gdp.wo_full.N & 127) == 0) && ((blk.gdp.wo_full.K & 127) == 0) &&
             (wdq_rdown != nullptr) && (moe_stream_ != nullptr) &&
             (static_cast<size_t>(seq_n_owned_padded) * 672ULL <= static_cast<size_t>(tp_.rdma_dev().cap));
+
+        // [AF:MOE_EARLY] normed_b is final since the previous block, and a GDP mixer shares no buffer with the experts, so the
+        // routed experts can start next to it instead of after it. Attention blocks keep the upstream order: their scratch
+        // aliases moe_inter. The mixer expands weights in w_dequant [0, 82.5 MiB), routed_down goes above that.
+        constexpr size_t af_early_wdq = 96ULL << 20;
+        const bool af_moe_early =
+            af(AF_MOE_EARLY) != 0 && overlap_prefill_rdma && is_fitq2_moe && tp_.world() == 2 && T >= 2048 &&
+            blk.spec.mixer == MixerType::GDP && !use_seq_prefill && !record_spec_snapshots &&
+            blk.moe.experts.is_fitq2 && scratch_.w_dequant_bytes > af_early_wdq &&
+            (blk.moe.routed_down_proj.mode == WeightQuantMode::BF16 || blk.moe.routed_down_proj.mode == WeightQuantMode::FITQ2) &&
+            static_cast<size_t>(blk.gdp.wqkv_gate.N) * blk.gdp.wqkv_gate.K <= af_early_wdq &&
+            static_cast<size_t>(blk.gdp.wo.N) * blk.gdp.wo.K <= af_early_wdq;
+        bool af_early_deferred_og10 = false;
+        if (af_moe_early) {
+            const char* e = std::getenv("NC_FITQ2_OVERLAP_RED_SH"); // same rule as can_defer_og10 in window 1
+            NC_CUDA_CHECK(cudaEventRecord(af_moe_in_ev_, main_stream_));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, af_moe_in_ev_, 0));
+            run_routed_moe_pre_ar(blk.moe, scratch_.normed_b, T, moe_stream_,
+                                  (e == nullptr || std::atoi(e) > 0) ? &af_early_deferred_og10 : nullptr, af_early_wdq);
+        }
+        // [/AF]
 
         if (blk.spec.mixer == MixerType::GDP) {
             if (can_gdp_owner_wo) {
@@ -4780,6 +4820,71 @@ void NemoChonkEngine::forward_trunk_range(
             }
         };
 
+        // [AF:AR_TRAIN] All-reduce ar_buf on rdma_stream_ as a train of stripes: when the rows of a stripe have landed, moe_stream_
+        // writes the wide residual and runs the projections of mixer bi+1 on them. The stripes are cut at the GEMM tiles of the
+        // upstream split at split_rows (af_trunk_plan.h), so every GEMM sees the same rows. main_stream_ joins at the end.
+        // Returns false, with nothing launched, if the boundary has no such plan. ready_ev is any event main_stream_ may record.
+        const int af_train_rows = (tp_.world() == 2 && p2b_base_ok) ? static_cast<int>(af(AF_AR_TRAIN)) * p2_rows_per_pair : 0;
+        auto af_train_into_mixer = [&](__nv_bfloat16* ar_buf, int split_rows, cudaEvent_t ready_ev, bool routed_up,
+                                       const __nv_bfloat16* u1, const __nv_bfloat16* w1_l, const __nv_bfloat16* ret1_l,
+                                       const __nv_bfloat16* ext_u2, const __nv_bfloat16* w2_l, const __nv_bfloat16* ret2_l) -> bool {
+            if (af_train_rows <= 0 || !env_tp2_wide_a8_mixer || next_r1_logit == nullptr || bi + 1 >= n_blocks ||
+                cfg.dim > 6144 || (cfg.dim & 127) != 0 || split_rows <= 16 || T - split_rows <= 16) return false;
+            const auto& nb = weights_.blocks[bi + 1];
+            const bool gdp = (nb.spec.mixer == MixerType::GDP);
+            const LinearWeight& W_main = gdp ? nb.gdp.wqkv_gate : nb.smqa.wqkv;
+            const LinearWeight& W_aux  = gdp ? nb.gdp.w_decay_beta : nb.smqa.idx_wk_wproj;
+            __nv_bfloat16* Y_main      = gdp ? scratch_.gdp_qkv_gate : scratch_.smqa_qkv;
+            __nv_bfloat16* Y_aux       = gdp ? scratch_.gdp_dec_beta : scratch_.idx_kw_raw;
+            if (W_main.mode != WeightQuantMode::FITQ2 || W_aux.mode != WeightQuantMode::BF16) return false;
+
+            uint32_t* aq; float* asc; float* asum;
+            int m_big0 = 0, m_big1 = 0;
+            launch_fitq_get_pf_a8_ptrs(moe_stream_, W_main.K, split_rows, aq, asc, asum, m_big0);
+            launch_fitq_get_pf_a8_ptrs(moe_stream_, W_main.K, T - split_rows, aq, asc, asum, m_big1);
+            const AfTrainPlan plan = af_train_plan_tiles(T, split_rows, m_big0, std::min(env_tp2_wide_a8_tile, split_rows),
+                                                         m_big1, env_tp2_wide_a8_tile, af_train_rows, p2_rows_per_pair);
+            if (plan.n < 2) return false;
+
+            NC_CUDA_CHECK(cudaEventRecord(ready_ev, main_stream_));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, ready_ev, 0));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, ready_ev, 0));
+            launch_rdma_allreduce_bf16_rs_ag(
+                tp_.rdma_dev(), ar_buf, ar_buf, static_cast<size_t>(T) * cfg.dim, rdma_stream_,
+                /*custom_q_elems=*/128ULL * cfg.dim, 0, nullptr, 0, nullptr, plan.after_pairs, af_train_ev_, plan.n);
+            NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
+
+            if (routed_up) run_routed_moe_post_ar(blk.moe, T, scratch_.routed_out, moe_stream_);
+            const uint4* optc = nullptr;
+            if (W_main.fitq_optc_shadow == nullptr && scratch_.w_dequant != nullptr && T >= env_fitq2_optc_min_t &&
+                scratch_.w_dequant_bytes >= static_cast<size_t>(W_main.N) * static_cast<size_t>(W_main.K) &&
+                ((W_main.N & 127) == 0) && ((W_main.K & 127) == 0)) {
+                launch_fitq_expand_optc_s8(W_main, reinterpret_cast<uint4*>(scratch_.w_dequant), moe_stream_);
+                optc = reinterpret_cast<const uint4*>(scratch_.w_dequant);
+            }
+            for (int s = 0; s < plan.n; ++s) {
+                const int    r0  = plan.row_begin(s);
+                const size_t o_d = static_cast<size_t>(r0) * cfg.dim;
+                NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, af_train_ev_[s], 0));
+                emit_wide_a8_and_mixer(
+                    wide_buf + o_d * cfg.num_residual_streams,
+                    u1 ? (u1 + o_d) : nullptr, w1_l, ret1_l,
+                    ar_buf + o_d, ext_u2 ? (ext_u2 + o_d) : nullptr, w2_l, ret2_l,
+                    next_r1_logit, next_n1_w,
+                    next_r2_logit, next_n2_w, next_o2 ? (next_o2 + o_d) : nullptr,
+                    W_main, optc, Y_main + static_cast<size_t>(r0) * W_main.N,
+                    W_aux, Y_aux + static_cast<size_t>(r0) * W_aux.N,
+                    gdp ? scratch_.normed_a : (scratch_.normed_a + o_d), plan.row_end[s] - r0, env_tp2_wide_a8_tile,
+                    /*keep_full_out1=*/!gdp, moe_stream_);
+            }
+            NC_CUDA_CHECK(cudaEventRecord(stripe0_gemm_done_ev_, moe_stream_));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, rdma_done_ev_, 0));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, stripe0_gemm_done_ev_, 0));
+            (gdp ? precomputed_gdp_block : precomputed_smqa_block) = bi + 1;
+            return true;
+        };
+        // [/AF]
+
         if (overlap_prefill_rdma) {
             // Window 1: Overlap mixer_out RS+AG (44/88 MiB) on HIGH-prio rdma_stream_ (-5) while routed MoE
             // runs on LOW-prio moe_stream_ (0) so tiny 15 us RDMA pack/reduce/unpack bursts preempt MoE immediately!
@@ -4796,6 +4901,7 @@ void NemoChonkEngine::forward_trunk_range(
             const bool can_defer_og10 =
                 is_fitq2_moe && (tp_.world() == 2) && (env_tp2_ov_red_sh > 0) && (T >= 512);
             bool deferred_og10_tp2 = false;
+            if (af_moe_early) deferred_og10_tp2 = af_early_deferred_og10; else // [AF:MOE_EARLY] already on moe_stream_
             run_routed_moe_pre_ar(blk.moe, scratch_.normed_b, T, moe_stream_,
                                   can_defer_og10 ? &deferred_og10_tp2 : nullptr);
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, moe_stream_));
@@ -4925,6 +5031,16 @@ void NemoChonkEngine::forward_trunk_range(
                     const int rem_rows   = T - split_rows;
                     const bool sub3      = pipe_sub3 && (p_split >= 2);
                     const int  part_rows[3] = {0, sub3 ? p2_rows_per_pair : split_rows, split_rows}; // stripe-0 parts [r0, r1)
+
+                    // [AF:AR_TRAIN]
+                    if (use_a8_win3 && af_train_into_mixer(
+                            scratch_.shared_out, split_rows, shortcut_ready_ev_, /*routed_up=*/true,
+                            lazy_wide_moe ? scratch_.mixer_out : nullptr, blk.attn_res.write_logit, blk.attn_res.retention_logit,
+                            scratch_.routed_out, blk.ffn_res.write_logit, blk.ffn_res.retention_logit)) {
+                        if (pf_prof) { const double w3 = pf_sync_ms() - pf_te1; pf_moe_ms += w3; pf_win3_ms += w3; }
+                        continue;
+                    }
+                    // [/AF]
 
                     NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                     NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, shortcut_ready_ev_, 0));
@@ -5333,6 +5449,12 @@ void NemoChonkEngine::forward_trunk_range(
                 const int  part_rows[3] = {0, sub3 ? p2_rows_per_pair : split_rows, split_rows}; // stripe-0 parts [r0, r1)
                 const auto& nb_smqa  = weights_.blocks[bi + 1].smqa;
 
+                // [AF:AR_TRAIN]
+                if (af_train_into_mixer(scratch_.mixer_out, split_rows, ffn_local_ready_ev_, /*routed_up=*/false,
+                                        nullptr, nullptr, nullptr,
+                                        nullptr, blk.attn_res.write_logit, blk.attn_res.retention_logit)) continue;
+                // [/AF]
+
                 NC_CUDA_CHECK(cudaEventRecord(ffn_local_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, ffn_local_ready_ev_, 0));
                 launch_rdma_allreduce_bf16_rs_ag(
@@ -5475,6 +5597,9 @@ void NemoChonkEngine::forward_trunk_range(
                      (blk.dense_ffn.w1.N >> 7) >= 22 && (blk.dense_ffn.w2.N >> 7) >= 22);
 
                 // Phase A: Overlap Stripe-0 Wide0 + dense_ffn(w1 + relu2 + w2) behind Stripe-1 mixer_out RS+AG
+                // [AF:AR_TRAIN] every row of the fused wide + dense pair is independent, so equal stripes will do
+                const AfTrainPlan af_plan_a = af_train_rows > 0 ? af_train_plan_rows(T, af_train_rows, p2_rows_per_pair) : AfTrainPlan{};
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(ffn_local_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, ffn_local_ready_ev_, 0));
                 launch_rdma_allreduce_bf16_rs_ag(
@@ -5482,7 +5607,7 @@ void NemoChonkEngine::forward_trunk_range(
                     static_cast<size_t>(T) * cfg.dim, rdma_stream_,
                     /*custom_q_elems=*/128ULL * cfg.dim,
                     /*split_after_pairs=*/static_cast<size_t>(p_split),
-                    stripe0_ready_ev_);
+                    stripe0_ready_ev_, 0, nullptr, af_plan_a.after_pairs, af_train_ev_, af_plan_a.n); // [AF:AR_TRAIN] train
                 NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
 
                 static const bool env_fitq2_wide_dense = []() {
@@ -5505,6 +5630,20 @@ void NemoChonkEngine::forward_trunk_range(
                     env_tp2_wide_lazy && is_fitq2_tp2_p2b && fuse_wide_dense && use_a8_dense_gdp;
 
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, stripe0_ready_ev_, 0));
+                // [AF:AR_TRAIN]
+                const bool af_train_a = af_plan_a.n >= 2 && fuse_wide_dense && split_rows > 16 && rem_rows > 16;
+                for (int s = 0; af_train_a && s < af_plan_a.n; ++s) {
+                    const int    r0  = af_plan_a.row_begin(s);
+                    const size_t o_d = static_cast<size_t>(r0) * cfg.dim;
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, af_train_ev_[s], 0));
+                    launch_fitq_wide_write_read_rmsnorm_ffn_pair(
+                        wide_buf + o_d * cfg.num_residual_streams, scratch_.mixer_out + o_d,
+                        blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
+                        blk.ffn_res.read_logit, blk.ffn_norm, cfg.num_residual_streams, cfg.norm_eps,
+                        blk.dense_ffn.w1, blk.dense_ffn.w2, scratch_.shared_out + o_d,
+                        af_plan_a.row_end[s] - r0, cfg.clamp_scale, moe_stream_, nullptr, 0, /*write_streams=*/!lazy_wide_dense);
+                }
+                if (!af_train_a) // [/AF]
                 if (fuse_wide_dense && split_rows > 16) {
                     launch_fitq_wide_write_read_rmsnorm_ffn_pair(
                         wide_buf, scratch_.mixer_out,
@@ -5540,6 +5679,9 @@ void NemoChonkEngine::forward_trunk_range(
                 __nv_bfloat16* nf_s1       = scratch_.normed_ffn + static_cast<size_t>(split_rows) * cfg.dim;
                 __nv_bfloat16* fi_s1       = scratch_.ffn_inter + static_cast<size_t>(split_rows) * local_dense_h;
                 __nv_bfloat16* sh_s1       = scratch_.shared_out + static_cast<size_t>(split_rows) * cfg.dim;
+                if (af_train_a) { // [AF:AR_TRAIN] moe_stream_ has done every row
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, stripe0_gemm_done_ev_, 0));
+                } else // [/AF]
                 if (fuse_wide_dense && rem_rows > 16) {
                     NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, stripe0_gemm_done_ev_, 0));
                     launch_fitq_wide_write_read_rmsnorm_ffn_pair(
@@ -5573,6 +5715,15 @@ void NemoChonkEngine::forward_trunk_range(
 
                 // Phase B: Overlap Stripe-0 Wide0 + next_blk.gdp.(wqkv_gate + w_decay_beta) behind Stripe-1 dense_out RS+AG
                 if (can_pipe_dense_out) {
+                    // [AF:AR_TRAIN]
+                    if (use_a8_dense_gdp && af_train_into_mixer(
+                            scratch_.shared_out, split_rows, ffn_local_ready_ev_, /*routed_up=*/false,
+                            lazy_wide_dense ? scratch_.mixer_out : nullptr, blk.attn_res.write_logit, blk.attn_res.retention_logit,
+                            nullptr, blk.ffn_res.write_logit, blk.ffn_res.retention_logit)) {
+                        if (pf_prof) pf_dense_ms += pf_sync_ms() - pf_td0;
+                        continue;
+                    }
+                    // [/AF]
                     const auto& nb_gdp = weights_.blocks[bi + 1].gdp;
                     NC_CUDA_CHECK(cudaEventRecord(ffn_local_ready_ev_, main_stream_));
                     NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, ffn_local_ready_ev_, 0));
@@ -13774,6 +13925,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (aligned_end > prompt_len) aligned_end = prompt_len;
                 cur_len = std::max(1, aligned_end - pos);
+            } else if (!use_cursor_now && tp_.world() == 2 && remaining > chunk_sz && af(AF_BALANCED_CHUNKS) != 0) { // [AF:BALANCED_CHUNKS]
+                cur_len = af_balanced_chunk_len(pos, prompt_len, chunk_sz, sess.forced_ckpt_pos, KV_PAGE_TOKENS); // [/AF]
             } else if (use_cursor_now && use_pf_cur_v2 && env_pf_cur_lookahead &&
                        remaining > env_prefill_cursor_min_len) {
                 // Round 28 Bet 1: 3-Point Cliff-Robust Whole-Remainder Lookahead 256-Aligned Chunk Selector

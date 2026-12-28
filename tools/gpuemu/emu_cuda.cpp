@@ -361,6 +361,7 @@ cudaError_t cudaGetDevice(int* d) { rt(); *d = tl_dev; return cudaSuccess; }
 cudaError_t cudaSetDevice(int d) { rt(); if (d < 0 || d >= opt.devices) return fail(cudaErrorInvalidDevice, "device %d of %d (EMU_DEVICES)", d, opt.devices); tl_dev = d; return cudaSuccess; }
 void gpuemu_name(void* p, size_t n, const char* name) { rt(); if (opt.order) order_name_mem(p, n, name); }           // names in EMU_ORDER reports
 void gpuemu_name_stream(cudaStream_t s, const char* name) { rt(); if (opt.order) order_name_stream(st(s)->vid, name); }
+void gpuemu_mark(const char* text) { rt(); if (opt.order) order_mark(text); }
 void gpuemu_set_devices(int n) { rt(); if (n > opt.devices) opt.devices = std::min(n, 16); }
 cudaError_t cudaGetDeviceCount(int* n) { rt(); *n = opt.devices; return cudaSuccess; }
 cudaError_t cudaDeviceSynchronize(void) { rt(); if (capture_unsafe("cudaDeviceSynchronize")) return cudaErrorStreamCaptureUnsupported; wait_all(tl_dev); return cudaSuccess; }
