@@ -3,6 +3,7 @@
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
+#include "af_tap.h"
 
 #include <algorithm>
 #include <array>
@@ -12041,6 +12042,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         kv_used_tokens_.store(used, std::memory_order_relaxed);
     };
 
+    // [AF:E2E_TAP] test tap, off unless AF_E2E_TAP names a file
+    auto af_tap = [&](const ActiveSession& sess, bool decode, const __nv_bfloat16* d_rows, int first_len, int rows) {
+        if (!af_tap_on() || rows <= 0) return;
+        std::vector<__nv_bfloat16> h(static_cast<size_t>(rows) * weights_.cfg.dim);
+        NC_CUDA_CHECK(cudaMemcpyAsync(h.data(), d_rows, h.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, main_stream_));
+        NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        af_tap_rows(sess.slot_id, decode, sess.committed_tokens.data(), first_len, h.data(), rows, weights_.cfg.dim);
+    };
+    // [/AF]
+
     struct ActivePrefillCursor {
         bool active = false;
         bool is_small = false;
@@ -12788,6 +12799,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.req.prompt_ids.begin() + pos,
                     sess.req.prompt_ids.begin() + pos + cur_len);
                 sess.prefill_pos += cur_len;
+                af_tap(sess, false, scratch_.final_hidden, pos + 1, cur_len); // [AF:E2E_TAP] [/AF]
 
                 if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
                     (next_chunk_is_last || (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos)) &&
@@ -13111,6 +13123,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         sess.req.prompt_ids.begin() + pos,
                         sess.req.prompt_ids.begin() + pos + rem);
                     sess.prefill_pos += rem;
+                    af_tap(sess, false, scratch_.final_hidden + static_cast<size_t>(pf_lanes[l].row0) * D, pos + 1, rem); // [AF:E2E_TAP] [/AF]
 
                     flush_gdp_pending(s);
                     if (paged_kv_enabled_) {
@@ -13614,7 +13627,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (is_fitq2_tp2_dec) {
                 // TP=2 has 256 local tiles (512 rows/tile) -> eff_K is 1024 (4/tile) or 2048 (8/tile).
                 // Always match eff_K so rdma_dist_draft_allgather stride matches pca_dist_pack_pairs!
-                return (b_cnt <= 2 && env_pca_k >= 4096 && env_fitq2_pca_kloc >= 2048) ? 2048 : 1024;
+                const int af_k = (b_cnt <= 2 && env_pca_k >= 4096 && env_fitq2_pca_kloc >= 2048) ? 2048 : 1024;
+                // [AF] The rule above with the tile count of the loaded head, as launch_pca_draft_dist_local() computes eff_K. 256 tiles give af_k
+                // itself. A smaller head (tests with a tiny model) got rows eff_K pairs apart and a gather that read them af_k pairs apart.
+                const auto& af_ph = weights_.pca_draft_head;
+                const int af_tiles = (af_ph.enabled && af_ph.tile_rows == 512) ? af_ph.vocab_local / 512 : 256;
+                return (af_tiles > 0) ? af_tiles * ((af_k >= af_tiles * 8) ? 8 : 4) : af_k;
+                // [/AF]
             }
             return (b_cnt <= 2 && env_pca_k >= 4096) ? 1024 : 512;
         };
@@ -15255,6 +15274,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             for (int c = 0; c < committed_count[b]; ++c) {
                 sess.committed_tokens.push_back(verify_window[b][c]);
             }
+            af_tap(sess, true, scratch_.final_hidden + static_cast<size_t>(r0) * D, pos_before[b] + 1, committed_count[b]); // [AF:E2E_TAP] [/AF]
 
             if (k > 0) {
                 // Zero-copy GDP ring buffer rotation (always rotate when write_ring=1 i.e. rows = k+1 > 1!)

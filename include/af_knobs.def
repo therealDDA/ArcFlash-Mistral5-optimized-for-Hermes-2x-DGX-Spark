@@ -29,6 +29,9 @@ AF_KNOB(AF_KV_SPLIT_PRELAUNCH, BOOT, SAME_BITS, 1, 1, 0, 1, "with AF_KV_SPLIT=2:
 AF_KNOB(AF_KV_SPLIT_UNION_TOKENS, BOOT, SAME_BITS, 0, 0, 0, 4194304, "with AF_KV_SPLIT=2: longest sequence the gather scratch covers, 0 = MAX_SEQ_LEN")
 AF_KNOB(AF_KV_SPLIT_CHECK, BOOT, SAME_BITS, 0, 0, 0, 1, "with AF_KV_SPLIT=2: compare page tables between the ranks before every gather and poison the dump page (slow)")
 AF_SKNOB(AF_KV_SPLIT_SCRATCH, BOOT, "own", "with AF_KV_SPLIT=2: own = gather scratch behind the pool, moe = inside the routed MoE buffer (saves about 320 MB)")
+// --- e2e ---
+AF_KNOB(AF_TINY_MODEL, BOOT, SAME_BITS, 0, 0, 0, 1, "tests only: accept a checkpoint with Flash dimensions and any number of blocks as a Flash model (tools/tinymodel)")
+AF_SKNOB(AF_E2E_TAP, BOOT, "", "tests only: file that receives the final hidden state of every committed row (include/af_tap.h)")
 
 #undef AF_KNOB
 #undef AF_SKNOB
