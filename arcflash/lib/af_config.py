@@ -673,7 +673,7 @@ def _validate(plan, preset, registry, need_pair):
             err(f"AF_MODEL_DIR={d!r} must be an absolute path")
     if knob_on(plan, "AF_SCRATCH_ARENA") and knob_on(plan, "AF_TP2_SEQ_TRUNK"):
         warn("AF_SCRATCH_ARENA with AF_TP2_SEQ_TRUNK: both reuse the wide prefill buffers and the pair has never run on hardware. "
-             "Boot once with AF_SCRATCH_CANARY=1 before trusting it")
+             "Boot once with AF_SCRATCH_CANARY=1 AF_RDMA_ORDER=2 before trusting it")
     if split and knob(plan, "AF_KV_SPLIT_DECODE", "1") == "0" and (idle := [n for n in GRAPH_KNOBS if knob_on(plan, n)]):
         warn("AF_KV_SPLIT_DECODE=0 decodes without graphs, so these have no effect: " + ", ".join(idle))
     if knob_on(plan, "AF_TP2_SEQ_TRUNK") and knob_on(plan, "AF_PREFILL_YIELD"):     # idle_chunk_path in include/af_sched_policy.h
