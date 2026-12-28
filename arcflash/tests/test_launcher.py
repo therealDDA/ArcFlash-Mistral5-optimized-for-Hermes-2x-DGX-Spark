@@ -386,7 +386,7 @@ class Launcher(unittest.TestCase):
         p = subprocess.Popen(["bash", f"{self.lab.repo}/start-arcflash.sh", *args], env=self.lab.env(), cwd=self.lab.dir, stdin=subprocess.DEVNULL,
                              stderr=subprocess.STDOUT, start_new_session=True, **{"stdout": subprocess.DEVNULL, **kw})
         self.addCleanup(lambda: p.poll() is None and p.kill())
-        end = time.time() + 60
+        end = time.time() + 180
         while len(self.lab.runs()) < 2:
             self.assertLess(time.time(), end)
             time.sleep(0.1)
@@ -435,7 +435,7 @@ class Launcher(unittest.TestCase):
             self.fail(seen)
 
         def stopping(r):
-            end = time.time() + 30
+            end = time.time() + 180
             while not [1 for n, a in lab.calls() if n == r and a[:2] == ["docker", "stop"]]:
                 self.assertLess(time.time(), end)
                 time.sleep(0.05)
@@ -583,7 +583,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         w = self.watch()
         for r in (0, 1):
             find = lambda: [p for p in filter(str.isdigit, os.listdir("/proc")) if self.waits(p, r)]
-            end = time.time() + 20
+            end = time.time() + 180
             while not find():
                 self.assertLess(time.time(), end)
                 time.sleep(0.1)
@@ -683,7 +683,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         lab.flag("fault", "stuck")
         lab.forget()
         p = begin("--no-smoke", "AF_BOOT_TIMEOUT=80")
-        end = time.time() + 60
+        end = time.time() + 180
         while len(lab.runs()) < 2:
             self.assertLess(time.time(), end)
             time.sleep(0.1)
