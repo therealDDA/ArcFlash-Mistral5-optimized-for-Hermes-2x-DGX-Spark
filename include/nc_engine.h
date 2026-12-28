@@ -14,6 +14,7 @@
 
 #include "af_cycle_trace.h" // [AF:AF_CYCLE_TRACE] [/AF]
 #include "af_page_plan.h"
+#include "af_pf_pack.h" // [AF:AF_PF_PACK] [/AF]
 #include "af_sched_policy.h"
 #include "af_upload_ring.h"
 #include "af_kv_split.cuh"
@@ -97,6 +98,8 @@ struct SpecLane {
     int rows      = 1; // 1..4 verify/draft tokens for this lane
     int start_pos = 0; // slot starting position (cur_pos for trunk, mtp_pos for MTP)
 };
+
+using AfPack = AfPfPlan<SpecLane>; // [AF:AF_PF_PACK] [/AF]
 
 struct AfParkedReply; // [AF:PARK] engine.cu [/AF]
 // [AF:SESSION_DISK] af_session_disk.h
@@ -199,7 +202,8 @@ public:
         const int* d_img_embed_idx = nullptr,
         const __nv_bfloat16* d_image_embeds = nullptr,
         int slot_idx = 0,
-        int v5_seq_override = -1);
+        int v5_seq_override = -1,
+        const AfPack* pack = nullptr); // [AF:AF_PF_PACK] [/AF]
 
     // Batched 1-token-per-slot decode across B >= 2 concurrent slots simultaneously!
     // Shares EVERY dense weight matrix read (GDP, Sparse MQA, MoE, Dense FFN) across all B slots!
@@ -250,7 +254,8 @@ public:
         const __nv_bfloat16* d_image_embeds = nullptr,
         int slot_idx = 0,
         int row_par_override = -1,
-        bool worker_mm_slice_bcast = false);
+        bool worker_mm_slice_bcast = false,
+        int pack_row = -1); // [AF:AF_PF_PACK] [/AF]
 
     void forward_mtp_cache_only_lanes(
         const int* d_token_ids,
@@ -352,7 +357,8 @@ private:
         int slot_idx,
         bool defer_allreduce = false,
         bool precomputed_qkv_db = false,
-        bool skip_wo = false);
+        bool skip_wo = false,
+        const AfPack* pack = nullptr); // [AF:AF_PF_PACK] [/AF]
 
     void run_gdp_layer_lanes(
         const GdpLayerWeights& gdp,
@@ -375,6 +381,15 @@ private:
         int slot_idx,
         bool defer_allreduce = false,
         bool precomputed_qkv = false);
+
+    // [AF:AF_PF_PACK] src/af/pf_pack.cu
+    AfPackLimits af_pack_limits() const;
+    AfPack af_pack_ready_;  // ownership of final_hidden for the shifted, rank-local MTP fills
+    void af_pack_forward(const AfPack& plan, const int* const* host_tokens);
+    void af_pack_gdp(const AfPack& plan, const GdpLayerWeights& gdp, int layer);
+    void af_pack_smqa(const AfPack& plan, const SparseMqaLayerWeights& smqa, int layer,
+                      const __nv_bfloat16* normed, __nv_bfloat16* out, bool defer, bool projected);
+    // [/AF]
 
     // [AF:SEQ_TRUNK] Two-rank sequence-parallel prefill trunk, src/af/seq_engine.cu
     bool seq_configure(const RuntimeConfig& rt);   // before the weights are loaded: both ranks must hold the same settings
@@ -644,6 +659,9 @@ private:
     int32_t  af_prewarm_flags_         = -1;    // [AF:AF_GRAPH_PREWARM]
     int      af_prewarm_next_          = 0;     // [AF:AF_GRAPH_PREWARM]
     long     af_held_rounds_           = 0;     // [AF:PF_BURST_HOLD] rounds without a decode step, for the tests
+    long     af_packed_passes_         = 0;     // [AF:AF_PF_PACK] complete held prefill passes
+    long     af_packed_lanes_          = 0;     // number of pieces inside them
+    long     af_packed_faults_         = 0;     // lanes stopped at the all-row guard [/AF]
     long     af_short_rounds_          = 0;     // [AF:PF_SHORT_SHARE] rounds with the larger share, for the tests
 
     std::mutex queue_mu_;
@@ -867,6 +885,7 @@ private:
         int32_t* h_pin_moe_uniq_sum           = nullptr; // pinned [1]
         int32_t* h_pin_row_bad                = nullptr; // pinned [max_logits_rows], RowFault of the rows a decode step verified [AF:NAN_GUARD]
         int32_t* h_pin_first_bad              = nullptr; // pinned [MAX_LANES], the same for the rows of first tokens [/AF]
+        int32_t* h_pin_pack_bad               = nullptr; // [AF:AF_PF_PACK] rank 0 only, one entry per packed row [/AF]
         GdpRingLaneBatch* h_pin_gdp_lane_batch = nullptr; // pinned [1]
         SmqaLaneBatch*    h_pin_smqa_lane_batch= nullptr; // pinned [4]
         DsaSharedPlan*    h_pin_dsa_shared_plan= nullptr; // pinned [4] Round 10 P1-C

@@ -95,7 +95,11 @@ void CudaTierGpu::state(Lane lane, int entry, SessSection what, uint64_t off, ui
 // =====================================================================================================================
 namespace {
 
-bool numeric_knob(const AfKnobInfo& k) {
+bool numeric_knob(AfKnob key) {
+    // [AF:AF_PF_PACK] Appended after all prior settings. Keep the original on-disk identity at cap zero.
+    if (key == AfKnob::AF_PF_PACK && !af(AF_PF_PACK)) return false;
+    const auto& k = af_info(key);
+    // [/AF]
     return k.numerics == AfNum::PREFILL_NUM || k.numerics == AfNum::DECODE_NUM ||
            (k.numerics == AfNum::FIX && k.lo == 0 && k.hi == 1);
 }
@@ -159,7 +163,7 @@ uint64_t af_session_numerics() {
     uint64_t h = 0xcbf29ce484222325ull;
     for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
         const AfKnob k = static_cast<AfKnob>(i);
-        if (numeric_knob(af_info(k))) h = (h ^ static_cast<uint64_t>(af_get(k) + i + 1)) * 0x100000001b3ull;
+        if (numeric_knob(k)) h = (h ^ static_cast<uint64_t>(af_get(k) + i + 1)) * 0x100000001b3ull;
     }
     return h;
 }
@@ -217,8 +221,8 @@ void NemoChonkEngine::af_disk_start() {
     common.add("mtp", rt.mtp_steps > 0 ? 1 : 0);
     common.add("model_tag", af_str(AF_SESSION_MODEL_TAG));
     for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
-        const AfKnobInfo& k = af_info(static_cast<AfKnob>(i));
-        if (numeric_knob(k)) common.add(k.name, af_get(static_cast<AfKnob>(i)));
+        const AfKnob k = static_cast<AfKnob>(i);
+        if (numeric_knob(k)) common.add(af_info(k).name, af_get(k));
     }
     std::map<std::string, std::string> env;
     for (char** e = environ; *e != nullptr; ++e) {

@@ -49,6 +49,7 @@
   "AF_NODE_PRIO_TP2": "Writing for several clients: lets the exchange between the machines go first.",
   "AF_ORDERED_UPLOAD": "Correction: requests that arrive together can no longer get each other's text.",
   "AF_PF_BURST_HOLD_MS": "Short questions that arrive together while nothing runs are all read first, then all replies are written.",
+  "AF_PF_PACK": "Reads several short questions together during an existing pause between replies. Sets the largest combined number of new tokens.",
   "AF_PF_CURSOR_TP2": "Reads a new prompt in larger pieces while others are being answered.",
   "AF_PF_QUANTUM_FRAC": "How long these pieces are, compared with a writing step.",
   "AF_PF_SHORT_MS": "Fine tuning of AF_PF_SHORT_SHARE: the longest break of the running replies.",

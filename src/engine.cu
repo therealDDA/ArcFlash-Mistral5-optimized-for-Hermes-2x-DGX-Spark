@@ -34,6 +34,13 @@ namespace nc {
 
 static_assert(PREFILL_PAGE_TOKENS == KV_PAGE_TOKENS, "Prefill chunking must use the KV page size");
 
+// [AF:AF_PF_PACK] There is no independent fallback after rank 0 has issued the command.
+[[noreturn]] static void af_pack_protocol_error(const char* what) {
+    std::fprintf(stderr, "[tp] Fatal packed prefill error in %s. Check the engine and settings on both ranks.\n", what);
+    std::abort();
+}
+// [/AF]
+
 extern int g_tp_recv_spin;
 
 // ============================================================================
@@ -815,6 +822,10 @@ void NemoChonkEngine::allocate_scratchpads() {
     // [AF:NAN_GUARD]
     scratch_.h_pin_row_bad     = static_cast<int32_t*>(alloc_host(static_cast<size_t>(max_logits_rows) * sizeof(int32_t)));
     scratch_.h_pin_first_bad   = static_cast<int32_t*>(alloc_host(static_cast<size_t>(SmqaLaneBatch::MAX_LANES) * sizeof(int32_t)));
+    // [/AF]
+    // [AF:AF_PF_PACK]
+    if (af(AF_PF_PACK) > 0 && tp_.is_master())
+        scratch_.h_pin_pack_bad = static_cast<int32_t*>(alloc_host(static_cast<size_t>(std::min<int>(B, af(AF_PF_PACK))) * sizeof(int32_t)));
     // [/AF]
     scratch_.h_pin_gdp_lane_batch  = static_cast<GdpRingLaneBatch*>(alloc_host(sizeof(GdpRingLaneBatch)));
     new (scratch_.h_pin_gdp_lane_batch) GdpRingLaneBatch{};
@@ -1780,7 +1791,8 @@ void NemoChonkEngine::run_gdp_layer(
     int slot_idx,
     bool defer_allreduce,
     bool precomputed_qkv_db,
-    bool skip_wo)
+    bool skip_wo,
+    const AfPack* pack) // [AF:AF_PF_PACK] [/AF]
 {
     const auto& cfg = weights_.cfg;
     const int tp = weights_.rt.tp_world;
@@ -1800,7 +1812,8 @@ void NemoChonkEngine::run_gdp_layer(
     }
 
     // 3. Causal conv1d (k=4) + SiLU + 4. Rank-3 Householder GDP
-    if (record_spec_snapshots && T > 1) {
+    if (pack) af_pack_gdp(*pack, gdp, gdp_idx); // [AF:AF_PF_PACK] [/AF]
+    else if (record_spec_snapshots && T > 1) {
         GdpRingLaneBatch batch{};
         batch.num_lanes         = 1;
         batch.n_gdp_layers      = st.n_gdp_layers;
@@ -3038,10 +3051,23 @@ void NemoChonkEngine::forward_trunk_range(
     const int* d_img_embed_idx,
     const __nv_bfloat16* d_image_embeds,
     int slot_idx,
-    int v5_seq_override)
+    int v5_seq_override,
+    const AfPack* pack) // [AF:AF_PF_PACK] [/AF]
 {
     const auto& cfg = weights_.cfg;
     const int n_blocks = static_cast<int>(weights_.blocks.size());
+    // [AF:AF_PF_PACK]
+    if (pack) {
+        if (start_block || end_block != n_blocks || record_spec_snapshots || d_img_embed_idx || d_image_embeds ||
+            wide_buf != scratch_.wide_streams || out_final_hidden != scratch_.final_hidden || v5_seq_override != 0 ||
+            !pack->valid(af_pack_limits(), slot_idx, T) || !kvs_lanes_fit(pack->lane, pack->n)) af_pack_protocol_error("range");
+        for (int i = 0; i < pack->n; ++i) {
+            const auto& x = pack->lane[i];
+            if (slots_[x.slot_id].cur_pos != x.start_pos) af_pack_protocol_error("position");
+            if (slots_[x.slot_id].gdp_pending_tau > 0) flush_gdp_pending(x.slot_id);
+        }
+    }
+    // [/AF]
     start_block = std::max(0, start_block);
     end_block   = std::min(n_blocks, end_block);
     if (start_block >= end_block || T <= 0) return;
@@ -3095,7 +3121,7 @@ void NemoChonkEngine::forward_trunk_range(
         : (env_v5_seq_prefill && env_v5_owner_moe && seq_prefill_eligible);
 
     // [AF:SEQ_TRUNK] rank 0 decides, bit 16 of the header carries the decision to rank 1
-    const bool seq_tp2_ok  = !rdma_fused_single_pre &&
+    const bool seq_tp2_ok  = !pack && !rdma_fused_single_pre && // [AF:AF_PF_PACK] [/AF]
         seq_takes_chunk(T, (start_block == 0) && (end_block == n_blocks), record_spec_snapshots, wide_buf, out_final_hidden);
     const bool use_seq_tp2 = (v5_seq_override >= 0) ? ((v5_seq_override & 2) != 0) : seq_tp2_ok;
     if (use_seq_tp2 && !seq_tp2_ok) {
@@ -3118,7 +3144,13 @@ void NemoChonkEngine::forward_trunk_range(
                  (use_seq_tp2 ? 16 : 0);   // [AF:SEQ_TRUNK] [/AF]
         int32_t cur_pos_wire = st.cur_pos;
         hdr.payload_bytes = sizeof(cur_pos_wire);
-        tp_.send_cmd(hdr, &cur_pos_wire);
+        // [AF:AF_PF_PACK]
+        if (pack) {
+            AfPackWire<TpLaneWire> w{};
+            pack->encode(hdr, w);
+            tp_.send_cmd(hdr, &w);
+        } else tp_.send_cmd(hdr, &cur_pos_wire);
+        // [/AF]
         if (start_block == 0 && !has_mm) {
             tp_.broadcast_i32(const_cast<int*>(d_token_ids), static_cast<size_t>(T), main_stream_);
         }
@@ -3333,11 +3365,11 @@ void NemoChonkEngine::forward_trunk_range(
         if (smqa_precomputed) precomputed_smqa_block = -1;
         if (smqa_qp_active)   qp_smqa_ready_block = -1;
         // [AF:MEM] must stay in front of everything that starts work for this block
-        if (af_dbg_ != 0) af_phase(af_mixer_phase(blk.spec.mixer == MixerType::GDP, gdp_precomputed || smqa_precomputed, can_pipe_none_smqa, overlap_prefill_rdma), T);
+        if (af_dbg_ != 0) af_phase(af_mixer_phase(blk.spec.mixer == MixerType::GDP, gdp_precomputed || smqa_precomputed, can_pipe_none_smqa && !pack, overlap_prefill_rdma), T);
         // [/AF]
         // [AF:AF_KV_SPLIT_PRELAUNCH] All collectives of this block run on rdma_stream_, after the gather. The next block always runs in
         // this call (bi + 1 < end_block), so a gather is never left over at a cursor yield.
-        if (can_pipe_none_smqa) kvs_prelaunch(weights_.blocks[bi + 1].spec.smqa_idx, slot_idx, st.cur_pos, T);
+        if (can_pipe_none_smqa && !pack) kvs_prelaunch(weights_.blocks[bi + 1].spec.smqa_idx, slot_idx, st.cur_pos, T); // [AF:AF_PF_PACK] [/AF]
         // [/AF]
 
         // Round 23 Bet 2: Pre-compute can_qp_next_smqa & can_gdp_owner_wo BEFORE run_gdp_layer
@@ -3437,9 +3469,14 @@ void NemoChonkEngine::forward_trunk_range(
                     scratch_.mixer_out, seq_n_owned_padded, false, main_stream_);
             } else {
                 run_gdp_layer(blk.gdp, blk.spec.gdp_idx, scratch_.normed_a, T,
-                              record_spec_snapshots, scratch_.mixer_out, slot_idx, mixer_defer, gdp_precomputed);
+                              record_spec_snapshots, scratch_.mixer_out, slot_idx, mixer_defer, gdp_precomputed, false, pack); // [AF:AF_PF_PACK] [/AF]
             }
             if (pf_prof) pf_gdp_ms += pf_sync_ms() - pf_tm0;
+        // [AF:AF_PF_PACK]
+        } else if (pack) {
+            af_pack_smqa(*pack, blk.smqa, blk.spec.smqa_idx, scratch_.normed_a, scratch_.mixer_out, mixer_defer, smqa_precomputed);
+            if (pf_prof) pf_smqa_ms += pf_sync_ms() - pf_tm0;
+        // [/AF]
         } else if (smqa_qp_active) {
             run_sparse_mqa_layer_qp(blk.smqa, blk.spec.smqa_idx, scratch_.normed_a_owned, T,
                                     st.cur_pos, scratch_.mixer_out, slot_idx);
@@ -6246,7 +6283,15 @@ void NemoChonkEngine::forward_trunk_range(
 
     af_phase(end_block == n_blocks ? AfPhase::IDLE : wide_buf == scratch_.wide_streams ? AfPhase::HOLD : AfPhase::YIELD, T); // [AF:MEM] [/AF]
     if (end_block == n_blocks) {
-        st.cur_pos += T;
+        // [AF:AF_PF_PACK] The local hidden slices remain valid through per-lane completion.
+        if (pack) {
+            for (int i = 0; i < pack->n; ++i) slots_[pack->lane[i].slot_id].cur_pos += pack->lane[i].rows;
+            af_pack_ready_ = *pack;
+        } else {
+            af_pack_ready_.n = 0;
+            st.cur_pos += T;
+        }
+        // [/AF]
         // Round 4: Release prefill persisting L2 partition immediately after large prefill chunks so
         // subsequent decode steps get 100% of the L2 cache (prevents -13%..-28% GB10 decode L2 starvation!).
         if (T >= 256) {
@@ -10489,7 +10534,8 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
     const __nv_bfloat16* d_image_embeds,
     int slot_idx,
     int row_par_override,
-    bool worker_mm_slice_bcast)
+    bool worker_mm_slice_bcast,
+    int pack_row) // [AF:AF_PF_PACK] [/AF]
 {
     if (T <= 0) return;
     const auto& cfg = weights_.cfg;
@@ -10503,7 +10549,11 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
     const uint32_t* pt = st.smqa_page_table;
     const bool has_mm = (d_img_embed_idx != nullptr && d_image_embeds != nullptr) || worker_mm_slice_bcast;
     // All 4 ranks already hold identical scratch_.final_hidden after forward_trunk -> skip 44-88 MiB broadcast!
-    const bool skip_bcast_h = (d_prev_hidden == scratch_.final_hidden);
+    // [AF:AF_PF_PACK]
+    if (pack_row >= 0 && (has_mm || !af_pack_ready_.interior(slot_idx, mtp_start_pos, pack_row, T) ||
+        d_prev_hidden != scratch_.final_hidden + static_cast<size_t>(pack_row) * cfg.dim)) af_pack_protocol_error("MTP source");
+    const bool skip_bcast_h = pack_row >= 0 || (d_prev_hidden == scratch_.final_hidden);
+    // [/AF]
 
     // Round 22 Bet 1: Row-parallel MTP cache fill on FITQ2 TP=4 (all MTP weights are replicated across all 4 ranks).
     // Rank 0 decides and propagates bit 4 in hdr.d so workers never diverge even if env var is unset.
@@ -10526,6 +10576,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
         hdr.b  = T;
         hdr.c  = mtp_start_pos;
         hdr.d  = (has_mm ? 1 : 0) | (skip_bcast_h ? 2 : 0) | (row_par ? 4 : 0);
+        if (pack_row >= 0) { hdr.d |= AF_PACK_LOCAL; hdr.e = pack_row; } // [AF:AF_PF_PACK] [/AF]
         tp_.send_cmd(hdr);
         if (!has_mm) {
             tp_.broadcast_i32(const_cast<int*>(d_token_ids), static_cast<size_t>(T), main_stream_);
@@ -12548,6 +12599,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         uint64_t af_admit_seq = 0;
         std::shared_ptr<AfParkedReply> af_parked;  // AF_PARK: this session goes on with an earlier reply
         bool af_short = false;       // a new prompt that had at most one cursor buffer of rows to compute when it was admitted
+        int af_pack_tail = -1;       // [AF:AF_PF_PACK] exact position of a cut still owed a turn [/AF]
         double af_read_ms = 0.0;     // AF_PF_BURST_HOLD_MS: time and rows of its chunks that have run without a decode step
         int  af_read_rows = 0;
         // [/AF]
@@ -12828,8 +12880,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         publish_global_prefix(s, sess.committed_tokens, spans, h, sess.mtp_synced && (max_mtp_k > 0), false, lru_clock++, main_stream_);
         sess.af_published = sess.prefill_pos;
     };
+    const AfPack* af_in_pack = nullptr; // [AF:AF_PF_PACK] includes every lane until the whole pass retires [/AF]
     // Rows of the chunk that the slot is in the middle of, 0 if none
     auto af_mid_chunk = [&](int s) {
+        if (af_in_pack) { // [AF:AF_PF_PACK]
+            const int k = af_in_pack->find(s);
+            if (k >= 0) return af_in_pack->lane[k].rows;
+        } // [/AF]
         if (pf_cursor.active && pf_cursor.slot_id == s) return pf_cursor.cur_len;
         return af_wide.active && af_wide.slot == s ? af_wide.len : 0;
     };
@@ -13742,14 +13799,18 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
 
         // Helper: finish a completed single-slot prefill chunk (MTP catch-up, prefix publish, first-token sample)
-        auto finish_single_prefill_chunk = [&](int pf_slot, const int* d_chunk_tokens, int pos, int cur_len, bool next_chunk_is_last) {
+        auto finish_single_prefill_chunk = [&](int pf_slot, const int* d_chunk_tokens, int pos, int cur_len, bool next_chunk_is_last,
+                                               int pack_row = -1) { // [AF:AF_PF_PACK]
+            const int row0 = std::max(0, pack_row);
+            const auto* chunk_hidden = scratch_.final_hidden + static_cast<size_t>(row0) * weights_.cfg.dim;
+            // [/AF]
             auto& sess = *active[pf_slot];
             auto& st   = slots_[pf_slot];
             int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
             const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
 
             if (cur_len > 0) {
-                if (sess.req.af_score) af_score_rows(sess.req, pos, 0, cur_len); // [AF:SCORE] [/AF]
+                if (sess.req.af_score) af_score_rows(sess.req, pos, row0, cur_len); // [AF:SCORE] [/AF]
                 if (max_mtp_k > 0 && sess.mtp_synced) {
                     static const bool env_mtp_cache_only_pf = []() {
                         const char* e = std::getenv("NC_MTP_CACHE_ONLY");
@@ -13769,17 +13830,19 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (cur_len > 1) {
                         const int* mtp_img_idx = chunk_img_idx ? (chunk_img_idx + 1) : nullptr;
                         if (env_mtp_cache_only_pf) {
-                            forward_mtp_cache_only_layer(d_chunk_tokens + 1, scratch_.final_hidden,
-                                                         cur_len - 1, st.mtp_pos, mtp_img_idx, sess.d_all_img_embeds, pf_slot);
+                            // [AF:AF_PF_PACK] Both ranks still have this lane's hidden slice.
+                            forward_mtp_cache_only_layer(d_chunk_tokens + 1, chunk_hidden,
+                                                         cur_len - 1, st.mtp_pos, mtp_img_idx, sess.d_all_img_embeds, pf_slot, -1, false, pack_row);
+                            // [/AF]
                         } else {
-                            forward_mtp_layer(d_chunk_tokens + 1, scratch_.final_hidden,
+                            forward_mtp_layer(d_chunk_tokens + 1, chunk_hidden,
                                               cur_len - 1, st.mtp_pos, scratch_.mtp_hidden,
                                               mtp_img_idx, sess.d_all_img_embeds, pf_slot);
                         }
                         st.mtp_pos += (cur_len - 1);
                     }
                     const __nv_bfloat16* chunk_last_h =
-                        scratch_.final_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim;
+                        chunk_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim; // [AF:AF_PF_PACK] [/AF]
                     NC_CUDA_CHECK(cudaMemcpyAsync(
                         sess.d_prev_chunk_h, chunk_last_h, weights_.cfg.dim * sizeof(__nv_bfloat16),
                         cudaMemcpyDeviceToDevice, main_stream_));
@@ -13790,7 +13853,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.req.prompt_ids.begin() + pos,
                     sess.req.prompt_ids.begin() + pos + cur_len);
                 sess.prefill_pos += cur_len;
-                af_tap(sess, false, scratch_.final_hidden, pos + 1, cur_len); // [AF:E2E_TAP] [/AF]
+                af_tap(sess, false, chunk_hidden, pos + 1, cur_len); // [AF:E2E_TAP] [/AF]
 
                 // [AF:TURN_CKPT] both are 0 or -1 with the knob off
                 const bool af_turn_here = sess.prefill_pos == sess.af_stable_stop || sess.prefill_pos == sess.af_turn_pos;
@@ -13814,7 +13877,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (!straddles_img) {
                         flush_gdp_pending(pf_slot);
                         const __nv_bfloat16* chunk_last_h =
-                            scratch_.final_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim;
+                            chunk_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim; // [AF:AF_PF_PACK] [/AF]
                         publish_global_prefix(pf_slot, sess.committed_tokens, pfx_spans,
                                               chunk_last_h, sess.mtp_synced && (max_mtp_k > 0),
                                               true, lru_clock++, main_stream_, af_kind);
@@ -13823,7 +13886,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 // [AF:CANCEL_PROBE]
                 if (sess.prefill_pos < prompt_len && af_left(sess)) {
-                    af_publish_partial(pf_slot, scratch_.final_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim);
+                    af_publish_partial(pf_slot, chunk_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim);
                     sess.stats.error = "cancelled";
                     finish_session(pf_slot);
                     return;
@@ -13836,7 +13899,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 const __nv_bfloat16* last_h = nullptr;
                 if (cur_len > 0) {
-                    last_h = scratch_.final_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim;
+                    last_h = chunk_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim; // [AF:AF_PF_PACK] [/AF]
                     NC_CUDA_CHECK(cudaMemcpyAsync(
                         sess.d_mtp_hidden, last_h, weights_.cfg.dim * sizeof(__nv_bfloat16),
                         cudaMemcpyDeviceToDevice, main_stream_));
@@ -14049,6 +14112,79 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         // 2.2 Packed Short Prefill (Round 8 W1A + Round 9 32-lane / 2048-row extension)
         bool ran_packed_prefill = false;
+        // [AF:AF_PF_PACK] Only use the hold the scheduler already granted. The first reply, mixed decode,
+        // cursors and the small speculative-lane batch below do not wait for the packer.
+        if (scratch_.h_pin_pack_bad && af_hold_slot >= 0 && !ran_adm_quantum && can_run_adm && !pf_cursor.active &&
+            !af_wide.active && !vis_cursor.active && !af_disk_ &&
+            (max_mtp_k == 0 || env_mtp_cache_only_pf_g)) {
+            const auto lim = af_pack_limits();
+            AfHeldPack<SpecLane> held;
+            auto& plan = held.plan;
+            const int* host[AF_PACK_LANES]{};
+            const double budget = static_cast<double>(af(AF_PF_BURST_HOLD_MS)) - af_burst.held_ms();
+            const int page = kv_pool_.page_tokens();
+            for (int s = af_hold_slot; s >= 0 && plan.n < AF_PACK_LANES;) {
+                const auto& a = *active[s];
+                const int pos = a.prefill_pos;
+                const int end = static_cast<int>(a.req.prompt_ids.size());
+                const auto& st = slots_[s];
+                if (!a.af_short || a.prefill_done || a.vision_pending || a.d_img_embed_idx_full || a.d_all_img_embeds ||
+                    !a.image_spans.empty() || a.af_parked || a.req.af_score || af_left(a) || pos != st.cur_pos ||
+                    (pos % page && af_tail_shared(s, pos)) || (max_mtp_k && a.mtp_synced && st.mtp_pos != std::max(0, pos - 1))) break;
+                const auto cut = af_pack_piece(pos, end, weights_.rt.max_batch_tokens, lim.end, a.forced_ckpt_pos,
+                                               a.af_stable_stop, a.af_turn_pos, af(AF_TURN_CKPT) != 0);
+                const int owned = static_cast<int>(kv_pool_.slot_pages[s].size());
+                if (!cut.rows || (end + 1) / page >= kv_pool_.max_slot_pages() ||
+                    !held.add(lim, s, pos, end, cut, page, owned, kv_pool_.free_page_count(), af_rest_ms(s), budget)) break;
+                host[plan.n - 1] = a.req.prompt_ids.data() + pos;
+                s = -1;
+                for (int k = 0; k < num_slots; ++k) {
+                    const auto* b = active[k].get();
+                    if (b && b->af_short && !b->prefill_done && af_burst.has(b->req.af_q.id) &&
+                        b->af_admit_seq > a.af_admit_seq && (s < 0 || b->af_admit_seq < active[s]->af_admit_seq)) s = k;
+                }
+            }
+            // No trunk has been issued yet. On a page refusal the normal path can use any pages already reserved.
+            bool ready = plan.valid(lim, af_hold_slot, plan.rows) && kvs_lanes_fit(plan.lane, plan.n);
+            for (int i = 0; ready && i < plan.n; ++i) ready = af_has_pages(plan.lane[i].slot_id);
+            if (ready) {
+                af_in_pack = &plan;
+                af_hold_ms = held.ms;
+                af_pack_forward(plan, host);
+                // Check every row before MTP or publication. Retire all bad lanes first, even when more than one failed.
+                for (int i = 0; i < plan.n; ++i) {
+                    const auto& x = plan.lane[i];
+                    const int s = x.slot_id;
+                    for (int j = 0; j < x.rows; ++j) {
+                        const int fault = scratch_.h_pin_pack_bad[x.row0 + j];
+                        if (!fault) continue;
+                        ++af_packed_faults_;
+                        auto& a = *active[s];
+                        a.committed_tokens.assign(a.req.prompt_ids.begin(), a.req.prompt_ids.begin() + x.start_pos + j + 1);
+                        af_row_ok(s, fault, a.req.prompt_ids[x.start_pos + j], x.row0 + j, x.start_pos + j);
+                        finish_session(s);
+                        break;
+                    }
+                }
+                for (int i = 0; i < plan.n; ++i) {
+                    const auto& x = plan.lane[i];
+                    const int s = x.slot_id;
+                    if (!active[s]) continue;
+                    if (held.piece[i].tail && af(AF_TURN_TAIL)) active[s]->af_pack_tail = x.start_pos + x.rows;
+                    finish_single_prefill_chunk(s, scratch_.d_tokens + x.row0, x.start_pos, x.rows, held.piece[i].next_last, x.row0);
+                }
+                af_in_pack = nullptr;
+                af_pace();
+                NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                ran_adm_quantum = ran_packed_prefill = af_worked = true;
+                prefill_rr = (plan.lane[plan.n - 1].slot_id + 1) % num_slots;
+                ++af_packed_passes_;
+                af_packed_lanes_ += plan.n;
+                if (env_pf_cur_log) std::fprintf(stderr, "[PF_PACK] lanes=%d rows=%d pages=%d expected=%.1f\n",
+                                                 plan.n, plan.rows, held.pages, held.ms);
+            }
+        }
+        // [/AF]
         if (!ran_adm_quantum && !pf_cursor.active && can_run_adm &&
             env_packed_prefill && (max_mtp_k == 0 || env_mtp_cache_only_pf_g))
         {
@@ -14304,6 +14440,20 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 prefill_rr = (s + 1) % num_slots;
             }
             af_tail_seq = 0;
+            // [/AF]
+            // [AF:AF_PF_PACK] Several lanes can end exactly at a turn in the same pass. An earlier ordinary
+            // tail keeps priority. Consume each packed tail once, and never after its slot has moved or changed.
+            if (pf_slot < 0 && scratch_.h_pin_pack_bad && af(AF_TURN_TAIL)) {
+                for (int s = 0; s < num_slots; ++s) {
+                    const auto* a = active[s].get();
+                    if (a && !a->prefill_done && a->af_pack_tail == a->prefill_pos &&
+                        (pf_slot < 0 || a->af_admit_seq < active[pf_slot]->af_admit_seq)) pf_slot = s;
+                }
+                if (pf_slot >= 0) {
+                    active[pf_slot]->af_pack_tail = -1;
+                    prefill_rr = (pf_slot + 1) % num_slots;
+                }
+            }
             // [/AF]
             // Round 28 Bet 1 (Guard 5): Under active decode, prioritize waiting short prompts ahead of long chunks
             if (pf_slot < 0 && cnt_decoding > 0 && use_pf_cur_v2) {
@@ -17019,6 +17169,13 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 bool rec_spec   = (hdr.e & 2) != 0;
                 bool has_mm     = (hdr.e & 4) != 0;
                 int  v5_seq_ov  = ((hdr.e & 8) ? 1 : 0) | ((hdr.e & 16) ? 2 : 0);   // [AF:SEQ_TRUNK] [/AF]
+                // [AF:AF_PF_PACK] Validate everything before touching any slot or entering the token broadcast.
+                AfPack pack;
+                if (hdr.e & AF_PACK_RANGE) {
+                    if (!pack.decode<TpLaneWire>(af_pack_limits(), hdr, payload.data(), payload.size()) ||
+                        !kvs_lanes_fit(pack.lane, pack.n)) af_pack_protocol_error("worker plan");
+                    for (int i = 0; i < pack.n; ++i) slots_[pack.lane[i].slot_id].cur_pos = pack.lane[i].start_pos;
+                } else // [/AF]
                 if (payload.size() >= sizeof(int32_t) && s >= 0 && s < static_cast<int>(slots_.size())) {
                     int32_t cur_pos_wire = 0;
                     std::memcpy(&cur_pos_wire, payload.data(), sizeof(cur_pos_wire));
@@ -17042,7 +17199,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     }
                 }
                 forward_trunk_range(tok_ptr, T, start_blk, end_blk, wide_buf,
-                                    rec_spec, scratch_.final_hidden, nullptr, nullptr, s, v5_seq_ov);
+                                    rec_spec, scratch_.final_hidden, nullptr, nullptr, s, v5_seq_ov, pack.n ? &pack : nullptr); // [AF:AF_PF_PACK] [/AF]
                 break;
             }
             case TpOp::FORWARD_TRUNK_LANES: {
@@ -17094,6 +17251,14 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 bool has_mm = (hdr.d & 1) != 0;
                 bool skip_bcast_h = (hdr.d & 2) != 0;
                 bool row_par = (hdr.d & 4) != 0;
+                // [AF:AF_PF_PACK]
+                int pack_row = -1;
+                if (hdr.d & AF_PACK_LOCAL) {
+                    if ((hdr.d & ~4) != (AF_PACK_LOCAL | 2) || !payload.empty() ||
+                        !af_pack_ready_.interior(s, mtp_pos, hdr.e, T)) af_pack_protocol_error("worker MTP source");
+                    pack_row = hdr.e;
+                }
+                // [/AF]
                 const int* tok_ptr = nullptr;
                 bool worker_mm_sliced = false;
                 if (has_mm) {
@@ -17113,6 +17278,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 // Round 22 Bet 1a: When !skip_bcast_h (T=1 cross-chunk boundary), receive into scratch_.prev_chunk_h
                 // so scratch_.final_hidden[0] is NOT clobbered before the subsequent cur_len-1 call reads it!
                 __nv_bfloat16* prev_h_dst = scratch_.final_hidden;
+                if (pack_row >= 0) prev_h_dst += static_cast<size_t>(pack_row) * cfg.dim; // [AF:AF_PF_PACK] [/AF]
                 if (!skip_bcast_h) {
                     if (T == 1) {
                         prev_h_dst = scratch_.prev_chunk_h;
@@ -17122,7 +17288,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     tp_.broadcast_bf16(prev_h_dst, static_cast<size_t>(T) * cfg.dim, main_stream_);
                 }
                 forward_mtp_cache_only_layer(tok_ptr, prev_h_dst, T, mtp_pos,
-                                             nullptr, nullptr, s, row_par ? 1 : 0, worker_mm_sliced);
+                                             nullptr, nullptr, s, row_par ? 1 : 0, worker_mm_sliced, pack_row); // [AF:AF_PF_PACK] [/AF]
                 break;
             }
             case TpOp::FORWARD_MTP_CACHE_LANES: {
