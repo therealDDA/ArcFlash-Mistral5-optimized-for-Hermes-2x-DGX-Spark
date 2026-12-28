@@ -13,7 +13,7 @@ import fnmatch, os, re, subprocess, sys, time
 
 B = os.environ.get("EMU_BUILD", "build/emu"); M = f"{B}/mut"
 T, C = "src/af/seq_trunk.cu", "src/kernels/rdma_collectives.cu"
-TRUNK = ("seq_trunk", ["--T", "2303", "--B", "2304", "--quick", "--stripes", "1,2"], {"EMU_ORDER": "1", "EMU_ON_ERROR": "abort"})
+TRUNK = ("seq_trunk", ["--T", "1283", "--B", "2304", "--quick", "--stripes", "1,2"], {"EMU_ORDER": "1", "EMU_ON_ERROR": "abort"})
 COLL = ("seq_collectives", ["--only", "1290,1291"], {"EMU_ORDER": "1", "EMU_ON_ERROR": "abort"})
 RACE = ("seq_collectives", ["--only", "1290,1291"], {"EMU_RACE": "2", "EMU_WIRE_US": "200", "EMU_STREAMS": "async", "EMU_ON_ERROR": "abort"})
 A8 = "void launch_rdma_allreduce_bf16_rs_ag_wide_a8("
@@ -69,7 +69,7 @@ def run_one(name, exe, spec):
     if os.path.exists(log):
         old = open(log).read(); m = re.search(r"\nEND (-?\d+) (\d+) s \[(.*)\]\n$", old)
         if m and m.group(3) == key: return int(m.group(1)), old, int(m.group(2))
-    env = dict(os.environ, EMU_HOME=os.path.abspath("tools/gpuemu"), EMU_CACHE=os.path.abspath(f"{B}/cache"), EMU_JIT_JOBS="2", EMU_HANG_SEC="30", **extra); env.setdefault("EMU_WORKERS", "4")
+    env = dict(os.environ, EMU_HOME=os.path.abspath("tools/gpuemu"), EMU_JIT_JOBS="2", EMU_HANG_SEC="30", **extra); env.setdefault("EMU_CACHE", os.path.abspath(f"{B}/cache")); env.setdefault("EMU_WORKERS", "4")
     t = time.time()
     try: p = subprocess.run([exe] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600); rc, out = p.returncode, p.stdout.decode(errors="replace")
     except subprocess.TimeoutExpired as e: rc, out = 124, (e.stdout or b"").decode(errors="replace")
