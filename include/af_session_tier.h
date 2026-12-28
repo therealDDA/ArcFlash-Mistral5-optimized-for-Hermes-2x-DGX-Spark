@@ -191,6 +191,7 @@ private:
     size_t     pages_per_buf_ = 1;
 
     std::atomic<bool> stop_{false}, ready_{false}, off_{false};
+    bool       no_memory_ = false;      // rank 1 without staging buffers
     std::atomic<uint64_t> epoch_{1};
 
     mutable std::mutex mu_;             // jobs, queues, index and page homes. Never held during I/O or GPU calls

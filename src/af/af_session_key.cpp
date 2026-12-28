@@ -113,6 +113,13 @@ void IdentityText::add(const std::string& name, const std::string& value) {
     text_ += '\n';
 }
 
+std::string text_digest(const std::string& text) {
+    Sha256 h;
+    h.update(text.data(), text.size());
+    const auto d = h.digest();
+    return hex(d.data(), 32);
+}
+
 std::string first_difference(const std::string& a, const std::string& b) {
     if (a == b) return "";
     size_t i = 0, line = 0;

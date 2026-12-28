@@ -1,22 +1,41 @@
 // The session tier with two ranks: byte equality after a restore, on a device whose work runs late, under cancels, damaged and
 // missing files, a full disk, eviction, a lost connection, power loss at every step, and SIGKILL of either process at every step.
-#include "af/sess_rig.h"
-#include "af/sess_testfs.h"
+#include "af_crc32c.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <deque>
+#include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
+#include <random>
 #include <set>
+#include <string>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+#define private public  // one test ends the pause after a failure
+#include "af_session_tier.h"
+#undef private
+#include "af/sess_rig.h"
+#include "af/sess_testfs.h"
 
 using namespace nc;
 using namespace sesstest;
 
 static int fails = 0;
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); std::fflush(stdout); if (++fails > 20) std::_Exit(1); } } while (0)
+#define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL %s:%d %s  ", __FILE__, __LINE__, #c); std::printf(" " __VA_ARGS__); std::printf("\n"); std::fflush(stdout); if (++fails > 20) std::_Exit(1); } } while (0)
 
 static int listen_local(int& port) {
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -659,10 +678,19 @@ static void refusals() {
     }
     {   // Without pinned memory the caller hears at once that nothing will come
         Pair p(1);
-        RigGpu::no_memory = true;
+        RigGpu::no_memory = 0;
         p.start();
-        RigGpu::no_memory = false;
+        RigGpu::no_memory = -1;
         CHECK(!p.d->wait_ready(1000) && p.d->off == 1);
+        CHECK(p.d->compute(prompt(1, 50)) >= 0);
+        p.verify();
+    }
+    {   // The same on rank 1. Rank 0 is told and does not wait for the end of its patience
+        Pair p;
+        RigGpu::no_memory = 1;
+        p.start();
+        RigGpu::no_memory = -1;
+        CHECK(!p.d->wait_ready(3000) && p.d->off == 1);
         CHECK(p.d->compute(prompt(1, 50)) >= 0);
         p.verify();
     }
@@ -692,6 +720,162 @@ static void refusals() {
     }
     for (int s : strangers) close(s);
     close(fd);
+}
+
+static int connect_local(int port) {
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(static_cast<uint16_t>(port));
+    CHECK(connect(s, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0);
+    return s;
+}
+// A message as the tier sends it
+static std::vector<uint8_t> message(uint32_t type, const std::vector<uint8_t>& body, uint32_t len) {
+    struct { uint32_t magic, type; uint64_t job; uint32_t len, crc; } h{0x31544641, type, 0, len, 0};
+    h.crc = crc32c(body.data(), body.size(), crc32c(&h, 20));
+    std::vector<uint8_t> m(24 + body.size());
+    std::memcpy(m.data(), &h, 24);
+    if (!body.empty()) std::memcpy(m.data() + 24, body.data(), body.size());
+    return m;
+}
+static std::string drain_socket(int s, int ms) {
+    std::string got;
+    char buf[4096];
+    for (;;) {
+        struct pollfd f = {s, POLLIN, 0};
+        if (poll(&f, 1, ms) <= 0) return got;
+        const ssize_t n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) return got;
+        got.append(buf, static_cast<size_t>(n));
+    }
+}
+
+// Anybody on the network can connect to rank 0, and the messages are not encrypted. Neither what a rank is started with nor what users
+// wrote may be in them, and nobody can keep the tier from starting by talking slowly.
+static void strangers() {
+    const std::string secret = "NC_SOMETHING=do-not-tell";
+    auto tell = [&](TierConfig& c) { c.identity = [secret](std::string& a, std::string& b) { a = "P=16\n"; b = secret; return std::string(); }; };
+    {   // One that speaks the protocol but has other settings
+        int port;
+        const int fd = listen_local(port);
+        MemFs a;
+        a.mkdir("/s");
+        TierConfig c = config(0, 2, "/s", &a, fd, port);
+        tell(c);
+        Driver d(c, nullptr);
+        ByteOut o;
+        o.str("P=17\n");
+        o.str("mine");
+        o.str("");
+        const int s = connect_local(port);
+        const auto m = message(1, o.b, static_cast<uint32_t>(o.b.size()));
+        CHECK(::send(s, m.data(), m.size(), 0) == static_cast<ssize_t>(m.size()));
+        const std::string got = drain_socket(s, 3000);
+        CHECK(got.size() > 24 && got.find("do-not-tell") == std::string::npos && got.find("NC_SOMETHING") == std::string::npos, "%zu bytes", got.size());
+        close(s);
+        d.me->tier.stop();
+        close(fd);
+    }
+    {   // One that stands in the place of rank 0
+        int port;
+        const int fd = listen_local(port);
+        MemFs b;
+        b.mkdir("/s");
+        TierConfig c = config(1, 2, "/s", &b, -1, port);
+        tell(c);
+        Follower f(c);
+        const int s = accept(fd, nullptr, nullptr);
+        const std::string got = drain_socket(s, 1000);
+        CHECK(got.size() > 24 && got.find("do-not-tell") == std::string::npos, "%zu bytes", got.size());
+        close(s);
+        close(fd);
+    }
+    {   // One that sends a long message byte by byte
+        int port;
+        const int fd = listen_local(port);
+        const int s = connect_local(port);
+        const auto m = message(1, {}, 1u << 20);
+        CHECK(::send(s, m.data(), m.size(), 0) == static_cast<ssize_t>(m.size()));
+        std::atomic<bool> end{false};
+        std::thread drip([&] { while (!end && ::send(s, "x", 1, MSG_NOSIGNAL) == 1) std::this_thread::sleep_for(std::chrono::milliseconds(20)); });
+        MemFs a, b;
+        a.mkdir("/s");
+        b.mkdir("/s");
+        {
+            Follower f(config(1, 2, "/s", &b, -1, port));
+            Driver d(config(0, 2, "/s", &a, fd, port), [&](const Cmd& c) { f.push(c); });
+            CHECK(d.wait_ready(9000));
+        }
+        end = true;
+        drip.join();
+        close(s);
+        close(fd);
+    }
+    {   // After a restart the ranks agree on what stays. Only rank 0 knows the text
+        Pair p;
+        p.start();
+        CHECK(p.d->wait_ready());
+        std::vector<int32_t> a = prompt(1, 40);
+        const int32_t mark[3] = {0x5EC2E7, 0x5EC2E8, 0x5EC2E9};
+        std::copy(mark, mark + 3, a.end() - 3);
+        CHECK(p.d->persist(p.d->compute(a)) && p.d->settle());
+        p.restart();
+        CHECK(p.d->me->tier.stats().checkpoints == 1);
+        p.stop();
+        for (int r = 0; r < 2; ++r) {
+            int with = 0;
+            for (const auto& n : p.fs[r]->files()) {
+                const auto& v = *p.fs[r]->contents(n);
+                with += std::search(v.begin(), v.end(), reinterpret_cast<const uint8_t*>(mark), reinterpret_cast<const uint8_t*>(mark + 3)) != v.end();
+            }
+            CHECK((with > 0) == (r == 0), "rank %d has the text in %d files", r, with);
+        }
+    }
+}
+
+// Holds the files of one kind back at their last step, without the lock of the file system
+struct GateFs : MemFs {
+    std::atomic<bool> hold{false}, waits{false};
+    int rename(const std::string& a, const std::string& b) override {
+        while (hold && b.find("/ckpt/") != std::string::npos) { waits = true; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        return MemFs::rename(a, b);
+    }
+};
+
+// While a checkpoint is being written, a read finds a segment damaged that this checkpoint shares. It must not be stored.
+static void damaged_meanwhile() {
+    for (int rank = 0; rank < 2; ++rank) {
+        Pair p;
+        auto* gate = new GateFs;
+        gate->mkdir("/s");
+        p.fs[0].reset(gate);
+        p.start();
+        CHECK(p.d->wait_ready());
+        const auto a = prompt(1, 100), b = plus(a, 2, 60);
+        const int ea = p.d->compute(a);
+        CHECK(p.d->persist(ea) && p.d->settle() && p.tidy(2));
+        for (const auto& n : p.fs[rank]->files()) if (n.find("/seg/") != std::string::npos) (*p.fs[rank]->contents(n))[SESS_BLOCK + 77] ^= 1;
+        const int eb = p.d->compute(b, ea);
+        gate->hold = true;
+        CHECK(p.d->persist(eb));
+        CHECK(p.d->wait([&] { return p.d->entries[eb].job == 0 && gate->waits; }));  // copied, and not yet stored
+        for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
+        CHECK(p.d->restore(a) >= 0);
+        CHECK(p.d->wait([&] { return p.d->n_failed == 1; }), "%d restored", p.d->n_restored);
+        gate->hold = false;
+        CHECK(p.d->settle());
+        CHECK(p.d->n_stored == 1 && p.d->n_not_stored == 1, "%d stored, %d not", p.d->n_stored, p.d->n_not_stored);
+        CHECK(p.d->me->tier.stats().checkpoints == 0 && p.d->me->tier.stats().segments == 0);
+        CHECK(p.tidy(0));
+        // Later it is stored with files of its own
+        { std::lock_guard<std::mutex> lk(p.d->me->tier.mu_); p.d->me->tier.failures_ = 0; }
+        CHECK(p.d->persist(p.d->compute(b)) && p.d->settle());
+        for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
+        CHECK(p.d->restore(b) >= 0 && p.d->settle() && p.d->n_restored == 1);
+        p.verify();
+    }
 }
 
 // Random work with small budgets, damaged files and cancels. Every restore is compared byte for byte.
@@ -970,6 +1154,8 @@ int main(int argc, char** argv) {
     part("ordering", ordering);
     part("connection", dead_connection);
     part("refusals", refusals);
+    part("strangers", strangers);
+    part("damaged meanwhile", damaged_meanwhile);
     part("power loss", [&] { power_loss(scale > 1 ? 1 : 5); });
     part("soak", [&] { for (unsigned s = 1; s <= 3; ++s) soak(2 * scale, s); });
     std::printf(fails ? "test_af_session_tier: %d FAILED\n" : "test_af_session_tier: ok\n", fails);

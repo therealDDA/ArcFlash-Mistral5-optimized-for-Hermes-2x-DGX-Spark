@@ -59,6 +59,8 @@ public:
 private:
     std::string text_;
 };
+// SHA-256 of a text in hex, to compare what should not be shown
+std::string text_digest(const std::string& text);
 // First line in which two identity texts differ, as "a | b", or ""
 std::string first_difference(const std::string& a, const std::string& b);
 
