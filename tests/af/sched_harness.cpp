@@ -964,6 +964,80 @@ static void burst_again() {
     CHECK(first == 3 && b.e->af_held_rounds_ == 3, "%ld and %ld rounds without a decode step", first, b.e->af_held_rounds_ - first);
 }
 
+// Two bursts with an idle engine in between. The replies of the first one get only a few steps, but nobody is left to whom the engine
+// owes decode time, so the second burst is read at once as well.
+static void burst_after_idle() {
+    Bench b(8);
+    const auto one = shorts(2280, 4, 2), two = shorts(2290, 4, 2);
+    const auto r1 = submit_all(b, one);
+    b.start();
+    b.wait(r1);
+    for (bool idle = false; !idle; usleep(1000)) { std::lock_guard<std::mutex> l(b.e->queue_mu_); idle = b.e->active_sessions_ == 0; }
+    usleep(100000);  // the scheduler waits for requests now
+    const long first = b.e->af_held_rounds_;
+    std::atomic<bool> hit{false}, sent{false};
+    toy_on_block = [&](int, int, int, int) { if (!hit.exchange(true)) while (!sent) std::this_thread::yield(); };
+    const auto r2 = submit_all(b, two);
+    sent = true;
+    b.wait(r2);
+    b.finish();
+    toy_on_block = nullptr;
+    for (size_t i = 0; i < one.size(); ++i) { b.expect(one[i], *r1[i]); b.expect(two[i], *r2[i]); }
+    print_starts("first burst", r1);
+    print_starts("second burst", r2);
+    CHECK(first == 3 && b.e->af_held_rounds_ - first == 3, "%ld and %ld rounds without a decode step", first, b.e->af_held_rounds_ - first);
+}
+
+// The clock instead of nominal times. A block takes 20 ms for 1,000 rows, far more than the estimate before the first measurement. Every
+// prompt has a turn boundary, so none of them runs in one piece. Two prompts take 0.31 s at least, a third one cannot end within 0.45 s.
+static void burst_limit_clock() {
+    Bench b(8);
+    toy_slow_us = 20000;
+    std::vector<Ask> asks(6);
+    for (int i = 0; i < 6; ++i) { asks[i].prompt = text(2500 + i, 699) + std::vector<int>{3} + text(2510 + i, 283); asks[i].max_tokens = 4; asks[i].stop = {-1}; }
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("six prompts of two parts", rs);
+    int held = -1;
+    for (const auto& r : rs) held += r->s_first == 0;
+    CHECK(held <= 2 && b.e->af_held_rounds_ >= 1, "the first reply stood still for %d prompts", held);
+}
+
+// The engine is told to stop while the replies stand still.
+static void burst_stop() {
+    Bench b(8);
+    auto asks = shorts(2520, 6);
+    asks[2].hook = [&b] { b.stop = true; };
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait({rs[0], rs[1], rs[2]}, 20);
+    b.finish();
+    CHECK(b.e->af_held_rounds_ == 2, "%ld rounds without a decode step", b.e->af_held_rounds_);
+    for (int i = 0; i < 6; ++i) CHECK(rs[i]->done && rs[i]->toks.size() == (i < 3 ? 1u : 0u), "request %d", i);
+}
+
+// A prompt with a picture arrives in the middle of a burst, and short prompts arrive while a long chunk is paused.
+static void burst_picture() {
+    Bench b(6);
+    auto asks = shorts(2530, 5, 60);
+    ToyImage x;
+    x.height = x.width = 56;
+    x.rgb.resize(3 * 56 * 56);
+    for (size_t i = 0; i < x.rgb.size(); ++i) x.rgb[i] = 0.25f + static_cast<float>(i % 89) / 200.0f;
+    asks[2].prompt = text(2540, 500) + std::vector<int>(4, TOY_IMG) + text(2541, 60);
+    asks[2].images = {x};
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("five prompts, the third one with a picture", rs);
+    CHECK(rs[4]->s_first == 0);
+}
+
 // The pool has room for two of three prompts. The third one waits for pages, and the replies go on. When one of them has ended there is room,
 // and then the other one stands still for the two chunks of the third prompt. Held back all the time it would be hundreds of rounds.
 static void burst_no_pages() {
@@ -1146,6 +1220,11 @@ static std::vector<Case>& cases() {
         {"burst_stream", nullptr, HOLD "60000", "", burst_stream},
         {"burst_beside_reply", nullptr, HOLD "4000", "", burst_beside_reply},
         {"burst_again", nullptr, HOLD "4000", "", burst_again},
+        {"burst_after_idle", nullptr, HOLD "4000", "", burst_after_idle},
+        {"burst_limit_clock", nullptr, "AF_PF_BURST_HOLD_MS=450 AF_TURN_TAIL=1", "", burst_limit_clock},
+        {"burst_stop", nullptr, HOLD "4000", "", burst_stop},
+        {"burst_picture", nullptr, HOLD "4000", "", burst_picture},
+        {"burst_yield_mix", nullptr, HOLD "4000 AF_PREFILL_YIELD=1", "", prefill_yield_mix},
         {"burst_no_pages", nullptr, HOLD "60000 AF_ADMIT_PAGES=0 NC_KV_POOL_PAGES=12", "", burst_no_pages},
         {"burst_leaves", nullptr, HOLD "4000", "", burst_leaves},
         {"burst_sizes", "AF_PF_BURST_HOLD_MS=0", HOLD "4000", "", burst_sizes},
