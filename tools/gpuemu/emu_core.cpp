@@ -100,7 +100,7 @@ void report(int fatal_kind, const char* fmt, ...) {
     if (fatal_kind) {
         u64 n = ++n_errors;
         if (n <= 200) std::fprintf(stderr, "[gpuemu] ERROR %s\n", buf);
-        if (opt.fatal) { std::fflush(stderr); std::_Exit(97); }
+        if (opt.fatal) { std::fflush(stdout); std::fflush(stderr); std::_Exit(97); }
     } else {
         ++n_warnings; std::fprintf(stderr, "[gpuemu] warning %s\n", buf);
     }
@@ -665,7 +665,7 @@ static void summary() {
         if (all.size() != n) { std::string t = opt.manifest + "." + std::to_string(getpid()); { std::ofstream f(t); for (auto& s : all) f << s << "\n"; } rename(t.c_str(), opt.manifest.c_str()); }
     }
     if (opt.order) order_summary();
-    if (n_errors) { std::fprintf(stderr, "[gpuemu] %llu checker errors\n", (unsigned long long)n_errors.load()); std::fflush(stderr); std::_Exit(97); }
+    if (n_errors) { std::fprintf(stderr, "[gpuemu] %llu checker errors\n", (unsigned long long)n_errors.load()); std::fflush(stdout); std::fflush(stderr); std::_Exit(97); }
 }
 static int env_pick(const char* n, std::initializer_list<const char*> v, int d) {
     const char* e = getenv(n); if (!e || !*e) return d; int i = 0; for (auto* x : v) { if (!strcmp(x, e)) return i; i++; } die("bad value %s=%s", n, e);
