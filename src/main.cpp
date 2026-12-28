@@ -144,6 +144,7 @@ bool extract_json_images(const std::string& line, nc_shm_ring_t* shm_ring, std::
 }
 
 bool send_all(int fd, const std::string& s) {
+    if (nc::af_peer_failed()) return false; // [AF:AF_PEER_WATCH] blocking writer (off by default): no results of a lost run
     size_t sent = 0;
     while (sent < s.size()) {
         ssize_t n = send(fd, s.data() + sent, s.size() - sent, MSG_NOSIGNAL);
@@ -585,12 +586,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     };
                 } else {
                     creq.on_token = [cli](int tok) -> bool {
-                        if (nc::af_peer_failed()) return false; // [AF:AF_PEER_WATCH] this writer is off by default
                         std::string msg = "{\"token\":" + std::to_string(tok) + "}\n";
                         return send_all(cli, msg);
                     };
                     creq.on_done = [cli, forced](const nc::GenerationStats& stats) {
-                        if (nc::af_peer_failed()) return; // [AF:AF_PEER_WATCH]
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")
