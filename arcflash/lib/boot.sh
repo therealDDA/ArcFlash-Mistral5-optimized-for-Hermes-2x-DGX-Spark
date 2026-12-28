@@ -307,6 +307,11 @@ af_check_occupied() {
   done
   for p in "${ports0[@]}"; do
     if [[ "$mine" == 1 && ( "$p" != "$AF_PORT" || "$(af_pair_get http_port)" == "$AF_PORT" ) ]]; then continue; fi
+    # After a crash of the engines only the HTTP server is left. This start stops it before it uses the port.
+    if [[ "$p" == "$AF_PORT" && "$(af_pair_get http_port)" == "$AF_PORT" && -n "$(af_http_pids "$(af_pair_get run_dir)")" ]]; then
+      af_check INFO ports "the HTTP server of an earlier start still has port $p and will be replaced"
+      continue
+    fi
     if [[ "$p" == "$AF_PORT" ]] && af_leaving ""; then af_check INFO ports "port $p is in use by the model that leaves"; continue; fi
     af_check FAIL ports "port $p on this machine is in use"
   done

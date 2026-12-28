@@ -609,6 +609,18 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         write(p + ".new", json.dumps(c))
         os.replace(p + ".new", p)
 
+    def test_start_after_both_ranks_crashed(self):
+        """The HTTP server outlives its engine. Its port belongs to the pair that the next start replaces."""
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        first = json.load(open(f"{lab.state}/http"))["pid"]
+        self.ends(0, 1)
+        self.ends(1, 1)
+        os.kill(first, 0)
+        self.ok(lab.start("--no-smoke"))
+        self.assertRegex(lab.out, r"INFO +ports +the HTTP server of an earlier start still has port \d+")
+        self.assertNotEqual(json.load(open(f"{lab.state}/http"))["pid"], first)
+
     def test_a_rank_that_lost_the_other_one(self):
         """Exit code 75 (AF_EXIT_PEER_LOST): both ranks are started again, and the messages say which one failed first."""
         lab = self.lab
