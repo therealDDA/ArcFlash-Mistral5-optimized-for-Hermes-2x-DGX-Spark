@@ -308,6 +308,7 @@ static void disk_write_errors() {
     b.start();
     auto t = four_talks();
     turn(b, t, false);
+    for (int k = 0; k < 300 && disk_stats(b).write_failures == 0; ++k) usleep(10000);
     const TierStats s = disk_stats(b);
     CHECK(s.write_failures == 1, "%llu failures", (unsigned long long)s.write_failures);
     for (int i = 0; i < 4; ++i) t[i].next(2600 + i, 300);

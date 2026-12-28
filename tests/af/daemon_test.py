@@ -187,7 +187,8 @@ def tokens(s):
 
 
 def restart(disk, how):
-    """Ends the daemon with SIGTERM after a reply, or with SIGKILL while prefixes are written. The next one goes on from the files."""
+    """Ends the daemon with SIGTERM after a reply, or with SIGKILL: "kill" while the first prefix is written, "late" once one is stored.
+    The next daemon goes on from the files."""
     home = tempfile.mkdtemp()
     os.mkdir(home + "/files")
     os.mkdir(home + "/model")
@@ -206,7 +207,7 @@ def restart(disk, how):
         else:
             asked = [d.ask(p) for p in first]
             t0 = time.time()
-            while disk == "1" and d.health()["session_disk"]["jobs"] == 0 and time.time() - t0 < 10:
+            while disk == "1" and d.health()["session_disk"]["jobs" if how == "kill" else "checkpoints"] == 0 and time.time() - t0 < 10:
                 pass
             d.p.kill()
             for s in asked:
@@ -231,13 +232,13 @@ def restart(disk, how):
         d.close()
     cached = [e.get("cached_tokens", 0) for _, e in later]
     same = all(a == b and len(a) > 0 for (a, _), (b, _) in zip(later, plain))
-    good = same and (disk == "0" or how == "kill" or all(c >= 6000 for c in cached)) and (disk == "1" or cached == [0, 0])
+    good = same and (disk == "0" or how == "kill" or (all if how == "term" else any)(c >= 6000 for c in cached)) and (disk == "1" or cached == [0, 0])
     return good, f"found {cached} of [6200, 6200] tokens, same text: {same}, {len(left)} files, {report.get('checkpoints')} checkpoints"
 
 
-for disk, how in (("0", "term"), ("1", "term"), ("0", "kill"), ("1", "kill"), ("1", "kill"), ("1", "kill")):
+for disk, how in (("0", "term"), ("1", "term"), ("0", "kill"), ("1", "kill"), ("1", "kill"), ("1", "late"), ("1", "late")):
     ok, text = restart(disk, how)
     bad += not ok
-    print(f"{'ok   ' if ok else 'WRONG'} restart      AF_SESSION_DISK={disk} SIG{how.upper():18} {text}", flush=True)
+    print(f"{'ok   ' if ok else 'WRONG'} restart      AF_SESSION_DISK={disk} {dict(term="SIGTERM", kill="SIGKILL", late="SIGKILL after a write")[how]:22} {text}", flush=True)
 print("daemon tests:", "failed" if bad else "passed")
 sys.exit(1 if bad else 0)
