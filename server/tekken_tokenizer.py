@@ -261,12 +261,17 @@ class TekkenTokenizer:
 
         mc_msgs = []
         paired = pair_tool_results(messages)
-        # Assistant turns after the conversation's last user turn keep their reasoning (reasoning_content or reasoning),
-        # as Anthropic keeps thinking within a tool loop and drops it across user turns. A user message right after
-        # tool results belongs to that loop (clients add text such as reminders beside their results). Without this a
-        # model that always thinks lost its reasoning after every tool call and started its analysis over
-        turn_start = max((i for i, x in enumerate(paired)
-                          if x.get("role") == "user" and not (i and paired[i - 1].get("role") == "tool")), default=-1)
+        # Keep client-supplied reasoning (`reasoning_content` / `reasoning`) across all assistant turns by default
+        # so multi-turn prompts stay exact token prefixes of earlier turns (preserving hybrid GDP + KV prefix cache
+        # hits across user turns and long tool loops). Clients that want older reasoning dropped can omit it from
+        # earlier messages, or operators can set NC_DROP_OLD_REASONING=1 to drop reasoning before the last non-tool
+        # user turn (trading cross-turn prefix cache hits for fewer context tokens).
+        drop_old_reasoning = os.environ.get("NC_DROP_OLD_REASONING", "0") == "1"
+        turn_start = (
+            max((i for i, x in enumerate(paired)
+                 if x.get("role") == "user" and not (i and paired[i - 1].get("role") == "tool")), default=-1)
+            if drop_old_reasoning else -1
+        )
         for mi, m in enumerate(paired):
             role = m.get("role", "user")
             content = m.get("content", "")

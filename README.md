@@ -370,6 +370,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_DEFAULT_MAX_TOKENS` / `NC_MAX_OUTPUT_TOKENS` | *(unset)* | Reply cap for requests that send no `max_tokens` (CLI: `--max-output-tokens`; unset: the rest of the context window) |
 | `NC_DEFAULT_REASONING_EFFORT` | `high` | Default reasoning effort when omitted (`low`, `high`, `max`, or `none`) |
 | `NC_DIRECT_PREFIX_CACHE` | `1` | Snapshot the hybrid prefix before transient `[THINK][/THINK]` direct-answer markers (`0` to disable) |
+| `NC_DROP_OLD_REASONING` | `0` | Drop `reasoning_content`/`reasoning` from assistant turns before the last user turn (`0` keeps client-supplied reasoning for exact cross-turn prefix caching; `1` drops older reasoning) |
 | `NC_IPC_TIMEOUT` | `600` | Socket read timeout (seconds) for non-keepalive IPC requests |
 | `NC_W2_KMAJOR` | `1` | Single-copy `W2StripeK32` sparse ReLU² MoE W2 |
 | `NC_DSA_SHARED_PREFIX` | `1` | CUDA-graph-safe 4-query shared-prefix DSA scorer |

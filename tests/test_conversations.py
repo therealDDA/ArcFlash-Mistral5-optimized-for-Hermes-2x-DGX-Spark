@@ -390,12 +390,41 @@ class ConversationsTest(unittest.TestCase):
                 self.assertEqual(status, 200, payload[:200])
                 self.assertIn("[THINK]CODEWORD-PELICAN[/THINK][TOOL_CALLS]get_weather", self.prompt(), f"{key} {len(tail)}")
 
-    def test_reasoning_before_the_last_user_turn_is_dropped(self):
+    def test_reasoning_across_user_turns_preserves_exact_token_prefix(self):
+        # Issue #36: keeping client-supplied reasoning across user turns keeps earlier prompts as exact token
+        # prefixes of follow-up turns so hybrid GDP+KV prefix caching hits even after long tool loops.
+        call1 = {**CALLED, "reasoning_content": "TOOL-THOUGHT-1"}
+        tool1 = {"role": "tool", "tool_call_id": "call_abc", "content": "sunny 25C"}
+        reply1 = {"role": "assistant", "content": "It is sunny.", "reasoning_content": "OLD-THOUGHT"}
+        user2 = {"role": "user", "content": "And tomorrow?"}
+        call2 = {**CALLED, "reasoning": "NEW-THOUGHT"}
+        tool2 = {"role": "tool", "tool_call_id": "call_abc", "content": "rain"}
+
+        history_steps = [
+            [USER],
+            [USER, call1, tool1],
+            [USER, call1, tool1, reply1, user2],
+            [USER, call1, tool1, reply1, user2, call2, tool2],
+        ]
+        prompts = []
+        for msgs in history_steps:
+            status, payload, _ = self.post(self.ok, messages=msgs, tools=[WEATHER])
+            self.assertEqual(status, 200, payload[:200])
+            prompts.append(list(self.engine.requests[-1]["prompt_ids"]))
+
+        for prev, nxt in zip(prompts, prompts[1:]):
+            self.assertEqual(nxt[:len(prev)], prev)
+        self.assertIn("[THINK]TOOL-THOUGHT-1[/THINK]", self.prompt())
+        self.assertIn("[THINK]OLD-THOUGHT[/THINK]", self.prompt())
+        self.assertIn("[THINK]NEW-THOUGHT[/THINK]", self.prompt())
+
+    def test_reasoning_before_the_last_user_turn_is_dropped_when_opted_in(self):
         old = {"role": "assistant", "content": "It is sunny.", "reasoning_content": "OLD-THOUGHT"}
         new = {**CALLED, "reasoning_content": "NEW-THOUGHT"}
         messages = [USER, old, {"role": "user", "content": "And tomorrow?"}, new,
                     {"role": "tool", "tool_call_id": "call_abc", "content": "rain"}]
-        status, payload, _ = self.post(self.ok, messages=messages, tools=[WEATHER])
+        with patch.dict(os.environ, {"NC_DROP_OLD_REASONING": "1"}):
+            status, payload, _ = self.post(self.ok, messages=messages, tools=[WEATHER])
         self.assertEqual(status, 200, payload[:200])
         self.assertNotIn("OLD-THOUGHT", self.prompt())
         self.assertIn("It is sunny.", self.prompt())
