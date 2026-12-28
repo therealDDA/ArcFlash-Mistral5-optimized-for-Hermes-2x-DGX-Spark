@@ -266,11 +266,10 @@ static void restore_evicts_source() {
     b.start();
     auto r1 = b.submit(first);
     b.wait({r1});
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the scheduler stores the reply after it has told the client
     for (const auto& gp : b.e->global_prefixes_) if (gp.len > 0) std::printf("  stored: %d tokens, %zu pages\n", gp.len, gp.pages.size());
     std::printf("  %d pages free\n", b.e->kv_pool_.free_page_count());
     Ask next;
-    next.prompt = first.prompt + std::vector<int>(r1->toks.begin(), r1->toks.end() - 1) + text(401, 20);
+    next.prompt = first.prompt + r1->toks + text(401, 20);
     next.max_tokens = 20;
     auto r2 = b.submit(next);
     b.wait({r2});
