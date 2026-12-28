@@ -76,6 +76,7 @@ A new kernel should pass, in this order: the default run, `EMU_LOCKSTEP=off`, `E
 | `EMU_DEVICES`, `EMU_MEM_GB` | 1, 119.7 | what the program sees (`run_ranks` raises the device count itself) |
 | `EMU_ATS` | 0 | 1: kernels may dereference plain host pointers, as on GB10. Such accesses are not bounds checked |
 | `EMU_JIT_JOBS` | 4 (`run.sh`: 2) | parallel kernel compilations |
+| `EMU_TRANSLATE_ONLY` | 0 | 1: compile the kernels of `EMU_MANIFEST` into the cache and exit instead of launching the first kernel. This is build work, it needs no emulator slot |
 | `EMU_KEEP_CPP`, `EMU_CXXFLAGS` | | keep the generated C++, add compiler flags |
 | `EMU_VERBOSE`, `EMU_PROFILE` | 0 | 1: log launches, print host time per kernel |
 | `EMU_HOME`, `EMU_CACHE`, `EMU_MANIFEST` | set by `run.sh` | where the translator, the kernel cache and the kernel list live |
