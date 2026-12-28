@@ -143,8 +143,15 @@ sw_check_all() {
     af_check FAIL ssh "$why"
   fi
   if [[ "$AF_OTHER_START $AF_OTHER_STOP $AF_OTHER_HOLD $AF_OTHER_RELEASE" =~ (^|[^[:alnum:]_./-])sudo[[:space:]] ]]; then
-    if setsid -w sudo -n true < /dev/null > /dev/null 2>&1; then af_check PASS sudo "works without a password"
-    else af_check FAIL sudo "asks for a password, and the swap runs without a terminal"; fi
+    if setsid -w sudo -n true < /dev/null > /dev/null 2>&1; then
+      af_check PASS sudo "works without a password"
+    else                                                # or only for some programs
+      why="$(setsid -w sudo -n -l < /dev/null 2>/dev/null | grep 'NOPASSWD:')"
+      for n in $(grep -oE 'sudo( +-[^ ]+)* +[^ ;|&)]+' <<< "$AF_OTHER_START;$AF_OTHER_STOP;$AF_OTHER_HOLD;$AF_OTHER_RELEASE" | awk '{print $NF}' | sort -u); do
+        if grep -qE "[/ ]${n##*/}([ ,]|$)" <<< "$why"; then af_check PASS sudo "$n works without a password"
+        else af_check FAIL sudo "$n asks for a password, and the swap runs without a terminal"; fi
+      done
+    fi
   fi
   [[ "$(timeout 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)" != "b true" ]] ||
     af_check FAIL session "systemd ends all processes at logout here (KillUserProcesses), a lost session would end the swap in the middle"
