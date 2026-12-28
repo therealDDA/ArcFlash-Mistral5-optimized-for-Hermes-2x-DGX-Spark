@@ -9,7 +9,7 @@ that loses is reported. Three name classes exist:
 
 An AF_ name that is in neither the launch table nor the registry is an error, with the closest known name as a hint.
 
-Subcommands: peek, resolve, overrides, messages, table, assign, get, args, env, http-env, digest, capacity, registry, coverage.
+Subcommands: peek, resolve, overrides, messages, table, assign, get, args, env, http-env, http-set, digest, capacity, registry, coverage.
 """
 from __future__ import annotations
 
@@ -175,9 +175,10 @@ SECRET = re.compile(r"(^|_)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)(_|$)"
 HTTP_ENV = (
     "API_KEY", "NC_API_KEY", "NC_ALLOW_LOCAL_IMAGES", "NC_ALLOW_REMOTE_IMAGES", "NC_MAX_BODY_BYTES", "NC_MAX_IMAGE_BYTES",
     "NC_DEFAULT_MAX_TOKENS", "NC_MAX_OUTPUT_TOKENS", "NC_DEFAULT_REASONING_EFFORT", "NC_THINKING_BUDGET", "NC_IPC_TIMEOUT",
-    "NC_DIRECT_PREFIX_CACHE", "NC_DROP_OLD_REASONING",
+    "NC_DIRECT_PREFIX_CACHE", "NC_DROP_OLD_REASONING", "NC_ALLOW_FALLBACK_TOKENIZER",
 )
 HTTP_ONLY = set(HTTP_ENV)
+HTTP_SWITCHES = ("NC_DROP_OLD_REASONING", "NC_ALLOW_FALLBACK_TOKENIZER")        # on with exactly 1, the server takes everything else as off
 CONTAINER_SESSION_DIR = "/sessions"
 
 
@@ -560,13 +561,24 @@ def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], preset
         if dead:
             warnings.append("set but never read by this engine: " + ", ".join(dead))
 
+    http = {n: pick(n)[1] for n in HTTP_ENV if pick(n)[1]}
+    http_set = {}
+    if neutral == "1" and "NC_DROP_OLD_REASONING" not in http:
+        # Neutral means upstream's prompts as well: the server of commit 8300e537 leaves the reasoning of earlier turns out. Once upstream
+        # has merged its pull request 42 its server keeps it, and this has to go.
+        http_set["NC_DROP_OLD_REASONING"] = "1"
+        notes.append("neutral mode sets NC_DROP_OLD_REASONING=1 for the HTTP server: upstream leaves the reasoning of earlier turns out of the prompt")
+    for n in HTTP_SWITCHES:
+        if n in http and pick(n)[0] not in ("", "0", "1"):
+            warnings.append(f"{n}={pick(n)[0]!r} does nothing, only 1 turns it on")
+
     changers = can_change({n: r["value"] for n, r in knobs.items()}, registry)
     if changers:
         notes.append("can change tokens: " + ", ".join(f"{t}, {knobs[t.split('=')[0]]['source']}" for t in changers))
 
     plan = {"schema": 1, "can_change": changers, "profile": prof, "about": preset.about, "unmeasured": preset.unmeasured, "neutral": int(neutral),
             "neutral_source": neutral_src, "settings": settings, "knobs": knobs, "passthrough": passthrough,
-            "skipped": skipped, "http": {n: pick(n)[1] for n in HTTP_ENV if pick(n)[1]},
+            "skipped": skipped, "http": http, "http_set": http_set,
             "errors": errors, "warnings": warnings, "notes": notes}
     if not any("is not a" in e or "must be" in e or "outside" in e for e in errors):
         _derive(plan, home, root)
@@ -808,7 +820,7 @@ def main(argv=None) -> int:
     p.add_argument("--name", required=True)
     for o in ("--cli", "--env", "--local"):
         p.add_argument(o)
-    for name in ("messages", "table", "assign", "get", "args", "env", "digest", "capacity", "http-env"):
+    for name in ("messages", "table", "assign", "get", "args", "env", "digest", "capacity", "http-env", "http-set"):
         q = sub.add_parser(name)
         q.add_argument("--plan", required=True)
         if name == "get":
@@ -908,6 +920,8 @@ def main(argv=None) -> int:
                 print(f"  {label:<22} {c[n]:>16,} B  {c[n] / GIB:>7.2f} GiB per rank")
     elif a.cmd == "http-env":
         _nul(plan["http"])
+    elif a.cmd == "http-set":
+        _nul(f"{n}={v}" for n, v in plan["http_set"].items())
     return 0
 
 

@@ -1,10 +1,16 @@
 """The test cases. A suite is written as "NAME" or "NAME case case...", a case as "32768" or "32768x3" (three repetitions).
 
   prefill   cold prompt, one token of reply          prefill 16384x3 32768x3 65536x2 131072x2 131105x1 262144x1
-  decode    N clients, 512 tokens each, prose        decode c1x3 c4x2 c8x2
+  decode    N clients, 512 tokens each, prose        decode c1x3 c4x2 c8x1
+            c1+program, c4+program: 512 tokens of source code from generated programming tasks with sample data
             c4@65536: each client's prompt is that long, all but its last 256 tokens are the same for all clients
+            c8+direct: the requests as the HTTP server sends them for an answer without thinking, with the hint that the last two tokens of the
+            prompt are not worth storing. c8+short: the same with prompts of 200 tokens. c8+system: a system prompt of about 600 tokens in front,
+            behind which AF_TURN_CKPT cuts the prompt
+            Two numbers: tok_s while all clients write, whole_tok_s from the first request to the last token, so that slow starts count
   mixed     three replies running, then a cold prompt of N tokens arrives
   late      a cold prompt of N tokens is being read, one second later a request with 200 tokens arrives
+  burst     three replies running, then N prompts of 200 tokens arrive together: their first tokens and the longest pause of the running replies
   fanout    N clients at once with a common prefix of 14,848 tokens and 1,000 tokens of their own
   sessions  N conversations of 12,000 tokens taking turns, the last turn edits text near the end
   needle    four codes hidden in N tokens
@@ -24,7 +30,7 @@
   paused    a cold prompt of N tokens, undisturbed and with six short requests that arrive while it is being read: the likelihood of a
             fixed text and a greedy reply, both compared between the two (needs AF_SCORE=1)
 
-prefill, decode, mixed, late, fanout and sessions measure speed and run in every visit. The others are checks and run once per arm.
+prefill, decode, mixed, late, burst, fanout and sessions measure speed and run in every visit. The others are checks and run once per arm.
 crosstalk needs nothing but ordinary requests, so it can judge upstream's engine too.
 """
 from __future__ import annotations
@@ -51,10 +57,11 @@ DECODE_TOK_S = {1: 50.2, 4: 111.7, 8: 140.0}
 
 DEFAULTS = {
     "prefill": "16384x3 32768x3 65536x2 131072x2 131105x1 262144x1",
-    "decode": "c1x3 c4x2 c8x2",
+    "decode": "c1x3 c4x2 c8x1 c4+direct c8+direct c8+short c8+system",
     "mixed": "65536x1",
     "late": "131072x1",
-    "fanout": "1 2 4 8",
+    "burst": "5",
+    "fanout": "2 4 8",              # one client alone is a cold prompt of 15,848 tokens, nearly prefill/16384
     "sessions": "4 8",
     "needle": "32768 131072",
     "exact": "100 2048 2049 16384 16385 32801 131105 repeat turns eight",
@@ -64,7 +71,7 @@ DEFAULTS = {
     "crosstalk": "8 24 prefix quit image queued",
     "paused": "32768 131072",
 }
-SPEED = ("prefill", "decode", "mixed", "late", "fanout", "sessions")
+SPEED = ("prefill", "decode", "mixed", "late", "burst", "fanout", "sessions")
 CHECKS = ("exact", "needle", "score", "agree", "long", "crosstalk", "paused")
 COMMANDS = ("score", "agree", "paused")     # need the socket commands of ArcFlash
 # What has to be tested before a knob that can change tokens is called good, by class and for knobs that need more than their class
@@ -73,15 +80,26 @@ QUALITY_OF = {"AF_PREFILL_YIELD": ("paused",), "AF_PF_CURSOR_TP2": ("paused",), 
 SETS = {     # names for several suites
     "quick": ["prefill 32768x2 131072x1", "decode c1x2 c4x1 c8x1"],
     "checks": ["exact 100 2048 2049 16385 32801 repeat turns", "needle 32768"],
-    "full": ["prefill", "decode", "mixed", "late", "fanout", "sessions", "exact", "needle", "score", "agree", "crosstalk", "paused"],
+    "full": ["prefill", "decode", "mixed", "late", "burst", "fanout", "sessions", "exact", "needle", "score", "agree", "crosstalk", "paused"],
 }
+NAMES = {"defaults": dict(DEFAULTS), "sets": dict(SETS)}      # what the names stand for in a new run, kept in its run.json
+# The same for a folder that does not say it: it was begun before there was burst and before decode had kinds
+OLDER = {"defaults": {**DEFAULTS, "decode": "c1x3 c4x2 c8x2", "fanout": "1 2 4 8"}, "sets": {**SETS, "full": [s for s in SETS["full"] if s != "burst"]}}
 # The numbers a verdict is made from: name of the metric and which direction is better
-MAIN = {"prefill": [("tok_s", "higher")], "decode": [("tok_s", "higher")], "mixed": [("stream_tok_s", "higher"), ("prefill_tok_s", "higher")],
-        "late": [("short_ttft_ms", "lower"), ("prefill_tok_s", "higher")], "fanout": [("last_ttft_ms", "lower")], "sessions": [("turn_ttft_ms", "lower")]}
-MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("whole_tok_s", "higher"), ("user_tok_s", "higher"), ("ttft_ms", "lower"), ("last_ttft_ms", "lower"), ("gap_p95_ms", "lower"), ("accept_pct", "higher")],
-        "mixed": [("gap_p95_ms", "lower")], "late": [], "fanout": [("median_ttft_ms", "lower"), ("computed", "lower")], "sessions": [("computed", "lower")]}
+MAIN = {"prefill": [("tok_s", "higher")], "decode": [("tok_s", "higher"), ("whole_tok_s", "higher")], "mixed": [("stream_tok_s", "higher"), ("prefill_tok_s", "higher")],
+        "late": [("short_ttft_ms", "lower"), ("prefill_tok_s", "higher")], "burst": [("last_ttft_ms", "lower"), ("pause_ms", "lower")], "fanout": [("last_ttft_ms", "lower")],
+        "sessions": [("turn_ttft_ms", "lower")]}
+MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("user_tok_s", "higher"), ("ttft_ms", "lower"), ("last_ttft_ms", "lower"), ("gap_p95_ms", "lower"), ("accept_pct", "higher")],
+        "mixed": [("gap_p95_ms", "lower"), ("gap_max_ms", "lower")], "late": [], "burst": [("median_ttft_ms", "lower"), ("stream_tok_s", "higher")],
+        "fanout": [("median_ttft_ms", "lower"), ("computed", "lower")], "sessions": [("worst_ttft_ms", "lower"), ("computed", "lower")]}
+# decode: these count only while all clients write. A window shorter than this share of a reply says nothing
+COMMON_RATE, WINDOW = ("tok_s", "gap_p95_ms"), 0.25
+# decode: (tokens of a prompt, tokens of its reply) by kind. Startup cases use shorter replies.
+ASKS = {"": (1000, 512), "program": (1024, 512), "direct": (1000, 256), "short": (200, 128), "system": (1000, 256)}
+SYSTEM = 600
 
 PREFIX, TAIL = 14848, 1000
+RUNNING = 3                                                     # replies that a burst meets
 KINDS = ("prefix", "quit", "image", "queued")                   # of crosstalk
 SIZES = (25, 1500, 60, 3000, 150, 2100, 400, 900)               # its prompts, short ones next to long ones
 BURSTS, COMMON, OPENER, REPLY = 3, 2560, 18432, 32               # the opener is longer than one chunk
@@ -162,8 +180,20 @@ def prefill(n: int, reps: int) -> Case:
     return case
 
 
-def decode(n: int, reps: int, context=0, tokens=512) -> Case:
-    name = f"decode/c{n}" + (f"@{context}" if context else "")
+def apart(r: dict) -> str:
+    """Why the common rate of one repetition of decode does not count, or nothing. Works on every record that was ever written."""
+    m = r["metrics"]
+    if "tok_s" not in m:
+        return "the first reply ended before the last one began"
+    if "window_s" not in m:             # older records
+        return ""
+    reply = r["generated_tokens"] / len(r["token_sha256"]) / m["user_tok_s"]
+    return f"all clients wrote together for only {m['window_s']:.1f} s" if m["window_s"] < WINDOW * reply else ""
+
+
+def decode(n: int, reps: int, context=0, kind="") -> Case:
+    name, (size, tokens) = f"decode/c{n}" + (f"@{context}" if context else "") + (f"+{kind}" if kind else ""), ASKS[kind]
+    hint = {"cache_before_suffix": 2} if kind in ("direct", "short") else {}
 
     def run(c, rep):
         common, first = [], 0
@@ -171,29 +201,29 @@ def decode(n: int, reps: int, context=0, tokens=512) -> Case:
             common = c.prompts[f"{name}/{rep}/common"]
             s = ec.ask(c.sock, ec.Stream(common, 1), case.limit)        # stored once, so that the clients do not all read it
             first = s.done["prompt_tokens"]
-        ss = [ec.Stream(common + c.prompts[f"{name}/{rep}/{i}"], tokens, 0.6, 1000 * rep + i) for i in range(n)]
+        ss = [ec.Stream(common + c.prompts[f"{name}/{rep}/{i}"], tokens, 0.6, 1000 * rep + i, **hint) for i in range(n)]
         ec.drive(c.sock, ss, case.limit)
         r = result(name, ss, cold=not context)
         r["prompt_tokens"] += first
-        m = r["mtp"]
-        # The whole time from the first request to the last token. It always exists, and slow starts of the later clients count in it.
-        r["metrics"] = {"whole_tok_s": sum(len(s.at) for s in ss) / (max(s.at[-1] for s in ss) - min(s.sent for s in ss)),
+        m, w = r["mtp"], {}
+        if max(s.at[0] for s in ss) < min(s.at[-1] for s in ss):
+            w = stats.decode_window([s.at for s in ss])
+            w = {k: w[k] for k in ("tok_s", "gap_p95_ms", "window_s")}
+        # whole_tok_s covers the time from the first request to the last token. It always exists, reading the prompts and slow starts of the later clients count in it.
+        r["metrics"] = {**w, "whole_tok_s": sum(len(s.at) for s in ss) / (max(s.at[-1] for s in ss) - min(s.sent for s in ss)),
                         "user_tok_s": stats.median([(len(s.at) - 1) / (s.at[-1] - s.at[0]) for s in ss]),
                         "ttft_ms": stats.median([s.ttft_ms for s in ss]), "last_ttft_ms": max(s.ttft_ms for s in ss),
                         "accept_pct": 100 * m["accepted"] / m["drafted"] if m["drafted"] else 0.0}
-        if max(s.at[0] for s in ss) < min(s.at[-1] for s in ss):
-            w = stats.decode_window([s.at for s in ss])
-            r["metrics"] |= {"tok_s": w["tok_s"], "gap_p95_ms": w["gap_p95_ms"], "window_s": w["window_s"]}
-        else:
-            c.warn(f"{name}: the first reply ended before the last one began ({r['metrics']['last_ttft_ms'] / 1000:.1f} s), so there is no common rate")
         return [r]
-    chat = {"kind": "chat", "tokens": 1000}
+    chat = {"kind": "program" if kind == "program" else "chat", "tokens": size}
     if context:
         chat = {"kind": "piece", "tokens": 256}
+    if kind == "system":
+        chat["system"] = SYSTEM         # another one for each client, so that nothing is stored and every prompt is cut
     wants = {f"{name}/{k}/{i}": {**chat, "seed": f"{name}/{k}/{i}", "topic": k * n + i} for k in range(reps) for i in range(n)}
     if context:
         wants |= {f"{name}/{k}/common": {"kind": "text", "tokens": context - 256, "seed": f"{name}/{k}/common"} for k in range(reps)}
-    case = Case("decode", name, reps, decode_seconds(n, tokens) + (context + n * 1000) / PREFILL_TOK_S, run, wants)
+    case = Case("decode", name, reps, decode_seconds(n, tokens) + (context + n * (size + chat.get("system", 0))) / PREFILL_TOK_S, run, wants)
     return case
 
 
@@ -231,6 +261,28 @@ def late(n: int, reps: int) -> Case:
         return [r]
     wants = {f"{name}/{k}/{w}": {"kind": "text", "tokens": t, "seed": f"{name}/{k}/{w}"} for k in range(reps) for w, t in (("big", n), ("short", 200))}
     case = Case("late", name, reps, n / PREFILL_TOK_S + 2, run, wants)
+    return case
+
+
+def burst(n: int, reps: int) -> Case:
+    name, tokens, answer = f"burst/{n}", 512, 64
+
+    def run(c, rep):
+        ss = [ec.Stream(c.prompts[f"{name}/{rep}/running/{i}"], tokens, 0.6, 50 + i, cache_before_suffix=2) for i in range(RUNNING)]
+        new = [ec.Stream(c.prompts[f"{name}/{rep}/{i}"], answer, 0.6, 80 + i, cache_before_suffix=2) for i in range(n)]
+        ready = lambda: all(len(s.at) >= 32 for s in ss)
+        ec.drive(c.sock, ss, case.limit, later=[(s, ready) for s in new])
+        r = result(name, [*ss, *new])
+        t0, t1, tt = min(s.sent for s in new), max(s.at[0] for s in new), [s.ttft_ms for s in new]
+        # every pause that touches the time from the arrival to the last first token. A reply that ends first ends its part
+        pauses = [b - a for s in ss for a, b in zip(s.at, s.at[1:]) if b > t0 and a < t1]
+        r["metrics"] = {"last_ttft_ms": max(tt), "median_ttft_ms": stats.median(tt), "stream_tok_s": sum(t0 < t <= t1 for s in ss for t in s.at) / (t1 - t0)}
+        if pauses:
+            r["metrics"]["pause_ms"] = 1000 * max(pauses)
+        return [r]
+    wants = {f"{name}/{k}/running/{i}": {"kind": "chat", "tokens": 1000, "seed": f"{name}/{k}/running/{i}", "topic": i} for k in range(reps) for i in range(RUNNING)}
+    wants |= {f"{name}/{k}/{i}": {"kind": "chat", "tokens": 200, "seed": f"{name}/{k}/{i}", "topic": RUNNING + i} for k in range(reps) for i in range(n)}
+    case = Case("burst", name, reps, decode_seconds(RUNNING, tokens) + decode_seconds(n, answer) + (RUNNING * 1000 + n * 200) / PREFILL_TOK_S, run, wants)
     return case
 
 
@@ -589,6 +641,12 @@ def paused(n: int, _reps=1) -> Case:
 
 
 # ---- parsing ----------------------------------------------------------------------------------------------------------------------------
+def stand_for(names: dict):
+    """Sets what a suite without cases and the names of SETS stand for. A run that goes on needs the cases it was begun with, whatever is the default by now."""
+    DEFAULTS.update(names["defaults"])
+    SETS.update(names["sets"])
+
+
 def expand(specs: list) -> list[Case]:
     """["prefill 32768x2", "decode", "quick"] -> cases. A suite named twice takes the cases of the first entry only once each."""
     flat: list[str] = []
@@ -609,20 +667,24 @@ def expand(specs: list) -> list[Case]:
         else:
             items = []
             for w in words:
-                m = re.fullmatch(r"(c?)(\d+)(?:@(\d+))?(?:x(\d+))?", w)
-                if not m or bool(m[1]) != (suite == "decode") or (m[3] and suite not in ("decode", "score", "agree")) or int(m[2]) < 1 or int(m[4] or 1) < 1:
+                m = re.fullmatch(r"(c?)(\d+)(?:@(\d+))?(?:x(\d+))?" if "+" not in w else r"(c)(\d+)()\+([a-z]+?)(?:x(\d+))?", w)
+                kind = m[4] if m and "+" in w else ""
+                reps = m and int(m[m.re.groups] or 1)
+                if (not m or bool(m[1]) != (suite == "decode") or (m[3] and suite not in ("decode", "score", "agree")) or int(m[2]) < 1 or reps < 1 or kind not in ASKS):
                     raise ValueError(f"{suite}: cannot read the case {w!r}")
-                items.append((int(m[2]), int(m[4] or 1), *([int(m[3])] if m[3] else [])))
+                items.append((int(m[2]), reps, *([int(m[3])] if m[3] else [0, kind] if kind else [])))
             if suite == "needle":
                 cases = [needle([i[0] for i in items])]
             elif suite == "long":
                 cases = [long(i[0]) for i in items]
             else:
-                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "fanout": fanout, "sessions": sessions, "score": score, "agree": agree, "paused": paused}[suite](*i) for i in items]
+                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "burst": burst, "fanout": fanout, "sessions": sessions, "score": score, "agree": agree, "paused": paused}[suite](*i) for i in items]
         for c in cases:
             out.setdefault(c.name, c)
     return list(out.values())
 
 
-def matches(case: str, patterns: list) -> bool:
-    return any(fnmatch.fnmatchcase(case, p) for p in patterns)
+def matches(case: str, patterns: list, metric="") -> bool:
+    """Whether a pattern names the case. "decode/c8" covers "decode/c8+direct" too, "decode/* whole_tok_s" only this number of the cases."""
+    names = [case, *([case.partition("+")[0]] if case.startswith("decode/") else [])]
+    return any(fnmatch.fnmatchcase(n, p) or metric and fnmatch.fnmatchcase(f"{n} {metric}", p) for n in names for p in patterns)

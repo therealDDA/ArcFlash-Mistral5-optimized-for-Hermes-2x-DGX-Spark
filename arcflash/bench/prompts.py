@@ -8,7 +8,8 @@ Runs as a separate program with the server's python, because the tokenizer needs
 
 Kinds: text     prose from the sentence templates below, exactly N tokens, starts with BOS and a salt of 64 tokens that no other seed shares
        piece    the same without BOS and salt, to be appended to something
-       chat     a writing task with notes, about N tokens, in the chat format
+       chat     a writing task with notes, about N tokens, in the chat format. "system": M puts a system prompt of about M tokens in front
+       program  a programming task with synthetic input records, at most N tokens in the chat format
        needle   about N tokens of prose in the chat format with NEEDLES at DEPTHS and a question that asks for all of them
        code     a message of about N tokens that begins with a code word of its own and ends with the request to repeat it. "word" is the
                 number of the code word, "common": [N, seed] puts N tokens in front that other messages share, "colour": "red" adds a
@@ -105,6 +106,8 @@ class Words:
 
     def encode_chat(self, messages, reasoning_effort="low"):
         ids, images = [1, 3], []
+        if len(messages) > 1:                               # a system prompt
+            ids[1:1] = [17, *self.encode_text(messages[0]["content"]), 18]
         for part in messages[-1]["content"] if isinstance(messages[-1]["content"], list) else [{"type": "text", "text": messages[-1]["content"]}]:
             if part["type"] == "text":
                 ids += self.encode_text(part["text"])
@@ -127,9 +130,9 @@ def pieces(tok, r: random.Random, n: int) -> list[int]:
     return out[:n]
 
 
-def direct(tok, content) -> tuple[list, list]:
+def direct(tok, content, system="") -> tuple[list, list]:
     """(token ids, pictures) of a message that is answered without thinking first, as the HTTP server sends it for reasoning_effort "none"."""
-    ids, images = tok.encode_chat([{"role": "user", "content": content}], reasoning_effort="low")
+    ids, images = tok.encode_chat([*([{"role": "system", "content": system}] if system else []), {"role": "user", "content": content}], reasoning_effort="low")
     return [*ids, *tok.empty_thinking_block()], images
 
 
@@ -169,6 +172,46 @@ def code(tok, want: dict, r: random.Random) -> list[int] | dict:
     return {"ids": ids, "images": [one_colour(*x) for x in images]}
 
 
+def program(tok, r, n, topic):
+    """Public programming tasks with fresh sample data. No client data or saved replies."""
+    tasks = (
+        ("Python", "Merge overlapping intervals per station, taking the maximum load at each minute. "
+         "Emit consecutive spans of equal load, omitting gaps. Use a sweep line, never a per-minute array."),
+        ("C++17", "Pick non-overlapping jobs of maximum total load per station. Use weighted interval scheduling. "
+         "Recover the chosen jobs and resolve ties in favour of fewer jobs, then the earliest finish."),
+        ("Go", "Find the earliest minute of peak total load for each station, and the duration of all spans at that peak. "
+         "Handle simultaneous starts and finishes together. Avoid scanning empty minutes."),
+        ("JavaScript for Node.js", "Allocate the fewest tracks at each station so overlapping jobs never share a track. "
+         "Process jobs by start time, then input order, and reuse the lowest free track. Print assignments in input order."),
+    )
+    language, job = tasks[topic % len(tasks)]
+    intro = (f"Batch {r.getrandbits(48):012x}. Here are example rows from a job log, in the order received. "
+             "The columns are station, start minute, end minute and load. The end is exclusive.\n\n")
+    task = (f"\nWrite a complete {language} command-line program for logs in this format. {job} "
+            "Read standard input, support unsorted logs, validate every field and give errors with line numbers. "
+            "Use only the standard library. Include a test mode with a slow independent reference implementation, "
+            "explicit boundary tests and randomized cross-checks. Return only source code. Do not embed these example rows.")
+    rows = []
+    for _ in range(n // 4):
+        t = r.randrange(900)
+        rows.append(f"{r.choice(('north', 'lake', 'quay', 'pine'))} {t} {t + r.randint(1, 80)} {r.randint(1, 40)}\n")
+
+    # Fit whole records. Cutting the encoded message would lose the task or chat delimiters.
+    def prompt(count):
+        return direct(tok, intro + "".join(rows[:count]) + task)[0]
+
+    lo, hi = 0, len(rows) + 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if len(prompt(mid)) <= n:
+            lo = mid
+        else:
+            hi = mid
+    if not lo:
+        raise ValueError("program prompt needs room for the task and an example row")
+    return prompt(lo)
+
+
 def build(tok, want: dict) -> list[int] | dict:
     kind, n, r = want["kind"], want["tokens"], rng(want["seed"])
     if kind == "piece":
@@ -176,12 +219,16 @@ def build(tok, want: dict) -> list[int] | dict:
     if kind == "text":
         salt = tok.encode_text(" ".join(f"{r.getrandbits(32):08x}" for _ in range(SALT)))[:SALT]
         return ([tok.bos_id, *salt, *pieces(tok, r, n)])[:n]
+    if kind == "program":
+        return program(tok, r, n, want.get("topic", 0))
     if kind == "chat":
         # The notes are different for every seed, the task decides what the reply is like.
         task = TASKS[want.get("topic", 0) % len(TASKS)]
-        notes = tok.decode_ids(pieces(tok, r, max(8, n - 80))) if not isinstance(tok, Words) else prose(r, n - 40)
+        text = lambda k: tok.decode_ids(pieces(tok, r, max(8, k))) if not isinstance(tok, Words) else " ".join(prose(r, k).split()[:k])
+        notes = text(n - 80)
+        rules = "You are the writer of a small archive. House rules:\n\n" + text(want["system"] - 10) if want.get("system") else ""
         return direct(tok, f"Notes from the archive:\n\n{notes}\n\nUsing the mood of these notes, write {task}. Write at least 2,000 words of continuous prose "
-                           "without headings or lists.")[0]
+                           "without headings or lists.", rules)[0]
     if kind == "needle":
         body = pieces(tok, r, n) if not isinstance(tok, Words) else None
         parts, at = [], 0
@@ -218,8 +265,13 @@ def main() -> int:
     else:
         sys.path.insert(0, os.path.join(ROOT, "server"))
         from tekken_tokenizer import TekkenTokenizer
-        with contextlib.redirect_stdout(sys.stderr):        # it reports which tokenizer it found
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):              # it reports which tokenizer it found
             tok = TekkenTokenizer(a.model_dir)
+        said = " ".join(said.getvalue().split())
+        if tok._mc_tok is None:         # it goes on with a replacement that gives other ids, and every number would be about another text
+            sys.exit(f"the official tokenizer did not load from {a.model_dir or 'an empty --model-dir'} ({said}), the benchmark needs mistral-common 1.13.1 or newer")
+        print(said, file=sys.stderr)
     data = json.load(sys.stdin)
     json.dump({k: build(tok, w) for k, w in data.items()} if a.cmd == "build" else [tok.decode_ids(x) for x in data], sys.stdout)
     return 0

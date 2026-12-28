@@ -7,7 +7,8 @@
  "suites": ["decode", "prefill 32768x2"],   see suites.py
  "arms": {
    "b8": {"env": {"AF_MULTI_B8_TP2": 1},    what this arm changes against the control
-          "touches": ["decode/c8"],         cases it can change. The others show how much the machine drifted
+          "touches": ["decode/c8"],         cases it can change. The others show how much the machine drifted. "decode/* whole_tok_s" is only
+                                            this number of these cases, for a knob that changes how replies start and not how they are written
           "about": "...", "suites": [...],  suites replace those of the matrix for this arm and its controls
           "after": ["m32"]}},               on top of the settings of these arms, the control has them too
  "groups": {"g": {"base": {"AF_KV_SPLIT": 2}, "suites": [...], "together": true}},      what the arms with "group": "g" have in common.
@@ -201,8 +202,9 @@ def load(name: str, registry: dict) -> Matrix:
         if not cases:
             raise MatrixError(f"{where}: no suites")
         known = [c.name for s in suites.SPEED for c in suites.expand([s])] + [x for c in cases for x in (c.name, *c.parts)]
+        known += [f"{c} {k}" for c in known for k, _ in suites.MAIN.get(c.split("/")[0], [])]
         for t in arm.touches:
-            if t != "memory" and not any(suites.matches(c, [t]) for c in known):
+            if t != "memory" and not any(suites.matches(c, [t], k) for c, _, k in (x.partition(" ") for x in known)):
                 near = difflib.get_close_matches(t, known, 1)
                 raise MatrixError(f"{where}: touches {t!r}, no case is called so{', did you mean ' + near[0] if near else ''}")
         classify(arm, registry)

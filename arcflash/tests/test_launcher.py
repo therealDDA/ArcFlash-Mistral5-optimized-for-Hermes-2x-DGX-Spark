@@ -390,18 +390,51 @@ class Launcher(unittest.TestCase):
         self.assertIn("No module named 'mistral_common'", self.lab.out)
 
     def test_tokenizer_package_too_old_for_the_model(self):
-        """The server would go on with a replacement tokenizer and other prompts, so this ends the start"""
+        """The server would not start, or with NC_ALLOW_FALLBACK_TOKENIZER=1 go on with a replacement and other prompts"""
         self.lab.flag("old_tokenizer")
         self.ok(self.lab.start(), 2)
         self.assertRegex(self.lab.out, r"FAIL +http.*cannot read .*tekken.json: .*Unknown version: v15")
         self.assertEqual(self.lab.runs(), [])
+        self.ok(self.lab.start("NC_ALLOW_FALLBACK_TOKENIZER=1"))
+        self.assertRegex(self.lab.out, r"WARN +http.*Unknown version: v15.*gives worse answers")
+        with open(f"{self.lab.state}/http") as f:
+            self.assertEqual(json.load(f)["fallback"], "1")
+
+    def test_check_of_the_tokenizer(self):
+        lab = self.lab
+        self.ok(lab.start("--check"))
+        self.assertRegex(lab.out, r"PASS +http.*writes this model's prompts, with tools and reasoning")
+        self.ok(lab.start("--offline"))
+        self.assertRegex(lab.out, r"SKIP +http +offline, the server's packages and the tokenizer are not tried")
+        lab.flag("no_effort")
+        self.ok(lab.start("--check"), 1)
+        self.assertRegex(lab.out, r"FAIL +http.*leaves out the reasoning effort of a chat")
+        os.unlink(f"{lab.state}/no_effort")
+        lab.flag("no_cv2")
+        self.ok(lab.start("--check"))
+        self.assertRegex(lab.out, r"WARN +http.*every request with a picture will fail: ModuleNotFoundError: No module named 'cv2'")
+        # A slow disk says nothing about the packages, and the pair starts
+        lab.flag("slow_tokenizer", "60")
+        self.ok(lab.start("--no-smoke", env={"ARCFLASH_TOKENIZER_WAIT": "2"}))
+        self.assertRegex(lab.out, r"WARN +http +the check of the tokenizer was not done after 2 s, so nothing is known about it")
+        self.assertTrue(os.path.exists(f"{lab.state}/http"))
+        lab.flag("python_dies")
+        self.ok(lab.start("--check"), 1)
+        self.assertRegex(lab.out, r"FAIL +http .*ended with code 139 in the check of the server's packages: Segmentation fault")
 
     def test_reasoning_of_earlier_turns(self):
-        """Kept, except where the start stands for upstream or the owner says so"""
+        """Kept, except where the start stands for upstream or the owner says so. What the start decides by itself is printed"""
+        said, cmd = "neutral mode sets NC_DROP_OLD_REASONING=1 for the HTTP server", "\nNC_DROP_OLD_REASONING=1 "
         for args, want in (([], None), (["AF_PROFILE=upstream"], "1"), (["AF_PROFILE=upstream", "NC_DROP_OLD_REASONING=0"], "0"), (["NC_DROP_OLD_REASONING=1"], "1")):
             self.ok(self.lab.start(*args))
             with open(f"{self.lab.state}/http") as f:
                 self.assertEqual(json.load(f)["drop"], want, args)
+            implied = args == ["AF_PROFILE=upstream"]
+            self.assertEqual(said in self.lab.out, implied, args)
+            self.ok(self.lab.start("--dry-run", *args))
+            self.assertEqual((said in self.lab.out, cmd in self.lab.out), (implied, implied), args)
+        self.ok(self.lab.start("--check", "NC_DROP_OLD_REASONING=yes"))
+        self.assertIn("NC_DROP_OLD_REASONING='yes' does nothing, only 1 turns it on", self.lab.out)
 
     def begin(self, *args, **kw):
         """A start in the background, in its own session as under a terminal"""
@@ -612,14 +645,30 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
     def test_start_after_both_ranks_crashed(self):
         """The HTTP server outlives its engine. Its port belongs to the pair that the next start replaces."""
         lab = self.lab
+
+        def runs(pid):          # a process that ended can stay as a zombie, then it has no command line
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    return bool(f.read())
+            except OSError:
+                return False
         self.ok(lab.start("--no-smoke"))
         first = json.load(open(f"{lab.state}/http"))["pid"]
         self.ends(0, 1)
         self.ends(1, 1)
-        os.kill(first, 0)
+        self.assertTrue(runs(first))
+        write(f"{lab.state}/node0/ports", f"{lab.http_port}\n")        # what ss sees: the server still listens
         self.ok(lab.start("--no-smoke"))
-        self.assertRegex(lab.out, r"INFO +ports +the HTTP server of an earlier start still has port \d+")
-        self.assertNotEqual(json.load(open(f"{lab.state}/http"))["pid"], first)
+        self.assertRegex(lab.out, rf"INFO +ports +the HTTP server of an earlier start still has port {lab.http_port} ")
+        second = json.load(open(f"{lab.state}/http"))["pid"]
+        self.assertNotEqual(second, first)
+        self.assertFalse(runs(first))
+        # the same crash, but now somebody else listens there
+        self.ends(0, 1)
+        self.ends(1, 1)
+        os.kill(second, 9)
+        self.ok(lab.start("--no-smoke"), 2)
+        self.assertRegex(lab.out, rf"FAIL +ports +port {lab.http_port} on this machine is in use")
 
     def test_a_rank_that_lost_the_other_one(self):
         """Exit code 75 (AF_EXIT_PEER_LOST): both ranks are started again, and the messages say which one failed first."""

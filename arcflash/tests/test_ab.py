@@ -195,6 +195,36 @@ class Samples(unittest.TestCase):
 
 # ----------------------------------------------------------------------------------------------------------------------
 class Suites(unittest.TestCase):
+    def test_kinds_of_decode(self):
+        c = suites.expand(["decode c4+directx2 c8+short c8+system c8"])
+        self.assertEqual([(x.name, x.reps, ab.width(x)) for x in c], [("decode/c4+direct", 2, 4), ("decode/c8+short", 1, 8), ("decode/c8+system", 1, 8), ("decode/c8", 1, 8)])
+        self.assertEqual(ab.width(suites.expand(["burst 5"])[0]), 8)
+        for bad in ("decode c4+", "decode c4+other", "decode c4@8192+direct", "decode c4+directx0", "prefill 8+direct", "burst c5"):
+            with self.assertRaises(ValueError, msg=bad):
+                suites.expand([bad])
+        t = prompts.Words()
+        want = {k.name: next(iter(k.wants.values())) for k in c}
+        direct, short, system = (prompts.build(t, want[f"decode/{k}"]) for k in ("c4+direct", "c8+short", "c8+system"))
+        self.assertLessEqual(len(short), 256, "upstream's engine packs prompts up to this length")
+        self.assertEqual(direct.index(3), 1)
+        self.assertAlmostEqual(system.index(3), 600, delta=20)
+        self.assertGreater(len(system) - system.index(3), 900)
+        for x in c:
+            self.assertTrue(set(suites.ASKS) >= {x.name.partition("+")[2]} and sheet.case_name(x.name, "tok_s")[1])
+        self.assertEqual(set(sheet.ASKED), set(suites.ASKS) - {""})
+        self.assertEqual({(s, m) for s in suites.SPEED for m, _ in suites.MAIN[s]} - set(sheet.CASES), set(), "every number of a verdict has words for the owner")
+
+    def test_patterns(self):
+        self.assertTrue(suites.matches("decode/c8+direct", ["decode/c8"]) and suites.matches("decode/c8", ["decode/* whole_tok_s"], "whole_tok_s"))
+        self.assertFalse(suites.matches("decode/c8", ["decode/c8+direct"]) or suites.matches("decode/c8", ["decode/* whole_tok_s"], "tok_s") or suites.matches("decode/c8", ["decode/* whole_tok_s"])
+                         or suites.matches("crosstalk/8+quit", ["crosstalk/8"]))
+
+    def test_time_of_a_full_visit(self):
+        """The cases about the start of replies came with fewer repetitions elsewhere, so a visit stays about as long as it was"""
+        seconds = lambda *s: sum(c.seconds * c.reps for c in suites.expand(list(s)))
+        before = seconds("prefill", "decode c1x3 c4x2 c8x2", "mixed", "late", "fanout 1 2 4 8", "sessions")
+        self.assertLess(seconds(*suites.SPEED), 1.06 * before)
+
     def test_expand(self):
         c = suites.expand(["prefill 100x2 200", "decode c1 c4x2 c4@8192x1"])
         self.assertEqual([(x.name, x.reps) for x in c], [("prefill/100", 2), ("prefill/200", 1), ("decode/c1", 1), ("decode/c4", 2), ("decode/c4@8192", 1)])
@@ -218,6 +248,20 @@ class Suites(unittest.TestCase):
         where = [ids.index(t.encode_text(x)[0]) / len(ids) for x in prompts.NEEDLES]
         for w, d in zip(where, prompts.DEPTHS):
             self.assertAlmostEqual(w, d, delta=0.03)
+
+    def test_no_prompts_from_a_replacement_tokenizer(self):
+        """The server's tokenizer goes on without its package, with other token ids. The benchmark must not."""
+        top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, top)
+        for name, text in (("PIL/__init__", ""), ("PIL/Image", "class Image: pass"), ("mistral_common/__init__", "raise ImportError('Unknown version: v15')")):
+            os.makedirs(os.path.dirname(os.path.join(top, name)), exist_ok=True)
+            write(os.path.join(top, name + ".py"), text)
+        want = json.dumps({"a": {"kind": "text", "tokens": 100, "seed": "a"}})
+        for cmd, data in (("build", want), ("decode", "[[5, 6]]")):
+            p = subprocess.run([sys.executable, os.path.join(REPO, "arcflash/bench/prompts.py"), cmd, "--model-dir", top], input=data, capture_output=True, text=True,
+                               env={**os.environ, "PYTHONPATH": top, "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+            self.assertRegex(p.stderr.splitlines()[-1], r"^the official tokenizer did not load from \S+ \(.*Unknown version: v15.*\), the benchmark needs mistral-common 1.13.1")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -256,7 +300,7 @@ class Matrices(unittest.TestCase):
 
     def test_mistakes(self):
         arm = lambda **a: {"arms": {"a": {"env": {"AF_FAST": 1}, **a}}}
-        for d, want in (({"profil": 1}, "unknown field"), ({"profile": "fast"}, "does not exist"), (arm(touches=["prefil/*"]), "did you mean"),
+        for d, want in (({"profil": 1}, "unknown field"), ({"profile": "fast"}, "does not exist"), (arm(touches=["prefil/*"]), "did you mean"), (arm(touches=["decode/* whole_toks"]), "no case is called so"),
                         (arm(env={"AF_FAST": 9}), r"outside \[0, 4\]"), (arm(env={"AF_FAST": "x"}), "whole number"), (arm(env={"PATH": "x"}), "no setting"),
                         (arm(env={}), "changes nothing"), ({**arm(), "env": {"AF_FAST": 1}}, "changes nothing"), (arm(after=["b"]), "not an earlier arm"),
                         ({"suites": ["prefill c1"]}, "cannot read"), ({"suites": ["agree"], "profile": "upstream"}, "upstream's behaviour"),
@@ -455,7 +499,8 @@ class Bench(unittest.TestCase):
         self.addCleanup(setattr, obj, name, old)
 
     def sim(self, **d):
-        write(f"{self.dir}/sim.json", json.dumps({"stamp": True, "t0": time.time(), "arms": ["AF_FAST", "AF_NOTHING", "AF_WIDE", "AF_BOOT"],
+        # hold: `mixed` and `burst 5` send requests while others write
+        write(f"{self.dir}/sim.json", json.dumps({"stamp": True, "hold": [[3, 2400, 32, 1], [suites.RUNNING, 512, 32, 5]], "t0": time.time(), "arms": ["AF_FAST", "AF_NOTHING", "AF_WIDE", "AF_BOOT"],
                                                   "effects": {"AF_FAST": {"prefill": 0.05}, "AF_WIDE": {"prefill": 0.08}, "AF_BOOT": {"decode4": 0.1}}, "tokens": {"AF_WIDE": 40}, **d}))
 
     ARMS = {"fast": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}, "nothing": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"]}}
@@ -500,7 +545,8 @@ class Runs(Bench):
         self.assertEqual([b[2] for b in FakePair.boots], [True, False, False, False, False], "one smoke test")
         self.assertEqual({a: res.decision(a)[0] for a in res.run["arms"]}, {"fast": "KEEP", "nothing": "NO GAIN", "boot": "KEEP"}, self.text)
         self.assertIn("prefill/4096 +5.0%", res.decision("fast")[1])
-        self.assertEqual(res.decision("boot")[1], "decode/c4 +10.0%")
+        self.assertRegex(res.decision("boot")[1], r"^decode/c4 tok_s \+10.0%, decode/c4 whole_tok_s \+9.\d%$", "reading the prompts counts in the second number")
+        self.assertRegex(self.text, r"decode/c4 +tok_s 111.7  whole_tok_s 10\d.\d\n")
         self.assertIn("settings of all KEEP arms, still to be tested together: AF_FAST=1 AF_BOOT=1", self.text)
         fast = [r for r in res.visits.values() if r["arm"] == "fast"]
         self.assertTrue(all(r["knobs"].get("AF_FAST") == "1" and r["epoch"] == 2 for r in fast), [(r["knobs"], r["epoch"]) for r in fast])
@@ -545,11 +591,12 @@ class Runs(Bench):
         res = self.go("--suites", "prefill 4096", "decode c1", "exact 100", arms=arms)
         self.assertEqual(res.decision("mixed")[0], "MIXED", self.text)
         last = res.visits[res.state["blocks"][0]["after"]]  # the same run, but the second control is 3% slower
-        next(x for x in last["runs"] if x["case"] == "decode/c1")["metrics"]["tok_s"] *= 0.97
+        got = next(x for x in last["runs"] if x["case"] == "decode/c1")["metrics"]
+        got.update(tok_s=0.97 * got["tok_s"], whole_tok_s=0.97 * got["whole_tok_s"])
         last.pop("_medians", None)
         what, why = res.decision("mixed")
         self.assertEqual(what, "OPEN", why)
-        self.assertRegex(why, r"prefill/4096 \+5.0%, but perhaps worse, add a block: decode/c1 -\d")
+        self.assertRegex(why, r"prefill/4096 \+5.0%, but perhaps worse, add a block: decode/c1 tok_s -\d")
 
     def test_drift_in_cases_the_arm_cannot_touch(self):
         self.sim(effects={"AF_FAST": {"prefill": 0.03, "decode1": -0.05}})
@@ -627,7 +674,8 @@ class Runs(Bench):
         self.sim(effects={"AF_NOTHING": {"prefill": 0.05}, "AF_FAST": {"prefill": 0.05}}, needs={"AF_NOTHING": "AF_BOOT"})
         res = self.go("--suites", "prefill 4096", "exact 100", arms={**self.ARMS, **self.BOOT, "on": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"], "after": ["boot"]},
                                                         "both": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"], "after": ["fast"]}})
-        self.assertEqual({a: res.decision(a)[0] for a in res.run["arms"]}, {"fast": "KEEP", "nothing": "NO GAIN", "boot": "NO GAIN", "on": "KEEP", "both": "NO GAIN"}, self.text)
+        self.assertEqual({a: res.decision(a)[0] for a in res.run["arms"]}, {"fast": "KEEP", "nothing": "NO GAIN", "boot": "OPEN", "on": "KEEP", "both": "NO GAIN"}, self.text)
+        self.assertEqual(res.decision("boot")[1], "nothing can be judged, no case ran that it changes")
         self.assertEqual([b[1] for b in FakePair.boots], [{}, {"AF_BOOT": "1"}, {}, {"AF_BOOT": "1"}, {"AF_BOOT": "1"}, {}])
         both = [r for r in res.visits.values() if r["arm"] == "both"]
         self.assertTrue(all((r["knobs"].get("AF_FAST"), r["knobs"].get("AF_NOTHING")) == ("1", "1") for r in both), both)
@@ -771,6 +819,33 @@ class Runs(Bench):
         self.assertEqual(self.order(res, "check").count("fast"), 1, "checks are not repeated")
         self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
 
+    def test_resumed_after_the_default_cases_changed(self):
+        """A run that goes on keeps the cases of its first start, or its blocks could not be compared. A folder that does not name them is an older one"""
+        self.swap(suites, "PREFIX", 4096)
+        real, begun = ab.Runner.block, []
+
+        def block(r, arm, b):
+            if b and not begun:
+                begun.append(b)
+                raise KeyboardInterrupt
+            return real(r, arm, b)
+        self.swap(ab.Runner, "block", block)
+        other = {"defaults": {**suites.DEFAULTS, "decode": "c2", "fanout": "2 3"}, "sets": suites.SETS}
+        for names, cases in ((other, ["decode/c2", "fanout/2", "fanout/3"]),
+                             (None, ["decode/c1"] * 3 + ["decode/c4"] * 2 + ["decode/c8"] * 2 + ["fanout/1", "fanout/2", "fanout/4", "fanout/8"])):
+            del begun[:]
+            suites.stand_for(names or suites.OLDER)
+            self.go(suites=["decode", "fanout", "exact 100"], arms={"fast": {"env": {"AF_FAST": 1}, "touches": ["fanout/*"]}}, blocks=2, expect=130)
+            run = ab.read_json(f"{self.out}/run.json")
+            self.assertEqual(run.pop("names"), suites.NAMES)
+            ab.write_json(f"{self.out}/run.json", {**run, **({"names": names} if names else {})})
+            res = self.go("--resume", self.out)
+            speed = [[x["case"] for x in r["runs"]] for r in res.visits.values() if r["kind"] == "speed"]
+            self.assertEqual((len(speed), [x for x in speed if x != cases]), (8, []))
+            self.assertEqual((res.decision("fast")[0], res.skipped("fast")), ("KEEP", {}), self.text)
+            self.assertEqual((suites.DEFAULTS, suites.SETS), (suites.NAMES["defaults"], suites.NAMES["sets"]), "only this run had them")
+            shutil.rmtree(self.out)
+
     def test_budget(self):
         res = self.go("--suites", "prefill 4096", "exact 100", "--budget", "0.0001")
         self.assertIn("is used up", self.text)
@@ -820,15 +895,32 @@ class Runs(Bench):
     def test_every_speed_suite(self):
         """The cases with several clients: that they run, count their tokens right and give usable numbers."""
         self.swap(suites, "PREFIX", 4096)
-        res = self.go("--suites", "mixed 20000", "late 40000", "fanout 2 4", "sessions 2", "decode c2@6000", "--arms", "nothing")
+        sent, real = [], ec.Stream.__init__
+
+        def keep(stream, *a, **kw):
+            real(stream, *a, **kw)
+            sent.append(stream.body)
+        self.swap(ec.Stream, "__init__", keep)
+        res = self.go("--suites", "mixed 20000", "late 40000", "burst 5", "fanout 2 4", "sessions 2", "decode c2@6000 c4+direct c8+short c2+system",
+                      arms={"nothing": {"env": {"AF_NOTHING": 1}, "touches": ["*"]}})
         rec = next(r for r in res.visits.values() if r["arm"] == "nothing")
-        self.assertEqual([r["case"] for r in rec["runs"]], ["mixed/20000", "late/40000", "fanout/2", "fanout/4", "sessions/2", "decode/c2@6000"])
+        self.assertEqual([r["case"] for r in rec["runs"]],
+                         ["mixed/20000", "late/40000", "burst/5", "fanout/2", "fanout/4", "sessions/2", "decode/c2@6000", "decode/c4+direct", "decode/c8+short", "decode/c2+system"])
         self.assertEqual((rec["problems"], rec["disturbed"]), ([], []))
         by = {r["case"]: r for r in rec["runs"]}
         self.assertEqual(by["fanout/4"]["cached_tokens"], 3 * 4096)
         self.assertGreater(by["sessions/2"]["cached_tokens"], 6 * 10000)
         self.assertEqual(by["decode/c2@6000"]["cached_tokens"], 2 * 4096)
-        self.assertEqual(res.decision("nothing")[0], "NO GAIN", self.text)
+        self.assertEqual([by[c]["generated_tokens"] for c in ("decode/c4+direct", "decode/c8+short", "decode/c2+system", "burst/5")], [4 * 256, 8 * 128, 2 * 256, 3 * 512 + 5 * 64])
+        self.assertEqual([by[c]["cached_tokens"] for c in ("decode/c4+direct", "decode/c8+short", "decode/c2+system", "burst/5")], [0] * 4)
+        m = by["burst/5"]["metrics"]
+        self.assertLess(m["median_ttft_ms"], m["last_ttft_ms"])
+        self.assertGreater(m["pause_ms"], 1000 * 100 / 2877, "the running replies stand still while a prompt is read")
+        self.assertEqual({len(b["prompt_ids"]) > 1400: b.get("cache_before_suffix") for b in sent if b["max_tokens"] == 256 and b["temperature"]}, {False: 2, True: None},
+                         "a direct request carries the hint of the HTTP server, one with a system prompt does not")
+        self.assertEqual({b.get("cache_before_suffix") for b in sent if b["max_tokens"] in (128, 64) and b["temperature"] and b["seed"] < 1000 and len(b["prompt_ids"]) < 250}, {2})
+        self.assertEqual({k: v for k, v in res.verdicts("nothing").items() if v != "FLAT"}, {}, self.text)
+        self.assertEqual(res.skipped("nothing"), {}, "every number of every case can be judged")
 
     def test_solo(self):
         self.solo("turbo", "--suites", "long 20000", "decode c4", "mixed 20000", "--set", "AF_FAST=1")
@@ -855,9 +947,181 @@ class Runs(Bench):
         with contextlib.redirect_stdout(text):
             self.assertEqual(ab.main(["compare", f"{self.dir}/one", self.out]), 0)
         self.assertRegex(text.getvalue(), r"prefill/4096 +tok_s +2,877.0 +2,877.0 +\+0.0%")
-        self.assertNotIn("8192", text.getvalue())
+        self.assertRegex(text.getvalue(), r"prefill/8192 +tok_s +- +2,877.0 +- +not in A\n")
         with contextlib.redirect_stderr(text):
             self.assertEqual(ab.main(["report", self.dir]), 2)
+
+
+class Verdicts(unittest.TestCase):
+    """report.py and sheet.py on made up folders: what happens to a number that some visits do not have. The first case was seen on the real pair on
+    December 28: eight clients on upstream's engine never write at the same time."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="af-ab-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    @staticmethod
+    def c8(whole, common=None, window=9.0):
+        m = {"whole_tok_s": whole, "user_tok_s": 20.0, "ttft_ms": 9000.0, "last_ttft_ms": 22900.0, "accept_pct": 43.0}
+        return {"suite": "decode", "case": "decode/c8", "generated_tokens": 8 * 512, "token_sha256": ["x"] * 8, "metrics": {**m, **({} if common is None else {"tok_s": common, "gap_p95_ms": 80.0, "window_s": window})}}
+
+    @staticmethod
+    def plain(case, **metrics):
+        r = {"suite": case.split("/")[0], "case": case, "generated_tokens": 512, "token_sha256": ["x"], "metrics": metrics}
+        if r["suite"] == "decode":
+            r["metrics"] = {"tok_s": metrics["v"], "whole_tok_s": metrics["v"] * 0.95, "user_tok_s": metrics["v"], "window_s": 512 / metrics["v"]}
+        return r
+
+    def folder(self, control, arm, control2=None, arm2=None, touches=("*",), name="a", **run):
+        """The visits as lists of repetitions: control, arm, arm, control"""
+        d = tempfile.mkdtemp(dir=self.dir)
+        host = {f"rank{r}": {"mem_avail_min_gib": 8.0} for r in (0, 1)}
+        for i, (who, runs) in enumerate((("base", control), (name, arm), (name, arm if arm2 is None else arm2), ("base", control if control2 is None else control2)), 1):
+            write(f"{d}/visit-{i:03d}.json", json.dumps({"id": i, "arm": who, "kind": "speed", "group": "g", "problems": [], "disturbed": [], "host": host, "t0": 100.0 * i, "t1": 100.0 * i + 50,
+                                                         "runs": [{"rep": 0, "prompt_sha256": "p", **r} for r in runs]}))
+        write(f"{d}/state.json", json.dumps({"blocks": [{"arm": name, "block": 0, "before": 1, "arms": [2, 3], "after": 4}], "failed": {}, "crashes": {}, "checked": {}, "next": 5}))
+        write(f"{d}/run.json", json.dumps({"schema": 1, "matrix": "m", "profile": "sprint", "env": {}, "engine": "e", "started": "2026-12-28T16:32:16+00:00", "arms": {name: {
+            "env": {"AF_X": "1"}, "base_env": {}, "touches": list(touches), "about": "", "same_bits": False, "runtime": False, "changes": [], "classes": ["DECODE_NUM"], "group": "g"}}, **run}))
+        return report.Result(d)
+
+    def sheet_speed(self, res):
+        return " | ".join(sheet.rows(sheet.Folders([res.folder]), [])[0]["speed"])
+
+    C1 = staticmethod(lambda v: Verdicts.plain("decode/c1", v=v))
+
+    def test_an_arm_that_loses_the_overlap_is_no_keep(self):
+        res = self.folder([self.C1(42), self.c8(120, 140)], [self.C1(44.1), self.c8(60)])
+        word, why = res.decision("a")
+        self.assertEqual(word, "MIXED", why)
+        self.assertIn("worse: decode/c8 whole_tok_s -50.0%", why)
+        self.assertIn("Not judged: decode/c8 tok_s (all clients wrote together for long enough only in 2 of 4 repetitions: 2 of the control, 0 of the arm)", why)
+        self.assertRegex(report.table(res), r"decode/c8 +tok_s( +-){5} +not judged, all clients wrote together")
+        self.assertRegex(report.table(res), r"decode/c8 +whole_tok_s +120.0 +60.0 +-50.0% .*LOSS")
+        self.assertIn("from the question to the last word for 1 client +5.0%, 8 clients -50.0%", self.sheet_speed(res))
+        self.assertIn("not judged: writing for 8 clients (all clients wrote together", self.sheet_speed(res))
+        res = self.folder([self.c8(120, 140)], [self.c8(60)])
+        self.assertEqual(res.decision("a")[0], "HURTS", "it was the only case")
+
+    def test_a_control_without_overlap(self):
+        """The shape of the run full-20261228-163216: the control never has it, one visit of the arm in one of two repetitions, and there only for a moment"""
+        res = self.folder([self.c8(91.0), self.c8(93.2)], [self.c8(94.2), self.c8(94.7, 170.0, 0.2)], arm2=[self.c8(93.9), self.c8(95.5)])
+        self.assertEqual(list(res.effects("a")), [("decode/c8", "whole_tok_s")])
+        self.assertEqual(res.decision("a")[0], "KEEP")
+        self.assertIn("Not judged: decode/c8 tok_s (all clients wrote together for long enough in no repetition)", res.decision("a")[1])
+        self.assertIn("decode/c8 tok_s not comparable (0 of 2 visits)", report.table(res))
+        res = self.folder([self.c8(60)], [self.c8(120, 140)])
+        self.assertIn("decode/c8 whole_tok_s +100.0%", res.decision("a")[1])
+        self.assertIn("only in 2 of 4 repetitions: 0 of the control, 2 of the arm)", res.decision("a")[1])
+
+    def test_one_repetition_or_one_visit_without_overlap(self):
+        good = [self.c8(120, 140), self.c8(118, 139)]
+        for bad in (self.c8(60), self.c8(60, 139, 0.25)):
+            res = self.folder(good, good, arm2=[self.c8(120, 140), bad])
+            self.assertNotIn(("decode/c8", "tok_s"), res.effects("a"))
+            self.assertIn("only in 7 of 8 repetitions", res.decision("a")[1])
+            self.assertEqual(res.decision("a")[0], "OPEN", "one of two visits is much slower")
+            res = self.folder(good, good, control2=[self.c8(120, 140), bad])
+            self.assertIn(("decode/c8", "tok_s"), res.skipped("a"))
+        res = self.folder(good, good)
+        self.assertEqual((list(res.effects("a")), res.skipped("a"), res.decision("a")[0]), ([("decode/c8", "tok_s"), ("decode/c8", "whole_tok_s")], {}, "NO GAIN"))
+        self.assertNotIn("ot judged", res.decision("a")[1] + self.sheet_speed(res))
+
+    def test_the_window_is_measured_against_the_reply(self):
+        """512 tokens at 20 tok/s take 25.6 s, a quarter of that is 6.4 s"""
+        self.assertEqual([bool(suites.apart(self.c8(75, 100, w))) for w in (9.06, 6.5, 6.3, 0.25)], [False, False, True, True])
+        self.assertIn("only 6.3 s", suites.apart(self.c8(75, 100, 6.3)))
+
+    def test_folders_from_before_whole_tok_s(self):
+        def old(r):
+            r["metrics"].pop("whole_tok_s")
+            return r
+        res = self.folder([old(self.C1(42))], [old(self.C1(44.1))])
+        self.assertEqual(res.decision("a"), ("KEEP", "decode/c1 tok_s +5.0%. Not judged: decode/c1 whole_tok_s (not recorded)"))
+        res = self.folder([old(self.C1(42)), old(self.c8(1, 140))], [old(self.C1(44.1)), old(self.c8(1))])
+        self.assertEqual(res.decision("a")[0], "OPEN")
+        self.assertIn("decode/c1 tok_s +5.0%, but decode/c8 cannot be judged. Not judged: ", res.decision("a")[1])
+        res = self.folder([old(self.c8(1, 140))], [old(self.c8(1))])
+        self.assertEqual(res.effects("a"), {})
+        self.assertRegex(res.decision("a")[1], "^nothing can be judged, no number of the cases it changes is usable. Not judged: decode/c8 tok_s .*; decode/c8 whole_tok_s")
+        self.assertIn("not judged: writing for 8 clients", self.sheet_speed(res))
+        self.assertEqual(sheet.rows(sheet.Folders([res.folder]), [])[0]["advice"], "MEASURE AGAIN")
+        self.assertIn("not judged", report.table(res))
+        for arm in (self.C1(42), self.C1(44.1)):        # an ablation that loses the number must not call the part useless
+            res = self.folder([old(self.c8(1, 140)), old(self.C1(42))], [old(self.c8(1)), old(arm)], ablation=True)
+            self.assertEqual(res.decision("a")[0], "OPEN")
+        res = self.folder([self.c8(120, 140)], [self.c8(60)], ablation=True)
+        self.assertEqual(res.decision("a")[0], "NEEDED")
+
+    def test_a_number_that_falls_to_zero(self):
+        mixed = lambda stream, prefill: self.plain("mixed/32768", stream_tok_s=stream, prefill_tok_s=prefill, gap_p95_ms=1.0)
+        res = self.folder([mixed(50.0, 2000.0)], [mixed(0.0, 2100.0)])
+        word, why = res.decision("a")
+        self.assertEqual((word, why), ("MIXED", "better: mixed/32768 prefill_tok_s +5.0%; worse: mixed/32768 stream_tok_s -100.0%"))
+        self.assertIn("LOSS", report.table(res, True))
+        self.assertIn("-100.0%", self.sheet_speed(res))
+        self.assertIn("nothing without it", self.sheet_speed(self.folder([mixed(50.0, 2000.0)], [mixed(0.0, 2100.0)], ablation=True)))
+        res = self.folder([mixed(50.0, 2000.0)], [mixed(0.0, 2100.0)], arm2=[mixed(50.0, 2100.0)])
+        self.assertEqual(res.decision("a")[0], "OPEN", "one of its two visits")
+        res = self.folder([mixed(0.0, 2000.0)], [mixed(50.0, 2100.0)])
+        self.assertIn("Not judged: mixed/32768 stream_tok_s (a value of 0 cannot be compared)", res.decision("a")[1])
+
+    def test_names_come_from_every_visit(self):
+        res = self.folder([self.C1(42)], [self.C1(42)], control2=[self.C1(42), self.plain("prefill/4096", tok_s=3000.0)])
+        self.assertEqual(res.skipped("a"), {("prefill/4096", "tok_s"): "the case ran only in 1 of 4 visits: 1 of the control, 0 of the arm"})
+        self.assertEqual(res.decision("a")[0], "OPEN", "it can change everything")
+        res = self.folder([self.C1(42)], [self.C1(44.1)], control2=[self.C1(42), self.plain("prefill/4096", tok_s=3000.0)], touches=["decode/*"])
+        self.assertEqual(res.decision("a"), ("KEEP", "decode/c1 tok_s +5.0%, decode/c1 whole_tok_s +5.0%. Not judged: prefill/4096 (the case ran only in 1 of 4 visits: 1 of the control, 0 of the arm)"))
+        burst = lambda **m: self.plain("burst/5", last_ttft_ms=900.0, **m)
+        res = self.folder([burst(pause_ms=100.0)], [burst(pause_ms=100.0)], arm2=[burst()])
+        self.assertIn("burst/5 pause_ms (recorded only in 3 of 4 repetitions: 2 of the control, 1 of the arm)", res.decision("a")[1])
+
+    def test_a_number_that_is_none(self):
+        """NaN compares as false with everything, so it must not get as far as a verdict"""
+        nan = float("nan")
+        for control, arm in ((nan, 60), (120, nan), (float("inf"), 60)):
+            res = self.folder([self.C1(42), self.c8(control, control)], [self.C1(44.1), self.c8(arm, arm)])
+            self.assertEqual(res.decision("a")[0], "OPEN", (control, arm))
+            self.assertIn("decode/c8 whole_tok_s (recorded only in 2 of 4 repetitions", res.decision("a")[1])
+
+    def test_blocks_that_share_a_control(self):
+        """before a a between a a after: the visit in the middle is one visit"""
+        res = self.folder([self.c8(120, 140)], [self.c8(121)])
+        for i in (5, 6, 7):
+            res.visits[i] = {**json.loads(json.dumps(res.visits[(i - 1) % 3 + 1])), "id": i, "t0": 100.0 * i, "t1": 100.0 * i + 50}
+        res.state["blocks"].append({"arm": "a", "block": 1, "before": 4, "arms": [5, 6], "after": 7})
+        self.assertEqual([res.visits[i]["arm"] for i in range(1, 8)], ["base", "a", "a", "base", "a", "a", "base"])
+        self.assertIn("only in 3 of 7 repetitions: 3 of the control, 0 of the arm", res.skipped("a")[("decode/c8", "tok_s")])
+
+    def test_a_knob_for_the_start_touches_one_of_the_numbers(self):
+        """Prompts that are read faster beside running replies move whole_tok_s of decode and not tok_s. That is no drift of the machine."""
+        def runs(whole, stream):
+            return [self.c8(whole, 140), self.plain("mixed/32768", stream_tok_s=stream, prefill_tok_s=2000.0)]
+        touches = ["mixed/*", "decode/* whole_tok_s"]
+        res = self.folder(runs(90, 50.0), runs(108, 55.0), touches=touches)
+        self.assertEqual(res.decision("a"), ("KEEP", "decode/c8 whole_tok_s +20.0%, mixed/32768 stream_tok_s +10.0%"))
+        self.assertEqual(res.verdicts("a")[("decode/c8", "tok_s")], "not touched")
+        self.assertEqual(self.folder(runs(90, 50.0), runs(108, 55.0), touches=touches[:1]).decision("a")[0], "NO GAIN", "without that word it looks like drift")
+
+    def test_compare_names_what_is_missing(self):
+        a, b = self.folder([self.c8(91.0)], [self.c8(94.0)]), self.folder([self.C1(42), self.c8(100, 140)], [self.C1(42), self.c8(100, 140)])
+        text = report.compare(a, b)
+        self.assertRegex(text, r"decode/c8 +tok_s +- +140.0 +- +A: all clients wrote together for long enough in no repetition")
+        self.assertRegex(text, r"decode/c8 +whole_tok_s +91.0 +100.0 +\+9.9%")
+        self.assertRegex(text, r"decode/c1 +whole_tok_s +- +39.9 +- +not in A")
+        text = report.compare(a, self.folder([self.c8(91.0)], [self.c8(94.0)], name="b"))
+        self.assertRegex(text, r"\nonly in A: a\nonly in B: b$")
+
+    def test_progress_and_solo_name_it_too(self):
+        said = []
+        r = ab.Runner.__new__(ab.Runner)
+        r.say = said.append
+        for x in (self.c8(75.0, 101.7), self.c8(91.0), self.c8(94.7, 170.0, 0.25)):
+            r.progress(x)
+        self.assertEqual([x.strip() for x in said], ["decode/c8        tok_s 101.7  whole_tok_s 75.0",
+                                                     "decode/c8        tok_s -  whole_tok_s 91.0  (tok_s does not count, the first reply ended before the last one began)",
+                                                     "decode/c8        tok_s 170.0  whole_tok_s 94.7  (tok_s does not count, all clients wrote together for only 0.2 s)"])
+        res = self.folder([self.c8(91.0)], [self.c8(94.0)])
+        res.run["arms"] = {}
+        self.assertRegex(report.show(res), r"decode/c8 +tok_s +not counted, all clients wrote together")
 
 
 class Watching(unittest.TestCase):
@@ -940,6 +1204,8 @@ class ThroughTheLauncher(unittest.TestCase):
         """The stop check with the real commands on both nodes: stop, exit codes, kill, damage, removal."""
         folder = [f"{self.lab.state}/node{r}/home/.cache/arcflash-m5/sessions-check" for r in (0, 1)]
         self.sim(disk={"write": 0.3})
+        with open(f"{self.lab.repo}/arcflash/local.sh", "a") as f:
+            f.write("AF_STOP_WAIT=20\n")            # twelve files take 3.6 s, the 2 s of the other tests are for engines without files
         self.ab("stop", "sprint", "--fill", "60000")
         self.assertIn("PASSED: both ranks stopped by themselves", self.text)
         self.assertRegex(self.text, r"stop with a full pool  \d+ s in all, rank 0 \d+ s with code 0, rank 1 \d+ s with code 0")
