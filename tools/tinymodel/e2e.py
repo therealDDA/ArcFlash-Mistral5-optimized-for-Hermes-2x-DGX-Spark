@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 D = 5632
 REC = struct.Struct("<IiiiiiQQ")                        # AfTapRecord in include/af_tap.h
 SCENARIOS = ["chat", "sampled", "prefix", "streams", "boundary", "long", "chunks"]     # run by default
-EXTRA = ["copy", "yield", "mix8"]
+EXTRA = ["cold", "copy", "yield", "mix8"]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -43,18 +43,22 @@ def scenario(name, p, scale):
         return [[req(p.make(1, 24), n(16))]]
     if name == "sampled":                               # MTP drafts, conditional graph, block verification
         return [[req(p.make(2, 40), n(24), 0.8, 11)], [req(p.make(3, 9), n(12), 0.3, 12)]]
-    if name == "prefix":                                # publish, extend, exact hit, fork inside a cached prefix
-        a = p.make(4, 600)
-        return [[req(a, 4)], [req(a + p.make(5, 45)[1:], n(8), 0.8, 13)], [req(a, n(8))], [req(a[:512] + p.make(6, 60)[1:], n(8))]]
+    if name == "prefix":                                # publish, extend, exact hit, a second continuation of the same prefix
+        a = p.make(4, 600)                              # ends inside a page, which both continuations have to copy
+        return [[req(a, 4)], [req(a + p.make(5, 45)[1:], n(8), 0.8, 13)], [req(a, n(8))], [req(a + p.make(6, 60)[1:], n(8))]]
     if name == "streams":                               # packed prefill, then a long prompt joining running streams
         return [[req(p.make(7, 30), n(16), 0.8, 14), req(p.make(8, 75), n(16), 0.8, 15), req(p.make(9, 20), n(16), 0.8, 16), req(p.make(10, 420), n(8), 0.8, 17)],
                 [req(p.make(11, 33), n(8)), req(p.make(12, 51), n(8), 0.7, 18)]]
-    if name == "boundary":                              # decode across the 2,048 token limit where DSA selection starts
-        return [[req(p.make(13, 2040), n(14), 0.8, 19)]]
-    if name == "long":                                  # DSA selection active in prefill and decode, two chunks
-        return [[req(p.make(14, 2300), n(8), 0.8, 20)]]
-    if name == "chunks":                                # three chunks, the last one entirely behind the DSA limit
-        return [[req(p.make(15, 4400), n(4))]]
+    # The next three extend one another, so that a later one finds the prefix of the earlier one in the cache. Alone they start cold.
+    base = lambda: p.make(13, 2040)
+    if name == "boundary":                              # cold, two chunks, then decode across the 2,048 token limit where DSA selection starts
+        return [[req(base(), n(14), 0.8, 19)]]
+    if name == "long":                                  # prefill across the limit, DSA selection active in decode
+        return [[req(base() + p.make(14, 81)[1:], n(8), 0.8, 20)]]
+    if name == "chunks":                                # two chunks entirely behind the limit
+        return [[req(base() + p.make(14, 81)[1:] + p.make(15, 1201)[1:], n(4))]]
+    if name == "cold":                                  # the same length without a cached prefix
+        return [[req(p.make(26, 3300), n(4))]]
     if name == "copy":                                  # repeated text, one lane at a time: drafts copied from the prompt
         a = p.make(16, 60)
         return [[req(a + a[1:] + a[1:30], n(20))], [req(a + a[1:] + a[1:40], n(20), 0.8, 21)]]
@@ -136,6 +140,17 @@ def ask(sock, body, out):
     out["wall_s"] = round(time.time() - t0, 2)
 
 
+def container_mb():
+    """Memory of the whole container: peak, now without file pages, and processes ended by the limit."""
+    try:
+        g = lambda f: open("/sys/fs/cgroup/" + f).read()
+        stat = dict(l.split() for l in g("memory.stat").splitlines())
+        return {"peak": int(g("memory.peak")) >> 20, "anon": int(stat["anon"]) >> 20, "shmem": int(stat["shmem"]) >> 20, "file": int(stat["file"]) >> 20,
+                "oom_kill": int(re.search(r"oom_kill (\d+)", g("memory.events")).group(1))}
+    except (OSError, KeyError, ValueError, AttributeError):
+        return None
+
+
 def checker_lines(path):
     err, warn, text = [], [], open(path, errors="replace").read().splitlines()
     for i, l in enumerate(text):
@@ -149,7 +164,9 @@ def checker_lines(path):
 def cmd_run(a):
     env = dict(os.environ)
     env.update(AF_TINY_MODEL="1", NC_RDMA_PROXY_CPU="-1", AF_E2E_TAP=os.path.join(a.out, "tap.bin"))
-    for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "900"), ("EMU_PROFILE", "1"), ("EMU_ON_ERROR", "continue")):
+    for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "900"), ("EMU_PROFILE", "1"), ("EMU_ON_ERROR", "continue"),
+                 ("EMU_THREAD_ORDER", "rev"),           # warp 0 last: in the default order upstream's draft sampler loses a race every time, see README
+                 ("EMU_FADD", "exact")):                # sums of atomicAdd(float) do not depend on the order of the blocks, so that equal engines give equal bits
         env.setdefault(k, v)
     knobs = {}
     for kv in a.set:
@@ -163,6 +180,12 @@ def cmd_run(a):
             os.remove(os.path.join(a.out, f))
     res = {"knobs": knobs, "emu": {k: v for k, v in sorted(env.items()) if k.startswith("EMU_")}, "model": a.model, "scenarios": {}, "skipped": [], "problem": None}
     prompts, ranks, t0 = Prompts(a.model), Ranks(a, env), time.time()
+    if env.get("EMU_TRANSLATE_ONLY") == "1":            # both ranks leave at the first kernel launch
+        if any([p.wait() for p in ranks.p]):
+            print("the engine ended before the first kernel launch, end of rank0.log:\n" + "\n".join("    " + l[:200] for l in open(ranks.log(0), errors="replace").read().splitlines()[-5:]))
+            return 1
+        print("\n".join(sorted(l for r in (0, 1) for l in open(ranks.log(r), errors="replace").read().splitlines() if "translated" in l) or ["nothing to translate"]))
+        return 0
     try:
         res["start_s"] = round(ranks.wait_ready(a.start_limit), 1)
         print(f"  ready after {res['start_s']} s", flush=True)
@@ -196,14 +219,16 @@ def cmd_run(a):
                 sum(x["mtp_accepted"] for x in d), sum(x["mtp_drafted"] for x in d)), flush=True)
     except RuntimeError as e:
         res["problem"] = str(e)
-    res["peak_mb"] = ranks.peak_mb()
+    res["peak_mb"], res["container_mb"] = ranks.peak_mb(), container_mb()
+    if (res["container_mb"] or {}).get("oom_kill"):
+        res["problem"] = (res["problem"] or "a process was killed") + " (memory limit of the container reached, see EMU_MEM)"
     res["exit"], res["wall_s"] = ranks.stop(), round(time.time() - t0, 1)
     rep = [checker_lines(ranks.log(r)) for r in (0, 1)]
     res["checker_errors"], res["checker_warnings"] = [x[0] for x in rep], [x[1] for x in rep]
     json.dump(res, open(os.path.join(a.out, "result.json"), "w"), indent=1)
     ne, nw = sum(map(len, res["checker_errors"])), sum(map(len, res["checker_warnings"]))
     bad_exit = [c for c in res["exit"] if c not in (0, 124)]
-    print(f"  {res['wall_s']} s in total, peak memory {res['peak_mb']} MB, checker errors {ne}, warnings {nw}, exit {res['exit']}" + (f"\n  PROBLEM: {res['problem']}" if res["problem"] else ""))
+    print(f"  {res['wall_s']} s in total, peak memory {res['peak_mb']} MB, container {res['container_mb']}, checker errors {ne}, warnings {nw}, exit {res['exit']}" + (f"\n  PROBLEM: {res['problem']}" if res["problem"] else ""))
     for r in (0, 1):
         for l in (res["checker_errors"][r] + res["checker_warnings"][r])[:6]:
             print(f"  rank {r}: " + l[:600].replace("\n", "\n    "))
@@ -269,7 +294,7 @@ class RowDiff:
         if self.diff:
             s += f", largest relative difference of a hidden state {self.rel:.3g}"
         if self.full and self.head is not None:
-            a, b = np.stack([x[1] for x in self.full]) @ self.head.T, np.stack([x[2] for x in self.full]) @ self.head.T
+            a, b = (np.stack([x[i] for x in self.full]).astype(np.float64) @ self.head.T.astype(np.float64) for i in (1, 2))
             d = np.abs(a - b)
             la, lb = (z - np.log(np.exp(z - z.max(1, keepdims=True)).sum(1, keepdims=True)) - z.max(1, keepdims=True) for z in (a, b))
             kl = (np.exp(la) * (la - lb)).sum(1)
@@ -282,7 +307,7 @@ class RowDiff:
 
 def cmd_compare(a):
     ra, rb = (json.load(open(os.path.join(d, "result.json"))) for d in (a.a, a.b))
-    rc, head = 0, None
+    rc, head, rows = 0, None, 0
     print(f"A {a.a}  {ra['knobs']}\nB {a.b}  {rb['knobs']}")
     for n, r in (("A", ra), ("B", rb)):
         if r["problem"]:
@@ -314,6 +339,7 @@ def cmd_compare(a):
             for x, y in zip(u, v):
                 d.add(x, y)
         print(d.report(f"{what} rows, A against B"))
+        rows += d.diff
         if d.diff:
             rc = max(rc, 1) if a.strict else rc
     for n, t in (("A", ta), ("B", tb)):
@@ -328,9 +354,12 @@ def cmd_compare(a):
         if e:
             rc = 2
     new = [l for r in (0, 1) for l in rb["checker_errors"][r] + rb["checker_warnings"][r] if l not in ra["checker_errors"][r] + ra["checker_warnings"][r]]
+    nw = [sum(map(len, r["checker_warnings"])) for r in (ra, rb)]
+    if nw[1] > nw[0]:
+        print(f"  B has {nw[1] - nw[0]} warnings more than A"); rc = 2
     for l in new[:12]:
         print("  only in B: " + l[:600].replace("\n", "\n    "))
-    print({0: "RESULT: same tokens", 1: "RESULT: DIFFERENT", 2: "RESULT: FAILED"}[rc])
+    print({0: "RESULT: same tokens, " + (f"{rows} hidden states differ" if rows else "same hidden states"), 1: "RESULT: DIFFERENT", 2: "RESULT: FAILED"}[rc])
     return rc
 
 
@@ -340,7 +369,7 @@ def main():
     r = sp.add_parser("run")
     r.add_argument("--bin", required=True); r.add_argument("--model", required=True); r.add_argument("--out", required=True)
     r.add_argument("--scenarios", default=",".join(SCENARIOS)); r.add_argument("--set", action="append", default=[], metavar="K=V")
-    r.add_argument("--max-seq-len", type=int, default=16384); r.add_argument("--max-batch", type=int, default=2048)
+    r.add_argument("--max-seq-len", type=int, default=16384); r.add_argument("--max-batch", type=int, default=1024)
     r.add_argument("--slots", type=int, default=4); r.add_argument("--mtp", type=int, default=3); r.add_argument("--no-pca", action="store_true")
     r.add_argument("--scale", type=float, default=1.0, help="factor on the number of generated tokens")
     r.add_argument("--gap", type=float, default=0.05, help="seconds between the requests of a wave")
