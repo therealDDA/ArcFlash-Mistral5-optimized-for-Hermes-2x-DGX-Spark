@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FREE_GIB = 3.0              # below this a preset is not fit to serve
 SECTIONS = ("YOUR DECISION", "TURN ON", "KEEP ON", "MEASURE AGAIN", "LEAVE OFF", "DO NOT USE", "NOT MEASURED YET")
 CLASS = {"SAME_BITS": "no", "PREFILL_NUM": "yes, last digits while reading", "DECODE_NUM": "yes, last digits or word choice while writing", "FIX": "only where they were wrong"}
-TESTS = {"score": "likelihood of a text", "needle": "codes hidden in a long prompt", "agree": "replies against the exact path", "exact": "same tokens", "paused": "a prompt read with pauses",
+TESTS = {"score": "likelihood of a text", "needle": "codes hidden in a long prompt", "agree": "replies against the exact path", "sampled": "replies written at a temperature, read by the exact path", "exact": "same tokens", "paused": "a prompt read with pauses",
          "crosstalk": "many requests at once"}
 CASES = {("prefill", "tok_s"): "reading {}", ("decode", "tok_s"): "writing for {}", ("decode", "whole_tok_s"): "from the question to the last word for {}", ("mixed", "stream_tok_s"): "3 replies while a {} prompt is read",
          ("mixed", "prefill_tok_s"): "a {} prompt read beside 3 replies", ("late", "short_ttft_ms"): "wait of a short request behind a {} prompt", ("late", "prefill_tok_s"): "that {} prompt itself",
@@ -112,6 +112,9 @@ def quality(res, arm: str) -> list:
     if g := res.agree(arm):
         out.append(("ok" if all(a >= b - limit for _, a, b, limit in g) else "bad", "words the exact path would choose too: " + ", ".join(
             f"{a:.1f}% with {case_name('decode/c' + c.split('/')[1], 'tok_s')[1]} (knob off {b:.1f}%)" for c, a, b, _ in g)))
+    if g := res.sampled(arm):
+        out.append(("ok" if all(r["impossible"] <= n and sum(r["reply_nll"]) / len(r["reply_nll"]) - b <= limit for r, b, limit, n in g) else "bad", "words that sampling could never give: " + ", ".join(
+            f"{r['impossible']} of {r['rows']} with {case_name('decode/c' + r['case'].split('/')[1], 'tok_s')[1]}" for r, *_ in g)))
     burst = [r for r, _ in res.talks(arm) if "unread" in r]
     if burst:
         wrong = sum(len(r["wrong"]) for r in burst)

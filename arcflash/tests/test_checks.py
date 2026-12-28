@@ -66,7 +66,7 @@ class Crosstalk(test_ab.Bench):
         self.assertIn("crosstalk/8+quit: 16 of 16 replies have their own code word, 8 clients left halfway", self.text)
         self.assertEqual([f for f in os.listdir(suites.SHM) if f.startswith("nc_img_ab_")], [], "the pictures are gone")
 
-    EVERY = ("crosstalk 8 prefix quit image queued", "needle 32768", "exact 100 turns eight", "agree 1 8", "paused 32768")
+    EVERY = ("crosstalk 8 prefix quit image queued", "needle 32768", "exact 100 turns eight", "agree 1 8", "sampled 8", "paused 32768")
 
     def test_replies_that_the_model_ends_by_itself(self):
         """As the real model does with a short answer. The engine stops at the end token, whatever was asked for."""
@@ -80,7 +80,7 @@ class Crosstalk(test_ab.Bench):
     def test_replies_that_are_cut_off(self):
         self.sim(ends=9, cut=True)
         self.solo("sprint", "--suites", *self.EVERY, expect=1)
-        for case, of in (("crosstalk/8", 32), ("needle/32768", 96), ("exact/turns", 64), ("exact/eight", 128), ("agree/8", 256), ("paused/32768", 64)):
+        for case, of in (("crosstalk/8", 32), ("needle/32768", 96), ("exact/turns", 64), ("exact/eight", 128), ("agree/8", 256), ("sampled/8", 256), ("paused/32768", 64)):
             self.assertIn(f"FAIL  {case}: 9 tokens instead of {of}", self.text)
 
     def test_a_short_reply_spoils_a_speed_case(self):

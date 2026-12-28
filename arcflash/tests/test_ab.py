@@ -652,6 +652,22 @@ class Runs(Bench):
         self.assertEqual(res.decision("lanes")[0], "FAILED", self.text)
         self.assertRegex(res.decision("lanes")[1], r"agree/1: 94.92% .* the control has 100.00%, allowed are 1.\d points less")
 
+    def test_replies_at_a_temperature_are_read_by_the_prefill_path(self):
+        """Greedy requests of several clients do not use the fused graphs, so agree cannot judge those."""
+        arms = {"lanes": {"env": {"AF_LANES": 1}, "touches": ["decode/*"]}}
+        run = lambda *more: self.go("--suites", "decode c4", "sampled 1x2 8", *more, arms=arms)
+        sim = {"effects": {"AF_LANES": {"decode": 0.06}}, "wild": 9.0}
+        self.sim(**sim)
+        res = run("agree 1")
+        self.assertEqual(res.decision("lanes")[0], "KEEP", self.text)
+        self.assertEqual([(r["case"], r["rows"], r["impossible"], len(r["reply_nll"])) for r, *_ in res.sampled("lanes")], [("sampled/1", 512, 0, 2), ("sampled/8", 2048, 0, 8)])
+        self.assertIn("sampled/8: 0 of 2048 tokens cannot come from sampling (0 unlikely ones looked at)", self.text)
+        shutil.rmtree(self.out)
+        self.sim(**sim, tokens={"AF_LANES": 0.02})
+        res = run()
+        self.assertEqual(res.decision("lanes")[0], "FAILED", self.text)
+        self.assertRegex(res.decision("lanes")[1], r"sampled/1: 12 of 512 tokens are so unlikely that sampling cannot give them, the control would have at most 3")
+
     def test_a_gain_without_a_quality_test_is_no_keep(self):
         self.sim(effects={"AF_LANES": {"decode": 0.06}, "AF_WIDE": {"prefill": 0.08}})
         arms = {"lanes": {"env": {"AF_LANES": 1}, "touches": ["decode/*"]}, "wide": {"env": {"AF_WIDE": 1}, "touches": ["prefill/*"], "suites": ["prefill 4096", "score 3000"]}}

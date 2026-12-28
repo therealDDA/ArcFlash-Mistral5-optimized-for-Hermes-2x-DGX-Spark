@@ -11,6 +11,7 @@ import suites
 
 BASE = "base"
 SCORE_LIMIT = 0.002         # nats per token, for arms that may change numerics
+REPLY_LIMIT = 0.02          # nats per token of replies written at a temperature. They are other replies in every run, so this is coarse
 AGREE_LIMIT = 1.0           # percent of the tokens, for the same arms. Both limits are first guesses until there are runs on hardware
 MEMORY_STEP = 0.1           # GiB that count as a change
 ABLATION = {"KEEP": "DROP", "NO GAIN": "NO EFFECT", "HURTS": "NEEDED"}
@@ -207,6 +208,21 @@ class Result:
                 out.append((run["case"], 100 * run["first_choice"] / run["rows"], 100 * k / n, max(AGREE_LIMIT, 300 * (p * (1 - p) * (1 / n + 1 / run["rows"])) ** 0.5)))
         return out
 
+    def sampled(self, arm: str) -> list:
+        """[(entry, nats per token of the controls' replies, allowed difference, tokens that cannot be: allowed count)]
+        Allowed are three standard deviations, from the spread of the replies and of such counts."""
+        mine, control = self.checks_of(arm)
+        out = []
+        for run in (mine[-1]["runs"] if mine else []):
+            ref = [r for c in control for r in c["runs"] if r["case"] == run["case"]]
+            if "reply_nll" not in run or not ref:
+                continue
+            both = [run["reply_nll"], [x for r in ref for x in r["reply_nll"]]]
+            var = sum(sum((x - sum(v) / len(v)) ** 2 for x in v) / max(1, len(v) - 1) / len(v) for v in both)
+            expected = sum(r["impossible"] for r in ref) / sum(r["rows"] for r in ref) * run["rows"]
+            out.append((run, sum(both[1]) / len(both[1]), max(REPLY_LIMIT, 3 * var ** 0.5), expected + 3 * (expected + 1) ** 0.5))
+        return out
+
     def talks(self, arm: str) -> list:
         """[(entry of crosstalk or paused, those of its controls)]"""
         mine, control = self.checks_of(arm)
@@ -253,6 +269,11 @@ class Result:
         for case, mine, control, limit in self.agree(arm):
             if mine < control - limit:
                 return f"{case}: {mine:.2f}% of the reply is the first choice of the prefill path, the control has {control:.2f}%, allowed are {limit:.1f} points less"
+        for run, control, limit, count in self.sampled(arm):
+            if run["impossible"] > count:
+                return f"{run['case']}: {run['impossible']} of {run['rows']} tokens are so unlikely that sampling cannot give them, the control would have at most {count:.0f}"
+            if (more := sum(run["reply_nll"]) / len(run["reply_nll"]) - control) > limit:
+                return f"{run['case']}: the replies are {more:.3f} nats per token less likely than those of the control, allowed is {limit:.3f}"
         for run, ref in self.talks(arm):
             if "shift" in run and abs(run["shift"]) > (limit := self.pause_limit(ref)):
                 return f"{run['case']}: read with pauses the text got {run['shift']:+.5f} nats per token {'less' if run['shift'] > 0 else 'more'} likely than undisturbed, allowed is {limit:.3g}"
@@ -546,8 +567,8 @@ def table(res: Result, every=False) -> str:
     out.append(grid([["arm", "result", "why"], *([a, *decided[a]] for a in run["arms"])]))
     for arm, d in run["arms"].items():
         (eff, lost), ver = res.compared(arm, every), res.verdicts(arm)
-        x, nd, sc, ag, tk, mem = res.exact(arm), res.needles(arm), res.score(arm), res.agree(arm), res.talks(arm), res.memory(arm) if eff or lost else None
-        if not (eff or lost or x or nd or sc or ag or tk):
+        x, nd, sc, ag, sa, tk, mem = res.exact(arm), res.needles(arm), res.score(arm), res.agree(arm), res.sampled(arm), res.talks(arm), res.memory(arm) if eff or lost else None
+        if not (eff or lost or x or nd or sc or ag or sa or tk):
             continue
         out += ["", f"{arm}: {' '.join(f'{k}={v}' for k, v in d['env'].items())}{'' if not d['base_env'] else ', control with ' + ' '.join(f'{k}={v}' for k, v in d['base_env'].items())}"
                     f"  ({'one start' if d['runtime'] else 'restarts'})"]
@@ -570,6 +591,7 @@ def table(res: Result, every=False) -> str:
         out += [f"  {s['case']}: {s['mean']:+.6f} nats per token over {s['tokens']} tokens (control {s['control']:.4f}, its own noise {s['noise']:.6f}), largest {s['worst']:.3f}, "
                 f"top token differs in {100 * s['top_changed']:.2f}%" for s in sc]
         out += [f"  {c}: {a:.2f}% of the reply is the first choice of the prefill path, control {b:.2f}%" for c, a, b, _ in ag]
+        out += [f"  {r['case']}: {written(r)}, control {b:.4f} (three standard deviations are {limit:.4f})" for r, b, limit, _ in sa]
         out += [f"  {r['case']}: {talk(r)}" + "".join(f"\n    control: {talk(q)}" for q in ref[:1]) for r, ref in tk]
         if mem:
             out.append("  lowest free memory: " + ", ".join(f"rank {i} {a:.2f} -> {b:.2f} GiB" for i, (a, b) in enumerate(mem)))
@@ -593,6 +615,12 @@ def table(res: Result, every=False) -> str:
     return "\n".join(out)
 
 
+def written(r: dict) -> str:
+    """The entry of sampled in words"""
+    return (f"{r['impossible']} of {r['rows']} tokens cannot come from sampling ({r['unlikely']} unlikely ones{'' if r['looked'] == r['unlikely'] else ', ' + str(r['looked']) + ' of them'} looked at), "
+            f"{sum(r['reply_nll']) / len(r['reply_nll']):.4f} nats per token")
+
+
 def show(res: Result, every=False) -> str:
     return table(res, every) if res.run["arms"] else solo(res)
 
@@ -608,6 +636,7 @@ def solo(res: Result) -> str:
         if len(rows) > 1:
             out.append(grid(rows))
         out += [f"  {r['case']}: {r['found']} of {r['of']} codes" for r in rec["runs"] if "found" in r]
+        out += [f"  {r['case']}: {written(r)}" for r in rec["runs"] if "reply_nll" in r]
         out += [f"  {r['case']}: {talk(r)}" for r in rec["runs"] if r["suite"] in ("crosstalk", "paused")]
         out += [f"  FAIL  {mixed(r)}" for r in rec["runs"] if r.get("wrong")]
         out += [f"  FAIL  {x}" for x in rec["problems"]] + [f"  NOTE  {x}" for x in rec["disturbed"]]

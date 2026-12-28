@@ -19,6 +19,9 @@
             16384@3: while three other replies are being written
   agree     N clients write greedy replies, then every token is compared with the first choice of the prefill path for the same text.
             Judges decoding where replies cannot be repeated bit by bit. 4@65536: with prompts of that length
+  sampled   N clients write replies at temperature 0.6 as in the decode cases, N times xR prompts. Greedy requests do not use the fused graphs
+            of the engine for several clients, so agree says nothing about them. Every reply is then read by the prefill path. Counted are
+            its likelihood and the tokens that sampling with this min_p can never give (needs AF_SCORE=1)
   long      one prompt of N tokens with four codes, then eight clients of an eighth of the pool each
   crosstalk N short requests at the same moment, 25 to 3,000 tokens long, three times. Each has a code word of its own that its reply has to
             repeat. A wrong code word means that prompts were mixed. Every prompt is sent alone too, to compare the tokens.
@@ -38,6 +41,7 @@ from __future__ import annotations
 import array
 import fnmatch
 import hashlib
+import math
 import os
 import re
 import tempfile
@@ -67,13 +71,14 @@ DEFAULTS = {
     "exact": "100 2048 2049 16384 16385 32801 131105 repeat turns eight",
     "score": "65536 16384@3",
     "agree": "1 8",
+    "sampled": "1x4 8x3",
     "long": "1000000",
     "crosstalk": "8 24 prefix quit image queued",
     "paused": "32768 131072",
 }
 SPEED = ("prefill", "decode", "mixed", "late", "burst", "fanout", "sessions")
-CHECKS = ("exact", "needle", "score", "agree", "long", "crosstalk", "paused")
-COMMANDS = ("score", "agree", "paused")     # need the socket commands of ArcFlash
+CHECKS = ("exact", "needle", "score", "agree", "sampled", "long", "crosstalk", "paused")
+COMMANDS = ("score", "agree", "sampled", "paused")     # need the socket commands of ArcFlash
 # What has to be tested before a knob that can change tokens is called good, by class and for knobs that need more than their class
 QUALITY = {"PREFILL_NUM": ("score", "needle"), "DECODE_NUM": ("agree",)}
 QUALITY_OF = {"AF_PREFILL_YIELD": ("paused",), "AF_PF_CURSOR_TP2": ("paused",), "AF_PF_QUANTUM_FRAC": ("paused",)}
@@ -450,6 +455,44 @@ def agree(n: int, _reps=1, context=0, tokens=256) -> Case:
     return case
 
 
+HEAT, MIN_P = 0.6, 0.005                                        # of every request of the speed cases
+FLOOR = -HEAT * math.log(MIN_P)                                 # nats below the first choice where the engine cuts: min_p counts after the temperature
+LOOSE = 1.0                                                     # nats that the decode path and the prefill path may differ in one row
+LOOKED = 80                                                     # unlikely tokens that are looked at more closely, each costs a prompt
+
+
+def sampled(n: int, rounds=1, tokens=256) -> Case:
+    name = f"sampled/{n}"
+
+    def run(c, rep):
+        ss = [[ec.Stream(c.prompts[f"{name}/{k}/{i}"], tokens, HEAT, 1000 * k + i, min_p=MIN_P) for i in range(n)] for k in range(rounds)]
+        for group in ss:
+            ec.drive(c.sock, group, case.limit)
+        ss = [s for group in ss for s in group]
+        r = result(name, ss, cold=False, may_end=True)
+
+        def read(ids):
+            ec.command(c.sock, "clear_prefixes", 200)               # the score needs every row computed
+            r["prompt_tokens"] += len(ids)
+            return ec.command(c.sock, "score", case.limit, ids=ids, top=True, seconds=case.limit)
+        means, unlikely = [], []
+        for s in ss:
+            ids, first = s.body["prompt_ids"] + s.tokens, len(s.body["prompt_ids"])
+            got = read(ids)
+            nll, top = got["nll"][first - 1:], got["top"][first - 1:]
+            means.append(sum(nll) / len(nll))
+            # The first choice cannot be less likely than any other token, so only these can be below the cut
+            unlikely += [(x, ids[:first + i] + [top[i]]) for i, x in enumerate(nll) if x > FLOOR + LOOSE and top[i] != s.tokens[i]]
+        unlikely.sort(key=lambda x: -x[0])
+        below = [x - read(ids)["nll"][-1] - FLOOR for x, ids in unlikely[:LOOKED]]
+        r.update(rows=sum(len(s.tokens) for s in ss), reply_nll=means, unlikely=len(unlikely), looked=len(below), impossible=sum(x > LOOSE for x in below),
+                 furthest=max(below, default=None))
+        return [r]
+    wants = {f"{name}/{k}/{i}": {"kind": "chat", "tokens": 700, "seed": f"{name}/{k}/{i}", "topic": 8 * k + i} for k in range(rounds) for i in range(n)}
+    case = Case("sampled", name, 1, rounds * decode_seconds(n, tokens) + (rounds * n + LOOKED / 2) * 1000 / PREFILL_TOK_S + 1, run, wants)
+    return case
+
+
 def long(n: int) -> Case:
     def run(c, rep):
         s = ec.ask(c.sock, ec.Stream(c.prompts[f"long/{n}"], 96), case.limit)
@@ -679,7 +722,7 @@ def expand(specs: list) -> list[Case]:
             elif suite == "long":
                 cases = [long(i[0]) for i in items]
             else:
-                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "burst": burst, "fanout": fanout, "sessions": sessions, "score": score, "agree": agree, "paused": paused}[suite](*i) for i in items]
+                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "burst": burst, "fanout": fanout, "sessions": sessions, "score": score, "agree": agree, "sampled": sampled, "paused": paused}[suite](*i) for i in items]
         for c in cases:
             out.setdefault(c.name, c)
     return list(out.values())

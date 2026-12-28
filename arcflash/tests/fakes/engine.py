@@ -19,6 +19,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   yield     "AF_X" answers short requests between the chunks of a long prompt. Such a prompt gets {"paused": {"nll": 0.01, "tokens": 5}}: worse
             likelihoods, other tokens from number 5 on
   noise     1e-6: likelihoods that differ by this from run to run, while AF_STRICT_SUMS is off or, with "restless", always
+  wild      9.0: tokens of a reply that an exact model would not say (see tokens) are this many nats less likely when the reply is scored
   by_start  1e-9: likelihoods that differ by this from one start to the next
   rounded   likelihoods without "digits", as older engines
   ends      7: every reply ends after this many tokens with the end token, as those of a real model, "cut": it stops there without that token
@@ -349,7 +350,10 @@ class Engine:
                 add += x * (1 + self.drawn)
             add += SIM.get("by_start", 0) * self.born
             nll = [round((i * 7919 % 1000) / 250 + add, 9) for i in range(len(d["ids"]) - 1)]
-            return {"ok": True, **({} if SIM.get("rounded") else {"digits": 9}), "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": self.first_choices(d["ids"])}
+            top = self.first_choices(d["ids"])
+            if x := SIM.get("wild"):
+                nll = [v + x * (i + 1 >= self.known and d["ids"][i + 1] != top[i]) for i, v in enumerate(nll)]
+            return {"ok": True, **({} if SIM.get("rounded") else {"digits": 9}), "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": top}
         return no(f"unknown command {name}")
 
     # ---- scheduler ----
@@ -385,9 +389,10 @@ class Engine:
 
     def first_choices(self, ids):
         """What an exact model would say after every position: known where the text is a reply that was given before."""
-        top = [i % 500 for i in range(len(ids) - 1)]
+        top, self.known = [i % 500 for i in range(len(ids) - 1)], len(ids)       # known: where the reply begins
         for n, key in self.said:
             if n < len(ids) and hashlib.sha256(array.array("i", ids[:n]).tobytes()).hexdigest() == key:
+                self.known = n
                 top[n - 1:] = [self.word(key, i) for i in range(len(ids) - n)]
         return top
 

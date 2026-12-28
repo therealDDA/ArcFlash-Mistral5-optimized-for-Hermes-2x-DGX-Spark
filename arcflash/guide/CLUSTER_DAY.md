@@ -439,6 +439,9 @@ In the tables:
   the first runs. `score/16384@3` is the same while other clients decode.
 - `agree`: how many tokens of greedy replies are also the first choice of the prefill path, for the arm and in brackets for the control. It finds a decode path
   that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
+- `sampled`: replies written at temperature 0.6, as the speed cases do, and read again by the prefill path. Greedy requests of several clients do not use the
+  fused graphs of the engine unless `AF_MULTI_MIXED` has bit 4, so `agree` does not judge those. Counted are tokens that sampling with this `min_p` can never give
+  (more than one nat below the cut) and the likelihood of the replies. The replies are other ones in every run, so the second number is coarse.
 - `crosstalk`: many requests at the same moment. Only a wrong code word is a failure, see step 3. The same with `alone` is every prompt sent on its own.
 - `paused`: a cold prompt of 32K and 128K tokens that short requests interrupt, against the same prompt undisturbed. The likelihood of the text has the limit
   of `score`. A reply that differs is reported and proves nothing. Without a short request that was answered meanwhile, the arm stays `OPEN`.
