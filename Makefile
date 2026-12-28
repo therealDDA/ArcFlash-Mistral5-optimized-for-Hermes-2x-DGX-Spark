@@ -129,10 +129,11 @@ $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 $(AF_HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp $(patsubst src/af/%.cpp,$(BUILD_DIR)/af_%.cpp.o,$(AF_CPP_SRCS)) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $(filter %.cpp,$^) $(filter %.o,$^) -o $@
 
-# ArcFlash GPU tests with a main() of their own: `make build/af/rdma_fault` builds tests/af/rdma_fault.cu
+# ArcFlash GPU tests with a main() of their own: `make build/af/rdma_fault` builds tests/af/rdma_fault.cu.
+# tools/gpuemu holds fake_mesh.h, which starts two ranks in one process.
 $(BUILD_DIR)/af/%: tests/af/%.cu $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ)
 	mkdir -p $(@D)
-	$(NVCC) $(NVCCFLAGS) -MF $@.d -c $< -o $@.o
+	$(NVCC) $(NVCCFLAGS) -Itools/gpuemu -MF $@.d -c $< -o $@.o
 	$(NVCC) $(GENCODE) $@.o $(filter %.o,$^) -o $@ $(LDFLAGS)
 
 test-host: $(HOST_TESTS) $(AF_HOST_TESTS)
