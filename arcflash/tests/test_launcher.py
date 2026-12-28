@@ -422,11 +422,18 @@ class Launcher(unittest.TestCase):
         self.assertRegex(lab.out, r"FAIL +http .*ended with code 139 in the check of the server's packages: Segmentation fault")
 
     def test_reasoning_of_earlier_turns(self):
-        """Kept, except where the start stands for upstream or the owner says so"""
+        """Kept, except where the start stands for upstream or the owner says so. What the start decides by itself is printed"""
+        said, cmd = "neutral mode sets NC_DROP_OLD_REASONING=1 for the HTTP server", "\nNC_DROP_OLD_REASONING=1 "
         for args, want in (([], None), (["AF_PROFILE=upstream"], "1"), (["AF_PROFILE=upstream", "NC_DROP_OLD_REASONING=0"], "0"), (["NC_DROP_OLD_REASONING=1"], "1")):
             self.ok(self.lab.start(*args))
             with open(f"{self.lab.state}/http") as f:
                 self.assertEqual(json.load(f)["drop"], want, args)
+            implied = args == ["AF_PROFILE=upstream"]
+            self.assertEqual(said in self.lab.out, implied, args)
+            self.ok(self.lab.start("--dry-run", *args))
+            self.assertEqual((said in self.lab.out, cmd in self.lab.out), (implied, implied), args)
+        self.ok(self.lab.start("--check", "NC_DROP_OLD_REASONING=yes"))
+        self.assertIn("NC_DROP_OLD_REASONING='yes' does nothing, only 1 turns it on", self.lab.out)
 
     def begin(self, *args, **kw):
         """A start in the background, in its own session as under a terminal"""

@@ -636,11 +636,10 @@ af_start_http() {
       export "$n=$v"
       setenv+=("--setenv=$n")          # without a value, so a key never shows up in a process list
     done
-    # Neutral means upstream's prompts as well: its server leaves the reasoning of earlier turns out.
-    if [[ " ${names[*]} " != *" NC_DROP_OLD_REASONING "* && "$(af_json "$af_plan" 'print(int(d["neutral"]))')" == 1 ]]; then
-      export NC_DROP_OLD_REASONING=1
-      setenv+=(--setenv=NC_DROP_OLD_REASONING)
-    fi
+    for n in "${HTTP_SET[@]}"; do
+      export "${n%%=*}=${n#*=}"
+      setenv+=("--setenv=${n%%=*}")
+    done
     if af_systemd_user; then
       systemd-run --user --quiet --collect --unit="$AF_CONTAINER-http" "${setenv[@]}" --property="StandardOutput=file:$log_file" \
         --property="StandardError=file:$log_file" "${HTTP_CMD[@]}" 9>&-
