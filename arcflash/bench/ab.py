@@ -428,9 +428,9 @@ class Runner:
     @staticmethod
     def split_scores(rec, path):
         """65,535 likelihoods per run do not belong into a readable record."""
-        for r in rec["runs"]:
-            if "nll" in r:
-                r["file"] = os.path.basename(path).replace("visit-", "score-")
+        for i, r in enumerate(rec["runs"]):
+            if "nll" in r:                  # one file per run, a visit can score several texts
+                r["file"] = os.path.basename(path).replace("visit-", "score-").replace(".json", f"-{i}.json")
                 write_json(os.path.join(os.path.dirname(path), r["file"]), {"nll": r.pop("nll"), "top": r.pop("top")})
 
     def progress(self, r):

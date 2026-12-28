@@ -640,6 +640,10 @@ class Runs(Bench):
         got = {c: (round(a, 2), b) for c, a, b, _ in res.agree("lanes")}
         self.assertEqual(got, {"agree/1": (99.22, 100.0), "agree/8": (99.22, 100.0), "agree/2@5000": (99.22, 100.0)})
         self.assertEqual([s["case"] for s in res.score("lanes")], ["score/3000", "score/3000@3"])
+        runs = [r for v in res.visits.values() for r in v["runs"] if r["suite"] == "score"]
+        self.assertEqual(len({r["file"] for r in runs}), len(runs), "two texts of one visit share a file")
+        for r in runs:
+            self.assertAlmostEqual(sum(res.scores(r)["nll"]) / len(res.scores(r)["nll"]), r["mean_nll"], 9, r["case"])
         self.assertIn("agree/8: 99.22% of the reply is the first choice of the prefill path, control 100.00%", self.text)
         self.assertIn("can change tokens: AF_LANES=1 (DECODE_NUM)", self.text)
         shutil.rmtree(self.out)
