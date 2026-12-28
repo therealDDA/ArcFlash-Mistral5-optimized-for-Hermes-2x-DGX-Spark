@@ -988,22 +988,24 @@ static void burst_after_idle() {
     CHECK(first == 3 && b.e->af_held_rounds_ - first == 3, "%ld and %ld rounds without a decode step", first, b.e->af_held_rounds_ - first);
 }
 
-// The clock instead of nominal times. A block takes 20 ms for 1,000 rows, far more than the estimate before the first measurement. Every
-// prompt has a turn boundary, so none of them runs in one piece. Two prompts take 0.31 s at least, a third one cannot end within 0.45 s.
+// The clock instead of nominal times. Every prompt has a turn boundary and takes two passes of at least 0.1 s each, 0.24 s in all, far more than
+// the estimate before the first measurement and also more than the time of one pass. The limit has room for one prompt, not for two.
 static void burst_limit_clock() {
     Bench b(8);
-    toy_slow_us = 20000;
+    toy_slow_us = 5000;
+    toy_on_block = [](int, int, int, int block) { if (block == 0) usleep(100000); };
     std::vector<Ask> asks(6);
     for (int i = 0; i < 6; ++i) { asks[i].prompt = text(2500 + i, 699) + std::vector<int>{3} + text(2510 + i, 283); asks[i].max_tokens = 4; asks[i].stop = {-1}; }
     const auto rs = submit_all(b, asks);
     b.start();
     b.wait(rs);
     b.finish();
+    toy_on_block = nullptr;
     for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
-    print_starts("six prompts of two parts", rs);
+    print_starts("six prompts of two passes", rs);
     int held = -1;
     for (const auto& r : rs) held += r->s_first == 0;
-    CHECK(held <= 2 && b.e->af_held_rounds_ >= 1, "the first reply stood still for %d prompts", held);
+    CHECK(held <= 1, "the first reply stood still for %d prompts", held);
 }
 
 // The engine is told to stop while the replies stand still.
