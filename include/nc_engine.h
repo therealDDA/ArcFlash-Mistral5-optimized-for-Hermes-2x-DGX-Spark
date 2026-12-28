@@ -878,7 +878,11 @@ private:
         std::vector<void*> host_allocs;
         size_t total_bytes           = 0;
     } scratch_;
-    afcycle::Trace af_cycle_; // [AF:AF_CYCLE_TRACE] [/AF]
+    // [AF:AF_CYCLE_TRACE]
+    afcycle::Trace af_cycle_;
+    void af_cycle_peer(int batch, int graph);
+    void af_cycle_flush();
+    // [/AF]
     using Scratchpad = Scratch;
 
     // [AF:MEM]

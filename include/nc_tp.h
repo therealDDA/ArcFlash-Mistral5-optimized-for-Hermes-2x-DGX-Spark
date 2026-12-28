@@ -46,6 +46,7 @@ enum class TpOp : uint32_t {
     AF_TIER_CANCEL         = 67,
     // [/AF]
     AF_WIDE_SWAP           = 66, // [AF:PREFILL_YIELD] a = first row, b = rows, c = 1 to bring them back [/AF]
+    AF_CYCLE_FLUSH         = 81, // [AF:AF_CYCLE_TRACE] drain worker timing records at the idle boundary [/AF]
     SHUTDOWN               = 99
 };
 

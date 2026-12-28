@@ -116,5 +116,98 @@ class TestReader(unittest.TestCase):
         self.assertEqual(row["split_ms"], 0.0)
 
 
+ROOT2 = HEADER.replace("v=1", "v=2 fused=1 epoch_us=100,200")
+CMD = STEP.replace("i=0", "i=1 f=1").replace(" ns=", " routed_ns=70000000/1 unsplit_join_ns=0,0 ns=")
+FALL = FALLBACK.replace("i=1", "i=0 f=0")
+MASTER = ROOT2 + FALL + CMD
+WORKER = (ROOT2.replace("cycle-batch", "cycle-peer-batch").replace("steps=2", "steps=1") +
+          "[af-cycle-peer] id=17 f=1 b=2 r=3 graph=7 valid=1 ns=3990000,4000000,75000000,78000000,79000000 "
+          "waves=2/0/3200000/3930000 routed_ns=69900000/1\n")
+
+
+class Paired(unittest.TestCase):
+    def paired(self, a=MASTER, b=WORKER, issues=None):
+        return af_cycle.join_peer(list(af_cycle.read(io.StringIO(a), issues=issues)),
+                                  list(af_cycle.read(io.StringIO(b), peer=True, issues=issues)), issues=issues)
+
+    def test_fallback_before_fused(self):
+        paired = self.paired()
+        xs = paired[0]["steps"]
+        self.assertEqual(xs[0]["f"], 0)
+        self.assertNotIn("peer", xs[0])
+        self.assertEqual(xs[1]["peer"]["f"], 1)
+        s = af_cycle.summary(xs, 240)
+        self.assertEqual(s["fused"], 1)
+        self.assertEqual(s["paired"], 1)
+        self.assertAlmostEqual(s["fused_core_ms"], 80.052)
+        self.assertAlmostEqual(s["duration_delta_0_minus_1"]["trunk_ms"]["median_ms"], .99)
+        self.assertAlmostEqual(s["routed_gaps"][0]["median_ms"], 70)
+        self.assertAlmostEqual(s["peer_routed_gaps"][0]["median_ms"], 69.9)
+        self.assertEqual(s["split_rows"], {"3": 1})
+        self.assertEqual(s["outside_by_previous_catch"]["positive"]["n"], 1)
+        self.assertEqual(s["depth_histogram"], {"0": 1, "1": 2})
+
+    def test_worker_empty(self):
+        b = FALLBACK.replace("i=1", "i=0 f=0")
+        a = ROOT2.replace("steps=2", "steps=1").replace("fused=1", "fused=0") + b
+        w = WORKER.splitlines()[0].replace("steps=1", "steps=0").replace("fused=1", "fused=0")
+        self.assertEqual(len(self.paired(a, w)), 1)
+
+    def test_shard_and_metadata(self):
+        # One 128-wide block goes to the lower rank if full H has odd tile count.
+        a = next(af_cycle.read(io.StringIO(MASTER)))
+        b = next(af_cycle.read(io.StringIO(WORKER), peer=True))
+        a["shape"][1] = ("s", 256, 1536)
+        self.assertEqual(len(af_cycle.join_peer([a], [b])), 1)
+        for key, bad in (("f=1 ", "f=2 "), ("r=3", "r=4"), ("b=2 ", "b=3 "), ("graph=7", "graph=6"),
+                         ("s128", "s256"), ("0/1\n", "0/0\n"), ("69900000", "99900000"),
+                         ("v=2", "v=3"), ("steps=1", "steps=2"), ("valid=1", "valid=0")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.paired(b=WORKER.replace(key, bad))
+        with self.assertRaises(ValueError):
+            self.paired(a=MASTER.replace("f=0", "f=1"))
+        with self.assertRaises(ValueError):
+            self.paired(a=MASTER.replace("dropped=0", "dropped=2"))
+        with self.assertRaises(ValueError):
+            self.paired(b="")
+
+    def test_skip_bad_gpu_keep_host_counters(self):
+        for old, replacement in (("valid=1", "valid=0"), ("70000000", "99999999"), ("0.33", "nan")):
+            issues = []
+            bs = self.paired(a=MASTER.replace(old, replacement), issues=issues)
+            self.assertEqual(len(issues), 1)
+            self.assertTrue(issues[0]["reason"])
+            self.assertEqual(issues[0]["r"], "3")
+            self.assertEqual(issues[0]["k"], ["1", "0"])
+            self.assertEqual(sum(x["emit"] for x in bs[0]["steps"]), 4)
+            self.assertTrue(bs[0]["steps"][1]["rejected"])
+            args = argparse.Namespace(skip=0, min_steps=1, tails=True, calibration=False, rows=False, bw=240)
+            self.assertEqual(list(af_cycle.report(bs, args)["groups"]), ["mode2/B1"])
+        issues = []
+        xs = self.paired(b=WORKER.replace("r=3", "r=4"), issues=issues)[0]["steps"]
+        self.assertTrue(xs[1]["rejected"])
+        self.assertEqual(issues[0]["k"], [1, 0])
+
+    def test_resync_and_visit(self):
+        # Retain the next independent interval and do not relabel ambiguous repetitions.
+        issues = []
+        logs = ROOT2 + FALL + MASTER.replace("id=17", "id=18")
+        bs = list(af_cycle.read(io.StringIO(logs), issues=issues))
+        self.assertEqual([b["id"] for b in bs], [18])
+        self.assertIn("truncated", issues[0]["reason"])
+        case = dict(case="decode/c1", rep=1, prompt_tokens=12, generated_tokens=4, mtp={"cycles": 2})
+        run = dict(id=5, steps=[dict(lanes=[dict(slot=0, pos=12)], emit=3, b=2)], dropped=0)
+        wrong = dict(case, prompt_tokens=13)
+        got = af_cycle.join_visit([run], dict(runs=[wrong, case]), issues=issues)
+        self.assertEqual([x["id"] for x in got], [5])
+        self.assertEqual(af_cycle.join_visit([run], dict(runs=[case, case]), issues=issues), [])
+
+    def test_outliers(self):
+        p = af_cycle.robust([2, 2, 2, 2, 110])
+        self.assertEqual((p["median_ms"], p["outliers"]), (2, 1))
+        self.assertEqual(af_cycle.robust([0, 0, 0, 0, .0001])["outliers"], 0)
+        self.assertEqual(af_cycle.robust([0, 0, 0, 100])["outliers"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

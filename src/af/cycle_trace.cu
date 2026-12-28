@@ -2,6 +2,7 @@
 // are inserted. The emulator reports host nanoseconds for the same PTX instruction.
 #include "af_cycle_trace.cuh"
 #include "nc_kernels.cuh"
+#include "nc_engine.h"
 
 namespace nc::afcycle {
 namespace {
@@ -16,9 +17,12 @@ __global__ void stamp(uint64_t* dst) {
     *dst = now_ns();
 }
 
-__global__ void snapshot(Layer* dst, const int32_t* ids, int rows) {
+__global__ void snapshot(Frame* frame, int block, bool split, const int32_t* ids, int rows) {
+    Layer* dst = &frame->layer[block];
     if (threadIdx.x == 0) {
-        dst->t[ROUTED] = now_ns();
+        frame->routed[block] = now_ns();
+        frame->route_rows[block] = static_cast<uint8_t>(rows);
+        frame->split[block] = static_cast<uint8_t>(split);
         dst->rows = rows;
     }
     for (int i = threadIdx.x; i < rows * TOP; i += blockDim.x)
@@ -49,8 +53,8 @@ __global__ void done(Wave* wave, int width, const DraftLaneDesc* desc, const Dra
 } // namespace
 
 void mark(uint64_t* dst, cudaStream_t stream) { stamp<<<1, 1, 0, stream>>>(dst); }
-void routes(Layer* dst, const int32_t* ids, int rows, cudaStream_t stream) {
-    if (rows > 0 && rows <= ROWS) snapshot<<<1, 128, 0, stream>>>(dst, ids, rows);
+void routes(Frame* dst, int block, bool split, const int32_t* ids, int rows, cudaStream_t stream) {
+    if (rows > 0 && rows <= ROWS) snapshot<<<1, 128, 0, stream>>>(dst, block, split, ids, rows);
 }
 void wave_start(Frame* frame, int depth, int width, cudaStream_t stream) {
     start<<<1, 1, 0, stream>>>(frame, depth, width);
@@ -60,3 +64,25 @@ void wave_end(Frame* frame, int depth, int width, const DraftLaneDesc* desc, con
 }
 
 } // namespace nc::afcycle
+
+namespace nc {
+void NemoChonkEngine::af_cycle_peer(int batch, int graph) {
+    // Submitted behind this replay and before the next command can overwrite the frame.
+    if (auto* slot = af_cycle_.peer_slot(batch, graph)) {
+        const auto* times = static_cast<const afcycle::Timing*>(af_cycle_.gpu);
+        NC_CUDA_CHECK(cudaMemcpyAsync(slot, times, sizeof(*slot), cudaMemcpyDeviceToHost, main_stream_));
+    }
+}
+
+void NemoChonkEngine::af_cycle_flush() {
+    if (tp_.is_master()) {
+        TpCmdHeader hdr{};
+        hdr.op = static_cast<uint32_t>(TpOp::AF_CYCLE_FLUSH);
+        if (!tp_.send_cmd(hdr)) std::fprintf(stderr, "[af-cycle] peer_flush_failed=1\n");
+    } else if (af_cycle_.pending()) {
+        // The master is idle. No synchronization is added to any worker decode step.
+        NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+    }
+    af_cycle_.flush(stderr);
+}
+} // namespace nc

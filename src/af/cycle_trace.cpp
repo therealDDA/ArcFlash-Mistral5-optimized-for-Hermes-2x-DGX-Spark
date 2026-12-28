@@ -1,6 +1,7 @@
 #include "af_cycle_trace.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 
 namespace nc::afcycle {
@@ -56,22 +57,32 @@ bool count(const Layer& layer, const Lane* lanes, int b, int rows, int experts, 
     return true;
 }
 
-bool summarize(const Frame& src, const Shape& shape, Step& out, bool detail) {
-    if (shape.blocks < 1 || shape.blocks > BLOCKS || out.b < 1 || out.b > LANES ||
-        out.rows < out.b || out.rows > ROWS || src.wave[0].width != out.b) return false;
+static bool timing_valid(const Timing& src, const Shape& shape, int b, int rows) {
+    if (shape.blocks < 1 || shape.blocks > BLOCKS || b < 1 || b > LANES ||
+        rows < b || rows > ROWS || src.wave[0].width != b) return false;
     uint64_t prev = src.wave[0].begin;
     for (int d = 0; d < DEPTH; ++d) {
         const Wave& w = src.wave[d];
         if (w.width == 0) break;
-        if (w.width < 0 || w.width > out.b || w.begin < prev || w.pca < w.begin || w.end < w.pca) return false;
-        out.wave[d] = w;
+        if (w.width < 0 || w.width > b || w.begin < prev || w.pca < w.begin || w.end < w.pca) return false;
         prev = w.end;
     }
     for (int i = 0; i < N_STAGES; ++i) {
         if (i == DRAFT_END && !src.t[i]) continue;
         if (src.t[i] < prev) return false;
-        out.t[i] = prev = src.t[i];
+        prev = src.t[i];
     }
+    prev = src.t[TRUNK];
+    for (int i = 0; i < shape.blocks; ++i) if (shape.hidden[i]) {
+        if (src.route_rows[i] != rows || src.split[i] > 1 || src.routed[i] < prev || src.routed[i] > src.t[HEAD]) return false;
+        prev = src.routed[i];
+    }
+    return true;
+}
+
+bool summarize(const Frame& src, const Shape& shape, Step& out, bool detail) {
+    if (!timing_valid(src, shape, out.b, out.rows)) return false;
+    static_cast<Timing&>(out) = src;
     for (int i = 0; i < shape.blocks; ++i) {
         const Layer& layer = src.layer[i];
         const int h = shape.hidden[i], l = shape.latent[i], m = shape.sparse[i] ? 1 : 0;
@@ -95,28 +106,52 @@ bool summarize(const Frame& src, const Shape& shape, Step& out, bool detail) {
         for (int d = 0; d <= DEPTH; ++d) out.added[d] += pair * c.added[d];
         if (detail) {
             const auto* t = layer.t;
-            if (t[FORK] < t[INPUT] || t[MIXED] < t[FORK] || t[ROUTED] < t[INPUT] ||
-                t[JOINED] < t[MIXED] || t[OUTPUT] < std::max(t[JOINED], t[ROUTED])) return false;
+            const uint64_t ready = src.routed[i];
+            if (t[FORK] < t[INPUT] || t[MIXED] < t[FORK] || ready < t[INPUT] ||
+                t[JOINED] < t[MIXED] || t[OUTPUT] < std::max(t[JOINED], ready)) return false;
             // The routed branch may start before the main stream stamps FORK.
-            out.routed_ns[m] += t[ROUTED] - t[INPUT];
-            out.exposed_ns[m] += std::max(t[ROUTED], t[MIXED]) - t[MIXED];
-            out.join_tail_ns[m] += t[OUTPUT] - std::max(t[JOINED], t[ROUTED]);
+            out.routed_ns[m] += ready - t[INPUT];
+            out.exposed_ns[m] += std::max(ready, t[MIXED]) - t[MIXED];
+            out.join_tail_ns[m] += t[OUTPUT] - std::max(t[JOINED], ready);
+            // In the split path JOINED precedes the W2 wait. Its difference from
+            // ROUTED can be negative, and the separate latent AR has no stamp.
+            if (!src.split[i]) {
+                if (t[JOINED] < ready) return false;
+                out.unsplit_join_ns[m] += t[JOINED] - std::max(ready, t[MIXED]);
+            }
         }
     }
     out.detailed = detail;
     return true;
 }
 
-void Trace::setup(int level, const Shape& shape, Frame* device, Frame* pinned, bool master) {
+void Trace::setup(int level, const Shape& shape, Frame* device, Frame* pinned, Timing* worker) {
     mode = level;
     shape_ = shape;
     gpu = device;
     host = pinned;
-    if (master && mode) steps_.resize(CAPACITY);
+    peer_ = worker;
+    if (mode && host) steps_.resize(CAPACITY);
+    if (mode && peer_) commands_.resize(CAPACITY);
+}
+
+static int64_t epoch_us() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+Timing* Trace::peer_slot(int b, int graph) {
+    if (!peer_) return nullptr;
+    if (!fused_) epoch_us_ = epoch_us();
+    ++fused_;
+    if (size_ == CAPACITY) { ++dropped_; return nullptr; }
+    commands_[size_] = {b, graph};
+    return peer_ + size_++;
 }
 
 Step* Trace::begin(int b, int graph) {
     if (!host) return nullptr;
+    if (graph) ++fused_;
     if (size_ == CAPACITY || b < 1 || b > LANES) {
         ++dropped_;
         return nullptr;
@@ -125,11 +160,18 @@ Step* Trace::begin(int b, int graph) {
     step = {};
     step.b = b;
     step.graph = graph;
+    step.fused = graph ? fused_ : 0;
     return &step;
 }
 
 void Trace::finish(Step* step, int rows, int emitted, int catchup, int64_t start_us, int64_t sync_us, int64_t end_us) {
     if (!step) return;
+    if (step == steps_.data()) {
+        // Map the first host step start to wall time once. begin() itself is after graph submission.
+        using namespace std::chrono;
+        const auto now = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+        epoch_us_ = epoch_us() - (now - start_us);
+    }
     step->rows = rows;
     step->emitted = emitted;
     step->catchup = catchup;
@@ -141,7 +183,8 @@ void Trace::finish(Step* step, int rows, int emitted, int catchup, int64_t start
 }
 
 void Trace::flush(FILE* out) {
-    if (!pending()) return;
+    // A worker receives one flush even for a fallback-only busy interval.
+    if (!pending() && !peer_) return;
     // stderr may be unbuffered. Issue one write per line after the last active
     // reply, instead of hundreds of writes for each step in a long run.
     char line[24576];
@@ -160,15 +203,44 @@ void Trace::flush(FILE* out) {
         }
         used = 0;
     };
+    auto timing = [&](const Timing& s) {
+        const uint64_t first = s.wave[0].begin;
+        put("%s", " ns=");
+        for (int k = 0; k < N_STAGES; ++k) put("%s%" PRIu64, k ? "," : "", s.t[k] ? s.t[k] - first : 0);
+        put("%s", " waves=");
+        for (int d = 0; d < DEPTH && s.wave[d].width; ++d) {
+            const Wave& w = s.wave[d];
+            put("%s%d/%" PRIu64 "/%" PRIu64 "/%" PRIu64, d ? "," : "", w.width, w.begin - first, w.pca - first, w.end - first);
+        }
+        put("%s", " routed_ns=");
+        int n = 0;
+        for (int i = 0; i < shape_.blocks; ++i) if (shape_.hidden[i])
+            put("%s%" PRIu64 "/%d", n++ ? "," : "", s.routed[i] - s.t[TRUNK], int(s.split[i]));
+        if (!n) put("%s", "-");
+    };
     ++batch_;
-    put("[af-cycle-batch] v=1 id=%" PRIu64 " steps=%d dropped=%" PRIu64 " mode=%d shape=", batch_, size_, dropped_, mode);
+    put("[af-cycle%s-batch] v=2 id=%" PRIu64 " steps=%d dropped=%" PRIu64 " mode=%d fused=%d epoch_us=%" PRId64 ",%" PRId64 " shape=",
+        peer_ ? "-peer" : "", batch_, size_, dropped_, mode, fused_, epoch_us_, epoch_us());
     for (int i = 0; i < shape_.blocks; ++i)
         put("%s%c%d/%d", i ? "," : "", shape_.sparse[i] ? 's' : 'g', shape_.hidden[i], shape_.latent[i]);
     newline();
     for (int i = 0; i < size_; ++i) {
+        if (peer_) {
+            const Timing& t = peer_[i];
+            const Command cmd = commands_[i];
+            int rows = 0;
+            for (int j = 0; j < shape_.blocks; ++j) {
+                if (shape_.hidden[j]) { rows = t.route_rows[j]; break; }
+            }
+            const bool valid = timing_valid(t, shape_, cmd.b, rows);
+            put("[af-cycle-peer] id=%" PRIu64 " f=%d b=%d r=%d graph=%d valid=%d", batch_, i + 1, cmd.b, rows, cmd.graph, int(valid));
+            if (valid) timing(t);
+            newline();
+            continue;
+        }
         const Step& s = steps_[i];
-        put("[af-cycle] id=%" PRIu64 " i=%d b=%d r=%d graph=%d valid=%d emit=%d catch=%d host_us=%" PRId64 ",%" PRId64 ",%" PRId64 " lanes=",
-                     batch_, i, s.b, s.rows, s.graph, int(s.valid), s.emitted, s.catchup, s.host_us, s.post_us, s.gap_us);
+        put("[af-cycle] id=%" PRIu64 " i=%d f=%d b=%d r=%d graph=%d valid=%d emit=%d catch=%d host_us=%" PRId64 ",%" PRId64 ",%" PRId64 " lanes=",
+                     batch_, i, s.fused, s.b, s.rows, s.graph, int(s.valid), s.emitted, s.catchup, s.host_us, s.post_us, s.gap_us);
         for (int b = 0; b < s.b; ++b) {
             const Lane& l = s.lane[b];
             put("%s%c/%d/%d/%d/%d/%d", b ? "," : "", l.kind, l.pos, l.proposed, l.accepted, l.match, int(l.stopped));
@@ -185,14 +257,7 @@ void Trace::flush(FILE* out) {
             put("%s%d/%.5g/%.5g", b ? "," : "", l.tau, l.temperature, l.min_p);
         }
         if (s.valid) {
-            const uint64_t first = s.wave[0].begin;
-            put("%s", " ns=");
-            for (int k = 0; k < N_STAGES; ++k) put("%s%" PRIu64, k ? "," : "", s.t[k] ? s.t[k] - first : 0);
-            put("%s", " waves=");
-            for (int d = 0; d < DEPTH && s.wave[d].width; ++d) {
-                const Wave& w = s.wave[d];
-                put("%s%d/%" PRIu64 "/%" PRIu64 "/%" PRIu64, d ? "," : "", w.width, w.begin - first, w.pca - first, w.end - first);
-            }
+            timing(s);
             put(" bytes=%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 " added=",
                          s.stream_bytes, s.chunk_bytes, s.useful_bytes, s.meta_bytes);
             for (int d = 0; d <= DEPTH; ++d) put("%s%" PRId64, d ? "," : "", s.added[d]);
@@ -242,14 +307,15 @@ void Trace::flush(FILE* out) {
                 for (int m = 0; m < 2; ++m)
                     put("%s%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64, m ? "," : "",
                                  s.blocks_ns[m], s.routed_ns[m], s.exposed_ns[m], s.join_tail_ns[m]);
+                put(" unsplit_join_ns=%" PRIu64 ",%" PRIu64, s.unsplit_join_ns[0], s.unsplit_join_ns[1]);
             }
         }
         newline();
     }
     std::fflush(out);
-    size_ = 0;
+    size_ = fused_ = 0;
     dropped_ = 0;
-    last_end_us_ = 0;
+    last_end_us_ = epoch_us_ = 0;
 }
 
 } // namespace nc::afcycle

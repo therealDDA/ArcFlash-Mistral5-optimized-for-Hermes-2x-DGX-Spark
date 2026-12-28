@@ -785,10 +785,12 @@ void NemoChonkEngine::allocate_scratchpads() {
         }
         auto* frame = static_cast<afcycle::Frame*>(alloc(sizeof(afcycle::Frame)));
         auto* pinned = tp_.is_master() ? static_cast<afcycle::Frame*>(alloc_host(sizeof(afcycle::Frame))) : nullptr;
+        const size_t peer_bytes = sizeof(afcycle::Timing) * afcycle::CAPACITY;
+        auto* worker = tp_.is_master() ? nullptr : static_cast<afcycle::Timing*>(alloc_host(peer_bytes));
         NC_CUDA_CHECK(cudaMemsetAsync(frame, 0, sizeof(*frame), main_stream_));
-        af_cycle_.setup(af(AF_CYCLE_TRACE), shape, frame, pinned, tp_.is_master());
-        std::fprintf(stderr, "[af-cycle-on] v=1 mode=%d rank=%d cap=%d step_bytes=%zu diagnostic only, exclude from speed results\n",
-                     af_cycle_.mode, tp_.rank(), afcycle::CAPACITY, sizeof(afcycle::Step));
+        af_cycle_.setup(af(AF_CYCLE_TRACE), shape, frame, pinned, worker);
+        std::fprintf(stderr, "[af-cycle-on] v=2 mode=%d rank=%d cap=%d step_bytes=%zu pinned=%zu diagnostic only, exclude from speed results\n",
+                     af_cycle_.mode, tp_.rank(), afcycle::CAPACITY, sizeof(afcycle::Step), worker ? peer_bytes : sizeof(*frame));
     }
     // [/AF]
     scratch_.h_pin_win         = static_cast<int32_t*>(alloc_host(static_cast<size_t>(max_win_slots) * sizeof(int32_t)));
@@ -6650,13 +6652,13 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                     (split_ar1 || kvs_open) ? dec_unpack_ev_ : nullptr);
                 if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
                 // [/AF]
-                if (probe) afcycle::routes(probe, scratch_.moe_topk_ids, total_rows, moe_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
+                if (probe) afcycle::routes(af_cycle_.gpu, bi, split_ar1, scratch_.moe_topk_ids, total_rows, moe_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
                 run_routed_moe_pre_ar(blk.moe, scratch_.normed_b, total_rows, moe_stream_);
-                if (probe) afcycle::routes(probe, scratch_.moe_topk_ids, total_rows, moe_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
+                if (probe) afcycle::routes(af_cycle_.gpu, bi, split_ar1, scratch_.moe_topk_ids, total_rows, moe_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             }
         }
@@ -6905,7 +6907,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             } else {
                 run_routed_moe_pre_ar(blk.moe, scratch_.normed_b, total_rows, main_stream_);
             }
-            if (probe && !overlap_moe_rdma) afcycle::routes(probe, scratch_.moe_topk_ids, total_rows, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
+            if (probe && !overlap_moe_rdma) afcycle::routes(af_cycle_.gpu, bi, split_ar1, scratch_.moe_topk_ids, total_rows, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             const void* pf_sh_ptr = nullptr; uint32_t pf_sh_bytes = 0u;
             pick_pf(blk.moe.shared_w1, pf_sh_ptr, pf_sh_bytes);
             RdmaPfPlan pl_mid = pf_new();
@@ -12898,7 +12900,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     while (!stop_flag.load(std::memory_order_relaxed)) {
         // [AF:AF_CYCLE_TRACE]
         if (af_cycle_.pending() && std::none_of(active.begin(), active.end(), [](const auto& a) { return a != nullptr; }))
-            af_cycle_.flush(stderr);
+            af_cycle_flush();
         // [/AF]
         kvs_poll(); // [AF:AF_KV_SPLIT] [/AF]
         // [AF:ADMIN] knob changes and the like run between requests. Queued requests wait for them, but a reply that was requeued by
@@ -16619,7 +16621,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
     }
 
-    if (af_cycle_.pending()) af_cycle_.flush(stderr); // [AF:AF_CYCLE_TRACE] [/AF]
+    if (af_cycle_.pending()) af_cycle_flush(); // [AF:AF_CYCLE_TRACE] [/AF]
     af_admin_.close(af_error_reply("shutting_down: the engine is stopping")); // [AF:ADMIN] nobody runs a command from here on [/AF]
     // [AF:GRACEFUL_STOP] store what is finished, and tell every client
     if (af(AF_GRACEFUL_STOP)) {
@@ -17091,6 +17093,11 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     h_pmap, d_pack_map, h_win, h_rows, nullptr);
                 break;
             }
+            // [AF:AF_CYCLE_TRACE] Received in TCP command order, including fallback-only busy intervals.
+            case TpOp::AF_CYCLE_FLUSH:
+                if (af_cycle_.mode) af_cycle_flush();
+                break;
+            // [/AF]
             case TpOp::RUN_FUSED_SPEC_FLASH: {
                 int slot_id      = hdr.a;
                 int pos_before   = hdr.b;
@@ -17104,6 +17111,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     slot_id, pos_before, mtp_base_pos, pay->init_tok,
                     long_ctx, use_draft, max_local_k,
                     pay->cond_cfg, pay->draft_descs, pay->pv_rows, nullptr);
+                if (af_cycle_.mode) af_cycle_peer(1, 6); // [AF:AF_CYCLE_TRACE] [/AF]
                 break;
             }
             case TpOp::RUN_FUSED_MULTI_SPEC_FLASH: {
@@ -17116,6 +17124,9 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 const bool af_ran = run_fused_multi_spec_flash_graph(
                     B, pay->slot_ids, pay->pos_before, pay->init_toks,
                     long_ctx, use_draft, max_local_k, pay->multi_cfg);
+                // [AF:AF_CYCLE_TRACE] A prewarm command captures a graph without replaying it.
+                if (af_cycle_.mode && !(pay->multi_cfg.af_flags & afm::F_PREWARM)) af_cycle_peer(B, 7);
+                // [/AF]
                 // [AF:AF_MULTI] Rank 0 is inside the graph already. Without this rank it would wait forever.
                 if (!af_ran && pay->multi_cfg.af_flags != 0) {
                     std::fprintf(stderr, "[tp] Fatal: this rank refused the multi lane graph (B=%d, flags=0x%x). Are the AF_ settings equal on both ranks?\n",

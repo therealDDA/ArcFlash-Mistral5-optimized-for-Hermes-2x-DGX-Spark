@@ -1,7 +1,8 @@
 #pragma once
 // AF_CYCLE_TRACE. The graphs always write to the same small device frame. The only
-// download is queued ahead of the existing verify synchronization. No token ids,
-// prompt data, seeds or expert identities go to the host log.
+// rank 0 download is queued ahead of the existing verify synchronization. Rank 1
+// queues the timing prefix in its own pinned ring and drains it only on command.
+// No token ids, prompt data, seeds or expert identities go to either host log.
 
 #include <cstdint>
 #include <cstdio>
@@ -16,7 +17,7 @@ constexpr int CAPACITY = 2048;  // first steps in a busy interval, then count dr
 // Roots are mandatory. The C1 graph already has exact prefix prices in added.
 constexpr int SIGNATURES = 5 * 5 * 5 * 5;
 enum Stage { DRAFT_END, TRUNK, HEAD, VERIFY, END, N_STAGES };
-enum Point { INPUT, FORK, MIXED, ROUTED, JOINED, OUTPUT, N_POINTS };
+enum Point { INPUT, FORK, MIXED, JOINED, OUTPUT, N_POINTS };
 
 struct Confidence {
     float pmax, sampled_q, log_q, entropy;
@@ -34,9 +35,16 @@ struct Layer {
     uint16_t ids[ROWS * TOP];
 };
 
-struct Frame {
+// Both peers write these fields inside the graph. Only this contiguous prefix
+// is downloaded on the worker. Unused wave and layer slots are never printed.
+struct Timing {
     Wave wave[DEPTH];
     uint64_t t[N_STAGES];
+    uint64_t routed[BLOCKS];
+    uint8_t route_rows[BLOCKS], split[BLOCKS];
+};
+
+struct Frame : Timing {
     Layer layer[BLOCKS];
 };
 
@@ -64,16 +72,16 @@ struct Counts {
     int added[DEPTH + 1];
 };
 
-struct Step {
+struct Step : Timing {
     int b, rows, graph, emitted, catchup;
+    int fused; // one-based fused command ordinal within the busy interval, zero for fallback
     int64_t host_us, post_us, gap_us;
     Lane lane[LANES];
-    Wave wave[DEPTH];
-    uint64_t t[N_STAGES];
     uint16_t unique[BLOCKS], chunks[BLOCKS];
     int64_t stream_bytes, chunk_bytes, useful_bytes, meta_bytes, added[DEPTH + 1];
     uint64_t first_bytes[SIGNATURES];
     uint64_t blocks_ns[2], exposed_ns[2], routed_ns[2], join_tail_ns[2];
+    uint64_t unsplit_join_ns[2];
     bool valid, detailed;
 };
 
@@ -83,8 +91,9 @@ bool summarize(const Frame& src, const Shape& shape, Step& out, bool detail);
 
 class Trace {
 public:
-    void setup(int mode, const Shape& shape, Frame* device, Frame* pinned, bool master);
+    void setup(int mode, const Shape& shape, Frame* device, Frame* pinned, Timing* worker);
     Step* begin(int b, int graph);
+    Timing* peer_slot(int b, int graph);
     void finish(Step* step, int rows, int emitted, int catchup, int64_t start_us, int64_t sync_us, int64_t end_us);
     void flush(FILE* out);
     bool pending() const { return size_ || dropped_; }
@@ -96,9 +105,12 @@ public:
 private:
     Shape shape_{};
     std::vector<Step> steps_;
-    int size_ = 0;
+    Timing* peer_ = nullptr;
+    struct Command { int b, graph; };
+    std::vector<Command> commands_;
+    int size_ = 0, fused_ = 0;
     uint64_t dropped_ = 0, batch_ = 0;
-    int64_t last_end_us_ = 0;
+    int64_t last_end_us_ = 0, epoch_us_ = 0;
 };
 
 } // namespace nc::afcycle

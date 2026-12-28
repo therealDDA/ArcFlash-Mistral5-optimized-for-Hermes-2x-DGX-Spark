@@ -380,6 +380,10 @@ class Runner:
             self.sampler.wait(5, t0)                                    # a visit can be shorter than the time between two lines
             samples = self.sampler.between(t0, time.time())
             rec.update(t0=t0, t1=t1, ended=now_iso(), epoch=h1.get("af_epoch"), host=metrics.summary(samples))
+            # Keep the existing one-second observations for explicit cycle experiments, including
+            # the matched control with AF_CYCLE_TRACE=0. No extra polling or I/O during a request.
+            if any("AF_CYCLE_TRACE" in values for values in (self.m.env, group.base_env, env)):
+                rec["host_samples"] = [vars(s).copy() for s in samples]
             blind = metrics.unobserved(samples, t0, t1) if kind != "strict" else []
             rec["problems"] += blind
             if kind != "strict":
