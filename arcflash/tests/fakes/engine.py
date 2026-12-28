@@ -18,14 +18,20 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
 
   rounded   likelihoods without "digits", as older engines
   deaf      code words are not repeated                                 no_vision  requests with pictures are refused
+  no_disk   true: no session files in spite of AF_SESSION_DISK=1
+  disk      {"write": 0.05 real seconds for one file, "trust": true reads damaged files and answers from them, "leftovers": true keeps half written files,
+             "stop": 143 ends with this code before everything is written, "silent": true reports no damage}
 
 A reply begins with the code word of its prompt ("The code word is X") and the colour of its picture.
+
+With AF_SESSION_DISK=1 every prompt also goes to a file per rank below AF_SESSION_HOST_DIR, with a sum behind it. This one process writes those of both ranks.
 
 FAKE_STATE/health.json replaces the health reply. One request is prefilled at a time, the others get a token between its chunks."""
 import array
 import hashlib
 import json
 import os
+import signal
 import socket
 import sys
 import threading
@@ -77,6 +83,102 @@ def colour_of(image):
     return min(COLOURS, key=lambda c: sum((x - y) ** 2 for x, y in zip(COLOURS[c], rgb)))
 
 
+class Disk:
+    """Files of stored prompts: the hashes of their blocks and the first tokens of the reply, with a sum behind them"""
+    def __init__(self, top):
+        self.sim = SIM.get("disk", {})
+        self.dirs = [os.path.join(top.replace("/node0/", f"/node{r}/"), f"rank{r}") for r in (0, 1)]
+        self.jobs, self.closing, self.n, self.lock = [], False, dict.fromkeys(("writes", "restores", "restore_failures", "restored_tokens"), 0), threading.Condition()
+        self.known = {}             # last block hash -> (name, number of blocks)
+        for d in self.dirs:
+            for s in ("seg", "tmp"):
+                os.makedirs(os.path.join(d, s), exist_ok=True)
+            for f in os.listdir(os.path.join(d, "tmp")) if not self.sim.get("leftovers") else []:
+                os.unlink(os.path.join(d, "tmp", f))
+        for f in sorted(os.listdir(os.path.join(self.dirs[0], "seg"))):
+            name, blocks, _ = f.split(".")
+            self.known[name] = int(blocks)
+        self.say(f"[session] ready: {len(self.known)} checkpoints in {len(self.known)} segments at {top}")
+        threading.Thread(target=self.work, daemon=True).start()
+
+    @staticmethod
+    def say(line):
+        with open(os.environ.get("FAKE_LOG") or os.path.join(STATE, "said"), "a") as f:
+            f.write(line + "\n")
+
+    def path(self, r, name, tmp=False):
+        return os.path.join(self.dirs[r], "tmp" if tmp else "seg", f"{name}.{self.known.get(name, 0)}.afs")
+
+    def put(self, blocks, say):
+        if blocks and (name := blocks[-1][:16]) not in self.known:
+            with self.lock:
+                self.known[name] = len(blocks)
+                self.jobs.append((name, json.dumps({"blocks": blocks, "say": say}).encode() + b" " * 64 * len(blocks)))
+                self.lock.notify_all()
+
+    def work(self):
+        while True:
+            with self.lock:
+                self.lock.wait_for(lambda: self.jobs)
+                name, raw = self.jobs[0]
+            raw += hashlib.sha256(raw).digest()
+            for r in (0, 1):
+                with open(self.path(r, name, tmp=True), "wb") as f:
+                    f.write(raw[:len(raw) // 2])
+                    f.flush()
+                    time.sleep(self.sim.get("write", 0) / 2)
+                    f.write(raw[len(raw) // 2:])
+                os.replace(self.path(r, name, tmp=True), self.path(r, name))
+            with self.lock:
+                self.jobs.pop(0)
+                self.n["writes"] += 1
+                self.lock.notify_all()
+
+    def get(self, blocks):
+        """(number of blocks, what the reply begins with) of the longest stored prefix that can be read on both ranks"""
+        for i in range(len(blocks), 0, -1):
+            name = blocks[i - 1][:16]
+            if self.known.get(name) != i or any(name == j[0] for j in self.jobs):
+                continue
+            good, got = True, None
+            for r in (0, 1):
+                with open(self.path(r, name), "rb") as f:
+                    raw = f.read()
+                good &= hashlib.sha256(raw[:-32]).digest() == raw[-32:]
+                try:
+                    got = got or json.loads(raw[:-32])
+                except ValueError:
+                    pass
+            if good or self.sim.get("trust"):
+                self.n["restores"] += 1
+                self.n["restored_tokens"] += i * BLOCK
+                return i, got["say"] if good else self.sim.get("says", got["say"])
+            if not self.sim.get("silent"):
+                self.n["restore_failures"] += 1
+                self.say("[session] a stored prefix could not be read (damaged), the prompt is computed instead")
+            for r in (0, 1):
+                os.unlink(self.path(r, name))
+            del self.known[name]
+        return 0, None
+
+    def health(self):
+        return {"ready": True, "checkpoints": len(self.known), "segments": len(self.known), "jobs": len(self.jobs), "write_failures_total": 0,
+                **{f"{k}_total": v for k, v in self.n.items()}}
+
+    def close(self):
+        """The end of the engine after SIGTERM"""
+        code = self.sim.get("stop", 0)
+        with self.lock:
+            if not code:
+                self.lock.wait_for(lambda: not self.jobs, 20)
+        if self.jobs:
+            self.say(f"[session] stopping before {len(self.jobs)} prefixes were written")
+        if code:
+            with open(os.path.join(STATE, "exit_code"), "w") as f:
+                f.write(str(code))
+        os._exit(code)
+
+
 def number(s):
     try:
         return int(s, 0)
@@ -97,6 +199,8 @@ class Engine:
         self.said = []          # (length, key) of the prompts answered last
         self.now = 0.0          # simulated seconds
         self.epoch = self.prompt = self.cached = self.generated = self.met = 0
+        self.disk = Disk(ENV["AF_SESSION_HOST_DIR"]) if self.on("AF_SESSION_DISK") and ENV.get("AF_SESSION_HOST_DIR") and not SIM.get("no_disk") else None
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=self.disk.close if self.disk else lambda: os._exit(0)).start())
 
     # ---- what the knobs do ----
     def on(self, name):
@@ -134,6 +238,8 @@ class Engine:
             if self.admin:
                 d |= {"af_admin": 1, "af_progress": self.generated, "af_idle_ms": 0, "af_epoch": self.epoch, "af_runtime_knobs": int(self.on("AF_ALLOW_RUNTIME_KNOBS")),
                       "af_score": int(self.on("AF_SCORE")), "af_digest": self.digest()}
+            if self.disk:
+                d["session_disk"] = self.disk.health()
             return load("health.json", {**d, "max_slots": self.slots, "active_sessions": len(self.lanes), "pending_requests": len(self.pending), "max_seq_len": 1048576,
                                         "kv_used_tokens": BLOCK * len(self.store), "prompt_tokens_total": self.prompt, "cached_tokens_total": self.cached,
                                         "generation_tokens_total": self.generated})
@@ -304,12 +410,17 @@ class Engine:
         ids = r["ids"]
         have = self.blocks(ids)
         k = max((i + 1 for i, h in enumerate(have) if h in self.store and (i + 1) * BLOCK < len(ids)), default=0)
+        n, stored = self.disk.get([h for i, h in enumerate(have) if (i + 1) * BLOCK < len(ids)]) if self.disk else (0, None)
+        if n > k:
+            k = n
+        else:
+            stored = None
         r.update(cached=k * BLOCK, key=hashlib.sha256(array.array("i", ids).tobytes()).hexdigest(), say=[])
         found = [c for c in CODES if c in ids]
         if len(found) == len(CODES):
             r["say"] = found[any(self.on(x) for x in SIM.get("blind", [])):]
         else:
-            r["say"] = [] if SIM.get("deaf") else code_of(r.get("mixed") or ids) + r["colours"]
+            r["say"] = stored or ([] if SIM.get("deaf") else code_of(r.get("mixed") or ids) + r["colours"])
         self.prompt += len(ids) + SIM.get("foreign", 0)
         self.cached += r["cached"]
         at, t0 = r["cached"], self.now
@@ -324,6 +435,8 @@ class Engine:
                     self.prefill(self.admit())
         r["ms"], r["first"] = 1000 * (self.now - t0), self.now
         self.store.update(have)
+        if self.disk:
+            self.disk.put([h for i, h in enumerate(have) if (i + 1) * BLOCK < len(ids)], r["say"])
         self.emit(r)
 
     def admit(self):

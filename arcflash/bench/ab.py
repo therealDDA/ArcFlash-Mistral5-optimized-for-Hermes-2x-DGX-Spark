@@ -5,6 +5,7 @@
   ab.py run MATRIX                  runs it. Stops and starts the pair through start-arcflash.sh
   ab.py run --resume FOLDER         goes on after an interruption, with the engine and the options of the first start
   ab.py solo PRESET --suites ...    one start, every case once, no comparison. For a soak or a first look
+  ab.py stop PRESET                 how long a stop takes with a full pool and session files on, and whether a damaged file is ever used
   ab.py report FOLDER               the result table, --all with every metric
   ab.py sheet FOLDER...             one row per knob for the owner's decision: class, speed, quality, memory, result
   ab.py compare FOLDER FOLDER       two results of different days. Not an A/B test, only a comparison of absolute numbers
@@ -13,6 +14,7 @@
 MATRIX is a file or a name from bench/matrix. Results go to arcflash/results/NAME-TIME, one JSON file per visit.
 Options of plan, run and solo: --arms a,b   --suites "quick" "exact 100"   --blocks N   --restarts (confirm runtime knobs with a restart per visit)
   --set NAME=VALUE (for every arm) or ARM:NAME=VALUE   --skip-missing (leave out arms whose knobs this engine lacks)   --budget MINUTES (stop at a block end)
+  --fill TOKENS (stop only, by default 90% of the pool)
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ import engine_client as ec  # noqa: E402
 import matrix as mx  # noqa: E402
 import metrics  # noqa: E402
 import report  # noqa: E402
+import stopcheck  # noqa: E402
 import suites  # noqa: E402
 
 BASE = mx.BASE
@@ -129,6 +132,32 @@ class Pair:
         subprocess.run(["bash", os.path.join(HERE, "env.sh"), "capture", folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=600, check=False)
         return folder
+
+    def node(self, *args) -> list:
+        """The lines of a command of env.sh on both nodes"""
+        try:
+            return subprocess.run(["bash", os.path.join(HERE, "env.sh"), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+                                  timeout=300).stdout.splitlines()
+        except subprocess.TimeoutExpired:
+            return []
+
+    def ended(self) -> str:
+        """How both ranks stand after the engine was lost. The exit codes say which one failed and which one only followed"""
+        out = []
+        for x in self.node("ended"):
+            rank, state, code = x.split(" ", 2)
+            out.append(f"rank {rank} " + (f"ended with code {code}" if state == "exited" else "still runs" if state == "running" else "gives no answer"))
+        return ", ".join(out)
+
+    def stop(self) -> tuple[int, list]:
+        """Stops the pair without waiting for replies. The exit code of the script and the lines of state/last-stop.txt"""
+        with open(os.path.join(self.out, "stops.txt"), "a", encoding="utf-8") as f:
+            rc = subprocess.run(["bash", os.path.join(ROOT, "stop-arcflash.sh"), "--now"], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT).returncode
+        try:
+            with open(os.path.join(ARCFLASH, "state", "last-stop.txt"), encoding="utf-8", errors="replace") as f:
+                return rc, f.read().splitlines()
+        except OSError:
+            return rc, []
 
     def sampler(self):
         return metrics.Sampler(["bash", os.path.join(HERE, "env.sh"), "sample"])
@@ -320,11 +349,14 @@ class Runner:
                 live["settled"] |= kind in ("speed", "settle")
             except (ec.EngineDown, ec.EngineStuck, Down) as e:
                 rec["failed"] = f"{type(e).__name__}: {e}"
+                how = ""
                 if self.live is not None or isinstance(e, ec.EngineStuck):
                     rec["capture"] = os.path.basename(self.pair.capture(f"crash-{rec['id']:03d}"))
-                self.live = None
+                    if how := self.pair.ended():
+                        rec["failed"] += f". {how}"
+                self.live = None        # one rank cannot go on alone: the next visit starts both
                 write_json(path, rec)
-                raise Down(str(e)) from e
+                raise Down(str(e) + (f". {how}" if how else "")) from e
             except ec.Refused as e:
                 rec["problems"].append(f"the engine refused a request: {e}")
                 t0, t1, h0, h1, guard = time.time(), time.time(), {}, {}, self.pair.guard_lines()
@@ -768,11 +800,11 @@ def cmd_check(knobs: str, say=print) -> int:
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("plan", "run", "solo", "report", "sheet", "compare", "check"))
+    ap.add_argument("cmd", choices=("plan", "run", "solo", "stop", "report", "sheet", "compare", "check"))
     ap.add_argument("what", nargs="*")
     ap.add_argument("--arms"); ap.add_argument("--suites", nargs="+"); ap.add_argument("--blocks", type=int); ap.add_argument("--set", action="append")
     ap.add_argument("--restarts", action="store_true"); ap.add_argument("--skip-missing", action="store_true"); ap.add_argument("--budget", type=float)
-    ap.add_argument("--resume"); ap.add_argument("--out"); ap.add_argument("--all", action="store_true")
+    ap.add_argument("--resume"); ap.add_argument("--out"); ap.add_argument("--all", action="store_true"); ap.add_argument("--fill", type=int)
     ap.add_argument("--cool", default="60:60", help="wait before a visit until both GPUs are below C degrees, at most S seconds (C:S)")
     return ap
 
@@ -789,9 +821,12 @@ def main(argv=None, pair_class=Pair) -> int:
         if a.cmd in ("report", "compare"):
             if len(a.what) != (1 if a.cmd == "report" else 2):
                 ap.error(f"{a.cmd} needs {'one folder' if a.cmd == 'report' else 'two folders'}")
+            if a.cmd == "report" and os.path.exists(os.path.join(a.what[0], "stop.json")):
+                print(stopcheck.table(read_json(os.path.join(a.what[0], "run.json")), read_json(os.path.join(a.what[0], "stop.json"))))
+                return 0
             print(report.show(report.Result(a.what[0]), a.all) if a.cmd == "report" else report.compare(*(report.Result(x) for x in a.what)))
             return 0
-        return solo(a, ap, pair_class) if a.cmd == "solo" else plan_or_run(a, ap, pair_class)
+        return {"solo": solo, "stop": stop}.get(a.cmd, plan_or_run)(a, ap, pair_class)
     except (mx.MatrixError, af_config.ConfigError, report.ReportError, ValueError) as e:
         print(f"ab.py: {e}", file=sys.stderr)
         return 2
@@ -800,9 +835,8 @@ def main(argv=None, pair_class=Pair) -> int:
         return 1
 
 
-def solo(a, ap, pair_class) -> int:
-    if len(a.what) != 1 or not a.suites:
-        ap.error("solo needs one preset and --suites")
+def one_preset(a, pair_class) -> tuple:
+    """(preset, env of --set, folder, pair, its settings, registry) of a command that starts one preset"""
     preset, env = a.what[0], {}
     for kv in a.set or []:
         n, eq, v = kv.partition("=")
@@ -811,12 +845,61 @@ def solo(a, ap, pair_class) -> int:
         env[n] = v
     if preset not in af_config.preset_names(os.path.join(ARCFLASH, "presets")):
         raise mx.MatrixError(f"no preset {preset!r}")
-    out = os.path.abspath(a.out or os.path.join(ARCFLASH, "results", f"solo-{preset}-{time.strftime('%Y%m%d-%H%M%S')}"))
+    out = os.path.abspath(a.out or os.path.join(ARCFLASH, "results", f"{a.cmd}-{preset}-{time.strftime('%Y%m%d-%H%M%S')}"))
     pair = pair_class(out, print)
     live = pair.settings(preset, {k: v for k, v in env.items() if k == "AF_ENGINE"})
     registry = af_config.load_registry(registry_path(live))
     if missing := mx.check_env(env, registry, "--set"):
         raise mx.MatrixError(f"this engine has no {', '.join(missing)}")
+    return preset, env, out, pair, live, registry
+
+
+def stop(a, ap, pair_class) -> int:
+    """The stop check of stopcheck.py"""
+    if len(a.what) != 1:
+        ap.error("stop needs one preset")
+    preset, env, out, pair, live, registry = one_preset(a, pair_class)
+    if "AF_SESSION_DISK" not in registry or preset == "upstream" or env.get("AF_NEUTRAL") == "1":
+        raise Give("this engine has no AF_SESSION_DISK, so there are no session files to check. Nothing was started" if "AF_SESSION_DISK" not in registry else
+                   "session files are off in upstream's behaviour")
+    env = {"AF_SESSION_DISK": "1", **env}
+    settings = pair.settings(preset, bench_env(preset, env, registry))["settings"]
+    folder = os.path.join(os.path.dirname(settings["AF_SESSION_HOST_DIR"].rstrip("/")), stopcheck.FOLDER)
+    env["AF_SESSION_HOST_DIR"] = folder
+    fill, longest = a.fill or int(stopcheck.SHARE * int(settings["AF_POOL_TOKENS"])), int(settings["AF_CTX"])
+    want = stopcheck.wants(fill, longest)
+    n = want["stop/0"]["tokens"]
+    print(f"{preset}: {stopcheck.PROMPTS} prompts of {n:,} tokens, three starts, two stops and one kill, about {stopcheck.minutes(fill, longest, BOOT_SECONDS):.0f} min (estimate). "
+          f"The files go to {folder} on both nodes")
+    os.makedirs(out, exist_ok=True)
+    run = {"schema": 1, "matrix": f"stop-{preset}", "about": "", "stop": True, "profile": preset, "env": env, "engine": live["engine_id"], "started": now_iso(), "arms": {}}
+    write_json(os.path.join(out, "run.json"), run)
+    print(f"results: {out}")
+    tool = Prompts(settings, out)
+    print("building the prompts")
+    prompts = tool.build(want)
+    start = lambda: os.path.join(pair.boot(preset, bench_env(preset, env, registry), smoke=False)["plan"]["settings"]["AF_RUN_DIR"]["value"], "engine.sock")
+    check = stopcheck.Check(pair, start, folder, prompts, tool.decode, print, lambda d: write_json(os.path.join(out, "stop.json"), d))
+    try:
+        check.run()
+    except KeyboardInterrupt:
+        print("\ninterrupted. The pair may still be up with benchmark settings")
+        return 130
+    except stopcheck.NoFiles as e:
+        raise Give(str(e)) from e
+    except (ec.EngineDown, ec.EngineStuck, ec.Refused, Down) as e:
+        check.d["lost"] = f"{e}. {pair.ended()}"
+        check.d["failed"].append(f"the engine was lost: {check.d['lost']}")
+        check.d["result"] = stopcheck.verdict(check.d)
+        write_json(os.path.join(out, "stop.json"), check.d)
+    print("\n" + stopcheck.table(run, check.d))
+    return 0 if check.d.get("result", ("",))[0] == "PASSED" else 1
+
+
+def solo(a, ap, pair_class) -> int:
+    if len(a.what) != 1 or not a.suites:
+        ap.error("solo needs one preset and --suites")
+    preset, env, out, pair, live, registry = one_preset(a, pair_class)
     cases = suites.expand(a.suites)
     print(f"{preset}: {', '.join(c.name for c in cases)}, about {(BOOT_SECONDS + OVERHEAD + sum(c.seconds * c.reps for c in cases)) / 60:.0f} min (estimate)")
     resolved = pair.settings(preset, bench_env(preset, env, registry))

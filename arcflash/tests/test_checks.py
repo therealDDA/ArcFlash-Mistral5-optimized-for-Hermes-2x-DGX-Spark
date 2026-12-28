@@ -274,5 +274,87 @@ class Strict(test_ab.Bench):
         self.assertTrue(test_ab.mx.unproven(m, reg)[0])
 
 
+class Stop(test_ab.Bench):
+    """ab.py stop: a full pool, session files, a kill and damaged files."""
+    def sim(self, **disk):
+        super().sim(disk={"write": 0.15, **disk})
+
+    def stop(self, *args, expect=0):
+        self.out = f"{self.dir}/out"
+        self.text = self.ab("stop", "sprint", "--out", self.out, *args, expect=expect)
+        if not os.path.exists(f"{self.out}/stop.json"):
+            return None
+        with open(f"{self.out}/stop.json") as f:
+            return json.load(f)
+
+    def left(self):
+        return [os.path.join(d, f) for d, _, files in os.walk(f"{self.dir}/sessions-check") for f in files]
+
+    def test_a_healthy_engine_passes(self):
+        d = self.stop()
+        self.assertEqual(d["result"][0], "PASSED", self.text)
+        s = d["steps"]
+        self.assertEqual((s["fill"]["right"], s["again"]["right"], s["after the kill"]["right"]), (12, 12, 14), self.text)
+        self.assertEqual(s["again"]["restores"], 12)
+        self.assertGreater(s["kill"]["jobs"], 0, "the kill hits a file that is being written")
+        self.assertGreater(sum(x["unfinished"] for x in s["kill"]["files"].values()), 0)
+        self.assertEqual(sum(x["unfinished"] for x in s["start 3"]["files"].values()), 0)
+        self.assertEqual([(x["rank"], x["what"]) for x in s["damage"]["files"]], [(0, "cut"), (1, "flip")])
+        self.assertEqual((len(s["after the kill"]["computed"]), s["after the kill"]["restore_failures"]), (2, 2), "the two damaged ones are computed again")
+        self.assertTrue(all(e.get("AF_SESSION_DISK") == "1" for _, e, _ in FakePair.boots), FakePair.boots)
+        self.assertEqual((len(FakePair.boots), FakePair.stops), (3, [0, 0]))
+        self.assertEqual(self.left(), [], "a passed check leaves no files")
+        for x in ("PASSED: both ranks stopped by themselves", "stop with a full pool", "12 of 12 code words right, 0 wrong", "cut in half", "could not be read (damaged)"):
+            self.assertIn(x, self.text)
+        self.assertIn("PASSED", self.ab("report", self.out))
+
+    def test_a_damaged_file_that_gives_the_word_of_another_prompt(self):
+        self.sim(trust=True, says=[prompts.Words().encode_text(prompts.code_word(5))[0]])
+        d = self.stop(expect=1)
+        self.assertEqual(d["result"][0], "FAILED")
+        self.assertRegex(d["result"][1], rf"after the kill: 2 of 14 replies have a wrong code word. The first: stop/\d+ should say \S+ and says '{prompts.code_word(5)}")
+        self.assertTrue(self.left(), "the files stay for a look")
+
+    def test_a_damaged_file_that_is_used_without_a_word(self):
+        self.sim(trust=True)
+        self.assertEqual(self.stop(expect=1)["result"], ["FAILED", "a damaged file was used: every prompt came from disk again, and the engine reported nothing"], self.text)
+        self.sim(silent=True)
+        shutil.rmtree(self.out)
+        self.assertEqual(self.stop()["result"][0], "PASSED", "computed again without a word is right too")
+
+    def test_half_written_files_that_stay(self):
+        self.sim(leftovers=True)
+        self.assertRegex(self.stop(expect=1)["result"][1], r"half written files are still there after a start: rank [01] \d")
+
+    def test_a_stop_that_does_not_come_to_its_end(self):
+        self.sim(stop=143)
+        d = self.stop(expect=1)
+        self.assertEqual(d["result"][0], "CUT OFF", self.text)
+        self.assertRegex(d["result"][1], r"the stop with a full pool: rank 0 ended with code 143 after \d+ s")
+        self.assertGreater(d["steps"]["stop"]["rank0"]["unwritten"], 0)
+        self.assertIn("prefixes not written", self.text)
+
+    def test_nothing_to_check(self):
+        self.stop("--fill", "12000", expect=2)
+        self.assertEqual(FakePair.boots, [])
+        self.assertIn("at least 49152 tokens", self.text)
+        test_ab.Bench.sim(self, no_disk=True)
+        self.stop(expect=1)
+        self.assertIn("this engine keeps no session files: its health reply has no session_disk", self.text)
+        with open(f"{self.dir}/knobs.def") as f:
+            text = f.read()
+        test_ab.write(f"{self.dir}/knobs.def", text.replace("AF_SESSION_DISK", "AF_ELSE"))
+        FakePair.boots.clear()
+        self.stop(expect=1)
+        self.assertEqual(FakePair.boots, [])
+        self.assertIn("this engine has no AF_SESSION_DISK, so there are no session files to check. Nothing was started", self.text)
+
+    def test_the_engine_is_lost(self):
+        test_ab.Bench.sim(self, disk={}, crash={"knob": "base", "tokens": 100, "code": 139})
+        d = self.stop(expect=1)
+        self.assertEqual(d["result"][0], "FAILED")
+        self.assertIn("rank 0 ended with code 75 (it lost the other rank, start both again), rank 1 ended with code 139", d["result"][1])
+
+
 if __name__ == "__main__":
     unittest.main()

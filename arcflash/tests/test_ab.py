@@ -44,6 +44,7 @@ AF_KNOB(AF_BOOT, BOOT, SAME_BITS, 0, 0, 0, 1, "decode, needs a restart")
 AF_KNOB(AF_LANES, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "decode, other tokens")
 AF_KNOB(AF_ORDERED_UPLOAD, RUNTIME, FIX, 0, 1, 0, 1, "prompts are not mixed")
 AF_KNOB(AF_PREFILL_YIELD, RUNTIME, PREFILL_NUM, 0, 0, 0, 64, "pauses")
+AF_KNOB(AF_SESSION_DISK, BOOT, SAME_BITS, 0, 0, 0, 1, "session files")
 AF_SKNOB(AF_ORDER, BOOT, "a", "text")
 """
 
@@ -289,6 +290,7 @@ class FakePair(ab.Pair):
     children: list = []
     asked: list = []
     gone: list = []
+    stops: list = []
     engine = "engine-1"
 
     def settings(self, profile, env):
@@ -297,7 +299,7 @@ class FakePair(ab.Pair):
         if env.get("AF_ENGINE") in self.gone:
             raise ab.Give("the launcher refuses the settings: no such engine")
         return {"registry": f"{self.top}/knobs.def", "engine_dir": self.top, "engine_id": env.get("AF_ENGINE") or self.engine, "state": self.top, "ok": True, "errors": [],
-                "settings": {"AF_PYTHON": python, "AF_MODEL_DIR": self.top},
+                "settings": {"AF_PYTHON": python, "AF_MODEL_DIR": self.top, "AF_SESSION_HOST_DIR": f"{self.top}/sessions", "AF_POOL_TOKENS": "131072", "AF_CTX": "1048576"},
                 "knobs": {k: env.get(k, v.default) for k, v in af_config.load_registry(f"{self.top}/knobs.def").items()}}
 
     def boot(self, profile, env, smoke):
@@ -308,6 +310,9 @@ class FakePair(ab.Pair):
             env = {**env, "AF_NEUTRAL": "1"}
         else:
             env = {**{k: str(v.default) for k, v in reg.items()}, **env}
+        for f in ("said", "exit_code"):
+            if os.path.exists(f"{self.top}/{f}"):
+                os.unlink(f"{self.top}/{f}")
         n = len(self.boots)
         sock = f"{self.top}/r{n}"
         os.mkdir(sock)
@@ -333,6 +338,56 @@ class FakePair(ab.Pair):
     def capture(self, name):
         self.captures.append(name)
         return os.path.join(self.out, name)
+
+    def node(self, what, *more):
+        """env.sh with one process for both ranks and a folder for each. The real one runs in test_launcher.py"""
+        p = self.children[-1] if self.children else None
+        if what == "ended":
+            code = 139
+            with contextlib.suppress(OSError):
+                with open(f"{self.top}/exit_code") as f:
+                    code = int(f.read())
+            return ["0 exited 75 (it lost the other rank, start both again)", f"1 exited {code}"] if p and p.wait(10) is not None else []
+        if what == "kill":
+            FakePair.kill()
+        if what == "said":
+            with contextlib.suppress(OSError):
+                with open(f"{self.top}/said") as f:
+                    return [f"0 {x}" for x in f.read().splitlines()]
+        return self.files(*more) if what == "files" else []
+
+    @staticmethod
+    def files(what, folder, nth=1, rank=None, before="inf"):
+        out = []
+        for r in (0, 1) if rank is None else (int(rank),):
+            have = [(os.path.getsize(p), os.path.getmtime(p), p) for p in glob.glob(f"{folder}/rank{r}/*/*") if os.path.isfile(p)]
+            seg, half = [x for x in have if "/seg/" in x[2]], [x for x in have if "/seg/" not in x[2]]
+            old = sorted((x for x in seg if x[1] <= float(before)), reverse=True)
+            if what == "list":
+                out.append(f"files {r} {len(seg)} {sum(x[0] for x in seg)} {len(half)}")
+            elif what == "drop":
+                for x in have:
+                    os.unlink(x[2])
+            elif len(old) < int(nth):
+                out.append(f"{what} {r} none")
+            else:
+                size, _, p = old[int(nth) - 1]
+                with open(p, "r+b") as f:
+                    if what == "cut":
+                        f.truncate(size // 2)
+                    else:
+                        f.seek(size // 2)
+                        f.write(b"x" * 64)
+                out.append(f"{what} {r} {os.path.basename(p)} {size}")
+        return out
+
+    def stop(self):
+        t0, p = time.time(), self.children.pop()
+        p.terminate()
+        code = p.wait(30)
+        said = [x[2:] for x in self.node("said") if "stopping" in x]
+        self.stops.append(code)
+        return 0, ["stop 2026-01-01", f"rank0 ended {code} after {time.time() - t0:.0f} s", *(f"rank0 {x}" for x in said), f"rank1 ended {code} after 1 s", "both 2 s"]
 
     def sampler(self):
         pair = self
@@ -368,7 +423,7 @@ class Bench(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.addCleanup(FakePair.kill)
         FakePair.top, FakePair.boots, FakePair.captures, FakePair.lines, FakePair.engine = self.dir, [], [], {}, "engine-1"
-        FakePair.asked, FakePair.gone = [], []
+        FakePair.asked, FakePair.gone, FakePair.stops = [], [], []
         write(f"{self.dir}/knobs.def", KNOBS)
         write(f"{self.dir}/python", f'#!/bin/sh\nexec "{sys.executable}" "$@" --tokenizer words\n')
         os.chmod(f"{self.dir}/python", 0o755)
@@ -814,7 +869,7 @@ class ThroughTheLauncher(unittest.TestCase):
         self.lab = lab.Lab()
         self.addCleanup(self.lab.close)
         shutil.rmtree(self.lab.engine)
-        knobs = KNOBS + 'AF_KNOB(AF_LOG_KNOBS, BOOT, FIX, 0, 1, 0, 1, "print knobs")\nAF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "set by the launcher")\n'
+        knobs = KNOBS + 'AF_SKNOB(AF_SESSION_DIR, BOOT, "", "folder")\nAF_KNOB(AF_LOG_KNOBS, BOOT, FIX, 0, 1, 0, 1, "print knobs")\nAF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "set by the launcher")\n'
         self.lab.engine = lab.make_dist(os.path.join(self.lab.repo, "arcflash/dist"), knobs=knobs)
         write(f"{self.lab.repo}/include/af_knobs.def", knobs)
         for r in (0, 1):
@@ -831,7 +886,7 @@ class ThroughTheLauncher(unittest.TestCase):
                 with open(x) as f:
                     self.text += f.read()[-3000:]
         self.assertEqual(p.returncode, expect, self.text)
-        got = sorted(glob.glob(f"{self.lab.repo}/arcflash/results/*/run.json"))
+        got = sorted(glob.glob(f"{self.lab.repo}/arcflash/results/*/state.json"))
         return report.Result(os.path.dirname(got[-1])) if got else None
 
     def matrix(self, arms, **d):
@@ -839,7 +894,7 @@ class ThroughTheLauncher(unittest.TestCase):
         return f"{self.lab.dir}/m.json"
 
     def test_run(self):
-        self.sim(crash={"knob": "AF_BOOT", "times": 1, "tokens": 400})
+        self.sim(crash={"knob": "AF_BOOT", "times": 1, "tokens": 400, "code": 75})
         m = self.matrix({"fast": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}, "boot": {"env": {"AF_BOOT": 1}, "touches": ["decode/*"], "suites": ["prefill 16384", "decode c4"]}})
         self.ab("plan", m)
         self.assertIn("about", self.text)
@@ -848,6 +903,7 @@ class ThroughTheLauncher(unittest.TestCase):
         self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
         self.assertRegex(self.text, r"visit \d+ \(boot\) was lost: EngineDown")
         lost = next(r for r in res.visits.values() if "failed" in r)
+        self.assertIn("rank 0 ended with code 75 (it lost the other rank, start both again), rank 1 still runs", lost["failed"])
         self.assertTrue(os.path.exists(f"{res.folder}/{lost['capture']}/summary.txt"), os.listdir(res.folder))
         rec = next(r for r in res.visits.values() if r["arm"] == "fast")
         self.assertEqual((rec["settings"]["AF_HOST"], rec["settings"]["AF_WATCHDOG"], rec["knobs"]["AF_FAST"]), ("127.0.0.1", "0", "1"))
@@ -861,6 +917,23 @@ class ThroughTheLauncher(unittest.TestCase):
         self.assertEqual({n for n, a in self.lab.runs() if "AF_BOOT=1" in a}, {0, 1})
         self.ab("report", res.folder, "--all")
         self.assertIn("ttft_ms", self.text)
+
+    def test_stop_check(self):
+        """The stop check with the real commands on both nodes: stop, exit codes, kill, damage, removal."""
+        folder = [f"{self.lab.state}/node{r}/home/.cache/arcflash-m5/sessions-check" for r in (0, 1)]
+        self.sim(disk={"write": 0.3})
+        self.ab("stop", "sprint", "--fill", "60000")
+        self.assertIn("PASSED: both ranks stopped by themselves", self.text)
+        self.assertRegex(self.text, r"stop with a full pool  \d+ s in all, rank 0 \d+ s with code 0, rank 1 \d+ s with code 0")
+        self.assertRegex(self.text, r"damaged by us          rank 0 rank0/seg/\S+ cut in half, rank 1 rank1/seg/\S+ 64 bytes changed")
+        self.assertIn("rank 0 [session] a stored prefix could not be read (damaged)", self.text)
+        self.assertEqual([f for d in folder for _, _, x in os.walk(d) for f in x], [])
+        self.assertTrue(all(os.path.isdir(d) for d in folder))
+        env = lambda *a: subprocess.run(["bash", f"{self.lab.repo}/arcflash/bench/env.sh", *a], env=self.lab.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        write(f"{self.lab.state}/node0/home/precious.afs", "x")
+        self.assertIn("refused 0", env("files", "drop", f"{self.lab.state}/node0/home"))
+        self.assertTrue(os.path.exists(f"{self.lab.state}/node0/home/precious.afs"), "only a folder with the name of the check")
+        self.assertEqual(env("ended").splitlines(), ["0 unknown x", "1 unknown x"])
 
     def test_presets_and_interruption(self):
         self.sim()
