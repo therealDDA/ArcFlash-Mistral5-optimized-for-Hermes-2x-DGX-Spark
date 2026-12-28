@@ -43,13 +43,13 @@ sw_ask() {
   ( if [[ -n "$k" ]]; then export API_KEY="$k"; fi; af_py "$af_dir/lib/af_swap.py" "$@" )
 }
 
-# What the port says: who (arc, other, unknown or none), up, models, busy, health
+# What the port says: who (arc, other, unknown or none), up, models, busy, served, health
 sw_look() {
   local key val health
   for health in "$sw_url/health" "$AF_OTHER_HEALTH"; do
-    up=0 models="" busy=unknown health_text="" who=none
+    up=0 models="" busy=unknown served="" health_text="" who=none
     while IFS='=' read -r key val; do
-      case "$key" in up) up="$val" ;; models) models="$val" ;; busy) busy="$val" ;; health) health_text="$val" ;; esac
+      case "$key" in up) up="$val" ;; models) models="$val" ;; busy) busy="$val" ;; served) served="$val" ;; health) health_text="$val" ;; esac
     done < <(sw_ask look "$sw_url" "$health")
     [[ -n "$models" ]] || return 0
     who=unknown
@@ -213,11 +213,13 @@ sw_leave() {
 
 # One look is not enough: between two requests of a benchmark nothing is in flight either.
 sw_drain() {
-  local end=$((SECONDS + drain)) told="" n=0 since=""
+  local end=$((SECONDS + drain)) told="" n=0 since="" seen=""
   while :; do
     sw_look
     n="$busy"
     [[ "$who" == "$sw_from" ]] || { [[ "$force" == 1 ]] && return 0; refuse "$(sw_name "$sw_from") stopped answering"; }
+    [[ "$n" != 0 || -z "$since" || "$served" == "$seen" ]] || n=1       # one came and went since the last look
+    seen="$served"
     if [[ "$n" == 0 ]]; then
       if [[ "$dry" == 1 ]]; then log "no request is in flight. The swap starts when that holds for $AF_SWAP_QUIET s"; return 0; fi
       since="${since:-$SECONDS}"

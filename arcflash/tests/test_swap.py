@@ -231,7 +231,9 @@ class Swap(unittest.TestCase):
         self.local(AF_SWAP_QUIET="4")
         self.lab.flag("other_busy", "benchmark")
         self.refused("looking for 4 s whether that lasts", "still in flight after 5 s", args=("mistral", "--drain", "5"))
-        self.lab.flag("other_busy", "0")
+        self.lab.flag("other_busy", "short")
+        self.refused("looking for 4 s whether that lasts", "requests in flight: 1", "1 request(s) are still in flight after 5 s", args=("mistral", "--drain", "5"))
+        self.lab.flag("other_busy", "served")
         self.assertIn("no request was in flight for 4 s", self.swap("mistral"))
 
     def test_model_is_needed(self):
