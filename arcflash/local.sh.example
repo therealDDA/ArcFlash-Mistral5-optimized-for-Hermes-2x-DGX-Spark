@@ -46,6 +46,7 @@ AF_PROFILE=turbo
 #AF_OTHER_START='sudo -n spark-model deepseek'
 #AF_OTHER_STOP='cd ~/dsv41-stage3-recipe && ./stop.sh'
 #AF_OTHER_CONTAINERS='dsv41-1017-exl3-tf dsv41-vision'
+#AF_OTHER_IMAGES=''                                # as docker ps shows them while it runs
 
 # Everything it needs to start: the start script and the folders with its weights, on this machine and on rank 1.
 #AF_OTHER_FILES="$HOME/dsv41-stage3-recipe/start.sh:$HOME/models/DeepSeek-V4.1-Flash-1214"

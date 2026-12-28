@@ -66,7 +66,7 @@ class Swap(unittest.TestCase):
         lab.flag("other_port", str(lab.http_port))
         self.settings = {
             "AF_OTHER_NAME": "oldmodel", "AF_OTHER_MODEL_ID": "Other-Model-1", "AF_OTHER_HEALTH": f"http://127.0.0.1:{lab.http_port}/health",
-            "AF_OTHER_START": f"{self.other} start", "AF_OTHER_STOP": f"cd {lab.dir} && {self.other} stop", "AF_OTHER_CONTAINERS": "other-tf other-vision",
+            "AF_OTHER_START": f"{self.other} start", "AF_OTHER_STOP": f"cd {lab.dir} && {self.other} stop", "AF_OTHER_CONTAINERS": "other-tf other-vision", "AF_OTHER_IMAGES": "other:1",
             "AF_OTHER_FILES": f"{lab.dir}/recipe0/start.sh:{lab.dir}/other0", "AF_OTHER_WORKER_FILES": f"{lab.dir}/other1", "AF_OTHER_TIMEOUT": "30",
             "AF_OTHER_HOLD": f"touch {lab.state}/hold", "AF_OTHER_RELEASE": f"rm -f {lab.state}/hold"}
         with open(f"{lab.repo}/arcflash/local.sh") as f:
@@ -190,6 +190,8 @@ class Swap(unittest.TestCase):
         write(f"{lab.dir}/bin/sudo", "#!/bin/sh\nexit 1\n")
         os.chmod(f"{lab.dir}/bin/sudo", 0o755)
         self.refused("asks for a password")
+        self.local(AF_OTHER_IMAGES="other:1 other-vision:7")
+        self.refused("rank 1         has no image other-vision:7")
         self.local(AF_OTHER_MODEL_ID="Another")
         self.refused("serves Other-Model-1, which is neither")
         self.local()
@@ -245,6 +247,14 @@ class Swap(unittest.TestCase):
         self.old()
         self.lab.flag("fault", "exit0")
         self.restored("start-arcflash.sh ended with code 6")
+
+    def test_old_model_needs_its_image_part(self):
+        self.old()
+        self.swap("mistral")
+        self.lab.flag("other_vision", "loading")
+        self.local(AF_OTHER_TIMEOUT="30")
+        self.assertIn("health says vision is 'loading'", self.swap("other", expect=RESTORED))
+        self.assertEqual(self.boxes(), self.NEW)
 
     def test_new_model_gives_no_answer(self):
         self.old()

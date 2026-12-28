@@ -70,6 +70,9 @@ def reason(url: str, health: str, model: str) -> str:
         h = call(health)
         if h.get("status") != "ok":
             return f"health says {h.get('status')!r}"
+        v = h.get("vision")
+        if isinstance(v, str) and v != "ok":                    # the state of a second container. ArcFlash has true or false here
+            return f"health says vision is {v!r}"
         if model not in (names := models(url)):
             return f"/v1/models has {', '.join(names) or 'nothing'} instead of {model}"
         d = call(url + "/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": "Reply with the single word OK."}], "max_tokens": 64}, 120)

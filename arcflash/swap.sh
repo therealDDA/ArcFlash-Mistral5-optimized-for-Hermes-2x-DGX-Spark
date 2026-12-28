@@ -162,6 +162,13 @@ sw_check_all() {
   # The other model is needed in both directions: as the target, or to come back to
   sw_files 0 "$AF_OTHER_FILES"
   sw_files 1 "$AF_OTHER_WORKER_FILES"
+  [[ -n "$AF_OTHER_IMAGES" ]] || af_check WARN images "AF_OTHER_IMAGES is not set, so nobody looks whether the images of $AF_OTHER_NAME are still there"
+  for v in $AF_OTHER_IMAGES; do
+    for n in 0 1; do
+      if af_on "$n" docker image inspect -f '{{.Id}}' "$v" > /dev/null 2>&1; then af_check PASS "rank $n" "image $v"
+      else af_check FAIL "rank $n" "has no image $v, which $AF_OTHER_NAME needs"; fi
+    done
+  done
   [[ "$sw_to" == arc ]] || return 0
   [[ -n "$AF_OTHER_HOLD" ]] || af_check WARN hold "AF_OTHER_HOLD is not set. If a unit or timer starts $AF_OTHER_NAME again, the swap fails and brings it back"
   sw_files 0 "$AF_MODEL_DIR"

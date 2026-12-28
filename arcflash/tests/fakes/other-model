@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -IS
 """The other model of the swap tests: other-model start | stop, containers on both nodes and a server on FAKE_STATE/other_port.
 
-Files in FAKE_STATE change it: other_norun (the start fails), other_busy (requests in flight), other_watchdog (seconds after a stop until something
+Files in FAKE_STATE change it: other_norun (the start fails), other_busy (requests in flight), other_vision (its state in health), other_watchdog (seconds after a stop until something
 starts it again, unless the file hold exists), worker_dies (rank 1 is gone after the stop, for so many seconds, 0 = for good)."""
 import json
 import os
@@ -54,7 +54,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
-        self.reply({"data": [{"id": "Other-Model-1"}]} if self.path == "/v1/models" else {"status": "ok", "vision": "ok", "live": {"connections": int(read("other_busy", "0")), "waiting": 0}})
+        self.reply({"data": [{"id": "Other-Model-1"}]} if self.path == "/v1/models" else {"status": "ok", "vision": read("other_vision", "ok"), "live": {"connections": int(read("other_busy", "0")), "waiting": 0}})
 
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
