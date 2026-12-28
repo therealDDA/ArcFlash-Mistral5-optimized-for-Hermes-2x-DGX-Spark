@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_kernels.cuh"
 
 #include <algorithm>
@@ -8505,8 +8506,11 @@ void launch_fitq_ffn_pair_prequant(
     else              dispatch_a8_imma_decode_n128<3, false>(a8_q2, a8_sc2, a8_sum2, W2, Y, sk_partial, ws.d_sk_arrive, M, stream);
 }
 
-void launch_fitq_ffn_pair(
+// [AF:SEQ_TRUNK] Body of launch_fitq_ffn_pair. When a8 is given, its W1 input set replaces X and the first quantiser pass.
+struct FitqA8In { const uint32_t* aq; const float* asc; const float* asum; };
+static void fitq_ffn_pair_impl(
     const __nv_bfloat16* X,
+    const FitqA8In* a8,
     const LinearWeight& W1,
     const LinearWeight& W2,
     __nv_bfloat16* Y,
@@ -8515,7 +8519,7 @@ void launch_fitq_ffn_pair(
     cudaStream_t stream,
     void* optc_scratch,
     size_t optc_scratch_bytes)
-{
+{   // [/AF]
     if (M <= 0 || W1.N <= 0 || W1.K <= 0 || W2.N <= 0) return;
     FitqStreamWorkspace& ws = get_fitq_ws(stream);
     const int c1 = static_cast<int>(W1.fitq_code);
@@ -8523,7 +8527,7 @@ void launch_fitq_ffn_pair(
     uint32_t* a8_q2 = reinterpret_cast<uint32_t*>(ws.xrot_bf16);
 
     const int dec_max_m = fitq_decode_max_m();
-    if (M <= dec_max_m) {
+    if (a8 == nullptr && M <= dec_max_m) {   // [AF:SEQ_TRUNK]
         float* a8_sc2     = reinterpret_cast<float*>(ws.ztmp_bf16);
         float* a8_sum2    = a8_sc2 + 32 * 256; // 32 rows x up to 32768 hidden / 128 (= 8192 floats)
         float* sk_partial = a8_sc2 + 16384;    // Disjoint from a8_sc2/a8_sum2!
@@ -8624,6 +8628,12 @@ void launch_fitq_ffn_pair(
         const __nv_bfloat16* xm = X + static_cast<int64_t>(m0) * W1.K;
         __nv_bfloat16* ym = Y + static_cast<int64_t>(m0) * W2.N;
 
+        if (a8 != nullptr) {   // [AF:SEQ_TRUNK] rows are already rotated and quantised for W1; clear what the quantiser would clear
+            pf_aq1   = const_cast<uint32_t*>(a8->aq) + static_cast<size_t>(m0) * (W1.K >> 2);
+            pf_asc1  = const_cast<float*>(a8->asc)   + static_cast<size_t>(m0) * (W1.K >> 7);
+            pf_asum1 = const_cast<float*>(a8->asum)  + static_cast<size_t>(m0);
+            if (c2 == 2) NC_CUDA_CHECK(cudaMemsetAsync(pf_asum2, 0, static_cast<size_t>(mb) * sizeof(float), stream));
+        } else   // [/AF]
         fitq_rot_quant_a8_decode_kernel<<<mb, 512, 0, stream>>>(
             xm, W1.fitq_sign_in, pf_aq1, pf_asc1, (c1 == 2) ? pf_asum1 : nullptr, W1.K,
             (c2 == 2) ? pf_asum2 : nullptr);
@@ -8694,6 +8704,38 @@ void launch_fitq_ffn_pair(
         dispatch_fitq_prequant_prefill_bf16(pf_aq2, pf_asc2, pf_asum2, W2, ym, mb, false, stream, w2_optc);
     }
 }
+
+void launch_fitq_ffn_pair(
+    const __nv_bfloat16* X,
+    const LinearWeight& W1,
+    const LinearWeight& W2,
+    __nv_bfloat16* Y,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream,
+    void* optc_scratch,
+    size_t optc_scratch_bytes)
+{
+    fitq_ffn_pair_impl(X, nullptr, W1, W2, Y, M, clamp_scale, stream, optc_scratch, optc_scratch_bytes);
+}
+
+// [AF:SEQ_TRUNK] FFN pair on rows that already hold the A8 set of W1 (sign flips, WHT and INT8 quantiser of W1.fitq_sign_in).
+void launch_fitq_ffn_pair_a8_prefill(
+    const uint32_t* aq,
+    const float* asc,
+    const float* asum,
+    const LinearWeight& W1,
+    const LinearWeight& W2,
+    __nv_bfloat16* Y,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream,
+    void* optc_scratch,
+    size_t optc_scratch_bytes)
+{
+    const FitqA8In a8{aq, asc, asum};
+    fitq_ffn_pair_impl(nullptr, &a8, W1, W2, Y, M, clamp_scale, stream, optc_scratch, optc_scratch_bytes);
+}   // [/AF]
 
 void launch_fitq_wide_write_read_rmsnorm_ffn_pair(
     __nv_bfloat16* wide_streams,
