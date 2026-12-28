@@ -347,7 +347,13 @@ class FakePair(ab.Pair):
             with contextlib.suppress(OSError):
                 with open(f"{self.top}/exit_code") as f:
                     code = int(f.read())
-            return ["0 exited 75 (it lost the other rank, start both again)", f"1 exited {code}"] if p and p.wait(10) is not None else []
+            if p is None:
+                return ["0 unknown x", "1 unknown x"]
+            try:
+                p.wait(1)
+            except subprocess.TimeoutExpired:
+                return ["0 running 0", "1 running 0"]
+            return ["0 exited 75 (it lost the other rank, start both again)", f"1 exited {code}"]
         if what == "kill":
             FakePair.kill()
         if what == "said":
@@ -658,10 +664,12 @@ class Runs(Bench):
         self.sim(crash={"knob": "base", "times": 1, "tokens": 200})
         res = self.go("--suites", "prefill 4096", "decode c1", "exact 100")
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
+        self.assertIn("rank 0 ended with code 75 (it lost the other rank, start both again), rank 1 ended with code 139", self.text)
         shutil.rmtree(self.out)
         self.sim(hang={"knob": "AF_NOTHING", "times": 1, "tokens": 700})
         res = self.go("--suites", "prefill 4096", "decode c1", "exact 100")
         self.assertIn("EngineStuck: no complete reply after 15 s", [r for r in res.visits.values() if "failed" in r][0]["failed"])
+        self.assertIn("rank 0 still runs, rank 1 still runs", self.text)
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
 
     def test_control_that_always_crashes_ends_the_run(self):
