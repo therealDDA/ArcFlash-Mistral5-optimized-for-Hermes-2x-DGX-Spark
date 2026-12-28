@@ -1,0 +1,343 @@
+// Sequence-parallel prefill trunk for two ranks, see include/af_seq_trunk.h.
+//
+// Three streams, all launches of a block are enqueued by one host thread:
+//   main  mixers and the projections of the next mixer
+//   moe   router, top-k and routed_down of owned rows, experts, shared expert, routed_up
+//   rdma  every collective, in one order that is the same on both ranks
+//
+//   block with FFN:
+//     moe   [wait short_all_] experts -> experts_                       (GDP: overlaps the mixer. SMQA: waits for mixed_)
+//     main  mixer -> mixed_, expand the next projection
+//     rdma  [mixed_] reduce mixer_out, wide write, gather A8 rows for the FFN -> a_[stripe]
+//     rdma  [experts_] reduce the expert latents -> latent_
+//     moe   per unit u: [a_] FFN pair, [latent_] routed_up slice -> y_[u]
+//     rdma  per unit u: [y_[u]] reduce shared_out, wide write, gather the rows for the next mixer -> n_[stripe]
+//     main  per stripe: [n_] next projection; decay/beta of owned rows before the last stripe -> db_ -> rdma -> db_all_
+//     moe   [last n_] router, top-k, routed_down for the next block -> short_ -> rdma -> short_all_
+//   block without FFN: the reduction of mixer_out feeds the next mixer directly.
+#include "af_seq_trunk.h"
+#include "nc_kernels.cuh"
+
+#include <algorithm>
+#include <cstdlib>
+#include <stdexcept>
+
+namespace nc {
+namespace {
+
+using bf16 = __nv_bfloat16;
+
+bool fitq_rot(const LinearWeight& W) { return W.mode == WeightQuantMode::FITQ2 && W.fitq_rot_out > 1 && W.fitq_sign_in != nullptr; }
+bool wide_code(const LinearWeight& W) { return W.fitq_code == FitqCode::FQ5 || W.fitq_code == FitqCode::FQ6; }
+bool blocks128(const LinearWeight& W) { return (W.N & 127) == 0 && (W.K & 127) == 0; }
+size_t s8_bytes(const LinearWeight& W) { return W.mode == WeightQuantMode::FITQ2 ? static_cast<size_t>(W.N) * static_cast<size_t>(W.K) : 0; }
+// Weight that a prefill GEMM can use as INT8 tiles once they are expanded, and that has no resident expansion.
+bool expandable(const LinearWeight& W) {
+    return W.mode == WeightQuantMode::FITQ2 && W.fitq_optc_shadow == nullptr && W.data != nullptr && wide_code(W) && blocks128(W);
+}
+
+SeqSlots plan_slots(const ModelWeights& w) {
+    size_t mixer = 0, w2 = 0, up = 0, down = 0, next = 0;
+    for (const auto& b : w.blocks) {
+        if (b.spec.mixer == MixerType::GDP) {
+            mixer = std::max(mixer, s8_bytes(b.gdp.wo));
+            next  = std::max(next, s8_bytes(b.gdp.wqkv_gate));
+        } else {
+            mixer = std::max({mixer, s8_bytes(b.smqa.wo), s8_bytes(b.smqa.idx_wq_b)});
+            next  = std::max(next, s8_bytes(b.smqa.wqkv));
+        }
+        if (b.spec.ffn == FfnType::MOE) {
+            w2   = std::max(w2, s8_bytes(b.moe.shared_w2));
+            up   = std::max(up, s8_bytes(b.moe.routed_up_proj) / SEQ_TRUNK_WORLD);
+            down = std::max(down, s8_bytes(b.moe.routed_down_proj));
+        }
+    }
+    return SeqSlots(mixer, w2, up, down, next);
+}
+
+void make_event(cudaEvent_t& e) { NC_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); }
+void record(cudaEvent_t e, cudaStream_t s) { NC_CUDA_CHECK(cudaEventRecord(e, s)); }
+void wait(cudaStream_t s, cudaEvent_t e) { NC_CUDA_CHECK(cudaStreamWaitEvent(s, e, 0)); }
+
+// Same switch as the upstream overlap path: persistent CTAs of the expert reduction on the RDMA stream, 0 = inside the experts.
+int reduce_grid() {
+    static const int v = []() {
+        const char* e = std::getenv("NC_FITQ2_OVERLAP_RED_SH");
+        const int n = e ? std::atoi(e) : 8;
+        return n <= 0 ? 0 : (n == 1 ? 16 : std::max(4, std::min(48, n)));
+    }();
+    return v;
+}
+
+} // namespace
+
+SeqTrunk::~SeqTrunk() {
+    for (auto* v : {&a_, &y_, &n_}) for (cudaEvent_t e : *v) cudaEventDestroy(e);
+    for (cudaEvent_t e : {mixed_, experts_, latent_, db_, db_all_, short_, short_all_, done_}) if (e != nullptr) cudaEventDestroy(e);
+}
+
+std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int world) {
+    const auto& c = w.cfg;
+    const int D = c.dim, L = c.moe_latent_dim, n = static_cast<int>(w.blocks.size());
+    if (world != SEQ_TRUNK_WORLD) return "it runs on two ranks only";
+    if (const std::string r = seq_batch_refusal(b.max_batch, true); !r.empty()) return r;
+    if (n == 0 || (D & 127) != 0 || D > 6144 || c.num_residual_streams != 3) return "unsupported model width";
+    if (L % (SEQ_TRUNK_WORLD * 128) != 0) return "the latent dimension does not split into blocks of 128";
+    if (b.normed_a == nullptr || b.normed_b == nullptr || b.gdp_norm_out == nullptr || b.latent_n == nullptr || b.moe_inter == nullptr ||
+        b.moe_x_grouped == nullptr || b.moe_o_grouped == nullptr || b.w_dequant == nullptr) return "engine scratch is missing";
+    for (int i = 0; i < n; ++i) {
+        const auto& k = w.blocks[i];
+        const std::string at = " (block " + std::to_string(i) + ")";
+        if (k.spec.mixer == MixerType::GDP) {
+            const auto& g = k.gdp;
+            if (!fitq_rot(g.wqkv_gate)) return "wqkv_gate is not FITQ2" + at;
+            // The fused gated norm of this wo leaves gdp_norm_out unused, the trunk keeps owned rows there.
+            if (!fitq_rot(g.wo) || c.gdp_v_head_dim != 64 || g.wo.K != c.local_gdp_heads(world) * 64) return "gdp.wo is not FITQ2 with 64 wide heads" + at;
+            if (i > 0 && (g.w_decay_beta_full.data == nullptr || g.w_decay_beta_full.mode != WeightQuantMode::BF16 ||
+                          g.w_decay_beta_full.N != SEQ_TRUNK_WORLD * g.w_decay_beta.N)) return "the full decay/beta matrix is not loaded" + at;
+        } else {
+            if (i == 0 || w.blocks[i - 1].spec.ffn != FfnType::NONE) return "an SMQA block does not follow a block without FFN" + at;
+            if (!fitq_rot(k.smqa.wqkv) || k.smqa.idx_wk_wproj.mode != WeightQuantMode::BF16) return "wqkv is not FITQ2 or idx_wk is not BF16" + at;
+        }
+        if (k.spec.ffn == FfnType::MOE) {
+            const auto& m = k.moe;
+            if (i == 0 || i == n - 1) return "the first or the last block has experts" + at;
+            if (!m.experts.is_fitq2 || !fitq_rot(m.shared_w1) || !fitq_rot(m.shared_w2) || !fitq_rot(m.routed_up_proj)) return "experts, shared expert or routed_up are not FITQ2" + at;
+            if (!wide_code(m.routed_up_proj) || !blocks128(m.routed_up_proj)) return "routed_up cannot be split by columns" + at;
+            if (m.shortcut_read_logit == nullptr || m.shortcut_norm == nullptr) return "the expert input has no reader of its own" + at;
+        } else if (k.spec.ffn == FfnType::DENSE) {
+            if (!fitq_rot(k.dense_ffn.w1) || !fitq_rot(k.dense_ffn.w2)) return "the dense FFN is not FITQ2" + at;
+        }
+    }
+    if (plan_slots(w).end > b.w_dequant_bytes) return "the weight expansions do not fit into the dequant scratch";
+    const size_t own = static_cast<size_t>(b.max_batch / SEQ_TRUNK_WORLD);
+    if (own * (static_cast<size_t>(c.gdp_n_v_heads * (1 + c.gdp_num_householder)) * 2 + static_cast<size_t>(c.moe_top_k) * 8) > b.gdp_norm_out_bytes)
+        return "gdp_norm_out is too small for the owned rows";
+    return "";
+}
+
+void SeqTrunk::init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pairs, int unit_stripes) {
+    b_ = b;
+    stripe_pairs_ = std::max(1, stripe_pairs);
+    unit_stripes_ = std::max(1, unit_stripes);
+    slots_ = plan_slots(w);
+
+    // A rank owns at most max_batch / 2 rows: max_batch is a multiple of the 256 row macro (seq_batch_refusal).
+    const size_t own = static_cast<size_t>(b.max_batch / SEQ_TRUNK_WORLD), D = static_cast<size_t>(w.cfg.dim);
+    own_b_      = b.normed_b;
+    own_a_      = b.normed_b + own * D;
+    own_latent_ = b.latent_n;
+    own_db_     = b.gdp_norm_out;
+    own_ids_    = reinterpret_cast<int32_t*>(own_db_ + own * static_cast<size_t>(w.cfg.gdp_n_v_heads * (1 + w.cfg.gdp_num_householder)));
+    own_wts_    = reinterpret_cast<float*>(own_ids_ + own * static_cast<size_t>(w.cfg.moe_top_k));
+
+    const SeqStripes most(b.max_batch, stripe_pairs_, unit_stripes_);
+    a_.assign(static_cast<size_t>(most.n_stripes()), nullptr);
+    n_.assign(static_cast<size_t>(most.n_stripes()), nullptr);
+    y_.assign(static_cast<size_t>(most.n_units()), nullptr);
+    for (auto* v : {&a_, &y_, &n_}) for (cudaEvent_t& e : *v) make_event(e);
+    for (cudaEvent_t* e : {&mixed_, &experts_, &latent_, &db_, &db_all_, &short_, &short_all_, &done_}) make_event(*e);
+    ready_ = true;
+}
+
+void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTrunkStreams& st, cublasLtHandle_t lt, int T,
+                   __nv_bfloat16* wide, __nv_bfloat16* out_final, const Mixer& mixer, const AllReduce& allreduce, const Mark& mark)
+{
+    const auto& cfg = w.cfg;
+    if (!ready_ || T <= 0 || T > b_.max_batch || ch.world != SEQ_TRUNK_WORLD) throw std::runtime_error("[seq_trunk] called without init, with a bad row count or world size");
+    const int    D = cfg.dim, S = cfg.num_residual_streams, L = cfg.moe_latent_dim, top_k = cfg.moe_top_k;
+    const int    n_blocks = static_cast<int>(w.blocks.size());
+    const int    n_owned  = SeqPart(T, SEQ_TRUNK_WORLD).n_owned;
+    const float  eps = cfg.norm_eps, forget = cfg.wide_max_forget;
+    const size_t d = static_cast<size_t>(D);
+    const SeqStripes sp(T, stripe_pairs_, unit_stripes_);
+    const int    last_stripe = sp.n_stripes() - 1;
+
+    // One A8 set for all rows of the chunk: codes, block scales, row sums.
+    uint32_t* aq   = reinterpret_cast<uint32_t*>(b_.normed_a);
+    float*    asc  = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(b_.normed_a) + static_cast<size_t>(b_.max_batch) * d);
+    float*    asum = asc + static_cast<size_t>(b_.max_batch) * (d >> 7);
+    uint8_t*  dq   = reinterpret_cast<uint8_t*>(b_.w_dequant);
+    auto slot = [&](size_t off) { return reinterpret_cast<uint4*>(dq + off); };
+
+    // Copy of W with a transient expansion attached. Unchanged when W has a resident one or cannot be expanded.
+    auto expanded = [&](const LinearWeight& W, uint4* dst, cudaStream_t s) {
+        LinearWeight x = W;
+        if (dst != nullptr && expandable(W)) { launch_fitq_expand_optc_s8(W, dst, s); x.fitq_optc_shadow = dst; }
+        return x;
+    };
+
+    // Reduces rows [r0, r0 + rows) of `partial` into the wide stream and prepares the inputs of block nb (nullptr: final norm).
+    // Event s of `ev` fires when the rows of stripe s are complete on this rank.
+    auto reduce_for_next = [&](const bf16* partial, const WideResidualParams& res, const DecoderBlockWeights* nb, int r0, int rows, cudaEvent_t* ev, int n_ev) {
+        const size_t r = static_cast<size_t>(r0), o = r / SEQ_TRUNK_WORLD;
+        bf16* wd = wide + r * static_cast<size_t>(S) * d;
+        const bf16* in = partial + r * d;
+        const bool  two = nb != nullptr && nb->spec.ffn == FfnType::MOE;
+        const bf16* r2 = two ? nb->moe.shortcut_read_logit : nullptr;
+        const bf16* n2 = two ? nb->moe.shortcut_norm : nullptr;
+        bf16*       o2 = two ? own_b_ + o * d : nullptr;
+        if (nb != nullptr && nb->spec.mixer == MixerType::GDP) {
+            launch_rdma_allreduce_bf16_rs_ag_wide_a8(
+                ch, wd, in, res.write_logit, res.retention_logit, forget, nb->attn_res.read_logit, nb->attn_norm, nb->gdp.wqkv_gate.fitq_sign_in,
+                aq + r * (d >> 2), asc + r * (d >> 7), asum + r, own_a_ + o * d, r2, n2, o2,
+                rows, D, S, eps, st.rdma, 0, nullptr, stripe_pairs_, ev, n_ev - 1);
+        } else if (nb != nullptr) {
+            launch_rdma_allreduce_bf16_rs_ag_wide(
+                ch, wd, in, res.write_logit, res.retention_logit, forget, nb->attn_res.read_logit, nb->attn_norm, b_.normed_a + r * d, r2, n2, o2,
+                rows, D, S, eps, st.rdma, 0, nullptr, nullptr, stripe_pairs_, ev, n_ev - 1);
+        } else if (out_final != nullptr) {
+            launch_rdma_allreduce_bf16_rs_ag_wide(
+                ch, wd, in, res.write_logit, res.retention_logit, forget, w.wide_readout_logit, w.final_norm, out_final + r * d, nullptr, nullptr, nullptr,
+                rows, D, S, eps, st.rdma, 0, nullptr, nullptr, stripe_pairs_, ev, n_ev - 1);
+        }   // else: nobody reads the wide stream after the last block
+        record(ev[n_ev - 1], st.rdma);   // the last stripe ends with the rows of this call, not at a multiple of the stripe length
+    };
+
+    auto launch_experts = [&](const MoeLayerWeights& m) -> bool {
+        bool deferred = false;
+        launch_moe_mxfp4_latent(
+            b_.latent_in, b_.topk_ids, b_.topk_weights, m.experts, b_.moe_inter, b_.moe_accum_f32, b_.latent_o, T, cfg.clamp_scale, st.moe,
+            b_.w_dequant, b_.w_dequant_bytes, b_.moe_x_grouped, b_.moe_o_grouped, b_.moe_gather_idx, b_.moe_gather_wt,
+            /*skip_f32_to_bf16=*/false, reduce_grid() > 0 ? &deferred : nullptr);
+        record(experts_, st.moe);
+        return deferred;
+    };
+
+    // Router, top-k and routed_down of the owned rows, then every rank gets all rows.
+    auto launch_shortcut = [&](const MoeLayerWeights& m) {
+        LinearWeight gate;
+        gate.data = m.gate_weight; gate.scale = nullptr; gate.N = cfg.moe_num_experts; gate.K = D; gate.mode = WeightQuantMode::BF16;
+        launch_linear_f32_out(own_b_, gate, b_.router_logits, n_owned, st.moe);
+        launch_sigmoid_bias_topk(b_.router_logits, m.router_biases, own_ids_, own_wts_, n_owned, cfg.moe_num_experts, top_k,
+                                 cfg.moe_routed_scale, st.moe, cfg.moe_router_bias_logit);
+        if (m.routed_down_proj.mode == WeightQuantMode::FITQ2) {
+            const LinearWeight down = expanded(m.routed_down_proj, slot(slots_.down), st.moe);
+            launch_fitq_linear_preexpanded(own_b_, down, down.fitq_optc_shadow, own_latent_, n_owned, false, st.moe);
+        } else {
+            launch_linear(lt, own_b_, m.routed_down_proj, own_latent_, nullptr, 0, n_owned, false, st.moe);
+        }
+        record(short_, st.moe);
+        wait(st.rdma, short_);
+        launch_rdma_shortcut_allgather(ch, own_latent_, own_ids_, own_wts_, b_.latent_in, b_.topk_ids, b_.topk_weights, T, L, top_k, st.rdma);
+        record(short_all_, st.rdma);
+    };
+
+    bool precomputed = false;
+    for (int bi = 0; bi < n_blocks; ++bi) {
+        const DecoderBlockWeights& blk = w.blocks[bi];
+        const DecoderBlockWeights* nb  = (bi + 1 < n_blocks) ? &w.blocks[bi + 1] : nullptr;
+        const bool is_moe = blk.spec.ffn == FfnType::MOE, is_none = blk.spec.ffn == FfnType::NONE;
+        const bool smqa   = blk.spec.mixer != MixerType::GDP;
+        bool deferred = false;
+
+        if (mark) mark(bi, false);
+        if (is_moe) {
+            wait(st.moe, short_all_);
+            if (!smqa) deferred = launch_experts(blk.moe);
+        }
+        mixer(bi, b_.normed_a, T, b_.mixer_out, precomputed);
+        record(mixed_, st.main);
+        if (mark) mark(bi, true);
+        if (is_moe && smqa) {   // the scratch of the SMQA mixer lies inside moe_inter
+            wait(st.moe, mixed_);
+            deferred = launch_experts(blk.moe);
+        }
+        const LinearWeight* proj = nb == nullptr ? nullptr : (nb->spec.mixer == MixerType::GDP ? &nb->gdp.wqkv_gate : &nb->smqa.wqkv);
+        LinearWeight next_proj;
+        if (proj != nullptr) next_proj = expanded(*proj, slot(slots_.next), st.main);
+
+        wait(st.rdma, mixed_);
+        if (is_none) {
+            reduce_for_next(b_.mixer_out, blk.attn_res, nb, 0, T, n_.data(), sp.n_stripes());
+        } else {
+            LinearWeight w1 = is_moe ? blk.moe.shared_w1 : blk.dense_ffn.w1;
+            LinearWeight w2 = is_moe ? blk.moe.shared_w2 : blk.dense_ffn.w2;
+            launch_rdma_allreduce_bf16_rs_ag_wide_a8(
+                ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, w1.fitq_sign_in,
+                aq, asc, asum, nullptr, nullptr, nullptr, nullptr, T, D, S, eps, st.rdma, 0, nullptr, stripe_pairs_, a_.data(), last_stripe);
+            record(a_[static_cast<size_t>(last_stripe)], st.rdma);
+            if (is_moe) {
+                wait(st.rdma, experts_);
+                if (deferred) {
+                    launch_moe_fitq2_reduce_og10(b_.moe_o_grouped, reinterpret_cast<const int32_t*>(b_.moe_x_grouped), b_.topk_ids, blk.moe.experts,
+                                                 b_.latent_o, T, reduce_grid(), st.rdma);
+                }
+                allreduce(b_.latent_o, static_cast<size_t>(T) * static_cast<size_t>(L), st.rdma);
+                record(latent_, st.rdma);
+            }
+
+            // The mixer has read its own expansion at offset 0 by now, so the FFN may use that range.
+            wait(st.moe, mixed_);
+            const uint4* up_slice = nullptr;
+            if (is_moe) {
+                w2 = expanded(w2, slot(slots_.w2), st.moe);
+                launch_fitq_expand_optc_s8_kslice(blk.moe.routed_up_proj, slot(slots_.up), ch.rank * (L / SEQ_TRUNK_WORLD), L / SEQ_TRUNK_WORLD, st.moe);
+                up_slice = slot(slots_.up);
+                if (s8_bytes(w1) <= b_.moe_inter_bytes) w1 = expanded(w1, reinterpret_cast<uint4*>(b_.moe_inter), st.moe);
+            } else {
+                // Without a next mixer the whole dequant scratch is free. moe_inter may hold out_final then, so it is not used.
+                uint8_t* base = nb == nullptr ? dq : reinterpret_cast<uint8_t*>(b_.moe_inter);
+                const size_t cap = nb == nullptr ? b_.w_dequant_bytes : b_.moe_inter_bytes, need1 = SeqSlots::align(s8_bytes(w1));
+                const size_t off2 = expandable(w1) && need1 <= cap ? need1 : 0;
+                if (need1 <= cap) w1 = expanded(w1, reinterpret_cast<uint4*>(base), st.moe);
+                if (off2 + s8_bytes(w2) <= cap) w2 = expanded(w2, reinterpret_cast<uint4*>(base + off2), st.moe);
+            }
+
+            for (int u = 0; u < sp.n_units(); ++u) {
+                const int    r0 = sp.unit_base(u), rows = sp.unit_rows(u), s0 = sp.unit_stripe0(u), ns = sp.unit_n_stripes(u);
+                const size_t r = static_cast<size_t>(r0);
+                bf16* y = b_.shared_out + r * d;
+                wait(st.moe, a_[static_cast<size_t>(s0 + ns - 1)]);
+                launch_fitq_ffn_pair_a8_prefill(aq + r * (d >> 2), asc + r * (d >> 7), asum + r, w1, w2, y, rows, cfg.clamp_scale, st.moe);
+                if (is_moe) {
+                    if (u == 0) wait(st.moe, latent_);
+                    launch_fitq_rmsnorm_linear_kslice_accum(b_.latent_o + r * static_cast<size_t>(L), blk.moe.routed_norm, eps, blk.moe.routed_up_proj, up_slice,
+                                                            y, rows, ch.rank * (L / SEQ_TRUNK_WORLD), L / SEQ_TRUNK_WORLD, st.moe, /*accumulate_y=*/true);
+                }
+                record(y_[static_cast<size_t>(u)], st.moe);
+                wait(st.rdma, y_[static_cast<size_t>(u)]);
+                // Overwrites the A8 rows of this unit only, which the FFN pair above was the last to read.
+                reduce_for_next(b_.shared_out, blk.ffn_res, nb, r0, rows, n_.data() + s0, ns);
+            }
+        }
+        if (nb == nullptr) break;
+
+        if (nb->spec.mixer == MixerType::GDP) {
+            const GdpLayerWeights& g = nb->gdp;
+            for (int s = 0; s <= last_stripe; ++s) {
+                const size_t r = static_cast<size_t>(sp.stripe_base(s));
+                wait(st.main, n_[static_cast<size_t>(s)]);
+                if (s == last_stripe) {   // all owned rows are there; the all-gather then hides behind the last projection
+                    launch_linear(lt, own_a_, g.w_decay_beta_full, own_db_, nullptr, 0, n_owned, false, st.main);
+                    record(db_, st.main);
+                    wait(st.rdma, db_);
+                    launch_rdma_allgather_decay_beta(ch, own_db_, b_.gdp_dec_beta, T, g.w_decay_beta.N, st.rdma);
+                    record(db_all_, st.rdma);
+                }
+                launch_fitq_linear_prequant(aq + r * (d >> 2), asc + r * (d >> 7), asum + r, next_proj, next_proj.fitq_optc_shadow,
+                                            b_.gdp_qkv_gate + r * static_cast<size_t>(g.wqkv_gate.N), sp.stripe_rows(s), false, st.main);
+            }
+            wait(st.main, db_all_);
+        } else {
+            const SparseMqaLayerWeights& q = nb->smqa;
+            for (int s = 0; s <= last_stripe; ++s) {
+                const size_t r = static_cast<size_t>(sp.stripe_base(s));
+                wait(st.main, n_[static_cast<size_t>(s)]);
+                launch_fitq_linear_preexpanded(b_.normed_a + r * d, next_proj, next_proj.fitq_optc_shadow,
+                                               b_.smqa_qkv + r * static_cast<size_t>(q.wqkv.N), sp.stripe_rows(s), false, st.main);
+                launch_linear(lt, b_.normed_a + r * d, q.idx_wk_wproj, b_.idx_kw_raw + r * static_cast<size_t>(q.idx_wk_wproj.N),
+                              nullptr, 0, sp.stripe_rows(s), false, st.main);
+            }
+        }
+        precomputed = true;
+        if (nb->spec.ffn == FfnType::MOE) {
+            wait(st.moe, n_[static_cast<size_t>(last_stripe)]);
+            launch_shortcut(nb->moe);
+        }
+    }
+    record(done_, st.rdma);   // the last collective waited for the last launch of the moe stream
+    wait(st.main, done_);
+}
+
+} // namespace nc

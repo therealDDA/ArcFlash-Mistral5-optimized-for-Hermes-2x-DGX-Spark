@@ -1,0 +1,25 @@
+# User unit for rank 0. Install as the user that owns Docker and the ssh key for the worker:
+#   mkdir -p ~/.config/systemd/user
+#   sed "s|@REPO@|$PWD|" arcflash/systemd/arcflash-m5.service > ~/.config/systemd/user/arcflash-m5.service
+#   systemctl --user daemon-reload && systemctl --user enable --now arcflash-m5
+#   sudo loginctl enable-linger "$USER"        # start at boot without a login
+# The key for the worker must work without an agent, for example with an IdentityFile in ~/.ssh/config.
+[Unit]
+Description=ArcFlash, NemoChonk-Flash-422B on two DGX Sparks
+StartLimitIntervalSec=1800
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=@REPO@
+ExecStart=/usr/bin/env bash @REPO@/arcflash/systemd/supervise.sh
+# Only while the supervisor runs: after a start that failed its checks, a pair that was already serving stays up.
+ExecStop=/usr/bin/env bash -c '[ -z "$$MAINPID" ] || exec bash @REPO@/stop-arcflash.sh'
+Restart=on-failure
+RestartSec=20
+RestartPreventExitStatus=2 3 4
+TimeoutStopSec=180
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

@@ -1,10 +1,16 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
-#include "af_knobs.h" // [AF]
+#include "af_knobs.h"
+#include "af_sha256.h"
 #include "af_trunk.h" // [AF]
+#include "af_img_window.h" // [AF]
 #include "nc_kernels.cuh"
+#include "af_peer.h"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
+#include "af_multi_decide.cuh"
+#include "af_multi_decide.h"
+#include "af_pf_quantum.h"
 #include "af_tap.h"
 
 #include <algorithm>
@@ -35,10 +41,20 @@ void KvPagePool::allocate(int capacity_pages, int num_slots, int max_seq_len, in
     page_capacity = std::max(1, capacity_pages);
     max_slots     = std::max(1, num_slots);
     table_stride  = (max_seq_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+    // [AF:AF_KV_SPLIT] capacity_pages counts 256 token pages. A bundle of two takes one physical page per layer on each rank.
+    size_t phys_pages = static_cast<size_t>(num_layers) * static_cast<size_t>(page_capacity);
+    int    n_tables   = max_slots;
+    if (split_rank >= 0) {
+        page_capacity = std::max(1, capacity_pages / KVS_WORLD);
+        table_stride  = KVS_WORLD * kvs_bundles(max_seq_len);
+        phys_pages    = static_cast<size_t>(num_layers) * static_cast<size_t>(layer_pages()) + static_cast<size_t>(scratch_pages);
+        n_tables      = 2 * max_slots;
+    }
 
-    size_t kv_bytes    = static_cast<size_t>(num_layers) * static_cast<size_t>(page_capacity) * KV_PAGE_BYTES;
-    size_t idx_bytes   = static_cast<size_t>(num_layers) * static_cast<size_t>(page_capacity) * INDEXER_PAGE_BYTES;
-    size_t table_bytes = static_cast<size_t>(max_slots) * static_cast<size_t>(table_stride) * sizeof(uint32_t);
+    size_t kv_bytes    = phys_pages * KV_PAGE_BYTES;
+    size_t idx_bytes   = phys_pages * INDEXER_PAGE_BYTES;
+    size_t table_bytes = static_cast<size_t>(n_tables) * static_cast<size_t>(table_stride) * sizeof(uint32_t);
+    // [/AF]
 
     NC_CUDA_CHECK(cudaMalloc(&kv_base, kv_bytes));
     NC_CUDA_CHECK(cudaMalloc(&idx_base, idx_bytes));
@@ -105,12 +121,36 @@ void KvPagePool::sync_slot_table(int slot, int from_page, cudaStream_t stream) {
     if (from_page < 0) from_page = 0;
     if (from_page >= total) return;
     size_t count = static_cast<size_t>(total - from_page);
+    // [AF:ORDERED_UPLOAD] slot_pages can be rewritten or reallocated before an async copy has read it
+    if (af_ring != nullptr && af(AF_ORDERED_UPLOAD)) {
+        af_ring->upload(d_page_tables + static_cast<size_t>(slot) * table_stride + from_page,
+                        sp.data() + from_page, count * sizeof(uint32_t), stream);
+    } else
+    // [/AF]
     NC_CUDA_CHECK(cudaMemcpyAsync(
         d_page_tables + static_cast<size_t>(slot) * table_stride + from_page,
         sp.data() + from_page,
         count * sizeof(uint32_t),
         cudaMemcpyHostToDevice, stream));
+    // [AF:AF_KV_SPLIT]
+    if (split_rank >= 0) {
+        launch_kvs_expand_write_table(slot_bundles_dev(slot), slot_table_dev(slot), from_page, total, split_rank,
+                                      static_cast<uint32_t>(page_capacity), stream);
+    }
+    // [/AF]
 }
+
+// [AF:ORDERED_UPLOAD]
+void NemoChonkEngine::af_upload(void* d_dst, const void* h_src, size_t bytes, bool upstream_async) {
+    if (af(AF_ORDERED_UPLOAD)) {
+        af_ring_.upload(d_dst, h_src, bytes, main_stream_);
+    } else if (upstream_async) {
+        NC_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_src, bytes, cudaMemcpyHostToDevice, main_stream_));
+    } else {
+        NC_CUDA_CHECK(cudaMemcpy(d_dst, h_src, bytes, cudaMemcpyHostToDevice));
+    }
+}
+// [/AF]
 
 bool KvPagePool::verify_invariants() const {
     if (page_capacity <= 0) return true;
@@ -248,6 +288,9 @@ void SequenceState::restore_checkpoint(
     }
     cur_pos = src.len;
     mtp_pos = src.mtp_valid ? std::max(0, src.len - 1) : 0;
+    // [AF:KV_TXN] d_mtp_hidden still belongs to the slot's previous session
+    if (af(AF_KV_TXN)) mtp_hidden_synced = false;
+    // [/AF]
 }
 
 void SequenceState::free_all() {
@@ -286,6 +329,7 @@ void SequenceState::free_all() {
 
 NemoChonkEngine::~NemoChonkEngine() {
     if (tp_.active() && tp_.is_master()) {
+        PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH] the workers hang up as soon as they have read this
         TpCmdHeader hdr{};
         hdr.op = static_cast<uint32_t>(TpOp::SHUTDOWN);
         tp_.send_cmd(hdr);
@@ -327,6 +371,7 @@ NemoChonkEngine::~NemoChonkEngine() {
     for (auto& st : slots_) st.free_all();
     slots_.clear();
     kv_pool_.free_all();
+    kvs_release(); // [AF:AF_KV_SPLIT] [/AF]
     weights_.free_all();
     if (lt_handle_) cublasLtDestroy(lt_handle_);
     if (shortcut_ready_ev_) cudaEventDestroy(shortcut_ready_ev_);
@@ -375,6 +420,15 @@ void NemoChonkEngine::allocate_scratchpads() {
         scratch_.total_bytes += bytes;
         return p;
     };
+    // [AF:AF_SCRATCH_ARENA] alloc_ab: buffers of include/af_arena.def. With the arena on they are only registered here and placed by
+    // af_arena_commit() at the end, so their pointers stay null inside this function
+    const bool af_arena = af_arena_begin();
+    auto alloc_ab = [&](AfBuf b, size_t bytes) -> void* {
+        if (!af_arena) return alloc(bytes);
+        af_arena_add(b, bytes);
+        return nullptr;
+    };
+    // [/AF]
 
     const auto& cfg = weights_.cfg;
     const int tp = weights_.rt.tp_world;
@@ -412,7 +466,7 @@ void NemoChonkEngine::allocate_scratchpads() {
         return e ? (std::atoi(e) != 0) : true;
     }();
     const bool fitq2_tp2_scr_opt = is_fitq2_model && (tp == 2) && env_tp2_scratch_opt;
-    const bool fitq2_tp2_alias   = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && (B >= 2048);
+    const bool fitq2_tp2_alias   = !af_arena && fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && (B >= 2048); // [AF:AF_SCRATCH_ARENA] [/AF]
     const bool env_fuse_conv_wy_alloc = []() {
         const char* e = std::getenv("NC_GDP_WY_FUSE_CONV");
         return e ? (std::atoi(e) != 0) : true;
@@ -455,10 +509,10 @@ void NemoChonkEngine::allocate_scratchpads() {
     const int  fitq2_own_cap    = static_cast<int>(std::max<size_t>(static_cast<size_t>(B / 4 + 128), std::min(B, 2048)));
 
     scratch_.d_tokens       = static_cast<int*>(alloc(B * sizeof(int)));
-    scratch_.wide_streams   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * 3 * D * 2));
-    scratch_.normed_a       = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
+    scratch_.wide_streams   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::wide_streams, static_cast<size_t>(B) * 3 * D * 2));
+    scratch_.normed_a       = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::normed_a, static_cast<size_t>(B) * D * 2));
     const int normed_b_rows = fitq2_tp4_seq ? std::min(B, 2048) : B;
-    scratch_.normed_b       = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(normed_b_rows) * D * 2));
+    scratch_.normed_b       = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::normed_b, static_cast<size_t>(normed_b_rows) * D * 2));
     if (tp == 4 && D == 5632) {
         const size_t max_owned = static_cast<size_t>(B / 4 + 128);
         scratch_.normed_a_owned         = static_cast<__nv_bfloat16*>(alloc(max_owned * D * 2));
@@ -471,27 +525,31 @@ void NemoChonkEngine::allocate_scratchpads() {
         const size_t gdp_db_full = static_cast<size_t>(cfg.gdp_n_v_heads) * static_cast<size_t>(1 + cfg.gdp_num_householder);
         scratch_.gdp_dec_beta_owned     = static_cast<__nv_bfloat16*>(alloc(max_owned * gdp_db_full * 2));
     }
-    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0);
+    // [AF:FFN_ROWS_FIX] The short buffers are enough only on the pipelined path. The other paths write one row per token of the chunk.
+    const std::string af_slow_ffn = af(AF_FFN_ROWS_FIX) ? af_arena_refusal() : std::string();
+    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0) && af_slow_ffn.empty();
+    if (tp == 2 && !af_slow_ffn.empty() && B > 1024) std::printf("[af] FFN scratch holds all %d rows of a chunk: %s\n", B, af_slow_ffn.c_str());
+    // [/AF]
     // p2b_base_ok requires T >= 1024 on TP=2 (2 * 512 rows/pair); T in [513, 1023] falls back to scratch_.normed_ffn!
     // Allocate 1024 rows (11.0 MiB, +5.5 MiB vs 512) — fits all T < 1024 safely with zero overflow.
     const int tp2_normed_ffn_rows = tp2_wide_cap ? std::min(B, 1024) : B;
-    scratch_.normed_ffn     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(tp2_normed_ffn_rows) * D * 2));
-    scratch_.mixer_out      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
+    scratch_.normed_ffn     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::normed_ffn, static_cast<size_t>(tp2_normed_ffn_rows) * D * 2));
+    scratch_.mixer_out      = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::mixer_out, static_cast<size_t>(B) * D * 2));
     const bool env_fitq2_overlap_routed_up_alloc = []() {
         const char* e = std::getenv("NC_FITQ2_OVERLAP_ROUTED_UP");
         return e ? (std::atoi(e) != 0) : true;
     }();
     const int routed_out_rows = fitq2_tp4_seq ? (env_fitq2_overlap_routed_up_alloc ? fitq2_own_cap : std::min(B, 2048)) : B;
-    scratch_.routed_out     = fitq2_tp2_alias ? nullptr : static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(routed_out_rows) * D * 2));
-    scratch_.shared_out     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
-    scratch_.final_hidden   = fitq2_tp2_alias ? nullptr : static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
+    scratch_.routed_out     = fitq2_tp2_alias ? nullptr : static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::routed_out, static_cast<size_t>(routed_out_rows) * D * 2));
+    scratch_.shared_out     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::shared_out, static_cast<size_t>(B) * D * 2));
+    scratch_.final_hidden   = fitq2_tp2_alias ? nullptr : static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::final_hidden, static_cast<size_t>(B) * D * 2));
 
     const int gdp_conv_rows = (is_fitq2_tp24 && env_fuse_conv_wy_alloc) ? std::min(B, 2048) : B;
-    scratch_.gdp_qkv_gate   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * std::max(gdp_qkvg_d, max_ffn_d) * 2));
-    scratch_.gdp_qkv_conv   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(gdp_conv_rows) * gdp_conv_d * 2));
-    scratch_.gdp_dec_beta   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * gdp_db_d * 2));
-    scratch_.gdp_attn_out   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * gdp_out_d * 2));
-    scratch_.gdp_norm_out   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * gdp_out_d * 2));
+    scratch_.gdp_qkv_gate   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_qkv_gate, static_cast<size_t>(B) * std::max(gdp_qkvg_d, max_ffn_d) * 2));
+    scratch_.gdp_qkv_conv   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_qkv_conv, static_cast<size_t>(gdp_conv_rows) * gdp_conv_d * 2));
+    scratch_.gdp_dec_beta   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_dec_beta, static_cast<size_t>(B) * gdp_db_d * 2));
+    scratch_.gdp_attn_out   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_attn_out, static_cast<size_t>(B) * gdp_out_d * 2));
+    scratch_.gdp_norm_out   = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::gdp_norm_out, static_cast<size_t>(B) * gdp_out_d * 2));
 
     auto al1m = [](size_t x) -> size_t { return (x + (1ULL << 20) - 1) & ~((1ULL << 20) - 1); };
     const int idx_q_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : B;
@@ -517,24 +575,24 @@ void NemoChonkEngine::allocate_scratchpads() {
         scratch_.idx_q_fp8     = nullptr;
         scratch_.idx_topk      = nullptr;
     } else {
-        scratch_.smqa_qkv       = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * smqa_qkv_d * 2));
-        scratch_.smqa_attn_out  = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * smqa_q_d * 2));
-        scratch_.idx_q_norm     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(idx_q_rows) * D * 2));
-        scratch_.idx_q_raw      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(idx_q_rows) * dsa_q_d * 2));
-        scratch_.idx_kw_raw     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * dsa_kw_d * 2));
-        scratch_.idx_k_norm     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * cfg.dsa_head_dim * 2));
-        scratch_.idx_q_fp8      = static_cast<uint8_t*>(alloc(static_cast<size_t>(idx_q_rows) * dsa_q_d));
-        scratch_.idx_topk       = static_cast<int32_t*>(alloc(static_cast<size_t>(idx_q_rows) * cfg.dsa_topk * sizeof(int32_t)));
+        scratch_.smqa_qkv       = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::smqa_qkv, static_cast<size_t>(B) * smqa_qkv_d * 2));
+        scratch_.smqa_attn_out  = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::smqa_attn_out, static_cast<size_t>(B) * smqa_q_d * 2));
+        scratch_.idx_q_norm     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::idx_q_norm, static_cast<size_t>(idx_q_rows) * D * 2));
+        scratch_.idx_q_raw      = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::idx_q_raw, static_cast<size_t>(idx_q_rows) * dsa_q_d * 2));
+        scratch_.idx_kw_raw     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::idx_kw_raw, static_cast<size_t>(B) * dsa_kw_d * 2));
+        scratch_.idx_k_norm     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::idx_k_norm, static_cast<size_t>(B) * cfg.dsa_head_dim * 2));
+        scratch_.idx_q_fp8      = static_cast<uint8_t*>(alloc_ab(AfBuf::idx_q_fp8, static_cast<size_t>(idx_q_rows) * dsa_q_d));
+        scratch_.idx_topk       = static_cast<int32_t*>(alloc_ab(AfBuf::idx_topk, static_cast<size_t>(idx_q_rows) * cfg.dsa_topk * sizeof(int32_t)));
     }
-    scratch_.idx_weights    = static_cast<float*>(alloc(static_cast<size_t>(B) * dsa_h * sizeof(float)));
+    scratch_.idx_weights    = static_cast<float*>(alloc_ab(AfBuf::idx_weights, static_cast<size_t>(B) * dsa_h * sizeof(float)));
     scratch_.max_score_rows = 32;
-    scratch_.idx_scores     = static_cast<float*>(alloc(static_cast<size_t>(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float)));
+    scratch_.idx_scores     = static_cast<float*>(alloc_ab(AfBuf::idx_scores, static_cast<size_t>(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float)));
 
     const int router_rows   = fitq2_tp4_seq ? fitq2_own_cap : B;
-    scratch_.moe_router_logits = static_cast<float*>(alloc(static_cast<size_t>(router_rows) * cfg.moe_num_experts * sizeof(float)));
-    scratch_.moe_topk_ids      = static_cast<int32_t*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
-    scratch_.moe_topk_weights  = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
-    scratch_.moe_latent_in     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
+    scratch_.moe_router_logits = static_cast<float*>(alloc_ab(AfBuf::moe_router_logits, static_cast<size_t>(router_rows) * cfg.moe_num_experts * sizeof(float)));
+    scratch_.moe_topk_ids      = static_cast<int32_t*>(alloc_ab(AfBuf::moe_topk_ids, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
+    scratch_.moe_topk_weights  = static_cast<float*>(alloc_ab(AfBuf::moe_topk_weights, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
+    scratch_.moe_latent_in     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_latent_in, static_cast<size_t>(B) * moe_L * 2));
     // Round 21 Bet 1: FITQ2 MoE uses INT8 inter_i8 (1 B/elem) and int32_t tok_to_slot (4 B/slot) in moe_x_grouped;
     // keep >= 32-row BF16 floor for MTP MXFP4 decode (T<=32). Reclaims ~427 MiB at MAX_BATCH=9216..10240!
     const size_t moe_inter_bytes = is_fitq2_model
@@ -572,7 +630,7 @@ void NemoChonkEngine::allocate_scratchpads() {
         const size_t pool_need = std::max(tp2_off_fh + fh_bytes, tp2_off_iqf + iqf_bytes);
         moe_inter_alloc_bytes = std::max(moe_inter_bytes, pool_need);
     }
-    scratch_.moe_inter         = static_cast<__nv_bfloat16*>(alloc(moe_inter_alloc_bytes));
+    scratch_.moe_inter         = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_inter, moe_inter_alloc_bytes));
     if (fitq2_tp2_alias) {
         uint8_t* mp = reinterpret_cast<uint8_t*>(scratch_.moe_inter);
         scratch_.routed_out    = reinterpret_cast<__nv_bfloat16*>(mp + tp2_off_ro);
@@ -585,21 +643,24 @@ void NemoChonkEngine::allocate_scratchpads() {
         std::printf("[fitq2] TP=2 scratch alias pool active (B=%d, moe_inter_pool=%.1f MiB, raw=%.1f MiB)\n",
                     B, moe_inter_alloc_bytes / (1024.0 * 1024.0), moe_inter_bytes / (1024.0 * 1024.0));
     }
-    scratch_.moe_accum_f32     = static_cast<float*>(alloc(static_cast<size_t>(moe_acc_rows) * moe_L * sizeof(float)));
-    scratch_.moe_latent_o      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
-    scratch_.moe_latent_n      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
-    scratch_.moe_x_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_xg_bytes));
+    scratch_.moe_accum_f32     = static_cast<float*>(alloc_ab(AfBuf::moe_accum_f32, static_cast<size_t>(moe_acc_rows) * moe_L * sizeof(float)));
+    scratch_.moe_latent_o      = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_latent_o, static_cast<size_t>(B) * moe_L * 2));
+    scratch_.moe_latent_n      = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_latent_n, static_cast<size_t>(B) * moe_L * 2));
+    scratch_.moe_x_grouped     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_x_grouped, moe_xg_bytes));
     // Round 24 Bet 3: Planar Pre-WHT 10-bit o_grouped uses 1984 B/slot at L=1536 (-106.25 MiB/rank at B=10240)!
     const size_t og10_slot_bytes = (static_cast<size_t>(moe_L >> 7) * 164ULL + 31ULL) & ~31ULL;
-    const size_t moe_og_bytes = fitq2_tp4_og10
+    size_t moe_og_bytes = fitq2_tp4_og10
         ? std::max<size_t>(static_cast<size_t>(B) * cfg.moe_top_k * og10_slot_bytes,
                            32ULL * cfg.moe_top_k * moe_L * 2)
         : (static_cast<size_t>(B) * cfg.moe_top_k * moe_L * 2);
-    scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_og_bytes));
-    scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
-    scratch_.moe_gather_wt     = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
+    // [AF:AF_KV_SPLIT_SCRATCH]
+    if (kvs_.on && kvs_.cfg.scratch == KVS_SCRATCH_MOE) moe_og_bytes = std::max(moe_og_bytes, KVS_MOE_SKIP_BYTES + kvs_scratch_need());
+    // [/AF]
+    scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_o_grouped, moe_og_bytes));
+    scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc_ab(AfBuf::moe_gather_idx, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
+    scratch_.moe_gather_wt     = static_cast<float*>(alloc_ab(AfBuf::moe_gather_wt, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
     scratch_.ffn_inter_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : (tp2_wide_cap ? std::min(B, 512) : B);
-    scratch_.ffn_inter         = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(scratch_.ffn_inter_rows) * max_ffn_d * 2));
+    scratch_.ffn_inter         = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::ffn_inter, static_cast<size_t>(scratch_.ffn_inter_rows) * max_ffn_d * 2));
 
     scratch_.w_dequant_bytes   = 128ULL * 1024 * 1024;
     scratch_.w_dequant         = static_cast<__nv_bfloat16*>(alloc(scratch_.w_dequant_bytes));
@@ -617,10 +678,10 @@ void NemoChonkEngine::allocate_scratchpads() {
     // mtp_concat/mtp_res/mtp_hidden at 2048 rows on FITQ2 TP=4 (forward_mtp_cache_only_layer slices <=2048, -308 MiB).
     const int mtp_slice_rows   = is_fitq2_tp24 ? std::min(B, 2048) : B;
     const int mtp_embed_rows   = fitq2_tp2_scr_opt ? std::min(B, 2048) : B;
-    scratch_.mtp_embed         = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(mtp_embed_rows) * D * 2));
-    scratch_.mtp_concat        = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(mtp_slice_rows) * 2 * D * 2));
+    scratch_.mtp_embed         = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::mtp_embed, static_cast<size_t>(mtp_embed_rows) * D * 2));
+    scratch_.mtp_concat        = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::mtp_concat, static_cast<size_t>(mtp_slice_rows) * 2 * D * 2));
     scratch_.mtp_x             = nullptr;
-    scratch_.mtp_res           = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(mtp_slice_rows) * D * 2));
+    scratch_.mtp_res           = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::mtp_res, static_cast<size_t>(mtp_slice_rows) * D * 2));
     scratch_.mtp_hidden        = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(mtp_slice_rows) * D * 2));
     scratch_.mtp_prev_h        = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(std::max(max_win_slots, 2048)) * D * 2));
     scratch_.prev_chunk_h      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(D) * 2));
@@ -664,6 +725,11 @@ void NemoChonkEngine::allocate_scratchpads() {
         const bool is_fitq2_tp2_alloc = (tp_.world() == 2) && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
         const int max_loc_k_alloc     = is_fitq2_tp2_alloc ? 2048 : 1024;
         scratch_.dist_max_pairs_cap   = 16384; // Supports up to B=4 K=4 K_local=1024 (<132 KiB << 2 MiB RDMA slot!)
+        // [AF:AF_PAIR_CAP_FIX] Pairs above the cap are dropped and leave stale logits in the verifier. A batch has at most
+        // 32 - B proposals with 1024 candidates per rank each, so 32768 pairs (263 KB of a 2 MiB slot) always suffice.
+        // The buffer below already has 65536 entries at TP=2.
+        if (is_fitq2_tp2_alloc && (af(AF_PAIR_CAP_FIX) || af(AF_MULTI_B8_TP2))) scratch_.dist_max_pairs_cap = 32768;
+        // [/AF]
         scratch_.dist_local_pairs     = static_cast<RdmaSparsePair*>(alloc(static_cast<size_t>(std::max(max_logits_rows * max_loc_k_alloc, scratch_.dist_max_pairs_cap)) * sizeof(RdmaSparsePair)));
         scratch_.dist_local_cnts      = static_cast<int32_t*>(alloc(static_cast<size_t>(max_logits_rows) * sizeof(int32_t)));
         scratch_.dist_row_prop_slots  = static_cast<int32_t*>(alloc(static_cast<size_t>(max_logits_rows) * sizeof(int32_t)));
@@ -723,7 +789,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     // + 17.72 MiB persistent Vision embedding slab (eliminates ALL hot-path admission cudaMalloc stalls!)
     scratch_.slot_mtp_hidden     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(max_slots_i) * D * sizeof(__nv_bfloat16)));
     scratch_.slot_prev_chunk_h   = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(max_slots_i) * D * sizeof(__nv_bfloat16)));
-    const int cursor_max_t       = std::min(fitq2_tp4_seq ? 4096 : 2048, B);
+    const bool af_pf_tp2_alloc   = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && tp_.world() == 2 && af(AF_PF_CURSOR_TP2) != 0; // [AF:AF_PF_CURSOR_TP2]
+    const int cursor_max_t       = std::min((fitq2_tp4_seq || af_pf_tp2_alloc) ? 4096 : 2048, B);
     scratch_.cursor_max_t        = cursor_max_t;
     scratch_.cursor_wide_streams = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(cursor_max_t) * 3 * D * sizeof(__nv_bfloat16)));
     scratch_.cursor_d_tokens     = static_cast<int*>(alloc(static_cast<size_t>(cursor_max_t) * sizeof(int)));
@@ -742,6 +809,8 @@ void NemoChonkEngine::allocate_scratchpads() {
             alloc(static_cast<size_t>(scratch_.vision_img_idx_cap) * sizeof(int)));
     }
 
+    af_arena_commit(alloc); // [AF:AF_SCRATCH_ARENA]
+    af_vision_bind();       // [/AF]
     std::printf("[engine] Allocated reusable scratchpads (max_batch=%d, max_slots=%zu): %.2f MiB\n",
                 B, slots_.size(), scratch_.total_bytes / (1024.0 * 1024.0));
 }
@@ -759,6 +828,7 @@ void NemoChonkEngine::free_scratchpads() {
 }
 
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
+    af_mem_mark("start"); // [AF:AF_MEM_REPORT] [/AF]
     device_ = detect_device(0);
     NC_CUDA_CHECK(cudaSetDevice(device_.device_id));
     std::printf("[engine] Target GPU: %s (SM %d.%d, %d SMs, %.1f GiB) -> Profile: %s\n",
@@ -821,6 +891,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
 
     // Initialize TP=4/TP=2 NCCL communicator & CX7 TCP/RDMA full-mesh BEFORE loading weights!
     if (rt.tp_world > 1) {
+        af_pair_prepare(rt); // [AF:PAIR_CHECK] [/AF]
         if (!tp_.init(rt.tp_world, rt.tp_rank, rt.tp_master, rt.tp_master_port)) {
             return false;
         }
@@ -833,9 +904,21 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         rt_eff.enable_sharded_lm_head = want_shard && tp_.rdma_active();
     }
 
+    // [AF:KNOBS] the AF_RULE lines of include/af_knobs.def, the launcher checks the same ones
+    if (const std::string why = af_rule_refusal(); !why.empty()) {
+        std::fprintf(stderr, "[engine] Refusing to start: %s.\n", why.c_str());
+        return false;
+    }
+    // [/AF]
+    if (!seq_configure(rt)) return false;   // [AF:SEQ_TRUNK] [/AF]
+    // [AF:AF_MEM_ADMIT]
+    af_mem_mark("connected");
+    af_mem_begin(rt_eff);
+    // [/AF]
     if (!load_nemochonk_weights(rt_eff, weights_, main_stream_)) {
         return false;
     }
+    af_mem_mark("weights"); // [AF:AF_MEM_REPORT] [/AF]
 
     has_vision_    = (weights_.vision && weights_.vision->loaded);
     remote_vision_ = false;
@@ -847,6 +930,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         } wire{};
         if (tp_.rank() == 1) {
             wire.loaded = has_vision_ ? 1 : 0;
+            if (has_vision_ && af(AF_VISION_STATUS) != 0) wire.loaded |= 2; // [AF:AF_VISION_STATUS] rank 0 must expect the same protocol [/AF]
             if (has_vision_) wire.cfg = vision_cfg_;
             if (!tp_.send_to_master(&wire, sizeof(wire))) {
                 std::fprintf(stderr, "[engine] Failed to send Vision probe from rank 1.\n");
@@ -857,6 +941,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
                 std::fprintf(stderr, "[engine] Failed to recv Vision probe from rank 1.\n");
                 return false;
             }
+            // [AF:AF_VISION_STATUS]
+            if (!has_vision_ && wire.loaded != 0 && ((wire.loaded & 2) != 0) != (af(AF_VISION_STATUS) != 0)) {
+                std::fprintf(stderr, "[engine] AF_VISION_STATUS differs between the ranks, both need the same settings.\n");
+                return false;
+            }
+            // [/AF]
             if (!has_vision_ && wire.loaded != 0) {
                 has_vision_    = true;
                 remote_vision_ = true;
@@ -873,6 +963,11 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     } else {
         paged_kv_enabled_ = true;
     }
+
+    // [AF:AF_KV_SPLIT]
+    if (!kvs_configure(rt)) return false;
+    if (af_arena_wanted()) kvs_use_caller_scratch();   // the history lies in kvs_hist of include/af_arena.def, not in a second buffer
+    // [/AF]
 
     const auto& cfg = weights_.cfg;
     const int tp = rt.tp_world;
@@ -929,6 +1024,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         }
 
         kv_pool_.allocate(actual_pages, actual_slots, rt.max_seq_len, n_smqa_tot);
+        kv_pool_.af_ring = &af_ring_; // [AF:ORDERED_UPLOAD] [/AF]
         slots_.resize(actual_slots);
         for (int s = 0; s < actual_slots; ++s) {
             slots_[s].allocate(weights_.cfg, rt.max_seq_len, true, tp);
@@ -951,7 +1047,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         std::printf("[state] Paged FP8 KV+Idx Pool (%dL): %d physical pages (%lld tokens, %.2f GiB) | %d concurrent slots (max_seq_len=%d, %.1f MiB GDP/slot) | %d global prefix LRU entries (%.1f MiB)\n",
                     n_smqa_tot,
                     kv_pool_.page_capacity,
-                    static_cast<long long>(kv_pool_.page_capacity) * KV_PAGE_TOKENS,
+                    static_cast<long long>(kv_pool_.page_capacity) * kv_pool_.page_tokens(), // [AF:AF_KV_SPLIT] was KV_PAGE_TOKENS [/AF]
                     kv_pool_.total_bytes / (1024.0 * 1024.0 * 1024.0),
                     actual_slots, rt.max_seq_len,
                     per_slot_gdp / (1024.0 * 1024.0),
@@ -1036,6 +1132,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         ((static_cast<uint32_t>(weights_.rt.gdp_quant) & 0x7u) << 12) |
         ((static_cast<uint32_t>(weights_.rt.trunk_quant) & 0x7u) << 15) |
         ((static_cast<uint32_t>(weights_.rt.lm_head_quant) & 0x7u) << 18));
+    af_update_mode_tag(); // [AF:KNOBS] [/AF]
 
     if (is_flash_tp) {
         weights_.rt.enable_rdma_mesh        = tp_.rdma_active();
@@ -1047,6 +1144,9 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             tp_.rdma_active() && weights_.rt.enable_fused_ar_wide && weights_.rt.enable_coalesced_moe_ar;
         tp4_mtp_graph_enabled_ = env_bool("NC_TP4_MTP_GRAPHS", true) &&
             tp4_trunk_graph_enabled_ && weights_.rt.enable_sharded_lm_head;
+        // [AF:AF_KV_SPLIT] without query parallel decode every step runs in the eager lanes path, which gathers the history
+        if (kvs_.on && kvs_.cfg.decode == 0) tp4_trunk_graph_enabled_ = tp4_mtp_graph_enabled_ = false;
+        // [/AF]
         enable_sharded_moe_up_ = env_bool("NC_SHARD_MOE_UP", true) &&
             tp_.rdma_active() && weights_.rt.enable_fused_ar_wide &&
             ((weights_.cfg.dim % (rt.tp_world * 8)) == 0);
@@ -1070,6 +1170,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             const char* e = std::getenv("NC_TP_SPIN");
             g_tp_recv_spin = e ? std::atoi(e) : 1;
         }
+        // [AF:AF_TP2_RECV_SPIN]
+        if (rt.tp_world == 2 && af(AF_TP2_RECV_SPIN)) {
+            const char* e = std::getenv("NC_TP_SPIN");
+            g_tp_recv_spin = e ? std::atoi(e) : 1;
+        }
+        // [/AF]
         std::printf("[engine] Model Profile: %s (TP=%d, rank=%d) | Flash patches: rdma_mesh=%d, l2pf=%uKiB, coalesce_moe_ar=%d, "
                     "fused_ar_wide=%d, shard_moe_up=%d, shard_moe_pre=%d, shard_mtp=%d, dist_stoch=%d, flash_tc_prefill=%d, mx8=0x%x, qmma=%d, "
                     "sharded_lm_head=%d (%d rows/rank), tp4_graphs=%d, tp4_mtp_graphs=%d\n",
@@ -1116,7 +1222,17 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         mtp_cache_only_graph_enabled_ = env_bool("NC_MTP_CACHE_ONLY_GRAPH", trunk_graph_enabled_);
     }
 
+    af_mem_mark("state"); // [AF:AF_MEM_REPORT] [/AF]
     allocate_scratchpads();
+    // [AF:AF_KV_SPLIT]
+    if (kvs_.cfg.scratch == KVS_SCRATCH_BOUND) {
+        if (!kvs_attach(scratch_.kvs_hist, af_sa_.bytes(AfBuf::kvs_hist))) return false;
+    } else if (!kvs_attach(reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES, kvs_scratch_need())) {
+        return false;
+    }
+    // [/AF]
+    if (!seq_attach()) return false;        // [AF:SEQ_TRUNK] [/AF]
+    af_mem_mark("scratch"); // [AF:AF_MEM_REPORT] [/AF]
     prepare_prefill_dense_weights();
     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
 
@@ -1131,6 +1247,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     std::printf("[engine] Ready! Total resident GPU memory: %.2f GiB (%d concurrent slots, mode_tag=0x%x)\n",
                 total_gib, actual_slots, prefill_numeric_mode_tag_);
     std::fflush(stdout);
+    af_mem_report("ready"); // [AF:AF_MEM_REPORT] [/AF]
     return true;
 }
 
@@ -1144,6 +1261,9 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
     if (weights_.lm_head.mode == WeightQuantMode::FITQ2 ||
         (!weights_.blocks.empty() && weights_.blocks[0].gdp.wqkv_gate.mode == WeightQuantMode::FITQ2)) {
         warmup_fitq_workspace();
+        // [AF:AF_FITQ_WS_LAZY] the two streams that run FITQ2 kernels get their sets before the shadows are sized and before any graph capture
+        if (af(AF_FITQ_WS_LAZY) != 0) for (cudaStream_t s : {main_stream_, moe_stream_}) bind_fitq_workspace(s);
+        // [/AF]
     }
 
     auto register_and_pack_lt = [&](LinearWeight& W, int fam_bit) -> size_t {
@@ -1240,6 +1360,10 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         }
     }
 
+    // [AF:AF_SHADOW_ORDER] the three blocks below, 0 = BF16, 1 = u8, 2 = INT8 matrices, run in this order upstream
+    for (int af_i = 0, af_kind = 0; (af_kind = af_shadow_step(af_i)) >= 0; ++af_i) {
+    if (af_kind == 0) {
+    // [/AF]
     // 2. Round 3 Bet 1A: Strict Bitwise VRAM-Gated BF16 Shadow Residency (default: auto)
     //    Run BEFORE BF16 cuBLAS warmup so warmup exercises resident shadows directly (zero throwaway dequant!).
     const char* env_sh = std::getenv("NC_PREFILL_BF16_SHADOW");
@@ -1269,6 +1393,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                 }
             }
         }
+        avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
         size_t spark_reserve_bytes = 12ULL * 1024 * 1024 * 1024;
         if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
             double rg = std::atof(er);
@@ -1343,6 +1468,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     admitted, admitted_bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
+    } else if (af_kind == 1) { // [AF:AF_SHADOW_ORDER] [/AF]
     // 2B. Round 11 Bet #2: 0-ULP Row-Contiguous uint8_t Shadow for FITQ2 fq6 PCA-256 Rerank (704 MiB/rank)
     if (weights_.lm_head.mode == WeightQuantMode::FITQ2 &&
         weights_.lm_head.fitq_code == FitqCode::FQ6 &&
@@ -1367,6 +1493,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     }
                 }
             }
+            avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
             size_t spark_floor = 11ULL * 1024 * 1024 * 1024 + 512ULL * 1024 * 1024;
             if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
                 double rg = std::atof(er);
@@ -1394,6 +1521,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         }
     }
 
+    } else { // [AF:AF_SHADOW_ORDER] [/AF]
     // 2C. Round 11 Bet #3 Stage 3D: Selective High-ms/GiB Option-C INT8 Shadow Residency for FITQ2 Prefill
     //     Strictly preserves >= 12.2 GiB MemAvailable on Spark (and NC_KV_POOL_PAGES=2048 untouched!).
     //     Non-resident matrices (incl. 40L gdp.wqkv_gate = 82.5 MiB) transiently expand into scratch_.w_dequant (128 MiB)!
@@ -1416,6 +1544,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                     }
                 }
             }
+            avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
             size_t spark_reserve = 13ULL * 1024 * 1024 * 1024 + 512ULL * 1024 * 1024;
             if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
                 double rg = std::atof(er);
@@ -1498,6 +1627,9 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                         avail / (1024.0 * 1024.0 * 1024.0), n_admit, bytes_admit / (1024.0 * 1024.0 * 1024.0));
         }
     }
+
+    } // [AF:AF_SHADOW_ORDER]
+    } // [/AF]
 
     // 3. Round 5 v5.0 (Both Track A & Track B): Complete cuBLAS BF16 warmup across ALL distinct
     //    dense (N, K) shape families + MoE router (BF16->F32) at aligned & unaligned M!
@@ -1791,6 +1923,14 @@ void NemoChonkEngine::run_sparse_mqa_layer(
     uint8_t* kv_cache  = st.smqa_kv_cache  + static_cast<size_t>(cache_layer_idx) * static_cast<size_t>(st.kv_layer_stride_rows) * SPARSE_MQA_FP8_ROW_BYTES;
     uint8_t* idx_cache = st.smqa_idx_cache + static_cast<size_t>(cache_layer_idx) * idx_cache_bytes_for_rows(st.kv_layer_stride_rows);
     const uint32_t* pt = st.smqa_page_table;
+    // [AF:AF_KV_SPLIT] Every kernel below reads and writes through a table that shows own pages in the pool and peer pages in scratch.
+    // The gather has to finish before the first writer (index K): it copies the partly filled last page.
+    const uint32_t* pt_kv = pt;
+    if (kvs_.on) {
+        const KvsLayer kl = kvs_layer(cache_layer_idx, slot_idx, start_pos, T);
+        kv_cache = kl.kv; idx_cache = kl.idx; pt = kl.pt_idx; pt_kv = kl.pt_kv;
+    }
+    // [/AF]
 
     const int dsa_topk = cfg.dsa_topk;
     const int t_short = std::max(0, std::min(T, dsa_topk - start_pos));
@@ -1939,29 +2079,30 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
         // 4. Overlap QKV projection (if needed), FP8 KV write, and dense short-row attention [0..t_short)
         //    on main_stream_ behind DSA top-K AG on rdma_stream_!
+        if (af_dbg_ != 0) af_phase_attention(T); // [AF:MEM] [/AF]
         if (!precomputed_qkv) {
             run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
                                      scratch_.smqa_qkv, T, false, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided(
-            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
+            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt_kv);
 
         if (t_short >= 8) {
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-                t_short, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+                t_short, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dsa_ag_done_ev_, 0));
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv + static_cast<size_t>(t_short) * qkv_local,
                 kv_cache,
                 scratch_.idx_topk + static_cast<size_t>(t_short) * dsa_topk,
                 scratch_.smqa_attn_out + static_cast<size_t>(t_short) * q_local,
-                T_long, start_pos + t_short, dsa_topk, main_stream_, pt, n_heads_loc);
+                T_long, start_pos + t_short, dsa_topk, main_stream_, pt_kv, n_heads_loc);
         } else {
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dsa_ag_done_ev_, 0));
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-                T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+                T, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
         }
     } else {
         if (t_short > 0) {
@@ -2007,17 +2148,18 @@ void NemoChonkEngine::run_sparse_mqa_layer(
         }
 
         // 2. QKV projection (Q sharded by TP, K/V replicated) + write exact 528-byte FP8 KV rows
+        if (af_dbg_ != 0) af_phase_attention(T); // [AF:MEM] [/AF]
         if (!precomputed_qkv) {
             run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
                                      scratch_.smqa_qkv, T, false, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided(
-            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
+            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt_kv);
 
         // 3. Online-softmax FP8 Sparse MQA attention (local Q heads, 1 KV head, head_dim=256, NoPE)
         launch_sparse_mqa_fp8_attn(
             scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-            T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+            T, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
     }
 
     // 4. Column-sharded output projection wo + TP AllReduce
@@ -2037,6 +2179,7 @@ void NemoChonkEngine::run_sparse_mqa_layer_qp(
     __nv_bfloat16* out_owned,
     int slot_idx)
 {
+    kvs_unsupported("run_sparse_mqa_layer_qp"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const int dsa_h    = cfg.dsa_n_heads;
     const int dsa_kw   = cfg.dsa_kw_dim();
@@ -2193,7 +2336,7 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
         return e ? (std::atoi(e) != 0) : true;
     }();
 
-    if (env_batched_smqa && num_lanes > 1 && num_lanes <= SmqaLaneBatch::MAX_LANES) {
+    if (env_batched_smqa && num_lanes > 1 && num_lanes <= SmqaLaneBatch::MAX_LANES && kvs_lanes_fit(lanes, num_lanes)) { // [AF:AF_KV_SPLIT] fit [/AF]
         SmqaLaneBatch batch{};
         batch.num_lanes  = num_lanes;
         batch.max_rows   = 0;
@@ -2209,6 +2352,10 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
             batch.page_table[l] = st.smqa_page_table;
             if (ln.rows > batch.max_rows) batch.max_rows = ln.rows;
         }
+        // [AF:AF_KV_SPLIT] with the split on: gathers the history, then `batch` serves the index kernels and `batch_kv` the K/V kernels
+        SmqaLaneBatch batch_kv = batch;
+        kvs_lanes(cache_layer_idx, lanes, batch, batch_kv);
+        // [/AF]
         if (need_dsa_q) {
             const int64_t score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[lanes[0].slot_id].max_seq_len;
             launch_dsa_indexer_prep_and_cache_lanes(
@@ -2224,9 +2371,9 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
             launch_dsa_indexer_cache_k_only_lanes(scratch_.idx_k_norm, batch, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided_lanes(
-            scratch_.smqa_qkv, qkv_local, q_local, batch, main_stream_);
+            scratch_.smqa_qkv, qkv_local, q_local, batch_kv, main_stream_);
         launch_sparse_mqa_fp8_attn_lanes(
-            scratch_.smqa_qkv, batch, scratch_.idx_topk,
+            scratch_.smqa_qkv, batch_kv, scratch_.idx_topk,
             scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, n_heads_loc);
     } else {
         for (int l = 0; l < num_lanes; ++l) {
@@ -2235,6 +2382,13 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
             uint8_t* kv_cache  = st.smqa_kv_cache  + static_cast<size_t>(cache_layer_idx) * static_cast<size_t>(st.kv_layer_stride_rows) * SPARSE_MQA_FP8_ROW_BYTES;
             uint8_t* idx_cache = st.smqa_idx_cache + static_cast<size_t>(cache_layer_idx) * idx_cache_bytes_for_rows(st.kv_layer_stride_rows);
             const uint32_t* pt = st.smqa_page_table;
+            // [AF:AF_KV_SPLIT]
+            const uint32_t* pt_kv = pt;
+            if (kvs_.on) {
+                const KvsLayer kl = kvs_layer(cache_layer_idx, ln.slot_id, ln.start_pos, ln.rows);
+                kv_cache = kl.kv; idx_cache = kl.idx; pt = kl.pt_idx; pt_kv = kl.pt_kv;
+            }
+            // [/AF]
 
             if (need_dsa_q && (ln.start_pos + ln.rows > cfg.dsa_topk)) {
                 launch_dsa_indexer_prep_and_cache(
@@ -2259,14 +2413,14 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
 
             launch_sparse_mqa_write_fp8_kv_strided(
                 scratch_.smqa_qkv + static_cast<size_t>(ln.row0) * qkv_local,
-                qkv_local, q_local, kv_cache, ln.rows, ln.start_pos, main_stream_, pt);
+                qkv_local, q_local, kv_cache, ln.rows, ln.start_pos, main_stream_, pt_kv);
 
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv + static_cast<size_t>(ln.row0) * qkv_local,
                 kv_cache,
                 scratch_.idx_topk + static_cast<size_t>(ln.row0) * cfg.dsa_topk,
                 scratch_.smqa_attn_out + static_cast<size_t>(ln.row0) * q_local,
-                ln.rows, ln.start_pos, cfg.dsa_topk, main_stream_, pt, n_heads_loc);
+                ln.rows, ln.start_pos, cfg.dsa_topk, main_stream_, pt_kv, n_heads_loc);
         }
     }
 
@@ -2793,7 +2947,7 @@ bool NemoChonkEngine::run_lm_head_verify_dist(
         tp_.is_master() ? scratch_.pv_scratch.tile_best_id  : nullptr,
         tp_.is_master() ? scratch_.dist_single_lgt          : nullptr,
         tp_.is_master() ? scratch_.dist_target_lgt          : nullptr,
-        main_stream_);
+        main_stream_, scratch_.dist_max_pairs_cap);
 
     if (tp_.is_master()) {
         launch_dist_pv_k3_verify(
@@ -2889,6 +3043,15 @@ void NemoChonkEngine::forward_trunk_range(
         ? ((v5_seq_override & 1) != 0 && seq_prefill_eligible)
         : (env_v5_seq_prefill && env_v5_owner_moe && seq_prefill_eligible);
 
+    // [AF:SEQ_TRUNK] rank 0 decides, bit 16 of the header carries the decision to rank 1
+    const bool seq_tp2_ok  = !rdma_fused_single_pre &&
+        seq_takes_chunk(T, (start_block == 0) && (end_block == n_blocks), record_spec_snapshots, wide_buf, out_final_hidden);
+    const bool use_seq_tp2 = (v5_seq_override >= 0) ? ((v5_seq_override & 2) != 0) : seq_tp2_ok;
+    if (use_seq_tp2 && !seq_tp2_ok) {
+        std::fprintf(stderr, "[seq-trunk] rank %d cannot take the chunk of %d rows that rank 0 started, stopping.\n", tp_.rank(), T);
+        std::abort();
+    }   // [/AF]
+
     const bool has_mm = (d_img_embed_idx != nullptr && d_image_embeds != nullptr);
     if (tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
@@ -2900,7 +3063,8 @@ void NemoChonkEngine::forward_trunk_range(
         hdr.e  = ((wide_buf == scratch_.cursor_wide_streams) ? 1 : 0) |
                  (record_spec_snapshots ? 2 : 0) |
                  (has_mm ? 4 : 0) |
-                 (use_seq_prefill ? 8 : 0);
+                 (use_seq_prefill ? 8 : 0) |
+                 (use_seq_tp2 ? 16 : 0);   // [AF:SEQ_TRUNK] [/AF]
         int32_t cur_pos_wire = st.cur_pos;
         hdr.payload_bytes = sizeof(cur_pos_wire);
         tp_.send_cmd(hdr, &cur_pos_wire);
@@ -2909,6 +3073,10 @@ void NemoChonkEngine::forward_trunk_range(
         }
     }
 
+    // [AF:MEM] phase marks of the scratch arena's debug modes, see include/af_arena.def. A chunk in wide_streams that does not start at
+    // block 0 goes on after a pause (AF_PREFILL_YIELD)
+    af_phase(use_seq_tp2 ? AfPhase::QE : (start_block > 0 && wide_buf == scratch_.wide_streams) ? AfPhase::RES : AfPhase::EMB, T);
+    // [/AF]
     if (start_block == 0) {
         if (has_mm) {
             launch_embed_wide_init_mm(d_token_ids, d_img_embed_idx, weights_.tok_embeddings,
@@ -3047,7 +3215,8 @@ void NemoChonkEngine::forward_trunk_range(
     }();
     const bool pipe_sub3 = env_fitq2_sub3 && (tp_.world() == 4) && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
 
-    for (int bi = start_block; bi < end_block; ++bi) {
+    if (use_seq_tp2) run_seq_trunk(T, wide_buf, out_final_hidden, slot_idx);         // [AF:SEQ_TRUNK] all blocks at once
+    for (int bi = use_seq_tp2 ? end_block : start_block; bi < end_block; ++bi) {     // [/AF]
         const auto& blk = weights_.blocks[bi];
         bool is_moe = (blk.spec.ffn == FfnType::MOE);
         // P0.4: Collective topology MUST be purely deterministic across all TP ranks (independent of rank-local cuBLASLt plan state!).
@@ -3112,6 +3281,13 @@ void NemoChonkEngine::forward_trunk_range(
         if (gdp_precomputed)  precomputed_gdp_block = -1;
         if (smqa_precomputed) precomputed_smqa_block = -1;
         if (smqa_qp_active)   qp_smqa_ready_block = -1;
+        // [AF:MEM] must stay in front of everything that starts work for this block
+        if (af_dbg_ != 0) af_phase(af_mixer_phase(blk.spec.mixer == MixerType::GDP, gdp_precomputed || smqa_precomputed, can_pipe_none_smqa, overlap_prefill_rdma), T);
+        // [/AF]
+        // [AF:AF_KV_SPLIT_PRELAUNCH] All collectives of this block run on rdma_stream_, after the gather. The next block always runs in
+        // this call (bi + 1 < end_block), so a gather is never left over at a cursor yield.
+        if (can_pipe_none_smqa) kvs_prelaunch(weights_.blocks[bi + 1].spec.smqa_idx, slot_idx, st.cur_pos, T);
+        // [/AF]
 
         // Round 23 Bet 2: Pre-compute can_qp_next_smqa & can_gdp_owner_wo BEFORE run_gdp_layer
         // so the 12 no-FFN GDP blocks preceding QP_SMQA bypass the 64 MB/L BF16 RS via a
@@ -4796,6 +4972,7 @@ void NemoChonkEngine::forward_trunk_range(
         if (overlap_prefill_rdma) {
             // Window 1: Overlap mixer_out RS+AG (44/88 MiB) on HIGH-prio rdma_stream_ (-5) while routed MoE
             // runs on LOW-prio moe_stream_ (0) so tiny 15 us RDMA pack/reduce/unpack bursts preempt MoE immediately!
+            af_phase(AfPhase::W1, T); // [AF:MEM] [/AF]
             double pf_te0 = pf_sync_ms();
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
             NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, shortcut_ready_ev_, 0));
@@ -4852,6 +5029,7 @@ void NemoChonkEngine::forward_trunk_range(
             // Only defer Window-2 wide_streams write when Window-3 will consume u1 via single-pass fused A8 mixer!
             const bool lazy_wide_moe =
                 env_tp2_wide_lazy && is_fitq2_moe && (tp_.world() == 2) && fuse_wide_shared && use_a8_win3;
+            af_phase(AfPhase::W2, T); // [AF:MEM] [/AF]
             double pf_ts0 = pf_sync_ms();
             if (env_prefill_rdma_win2) {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -4939,6 +5117,7 @@ void NemoChonkEngine::forward_trunk_range(
                     const int rem_rows   = T - split_rows;
                     const bool sub3      = pipe_sub3 && (p_split >= 2);
                     const int  part_rows[3] = {0, sub3 ? p2_rows_per_pair : split_rows, split_rows}; // stripe-0 parts [r0, r1)
+                    af_phase(win3_pipe_gdp ? AfPhase::W3G : AfPhase::W3S, T); // [AF:MEM] [/AF]
 
                     // [AF:AR_TRAIN]
                     if (use_a8_win3 && af_train_into_mixer(
@@ -5195,6 +5374,7 @@ void NemoChonkEngine::forward_trunk_range(
 
                 // FITQ2 Window 3 fallback (last block / partial chunk): Overlap shared_out RS+AG on HIGH-prio rdma_stream_ (-5) while
                 // routed_norm + fq5 routed_up_proj run on LOW-prio moe_stream_ (0) into disjoint routed_out!
+                af_phase(is_yield_boundary ? AfPhase::W3Y : (bi + 1 == n_blocks) ? AfPhase::W3L : AfPhase::W3F, T); // [AF:MEM] [/AF]
                 double pf_te1 = pf_sync_ms();
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, shortcut_ready_ev_, 0));
@@ -5344,6 +5524,7 @@ void NemoChonkEngine::forward_trunk_range(
         }
 
         if (blk.spec.ffn == FfnType::NONE) {
+            af_phase(can_pipe_none_smqa ? AfPhase::NS : (bi + 1 == n_blocks) ? AfPhase::NL : AfPhase::NF, T); // [AF:MEM] [/AF]
             if (can_pipe_none_smqa) {
                 // Round 3 P2B (+ Round 10 FITQ2 TP=2): Continuous 128-row S=2 pipeline for all 12 GDP+NONE -> SMQA+MoE boundaries!
                 int p_split = (env_p2_split_pairs_top > 0)
@@ -5490,6 +5671,7 @@ void NemoChonkEngine::forward_trunk_range(
         } else {
             if (can_pipe_dense_in) {
                 // Round 3 P2B (+ Round 10 FITQ2 TP=2): Continuous 128-row S=2 pipeline for all 4 GDP+Dense blocks!
+                af_phase(AfPhase::DN1, T); // [AF:MEM] [/AF]
                 double pf_td0 = pf_sync_ms();
                 int p_split = (env_p2_split_pairs_top > 0)
                     ? env_p2_split_pairs_top
@@ -5621,6 +5803,7 @@ void NemoChonkEngine::forward_trunk_range(
                     }
                 }
 
+                af_phase(can_pipe_dense_out ? AfPhase::DN2G : (bi + 1 == n_blocks) ? AfPhase::DN2L : AfPhase::DN2F, T); // [AF:MEM] [/AF]
                 // Phase B: Overlap Stripe-0 Wide0 + next_blk.gdp.(wqkv_gate + w_decay_beta) behind Stripe-1 dense_out RS+AG
                 if (can_pipe_dense_out) {
                     // [AF:AR_TRAIN]
@@ -5996,7 +6179,8 @@ void NemoChonkEngine::forward_trunk_range(
 
     // Round 23 Bet 5 (Rule 4): On yield boundary, drain rdma_stream_ & moe_stream_ into main_stream_
     // so scheduler's cudaStreamSynchronize(main_stream_) guarantees ALL streams are idle before decode!
-    if (use_seq_prefill && end_block < n_blocks) {
+    // [AF:PREFILL_YIELD] same for a group of an idle wide chunk, which is the only partial range in wide_streams
+    if ((use_seq_prefill || wide_buf == scratch_.wide_streams) && end_block < n_blocks) { // [/AF]
         if (rdma_stream_ != nullptr) {
             NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, rdma_done_ev_, 0));
@@ -6007,6 +6191,7 @@ void NemoChonkEngine::forward_trunk_range(
         }
     }
 
+    af_phase(end_block == n_blocks ? AfPhase::IDLE : wide_buf == scratch_.wide_streams ? AfPhase::HOLD : AfPhase::YIELD, T); // [AF:MEM] [/AF]
     if (end_block == n_blocks) {
         st.cur_pos += T;
         // Round 4: Release prefill persisting L2 partition immediately after large prefill chunks so
@@ -6036,6 +6221,7 @@ void NemoChonkEngine::build_dsa_shared_plan(
 
     const int B = sb.num_lanes;
     if (!env_dsa_shared || !paged_kv_enabled_ || B < 2 || B > SmqaLaneBatch::MAX_LANES) return;
+    if (kvs_.on) return; // [AF:AF_KV_SPLIT] the plan and its kernels work on whole replicated pages [/AF]
 
     bool eligible[SmqaLaneBatch::MAX_LANES] = {};
     int  act_q[SmqaLaneBatch::MAX_LANES]    = {};
@@ -6153,6 +6339,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
     const SmqaLaneBatch* d_smqa_batch,
     const DsaSharedPlan* d_dsa_plan)
 {
+    kvs_unsupported("emit_trunk_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const int n_blocks = static_cast<int>(weights_.blocks.size());
 
@@ -6293,6 +6480,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     int num_lanes, int max_rows, int total_rows, bool long_ctx,
     const SmqaLaneBatch* d_smqa_batch)
 {
+    if (!KVS_QP_DECODE_READY) kvs_unsupported("emit_trunk_dev_kernels_flash_tp"); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const int tp           = weights_.rt.tp_world;
     const int n_blocks     = static_cast<int>(weights_.blocks.size());
@@ -6403,9 +6591,14 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 run_routed_moe_pre_ar_sharded_post(blk.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
+                // [AF:AF_KV_SPLIT] The projection exchange stays open until moe_stream_ has unpacked it, and a channel carries one
+                // collective at a time. The mixer calls kvs_wait_open_collective() before its first exchange on main_stream_.
+                const bool kvs_open = kvs_.on && blk.spec.mixer == MixerType::SPARSE_MQA;
                 run_routed_moe_pre_ar_sharded_finish(
                     blk.moe, total_rows, moe_stream_, skip_f32_cvt_this_blk,
-                    split_ar1 ? dec_unpack_ev_ : nullptr);
+                    (split_ar1 || kvs_open) ? dec_unpack_ev_ : nullptr);
+                if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -6716,6 +6909,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
 void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch, bool use_pca)
 {
+    if (!KVS_QP_DECODE_READY) kvs_unsupported("emit_mtp_dev_kernels_flash_tp"); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
     const auto& smqa = mtp.smqa;
@@ -6778,7 +6972,10 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             run_routed_moe_pre_ar_sharded_post(mtp.moe, scratch_.normed_b, B_d, main_stream_);
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
             NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-            run_routed_moe_pre_ar_sharded_finish(mtp.moe, B_d, moe_stream_);
+            // [AF:AF_KV_SPLIT] as in emit_trunk_dev_kernels_flash_tp
+            run_routed_moe_pre_ar_sharded_finish(mtp.moe, B_d, moe_stream_, false, kvs_.on ? dec_unpack_ev_ : nullptr);
+            if (kvs_.on) kvs_.open_ev = dec_unpack_ev_;
+            // [/AF]
             NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
         } else {
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -7114,7 +7311,7 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
                 std::fflush(stdout);
             }
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+        af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -7331,7 +7528,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                 std::fflush(stdout);
             }
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+        af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -7534,7 +7731,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                 tp_.is_master() ? scratch_.pv_scratch.tile_best_id  : nullptr,
                 tp_.is_master() ? scratch_.dist_single_lgt          : nullptr,
                 tp_.is_master() ? scratch_.dist_target_lgt          : nullptr,
-                main_stream_);
+                main_stream_, scratch_.dist_max_pairs_cap);
             if (tp_.is_master()) {
                 launch_dist_pv_k3_verify(
                     B, tp_.world(), scratch_.d_pv_lanes, scratch_.draft_arena,
@@ -7574,7 +7771,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                 std::fflush(stdout);
             }
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+        af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
 
     for (int l = 0; l < B; ++l) {
@@ -8113,7 +8310,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                 tp_.is_master() ? scratch_.pv_scratch.tile_best_id  : nullptr,
                 tp_.is_master() ? scratch_.dist_single_lgt          : nullptr,
                 tp_.is_master() ? scratch_.dist_target_lgt          : nullptr,
-                main_stream_);
+                main_stream_, scratch_.dist_max_pairs_cap);
             if (tp_.is_master()) {
                 launch_dist_pv_k3_verify(
                     1, tp_.world(), scratch_.d_pv_lanes, scratch_.draft_arena,
@@ -8317,7 +8514,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         }
     }
 
-    NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+    af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     if (dump_mtp_h && s_dump_fp != nullptr && s_dump_rows < env_dump_mtp_h_max) s_dump_armed = true;
     if (split_trunk) {
         NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
@@ -8325,7 +8522,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
         const auto& tvec = fused_spec_trunk_graphs_.at(fkey);
         const int br = std::max(0, std::min(static_cast<int>(tvec.size()) - 1, scratch_.h_pin_chosen_k[0] - 1));
-        NC_CUDA_CHECK(cudaGraphLaunch(tvec[br], main_stream_));
+        af_launch_graph(tvec[br]); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -8788,7 +8985,11 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const FusedMultiSpecCfg& multi_cfg)
 {
     const bool is_fitq2_tp4 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
-    const int max_b_allowed = is_fitq2_tp4 ? 8 : 4;
+    // [AF:AF_MULTI] The flags travel with the command, so both ranks take the same decisions below.
+    const int32_t af_fl = multi_cfg.af_flags;
+    const bool af_b8 = (af_fl & afm::F_B8) != 0 && (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2);
+    const int max_b_allowed = (is_fitq2_tp4 || af_b8) ? 8 : 4;
+    // [/AF]
     if (B < 2 || B > max_b_allowed || !tp_.active() || !tp_.rdma_active() ||
         !tp4_mtp_graph_enabled_ || !tp4_trunk_graph_enabled_ ||
         !enable_dist_stoch_verify_ || !weights_.rt.enable_sharded_lm_head ||
@@ -8817,6 +9018,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const int mtp_score_stride   = static_cast<int>((score_cap / B) & ~int64_t(15));
     const int trunk_score_stride = static_cast<int>((score_cap / (4 * B)) & ~int64_t(15));
     const int max_row_chk = allow_multi_k4 ? 5 : 4;
+    // [AF:MULTI_K4_ROWFIX] the attention grids must launch the fifth row of a lane that drafts four tokens
+    const int af_trunk_rows = multi_trunk_rows(af(AF_MULTI_K4_ROWFIX) != 0, allow_multi_k4);
+    // [/AF]
     const int max_k_chk   = allow_multi_k4 ? 4 : 3;
     if (long_ctx) {
         for (int b = 0; b < B; ++b) {
@@ -8852,6 +9056,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         }
     }
 
+    // [AF:AF_GRAPH_PREWARM] The pinned buffers below may still be in use by copies of the last request.
+    if ((af_fl & afm::F_PREWARM) != 0) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+    // [/AF]
     const int num_slots  = static_cast<int>(slots_.size());
     const int stride_map = scratch_.max_win_slots;
     const size_t dim_bytes = static_cast<size_t>(cfg.dim) * sizeof(__nv_bfloat16);
@@ -8884,6 +9091,17 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                 scratch_.h_pin_win + b * Scratchpad::WIN_STRIDE,
                 sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
         }
+        // [AF:AF_MULTI_MIXED] Draft tokens of copy lanes (rank 0 uploaded its whole window already)
+        for (int b = 0; b < B && (af_fl & afm::F_ACTIVE) != 0; ++b) {
+            if (afm::kind_of(multi_cfg, b) != afm::KIND_COPY) continue;
+            const int n = std::min(4, multi_cfg.af_copy_k[b]);
+            for (int i = 0; i < n; ++i) scratch_.h_pin_win[b * Scratchpad::WIN_STRIDE + 1 + i] = multi_cfg.af_copy_tok[b][i];
+            NC_CUDA_CHECK(cudaMemcpyAsync(
+                scratch_.d_verify_window + b * Scratchpad::WIN_STRIDE + 1,
+                scratch_.h_pin_win + b * Scratchpad::WIN_STRIDE + 1,
+                static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+        }
+        // [/AF]
     }
 
     FusedMultiSpecCfg cfg_loc = multi_cfg;
@@ -8913,6 +9131,17 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         dd.greedy       = 0;
         dd.rng_key      = cfg_loc.rng_key[b];
         dd.rng_step     = cfg_loc.rng_step[b];
+        // [AF:AF_MULTI] The depth 0 wave runs for every lane because it also writes the MTP cache row of the current token.
+        // Greedy lanes take the argmax. Copy and draftless lanes do the same into a window entry that nobody reads.
+        if ((af_fl & afm::F_ACTIVE) != 0) {
+            const bool af_mtp = afm::kind_of(cfg_loc, b) == afm::KIND_MTP;
+            if (!af_mtp || afm::greedy_of(cfg_loc, b)) {
+                dd.prop_slot = -1;
+                dd.greedy    = 1;
+            }
+            if (!af_mtp) dd.out_win_idx = b * Scratchpad::WIN_STRIDE + afm::WIN_UNUSED;
+        }
+        // [/AF]
         h_dd0[b]        = dd;
     }
     NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_draft_descs, h_dd0,
@@ -8939,7 +9168,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
 
     SmqaLaneBatch& tsb = scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT];
     tsb.num_lanes  = B;
-    tsb.max_rows   = 4;
+    tsb.max_rows   = af_trunk_rows; // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
     tsb.total_rows = 2 * B;
     tsb.score_stride = trunk_score_stride;
     tsb.kv_layer_stride_rows = st0.kv_layer_stride_rows;
@@ -8983,16 +9212,23 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         const char* e = std::getenv("NC_FLASH_SPLIT_COND_TRUNK");
         return e ? (std::atoi(e) != 0) : true;
     }();
-    const bool split_trunk = (env_split_cond_trunk_m || (tp_.world() == 4 && B > 4)) &&
+    const bool split_trunk = (env_split_cond_trunk_m || (tp_.world() == 4 && B > 4) ||
+                              B > 4 || (af_fl & (afm::F_K0 | afm::F_CANON)) != 0) && // [AF:AF_MULTI] lazy capture only
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2 || tp_.world() == 4);
+    // [AF:AF_MULTI] Row count of trunk graph 0, and the lane count captured in the trunk graphs
+    const int  af_r0          = afm::first_trunk_rows(B, af_fl);
+    const bool af_canon       = split_trunk && (af_fl & afm::F_CANON) != 0 && multi_cfg.af_lanes >= B;
+    const int  af_trunk_lanes = af_canon ? multi_cfg.af_lanes : B;
+    // [/AF]
     const LinearWeight& head = weights_.lm_head;
     const int cols_local = head.N;
     const int global_col_off = tp_.rank() * cols_local;
     auto capture_trunk_verify_multi = [&](int R) -> cudaGraph_t {
+        const int B = af_trunk_lanes; // [AF:AF_GRAPH_CANON] kernels of lanes >= batch.num_lanes return at once
         cudaGraph_t cap = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
-        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/4, R, long_ctx,
+        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/af_trunk_rows, R, long_ctx, // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
                                         scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
         launch_rdma_dist_global_max_f32(
@@ -9014,7 +9250,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
             tp_.is_master() ? scratch_.pv_scratch.tile_best_id  : nullptr,
             tp_.is_master() ? scratch_.dist_single_lgt          : nullptr,
             tp_.is_master() ? scratch_.dist_target_lgt          : nullptr,
-            main_stream_);
+            main_stream_, scratch_.dist_max_pairs_cap);
         if (tp_.is_master()) {
             launch_dist_pv_k3_verify(
                 B, tp_.world(), scratch_.d_pv_lanes, scratch_.draft_arena,
@@ -9034,6 +9270,11 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                     (allow_multi_k4 ? 4ULL : 0ULL) |
                     (use_draft ? 2ULL : 0ULL) |
                     (long_ctx ? 1ULL : 0ULL);
+    // [AF:AF_MULTI]
+    if ((af_fl & afm::F_ACTIVE) != 0) fkey |= 32ULL;
+    if ((af_fl & afm::F_K0) != 0)     fkey |= 64ULL;
+    const uint64_t af_tkey = af_canon ? ((6ULL << 60) | (long_ctx ? 1ULL : 0ULL)) : fkey;
+    // [/AF]
     auto it = fused_spec_graphs_.find(fkey);
     if (it == fused_spec_graphs_.end()) {
         const int dim = cfg.dim;
@@ -9124,7 +9365,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                            &p_map_d1, &p_dd_d1, &p_smqa_d1, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
         cudaGraphNodeParams np_dec1{};
         np_dec1.type                = cudaGraphNodeTypeKernel;
-        np_dec1.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d1_kernel);
+        np_dec1.kernel.func         = (af_fl & afm::F_ACTIVE) ? af_multi_decide_d1_func() // [AF:AF_MULTI]
+                                   : reinterpret_cast<void*>(fused_multi_decide_d1_kernel);
         np_dec1.kernel.gridDim      = dim3(1);
         np_dec1.kernel.blockDim     = dim3(1);
         np_dec1.kernel.kernelParams = args_d1;
@@ -9149,7 +9391,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                                &p_map_d2, &p_dd_d2, &p_smqa_d2, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
             cudaGraphNodeParams np_dec2{};
             np_dec2.type                = cudaGraphNodeTypeKernel;
-            np_dec2.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d2_kernel);
+            np_dec2.kernel.func         = (af_fl & afm::F_ACTIVE) ? af_multi_decide_d2_func() // [AF:AF_MULTI]
+                                       : reinterpret_cast<void*>(fused_multi_decide_d2_kernel);
             np_dec2.kernel.gridDim      = dim3(1);
             np_dec2.kernel.blockDim     = dim3(1);
             np_dec2.kernel.kernelParams = args_d2;
@@ -9176,7 +9419,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                                    &p_map_d3, &p_dd_d3, &p_smqa_d3, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
                 cudaGraphNodeParams np_dec3{};
                 np_dec3.type                = cudaGraphNodeTypeKernel;
-                np_dec3.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d3_kernel);
+                np_dec3.kernel.func         = (af_fl & afm::F_ACTIVE) ? af_multi_decide_d3_func() // [AF:AF_MULTI]
+                                           : reinterpret_cast<void*>(fused_multi_decide_d3_kernel);
                 np_dec3.kernel.gridDim      = dim3(1);
                 np_dec3.kernel.blockDim     = dim3(1);
                 np_dec3.kernel.kernelParams = args_d3;
@@ -9207,15 +9451,16 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         // Node 5: SWITCH(h_sw_trunk) OR standalone static TRUNK+VERIFY(R = 2*B + br)!
         // For B >= 5, instantiate static trunk graphs lazily on first visited R (avoids capturing all 17 graphs upfront).
         if (split_trunk) {
-            std::vector<cudaGraphExec_t> texecs(static_cast<size_t>(2 * B + 1), nullptr);
-            if (B <= 4) {
+            // [AF:AF_MULTI] index = R - af_r0, or R itself for the shared graphs. Those and the K0 set are captured on demand.
+            std::vector<cudaGraphExec_t> texecs(static_cast<size_t>(af_canon ? 33 : (4 * B - af_r0 + 1)), nullptr);
+            if (B <= 4 && !af_canon && (af_fl & (afm::F_K0 | afm::F_PREWARM)) == 0) {
                 for (int br = 0; br <= 2 * B; ++br) {
                     cudaGraph_t g_tv = capture_trunk_verify_multi(2 * B + br);
                     instantiate_fitq2_tp4_trunk_graph(g_tv, 2 * B + br, &texecs[br]);
                     NC_CUDA_CHECK(cudaGraphDestroy(g_tv));
                 }
             }
-            fused_spec_trunk_graphs_.emplace(fkey, std::move(texecs));
+            fused_spec_trunk_graphs_.emplace(af_tkey, std::move(texecs));
         } else {
             cudaGraphNodeParams np_swt{};
             np_swt.type               = cudaGraphNodeTypeConditional;
@@ -9239,31 +9484,51 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         if (tp_.is_master()) {
             std::printf("[graph] Captured 4-rank Flash MULTI-LANE FUSED CONDITIONAL SPEC Graph (B=%d, %s R=%d..%d, k4=%d, long=%d, kloc=%d)\n",
                         B, split_trunk ? (B <= 4 ? "SPLIT-STATIC-TRUNK" : "LAZY-SPLIT-TRUNK") : "SWITCH",
-                        2 * B, 4 * B, allow_multi_k4 ? 1 : 0, long_ctx ? 1 : 0, max_local_k);
+                        af_r0, 4 * B, allow_multi_k4 ? 1 : 0, long_ctx ? 1 : 0, max_local_k);
             std::fflush(stdout);
         }
     }
 
-    NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+    // [AF:AF_GRAPH_CANON] The shared set may be missing when the knob changed after the draft graph was captured.
+    if (split_trunk) {
+        fused_spec_trunk_graphs_.try_emplace(af_tkey, static_cast<size_t>(af_canon ? 33 : (4 * B - af_r0 + 1)), nullptr);
+    }
+    // [AF:AF_GRAPH_PREWARM] Capture only: nothing is launched, so the ranks stay in step without a collective.
+    if ((af_fl & afm::F_PREWARM) != 0) {
+        const int pr = multi_cfg.af_prewarm_rows;
+        if (split_trunk && pr >= af_r0 && pr <= 4 * B) {
+            cudaGraphExec_t& ex = fused_spec_trunk_graphs_.at(af_tkey)[af_canon ? pr : (pr - af_r0)];
+            if (ex == nullptr) {
+                cudaGraph_t g_tv = capture_trunk_verify_multi(pr);
+                instantiate_fitq2_tp4_trunk_graph(g_tv, pr, &ex);
+                NC_CUDA_CHECK(cudaGraphDestroy(g_tv));
+            }
+        }
+        NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        return true;
+    }
+    // [/AF]
+    af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     if (split_trunk) {
         NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
                                       static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
         int R = 0;
         for (int b = 0; b < B; ++b) R += scratch_.h_pin_chosen_k[b] + 1;
-        auto& tvec = fused_spec_trunk_graphs_.at(fkey);
-        const int br = std::max(0, std::min(static_cast<int>(tvec.size()) - 1, R - 2 * B));
+        auto& tvec = fused_spec_trunk_graphs_.at(af_tkey);         // [AF:AF_MULTI]
+        const int af_base = af_canon ? 0 : af_r0;                  // [AF:AF_MULTI] rows of graph 0
+        const int br = std::max(0, std::min(static_cast<int>(tvec.size()) - 1, R - af_base));
         if (tvec[br] == nullptr) {
-            cudaGraph_t g_tv = capture_trunk_verify_multi(2 * B + br);
-            instantiate_fitq2_tp4_trunk_graph(g_tv, 2 * B + br, &tvec[br]);
+            cudaGraph_t g_tv = capture_trunk_verify_multi(af_base + br);
+            instantiate_fitq2_tp4_trunk_graph(g_tv, af_base + br, &tvec[br]);
             NC_CUDA_CHECK(cudaGraphDestroy(g_tv));
             if (tp_.is_master()) {
                 std::printf("[graph] Lazily captured 4-rank MULTI-LANE STATIC TRUNK+VERIFY (B=%d, R=%d, long=%d)\n",
-                            B, 2 * B + br, long_ctx ? 1 : 0);
+                            B, af_base + br, long_ctx ? 1 : 0);
                 std::fflush(stdout);
             }
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(tvec[br], main_stream_));
+        af_launch_graph(tvec[br]); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -9287,7 +9552,11 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     const bool use_node_prio = env_node_prio &&
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4) &&
         (total_rows >= env_prio_min_t) && (total_rows <= env_prio_max_t);
-    if (!use_node_prio) {
+    // [AF:AF_NODE_PRIO_TP2] Rows above 16 use other expert kernels, so the range stays capped at 16 here.
+    const bool af_prio_tp2 = !use_node_prio && af(AF_NODE_PRIO_TP2) && env_node_prio &&
+        (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2) &&
+        (total_rows >= env_prio_min_t) && (total_rows <= std::min(env_prio_max_t, 16));
+    if (!use_node_prio && !af_prio_tp2) {
         NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));
         return;
     }
@@ -9329,7 +9598,19 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         }
         if (is_moe_w12) ++n_low; else ++n_high;
     }
-    if (n_low != expected_low || expected_low != 72) {
+    // [AF:AF_NODE_PRIO_TP2] Another expert kernel set (for example with other AF_ MoE knobs) is not an error at TP=2.
+    if (af_prio_tp2 && n_low != expected_low) {
+        static bool warned = false;
+        if (!warned && tp_.is_master()) {
+            std::fprintf(stderr, "[graph] AF_NODE_PRIO_TP2: found %d of %d MoE W1/W2 nodes at T=%d, using a plain graph\n",
+                         n_low, expected_low, total_rows);
+        }
+        warned = true;
+        NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));
+        return;
+    }
+    // [/AF]
+    if (!af_prio_tp2 && (n_low != expected_low || expected_low != 72)) {
         std::fprintf(stderr, "[graph] FATAL: expected n_low==%d (72) MoE W1/W2 nodes for T=%d, got %d (n_high=%d)\n",
                      expected_low, total_rows, n_low, n_high);
         std::abort();
@@ -9337,8 +9618,8 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     // CRITICAL: Must call 3-arg CUDA 12/13 cudaGraphInstantiate overload (5-arg wrapper discards flags!)
     NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, cudaGraphInstantiateFlagUseNodePriority));
     if (tp_.is_master()) {
-        std::printf("[graph] Instantiated FITQ2 TP=4 trunk graph with UseNodePriority (T=%d, low=%d[%d], high=%d[%d])\n",
-                    total_rows, n_low, least_prio, n_high, greatest_prio);
+        std::printf("[graph] Instantiated FITQ2 TP=%d trunk graph with UseNodePriority (T=%d, low=%d[%d], high=%d[%d])\n",
+                    tp_.world(), total_rows, n_low, least_prio, n_high, greatest_prio);
         std::fflush(stdout);
     }
 }
@@ -9347,6 +9628,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels(
     int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
     const DsaSharedPlan* d_dsa_plan)
 {
+    kvs_unsupported("emit_mtp_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
 
@@ -9514,7 +9796,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                 NC_CUDA_CHECK(cudaGraphDestroy(graph));
                 it = trunk_graphs_.emplace(gkey, exec).first;
             }
-            NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+            af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
         }
 
         for (int l = 0; l < num_lanes; ++l) {
@@ -9621,7 +9903,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                     std::fflush(stdout);
                 }
             }
-            NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+            af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
         }
 
         for (int l = 0; l < num_lanes; ++l) {
@@ -9679,7 +9961,11 @@ void NemoChonkEngine::forward_trunk_lanes(
                 run_routed_moe_pre_ar_sharded_post(blk.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-                run_routed_moe_pre_ar_sharded_finish(blk.moe, total_rows, moe_stream_);
+                // [AF:AF_KV_SPLIT] the history gather of an SMQA layer waits until this exchange is closed
+                const bool kvs_open = kvs_.on && blk.spec.mixer == MixerType::SPARSE_MQA;
+                run_routed_moe_pre_ar_sharded_finish(blk.moe, total_rows, moe_stream_, false, kvs_open ? dec_unpack_ev_ : nullptr);
+                if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -9927,7 +10213,10 @@ void NemoChonkEngine::forward_mtp_lanes(
                 run_routed_moe_pre_ar_sharded_post(mtp.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-                run_routed_moe_pre_ar_sharded_finish(mtp.moe, total_rows, moe_stream_);
+                // [AF:AF_KV_SPLIT] as in forward_trunk_lanes
+                run_routed_moe_pre_ar_sharded_finish(mtp.moe, total_rows, moe_stream_, false, kvs_.on ? dec_unpack_ev_ : nullptr);
+                if (kvs_.on) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -10149,6 +10438,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
         }
     }
 
+    af_phase(AfPhase::MTPC, T); // [AF:MEM] [/AF]
     const int tp_w_rp = weights_.rt.tp_world;
     const int q_tail  = row_par ? ((T + tp_w_rp - 1) / tp_w_rp) : T;
     const int rank_id = row_par ? tp_.rank() : 0;
@@ -10250,12 +10540,14 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
 
         s_off += s_len;
     }
+    af_phase(AfPhase::IDLE, T); // [AF:MEM] [/AF]
 }
 
 void NemoChonkEngine::emit_mtp_cache_only_dev_kernels(
     int num_lanes, int max_rows, int total_rows,
     const SmqaLaneBatch* d_smqa_batch)
 {
+    kvs_unsupported("emit_mtp_cache_only_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
 
@@ -10337,7 +10629,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
             NC_CUDA_CHECK(cudaGraphDestroy(graph));
             cit = mtp_cache_only_graphs_.emplace(ckey, exec).first;
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(cit->second, main_stream_));
+        af_launch_graph(cit->second); // [AF:RDMA_ORDER] [/AF]
         return;
     }
 
@@ -10347,7 +10639,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
     const int dsa_kw_d = cfg.dsa_kw_dim();
     const int smqa_q_d = cfg.local_attn_q_dim(weights_.rt.tp_world);
 
-    if (tp_.active() && tp_.is_master()) {
+    if (tp_.active() && tp_.is_master() && !af_mtp_inputs_local_) { // [AF:AF_MTP_CATCHUP_NOBCAST]
         std::vector<TpLaneWire> wlanes(num_lanes);
         for (int l = 0; l < num_lanes; ++l) {
             wlanes[l] = TpLaneWire{lanes[l].slot_id, lanes[l].row0, lanes[l].rows, lanes[l].start_pos};
@@ -10359,7 +10651,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
         hdr.payload_bytes = static_cast<uint32_t>(wlanes.size() * sizeof(TpLaneWire));
         tp_.send_cmd(hdr, wlanes.data());
     }
-    if (tp_.active()) {
+    if (tp_.active() && !af_mtp_inputs_local_) { // [AF:AF_MTP_CATCHUP_NOBCAST]
         tp_.broadcast_i32(const_cast<int*>(d_token_ids), static_cast<size_t>(total_rows), main_stream_);
         tp_.broadcast_bf16(const_cast<__nv_bfloat16*>(d_prev_hidden), static_cast<size_t>(total_rows) * cfg.dim, main_stream_);
     }
@@ -10444,10 +10736,17 @@ void NemoChonkEngine::clear_global_prefix_entry(PrefixCheckpoint& e) {
     e.lru_seq = 0;
     e.tokens.clear();
     e.image_spans.clear();
+    // [AF:KV_TXN]
+    e.af_kind = 0;
+    ++af_prefix_epoch_;
+    // [/AF]
 }
 
 bool NemoChonkEngine::evict_one_global_prefix() {
     if (!paged_kv_enabled_ || global_prefixes_.empty()) return false;
+    // [AF:KV_TXN] skips pinned entries
+    if (af(AF_KV_TXN) || af(AF_EVICT_POLICY)) return af_evict_one();
+    // [/AF]
     // Prefer evicting the oldest LRU entry that actually frees >= 1 physical page (refcount == 1).
     // Fallback: evict oldest non-empty entry.
     int best_reclaim_idx = -1;
@@ -10497,6 +10796,7 @@ void NemoChonkEngine::tp_sync_slot_table(int slot_idx, int from_page, cudaStream
 }
 
 void NemoChonkEngine::reset_slot_state(int slot_idx) {
+    af_request_start(); // [AF:MEM] [/AF]
     slots_[slot_idx].reset(main_stream_);
     if (tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
@@ -10508,13 +10808,17 @@ void NemoChonkEngine::reset_slot_state(int slot_idx) {
 
 bool NemoChonkEngine::ensure_slot_kv_pages(int slot_idx, int needed_tokens, cudaStream_t stream) {
     if (!paged_kv_enabled_) return true;
-    int needed_pages = (needed_tokens + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+    const int page_tokens = kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] 256, or 512 with the split on [/AF]
+    int needed_pages = (needed_tokens + page_tokens - 1) / page_tokens;
     if (needed_pages <= 0) return true;
-    if (needed_pages > kv_pool_.table_stride) return false;
+    if (needed_pages > kv_pool_.max_slot_pages()) return false; // [AF:AF_KV_SPLIT] was table_stride [/AF]
 
     auto& sp = kv_pool_.slot_pages[slot_idx];
     int old_pages = static_cast<int>(sp.size());
     if (needed_pages <= old_pages) return true;
+    // [AF:KV_TXN] all or nothing: pages pushed before a failure would never reach the device table
+    if (af(AF_KV_TXN) && !af_make_room(needed_pages - old_pages)) return false;
+    // [/AF]
 
     while (static_cast<int>(sp.size()) < needed_pages) {
         while (kv_pool_.free_list.empty()) {
@@ -10532,18 +10836,21 @@ bool NemoChonkEngine::ensure_slot_kv_pages(int slot_idx, int needed_tokens, cuda
 
 void NemoChonkEngine::cow_slot_last_page_if_shared(int slot_idx, int cur_pos, cudaStream_t stream) {
     if (!paged_kv_enabled_ || cur_pos <= 0) return;
-    int last_lp = (cur_pos - 1) / KV_PAGE_TOKENS;
+    int last_lp = (cur_pos - 1) / kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] was KV_PAGE_TOKENS [/AF]
     auto& sp = kv_pool_.slot_pages[slot_idx];
     if (last_lp < 0 || last_lp >= static_cast<int>(sp.size())) return;
     uint32_t old_phys = sp[last_lp];
     if (kv_pool_.refcount[old_phys] <= 1u) return;
+    // [AF:KV_TXN]
+    if (af(AF_KV_TXN) && !af_make_room(1) && af(AF_COW_STRICT)) return;
+    // [/AF]
 
     while (kv_pool_.free_list.empty()) {
         if (!evict_one_global_prefix()) break;
     }
     uint32_t new_phys = kv_pool_.alloc_page();
     if (new_phys == UINT32_MAX) return;
-    launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.page_capacity,
+    launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.layer_pages(), // [AF:AF_KV_SPLIT] was page_capacity [/AF]
                             old_phys, new_phys, stream, kv_pool_.num_layers);
     if (tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
@@ -10565,11 +10872,13 @@ void NemoChonkEngine::publish_global_prefix(
     bool mtp_valid,
     bool will_continue_writing,
     uint64_t lru_seq,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    PrefixKind af_kind)
 {
     if (!paged_kv_enabled_ || global_prefixes_.empty() || toks.empty()) return;
     int len = static_cast<int>(toks.size());
-    int need_pages = (len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+    const int page_tokens = kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] [/AF]
+    int need_pages = (len + page_tokens - 1) / page_tokens;
     const auto& sp = kv_pool_.slot_pages[slot_idx];
     if (static_cast<int>(sp.size()) < need_pages) return;
 
@@ -10578,9 +10887,14 @@ void NemoChonkEngine::publish_global_prefix(
         if (e.len == len && e.numeric_mode_tag == prefill_numeric_mode_tag_ &&
             e.mtp_valid == mtp_valid && e.image_spans == img_spans && e.tokens == toks) {
             e.lru_seq = lru_seq;
+            e.af_kind = std::max(e.af_kind, static_cast<uint8_t>(af_kind)); // [AF:EVICT_POLICY] [/AF]
             return;
         }
     }
+    // [AF:COW_STRICT] the slot goes on writing to its last page, so it needs a copy of it. Without a free page for the copy, store
+    // nothing: the entry would change under its readers.
+    if (will_continue_writing && af(AF_COW_STRICT) && !af_make_room(1)) return;
+    // [/AF]
 
     // Pick empty entry or oldest LRU entry
     int target = -1;
@@ -10595,6 +10909,9 @@ void NemoChonkEngine::publish_global_prefix(
             target = i;
         }
     }
+    // [AF:EVICT_POLICY]
+    if (af(AF_KV_TXN) || af(AF_EVICT_POLICY)) target = af_prefix_target();
+    // [/AF]
     if (target < 0) return;
 
     auto& dst = global_prefixes_[target];
@@ -10611,6 +10928,7 @@ void NemoChonkEngine::publish_global_prefix(
         tp_.send_cmd(hdr);
     }
     dst.lru_seq = lru_seq;
+    dst.af_kind = static_cast<uint8_t>(af_kind); // [AF:EVICT_POLICY] [/AF]
     dst.pages.assign(sp.begin(), sp.begin() + need_pages);
     for (uint32_t phys : dst.pages) {
         kv_pool_.inc_ref(phys);
@@ -10665,14 +10983,15 @@ void NemoChonkEngine::flush_gdp_pending(int slot_idx) {
 
 bool NemoChonkEngine::encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream) {
     if (!has_vision_) return false;
+    af_vision_error_.clear(); // [AF:MEM] [/AF]
     const auto& vc = vision_cfg_;
     const int n_m = ((img.height / vc.patch_size) / vc.spatial_merge_size) *
                     ((img.width  / vc.patch_size) / vc.spatial_merge_size);
     if (n_m <= 0) return true;
     if (!remote_vision_) {
         if (!weights_.vision || !weights_.vision->loaded) return false;
-        run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_dst, stream);
-        return true;
+        af_vision_error_ = run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_dst, stream); // [AF:MEM] result ignored upstream
+        return af_vision_error_.empty(); // [/AF]
     }
     const size_t rgb_bytes = img.rgb_chw.size() * sizeof(float);
     const size_t emb_bytes = static_cast<size_t>(n_m) * weights_.cfg.dim * sizeof(__nv_bfloat16);
@@ -10684,11 +11003,14 @@ bool NemoChonkEngine::encode_vision_image(const ImageInput& img, __nv_bfloat16* 
     hdr.payload_bytes = static_cast<uint32_t>(rgb_bytes);
     if (!tp_.send_cmd(hdr, img.rgb_chw.data())) {
         std::fprintf(stderr, "[engine] Remote VISION_ENCODE send failed (%dx%d).\n", img.height, img.width);
+        if (af(AF_VISION_STATUS) != 0) af_vision_error_ = "rank 1 cannot be reached"; // [AF:AF_VISION_STATUS] [/AF]
         return false;
     }
+    if (!af_vision_reply()) return false; // [AF:AF_VISION_STATUS] [/AF]
     std::vector<__nv_bfloat16> h_emb(static_cast<size_t>(n_m) * weights_.cfg.dim);
     if (!tp_.recv_from_worker(1, h_emb.data(), emb_bytes)) {
         std::fprintf(stderr, "[engine] Remote VISION_ENCODE recv failed (%zu B).\n", emb_bytes);
+        if (af(AF_VISION_STATUS) != 0) af_vision_error_ = "connection to rank 1 lost"; // [AF:AF_VISION_STATUS] [/AF]
         return false;
     }
     NC_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_emb.data(), emb_bytes, cudaMemcpyHostToDevice, stream));
@@ -10741,6 +11063,14 @@ GenerationStats NemoChonkEngine::generate(
                     img,
                     d_all_img_embeds + static_cast<size_t>(offset) * weights_.cfg.dim,
                     main_stream_);
+                // [AF:AF_VISION_STATUS] never answer a prompt with an image that was not encoded
+                if (!af_vision_error_.empty()) {
+                    std::fprintf(stderr, "[engine] Image not encoded: %s\n", af_vision_error_.c_str());
+                    cudaFree(d_all_img_embeds);
+                    stats.error = "vision: " + af_vision_error_;
+                    return stats;
+                }
+                // [/AF]
                 offset += n_m;
             }
             std::vector<int> h_img_idx(prompt_ids.size(), -1);
@@ -10768,9 +11098,9 @@ GenerationStats NemoChonkEngine::generate(
             std::fprintf(stderr, "[error] KV page pool exhausted during generate() prefill at pos=%d\n", pos);
             break;
         }
-        NC_CUDA_CHECK(cudaMemcpy(
-            scratch_.d_tokens, prompt_ids.data() + pos,
-            cur_len * sizeof(int), cudaMemcpyHostToDevice));
+        // [AF:ORDERED_UPLOAD]
+        af_upload(scratch_.d_tokens, prompt_ids.data() + pos, cur_len * sizeof(int), /*upstream_async=*/false);
+        // [/AF]
         const int* chunk_img_idx = d_img_embed_idx_full ? (d_img_embed_idx_full + pos) : nullptr;
         forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                       chunk_img_idx, d_all_img_embeds, SLOT);
@@ -10851,7 +11181,9 @@ GenerationStats NemoChonkEngine::generate(
             break;
         }
         if (mtp_k == 0) {
-            NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, &cur_tok, sizeof(int), cudaMemcpyHostToDevice));
+            // [AF:ORDERED_UPLOAD]
+            af_upload(scratch_.d_tokens, &cur_tok, sizeof(int), /*upstream_async=*/false);
+            // [/AF]
             forward_trunk(scratch_.d_tokens, 1, false, scratch_.final_hidden, nullptr, nullptr, SLOT);
             run_lm_head_logits(scratch_.final_hidden, 1, false, 0, 0);
             launch_sample_token(scratch_.logits_f32, weights_.cfg.vocab_size,
@@ -10871,7 +11203,9 @@ GenerationStats NemoChonkEngine::generate(
                                         (has_mxfp4_draft || weights_.pca_draft_head.enabled));
 
             for (int d = 0; d < mtp_k; ++d) {
-                NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, &verify_window[d], sizeof(int), cudaMemcpyHostToDevice));
+                // [AF:ORDERED_UPLOAD]
+                af_upload(scratch_.d_tokens, &verify_window[d], sizeof(int), /*upstream_async=*/false);
+                // [/AF]
                 forward_mtp_layer(scratch_.d_tokens, scratch_.mtp_hidden, 1,
                                   mtp_base_pos + d, scratch_.mtp_hidden, nullptr, nullptr, SLOT);
 
@@ -10904,7 +11238,9 @@ GenerationStats NemoChonkEngine::generate(
 
             int W = mtp_k + 1;
             int pos_before = st.cur_pos;
-            NC_CUDA_CHECK(cudaMemcpy(scratch_.d_tokens, verify_window, W * sizeof(int), cudaMemcpyHostToDevice));
+            // [AF:ORDERED_UPLOAD]
+            af_upload(scratch_.d_tokens, verify_window, W * sizeof(int), /*upstream_async=*/false);
+            // [/AF]
             forward_trunk(scratch_.d_tokens, W, true, scratch_.final_hidden, nullptr, nullptr, SLOT);
             run_lm_head_logits(scratch_.final_hidden, W, false, 0, 0);
 
@@ -11037,7 +11373,7 @@ std::vector<ImageSpanKey> compute_image_spans(
             scan++;
         }
         if (found == n_m && start_p >= 0 && end_p > start_p) {
-            spans.push_back(ImageSpanKey{start_p, end_p, n_m, img.ensure_hash()});
+            spans.push_back(ImageSpanKey{start_p, end_p, n_m, img.ensure_hash(), img.content_hash2}); // [AF:IMG_SHA] [/AF]
         }
     }
     return spans;
@@ -11124,7 +11460,8 @@ void allocate_multi_stream_depths_v3(
     bool cache_only_mtp,
     std::vector<int>& out_k,
     bool is_flash_tp = false,
-    bool is_fitq2_tp4 = false)
+    bool is_fitq2_tp4 = false,
+    bool af_tp2_cal = false)
 {
     const int B = static_cast<int>(in.size());
     out_k.assign(B, 0);
@@ -11198,12 +11535,18 @@ void allocate_multi_stream_depths_v3(
         return e ? (std::atoi(e) != 0) : true;
     }();
     const bool use_fitq2_b58_cal = is_fitq2_tp4 && env_b8_cal && (B >= 5);
-    const double c_dense   = use_fitq2_b58_cal
+    double c_dense   = use_fitq2_b58_cal
         ? (21.5 + 0.25 * static_cast<double>(B))
         : (is_flash_tp
             ? ((B >= 5) ? (29.5 + 0.25 * static_cast<double>(B)) : 24.0)
             : (is_spark ? ((B >= 5) ? (26.0 + 0.25 * static_cast<double>(B)) : 21.0) : 4.8));
-    const double c_exp     = use_fitq2_b58_cal ? 0.265 : (is_flash_tp ? 0.28 : (is_spark ? ((B >= 5) ? 0.44 : 0.39) : 0.085));
+    double c_exp     = use_fitq2_b58_cal ? 0.265 : (is_flash_tp ? 0.28 : (is_spark ? ((B >= 5) ? 0.44 : 0.39) : 0.085));
+    // [AF:AF_ALLOC_TP2_CAL]
+    if (af_tp2_cal) {
+        c_dense = 1e-3 * static_cast<double>(af(AF_ALLOC_DENSE_US));
+        c_exp   = 1e-3 * static_cast<double>(af(AF_ALLOC_EXP_US));
+    }
+    // [/AF]
     const double c_verify  = is_spark ? 0.015 : 0.008;
     const double c_catchup = is_flash_tp
         ? (cache_only_mtp ? 0.14 : 0.60)
@@ -11980,10 +12323,18 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.kv_used_tokens          = kv_used_tokens_.load(std::memory_order_relaxed);
     m.kv_paged                = paged_kv_enabled_;
     m.kv_total_pages          = paged_kv_enabled_ ? kv_pool_.page_capacity : 0;
-    m.kv_used_pages           = paged_kv_enabled_ ? static_cast<int>(m.kv_used_tokens / KV_PAGE_TOKENS) : 0;
+    m.kv_used_pages           = paged_kv_enabled_ ? static_cast<int>(m.kv_used_tokens / kv_pool_.page_tokens()) : 0; // [AF:AF_KV_SPLIT] page_tokens() here and below [/AF]
     m.kv_capacity_tokens      = paged_kv_enabled_
-        ? (static_cast<int64_t>(kv_pool_.page_capacity) * KV_PAGE_TOKENS)
+        ? (static_cast<int64_t>(kv_pool_.page_capacity) * kv_pool_.page_tokens())
         : (static_cast<int64_t>(m.max_slots) * m.max_seq_len);
+    // [AF:AF_KV_SPLIT]
+    m.kv_page_tokens          = kv_pool_.page_tokens();
+    m.kv_split                = kvs_.on ? kvs_.cfg.split : 0;
+    m.kvs_gathers             = kvs_.gathers.load(std::memory_order_relaxed);
+    m.kvs_gathers_ahead       = kvs_.gathers_ahead.load(std::memory_order_relaxed);
+    m.kvs_messages            = kvs_.messages.load(std::memory_order_relaxed);
+    m.kvs_bundles             = kvs_.bundles.load(std::memory_order_relaxed);
+    // [/AF]
     m.prompt_tokens_total     = prompt_tokens_total_.load(std::memory_order_relaxed);
     m.cached_tokens_total     = cached_tokens_total_.load(std::memory_order_relaxed);
     m.generation_tokens_total = generation_tokens_total_.load(std::memory_order_relaxed);
@@ -11995,12 +12346,45 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     return m;
 }
 
+// [AF:ADMIT] longest stored prefix of a queued request. Kept until global_prefixes_ changes.
+void NemoChonkEngine::af_match_prefix(ConcurrentRequest& req) const {
+    auto& q = req.af_q;
+    if (q.match_epoch == af_prefix_epoch_) return;
+    q.match_epoch = af_prefix_epoch_;
+    q.match_idx = -1;
+    q.match_len = 0;
+    std::vector<ImageSpanKey> spans;
+    if (!req.images.empty() && has_vision_) spans = compute_image_spans(req.prompt_ids, req.images, vision_cfg_);
+    for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
+        const auto& e = global_prefixes_[i];
+        if (e.len > q.match_len && !e.pages.empty() && checkpoint_matches(e, req.prompt_ids, spans, prefill_numeric_mode_tag_)) {
+            q.match_idx = i;
+            q.match_len = e.len;
+        }
+    }
+}
+// [/AF]
+
 void NemoChonkEngine::enqueue_request(ConcurrentRequest req) {
+    // [AF:IMG_SHA] on the caller's thread, not in the scheduler
+    if (af(AF_IMG_SHA)) {
+        for (auto& img : req.images) {
+            const ImageDigest d = image_digest(img.height, img.width, img.rgb_chw.data(), img.rgb_chw.size());
+            img.content_hash  = d.lo;
+            img.content_hash2 = d.hi;
+        }
+    }
+    req.af_q.since = std::chrono::steady_clock::now();
+    std::vector<ConcurrentRequest> af_refused;
+    // [/AF]
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
+        req.af_q.id = ++af_request_seq_; // [AF:ADMIT] [/AF]
         pending_queue_.push_back(std::move(req));
         pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
+        if (af_closed_) af_end_queue("shutting_down: the engine is stopping", af_refused); // [AF:GRACEFUL_STOP] [/AF]
     }
+    for (auto& r : af_refused) if (r.on_done) r.on_done(r.af_q.stats); // [AF:GRACEFUL_STOP] [/AF]
     queue_cv_.notify_one();
 }
 
@@ -12024,6 +12408,17 @@ static void constrain_header(const ToolHeader& header, float* row, int vocab, cu
     NC_CUDA_CHECK(cudaGetLastError());
 }
 
+// [AF:PARK] what a reply needs to go on after it gave its slot back
+struct AfParkedReply {
+    GenerationStats stats;
+    std::chrono::steady_clock::time_point t_decode_start;
+    uint64_t rng_step = 0;
+    bool close_think_next = false;
+    float mtp_p_ema = 0.0f, sw_ema[5] = {};
+    size_t pred_cursor = 0;
+};
+// [/AF]
+
 void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     struct ActiveSession {
         int slot_id = -1;
@@ -12040,6 +12435,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool mtp_synced   = false;
         bool restored_exact_prompt = false;
         bool close_think_next = false;
+        // [AF:SESS]
+        int  af_stable_stop   = 0;   // AF_TURN_CKPT: end of the prompt without its transient suffix, 0 = no stop there
+        int  af_turn_pos      = -1;  // AF_TURN_CKPT: position after the last [INST]
+        int  af_reserve_pages = 0;   // AF_ADMIT_PAGES
+        int  af_published     = 0;   // longest prefix of the prompt that is stored
+        uint64_t af_admit_seq = 0;
+        std::shared_ptr<AfParkedReply> af_parked;  // AF_PARK: this session goes on with an earlier reply
+        // [/AF]
 
         // Per-session prefix & adaptive speculative decoding state
         std::vector<int> committed_tokens;
@@ -12065,6 +12468,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int total_new_img_tokens        = 0;
         int vision_cached_boundary      = 0;
         bool vision_pending             = false;
+        AfImgWindow af_win;             // [AF:AF_IMG_EMBED_WINDOW] [/AF]
 
         ~ActiveSession() {
             if (owns_img_embeds && d_all_img_embeds) cudaFree(d_all_img_embeds);
@@ -12097,7 +12501,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
     auto update_kv_gauge = [&]() {
         if (paged_kv_enabled_) {
-            int64_t used = static_cast<int64_t>(kv_pool_.used_page_count()) * KV_PAGE_TOKENS;
+            int64_t used = static_cast<int64_t>(kv_pool_.used_page_count()) * kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] was KV_PAGE_TOKENS [/AF]
             kv_used_tokens_.store(used, std::memory_order_relaxed);
             return;
         }
@@ -12141,6 +12545,30 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         VisionEncodeCursor cur{};
     } vis_cursor;
 
+    // [AF:PREFILL_YIELD] an idle wide chunk that gives way to short work between groups of blocks
+    struct AfWideChunk {
+        bool active = false, next_last = false;
+        int slot = -1, pos = 0, len = 0, next_block = 0;
+        int saved = 0;  // first rows of wide_streams kept in cursor_wide_streams, because other work has overwritten them
+    } af_wide;
+    struct AfEvents {
+        cudaEvent_t ev[2] = {};
+        ~AfEvents() { for (auto e : ev) if (e) cudaEventDestroy(e); }
+    } af_wide_ev;
+    // [/AF]
+    // [AF:CANCEL_PROBE] Nothing else waits between the chunks of an idle prefill. Without a limit the whole prompt is queued before
+    // its client can leave, and before the next request is looked at. One chunk runs while the next one is queued.
+    AfEvents af_pace_ev;
+    uint64_t af_pace_n = 0;
+    auto af_pace = [&]() {
+        if (!af(AF_CANCEL_PROBE)) return;
+        cudaEvent_t& mine = af_pace_ev.ev[af_pace_n++ & 1];
+        if (!mine) NC_CUDA_CHECK(cudaEventCreateWithFlags(&mine, cudaEventDisableTiming | cudaEventBlockingSync));
+        NC_CUDA_CHECK(cudaEventRecord(mine, main_stream_));
+        if (cudaEvent_t before = af_pace_ev.ev[af_pace_n & 1]) NC_CUDA_CHECK(cudaEventSynchronize(before));
+    };
+    // [/AF]
+
     int vision_slab_owner_slot = -1;
     int vision_idx_owner_slot  = -1;
     double adm_credit_ms       = 0.0;
@@ -12149,6 +12577,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     double pf_cls_r_small[3]   = {1.25, 1.25, 1.25};
     double pf_deficit_ms       = 0.0;
     int    pf_last_q_bucket    = -1;
+    // [AF:AF_PF_CURSOR_TP2] The cost table of the v2 cursor was fitted at TP=4. Start at twice that and let it adapt.
+    const bool   af_pf_tp2     = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && tp_.world() == 2 && af(AF_PF_CURSOR_TP2) != 0;
+    const double af_pf_r_max   = af_pf_tp2 ? 5.0 : 2.50;
+    double       af_dec_ema_ms = 0.0;
+    for (int c = 0; c < 3 && af_pf_tp2; ++c) { pf_cls_r[c] = 2.0; pf_cls_r_small[c] = 2.5; }
+    // [/AF]
 
     auto release_session_vision_bufs = [&](int s, ActiveSession& sess) {
         if (sess.d_all_img_embeds) {
@@ -12181,6 +12615,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             pf_cursor = {};
             reset_slot_state(s);
         }
+        // [AF:PREFILL_YIELD]
+        if (af_wide.active && af_wide.slot == s) {
+            NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+            af_wide = {};
+            reset_slot_state(s);
+        }
+        // [/AF]
         if (vis_cursor.active && vis_cursor.slot_id == s) {
             NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
             vis_cursor = {};
@@ -12188,7 +12629,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         release_session_vision_bufs(s, sess);
 
         // Save end-of-generation hybrid checkpoint so multi-turn/completion continuations get ~99.9% cache hit!
-        if (sess.prefill_done && sess.d_mtp_hidden &&
+        // A prefix that contains the transient suffix cannot match later history [AF:TURN_CKPT]
+        if (sess.stable_prompt_end == 0 && /* [/AF] */ sess.prefill_done && sess.d_mtp_hidden &&
             static_cast<int>(sess.committed_tokens.size()) == st.cur_pos &&
             st.cur_pos > sess.stats.prompt_tokens)
         {
@@ -12196,7 +12638,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (paged_kv_enabled_) {
                 publish_global_prefix(s, sess.committed_tokens, sess.image_spans,
                                       sess.d_mtp_hidden, sess.mtp_synced, false,
-                                      lru_clock++, main_stream_);
+                                      lru_clock++, main_stream_, PrefixKind::GEN_END);
             } else if (st.cur_pos > st.prompt_ckpt.len) {
                 st.save_checkpoint(st.gen_ckpt, sess.committed_tokens, sess.image_spans,
                                    sess.d_mtp_hidden, sess.mtp_synced, weights_.cfg.dim, main_stream_,
@@ -12227,18 +12669,170 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
     int prefill_rr = 0;
 
+    // [AF:SESS]
+    uint64_t af_admit_seq = 0;
+    int af_idle_rounds = 0;                 // rounds in which no session made progress
+    std::vector<ConcurrentRequest> af_ended;  // requests that end in the queue, told so when queue_mu_ is free
+    auto af_owed_pages = [&]() {
+        int owed = 0;
+        for (int s = 0; s < num_slots; ++s) {
+            if (active[s]) owed += std::max(0, active[s]->af_reserve_pages - static_cast<int>(kv_pool_.slot_pages[s].size()));
+        }
+        return owed;
+    };
+    auto af_left = [&](const ActiveSession& sess) { return af(AF_CANCEL_PROBE) && sess.req.cancelled && sess.req.cancelled(); };
+    // Stores the prompt up to the last finished chunk, whose last hidden row is `h`, without further writes by the slot
+    auto af_publish_partial = [&](int s, const __nv_bfloat16* h) {
+        auto& sess = *active[s];
+        if (!paged_kv_enabled_ || sess.prefill_pos <= sess.af_published) return;
+        std::vector<ImageSpanKey> spans;
+        for (const auto& sp : sess.image_spans) {
+            if (sp.start_pos >= sess.prefill_pos) continue;
+            if (sp.end_pos > sess.prefill_pos) return;
+            spans.push_back(sp);
+        }
+        flush_gdp_pending(s);
+        publish_global_prefix(s, sess.committed_tokens, spans, h, sess.mtp_synced && (max_mtp_k > 0), false, lru_clock++, main_stream_);
+        sess.af_published = sess.prefill_pos;
+    };
+    // Rows of the chunk that the slot is in the middle of, 0 if none
+    auto af_mid_chunk = [&](int s) {
+        if (pf_cursor.active && pf_cursor.slot_id == s) return pf_cursor.cur_len;
+        return af_wide.active && af_wide.slot == s ? af_wide.len : 0;
+    };
+    // The client of a prompt has left: keep what is worth keeping and give the slot back
+    auto af_drop_left = [&]() {
+        for (int s = 0; s < num_slots; ++s) {
+            if (!active[s] || active[s]->prefill_done || !af_left(*active[s])) continue;
+            auto& sess = *active[s];
+            if (const int len = af_mid_chunk(s)) {
+                // The slot's recurrent state is in the middle of a chunk. Finish it only if a lot of work would be lost.
+                if (sess.prefill_pos + len - sess.af_published >= 16384) continue;
+            } else if (sess.mtp_synced && max_mtp_k > 0) {
+                af_publish_partial(s, sess.d_prev_chunk_h);
+            }
+            sess.stats.error = "cancelled";
+            finish_session(s);
+        }
+    };
+    // Puts the session back at the head of the queue. Its state stays behind as a stored prefix.
+    auto af_park = [&](int s) {
+        auto& sess = *active[s];
+        std::shared_ptr<AfParkedReply> p = sess.af_parked;
+        ConcurrentRequest back = std::move(sess.req);
+        sess.req.on_done = nullptr;
+        back.af_q = {};
+        if (sess.prefill_done) {
+            p = std::make_shared<AfParkedReply>();
+            p->stats            = sess.stats;
+            p->t_decode_start   = sess.t_decode_start;
+            p->rng_step         = sess.rng_step;
+            p->close_think_next = sess.close_think_next;
+            p->mtp_p_ema        = sess.mtp_p_ema;
+            std::copy(std::begin(sess.sw_ema), std::end(sess.sw_ema), p->sw_ema);
+            p->pred_cursor      = sess.pred_cursor;
+            back.prompt_ids     = sess.committed_tokens;
+            back.prompt_ids.push_back(sess.cur_tok);
+            back.cache_before_suffix = 0;
+            sess.stable_prompt_end   = 0;  // the prefix is for this very request
+        } else if (sess.mtp_synced && max_mtp_k > 0 && af_mid_chunk(s) == 0) {
+            af_publish_partial(s, sess.d_prev_chunk_h);
+        }
+        back.af_q.parked    = p;
+        back.af_q.generated = p ? p->stats.generated_tokens : 0;
+        back.af_q.since     = std::chrono::steady_clock::now();
+        finish_session(s);
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        back.af_q.id = ++af_request_seq_;
+        pending_queue_.push_front(std::move(back));
+        pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
+    };
+    // No session can go on because the pool is exhausted. One gives way.
+    auto af_break_stall = [&]() {
+        std::vector<StallCand> cands;
+        int n = 0;
+        for (int s = 0; s < num_slots; ++s) {
+            if (!active[s]) continue;
+            ++n;
+            const auto& sess = *active[s];
+            // At most once per 256 reply tokens, so that two replies cannot push each other out in turn
+            const bool may_park = af(AF_PARK) && af(AF_ADMIT_PAGES) &&
+                (!sess.prefill_done || !sess.af_parked || sess.stats.generated_tokens - sess.af_parked->stats.generated_tokens >= 256);
+            cands.push_back({s, sess.af_admit_seq, may_park});
+        }
+        const StallChoice c = pick_stalled(cands, n);
+        if (c.slot < 0) return;
+        if (c.park) return af_park(c.slot);
+        auto& sess = *active[c.slot];
+        std::fprintf(stderr, "[sched] KV pool exhausted: ending the request in slot %d (%d prompt, %d reply tokens)\n", c.slot,
+                     sess.stats.prompt_tokens, sess.stats.generated_tokens);
+        std::fflush(stderr);
+        // A reply that has started ends like one that reached its length limit
+        if (!sess.prefill_done) sess.stats.error = "kv_pool_exhausted: no KV pages left for this prompt";
+        finish_session(c.slot);
+    };
+    // [/AF]
+    // [AF:AF_IMG_EMBED_WINDOW] buffers for the image rows that one chunk can touch, instead of all images of the prompt
+    auto af_window_open = [&](int s) -> bool {
+        auto& sess = *active[s];
+        const auto& vc = vision_cfg_;
+        std::vector<int> tokens;
+        for (size_t k : sess.uncached_img_indices) {
+            const auto& img = sess.req.images[k];
+            tokens.push_back(((img.height / vc.patch_size) / vc.spatial_merge_size) * ((img.width / vc.patch_size) / vc.spatial_merge_size));
+        }
+        sess.af_win.start(sess.req.prompt_ids, sess.vision_cached_boundary, vc.image_token_id, tokens, weights_.rt.max_batch_tokens);
+        void *emb = nullptr, *idx = nullptr;
+        const size_t idx_bytes = sess.req.prompt_ids.size() * sizeof(int);
+        if (cudaMalloc(&emb, static_cast<size_t>(sess.af_win.capacity()) * weights_.cfg.dim * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&idx, idx_bytes) != cudaSuccess) {
+            if (emb) cudaFree(emb);
+            sess.af_win = {};
+            return false;
+        }
+        NC_CUDA_CHECK(cudaMemsetAsync(idx, 0xFF, idx_bytes, main_stream_));  // -1: text
+        sess.d_all_img_embeds     = static_cast<__nv_bfloat16*>(emb);
+        sess.d_img_embed_idx_full = static_cast<int*>(idx);
+        sess.owns_img_embeds = sess.owns_img_idx = true;
+        return true;
+    };
+    auto af_window_row = [&](ActiveSession& sess) -> int {
+        const int64_t off = sess.af_win.place(sess.prefill_pos);
+        if (off < 0) throw std::runtime_error("[vision] image window has no room");  // excluded by its capacity
+        return static_cast<int>(off);
+    };
+    // [/AF]
+
     while (!stop_flag.load(std::memory_order_relaxed)) {
+        // [AF:ADMIN] knob changes and the like run between requests. Queued requests wait for them, but a reply that was requeued by
+        // AF_PARK has begun and goes on first, with the knobs and the prefix it started with
+        if (af_admin_.pending() && std::none_of(active.begin(), active.end(), [](const auto& a) { return a != nullptr; })) {
+            std::unique_lock<std::mutex> lk(queue_mu_);
+            const bool begun = std::any_of(pending_queue_.begin(), pending_queue_.end(), [](const auto& r) { return r.af_q.parked != nullptr; });
+            lk.unlock();
+            if (!begun) af_run_admin();
+        }
+        // [/AF]
         // 1. Admit pending requests into free slots with Mistral Hybrid Prefix Affinity!
         {
             std::unique_lock<std::mutex> lk(queue_mu_);
             int n_active = 0;
             for (int s = 0; s < num_slots; ++s) if (active[s]) n_active++;
 
+            // [AF:AF_GRAPH_PREWARM] Idle: capture graphs one by one until a request arrives
+            while (n_active == 0 && max_mtp_k > 0 && pending_queue_.empty() && !af_admin_.pending() && !stop_flag.load(std::memory_order_relaxed)) {
+                lk.unlock();
+                const bool more = af_prewarm_step();
+                lk.lock();
+                if (!more) break;
+            }
+            // [/AF]
             if (n_active == 0 && pending_queue_.empty()) {
                 queue_cv_.wait(lk, [&]() {
-                    return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty();
+                    return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty() || af_admin_.pending(); // [AF:ADMIN] [/AF]
                 });
                 if (stop_flag.load(std::memory_order_relaxed)) break;
+                if (af_admin_.pending()) continue; // [AF:ADMIN] [/AF]
 
                 // Round 8 W1A: Adaptive burst coalescing for simultaneous short-prompt arrivals!
                 //   - Lone request: <= 2 ms (0 ms for long prompts > max_lane_len or vision)
@@ -12283,6 +12877,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
             }
 
+            if (af_draining_) af_end_queue("shutting_down: the engine is stopping", af_ended); // [AF:GRACEFUL_STOP] [/AF]
             while (!pending_queue_.empty()) {
                 // Check if any free slot exists
                 int any_free = -1;
@@ -12291,13 +12886,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (any_free < 0) break;
 
+                // [AF:ADMIT]
+                if (paged_kv_enabled_ && (af(AF_ADMIT_PAGES) || af(AF_CANCEL_PROBE))) {
+                    int n_act = 0;
+                    for (int s = 0; s < num_slots; ++s) if (active[s]) n_act++;
+                    if (!af_admit_front(n_act, af_owed_pages(), af_ended)) break;
+                }
+                // [/AF]
                 // In Paged KV mode, verify physical page headroom before admitting a new request
                 // when other sessions are already active (evicting LRU global prefixes as needed!).
-                if (paged_kv_enabled_) {
+                if (paged_kv_enabled_ && !af(AF_ADMIT_PAGES)) { // [AF:ADMIT] [/AF]
                     int n_act_now = 0;
                     for (int s = 0; s < num_slots; ++s) if (active[s]) n_act_now++;
                     int front_len = static_cast<int>(pending_queue_.front().prompt_ids.size());
-                    int min_pages = std::min(16, (front_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS + 2);
+                    const int page_tokens = kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] [/AF]
+                    int min_pages = std::min(16, (front_len + page_tokens - 1) / page_tokens + 2);
                     if (n_act_now > 0) {
                         while (kv_pool_.free_page_count() < min_pages) {
                             if (!evict_one_global_prefix()) break;
@@ -12419,6 +13022,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (paged_kv_enabled_ && best_global_idx >= 0 && best_len > 0) {
                     auto& gp = global_prefixes_[best_global_idx];
                     gp.lru_seq = lru_clock++;
+                    if (af(AF_KV_TXN)) ++gp.af_pins; // [AF:KV_TXN] the page copy below may evict prefixes [/AF]
                     kv_pool_.release_slot(chosen_slot);
                     int need_pages = static_cast<int>(gp.pages.size());
                     auto& sp = kv_pool_.slot_pages[chosen_slot];
@@ -12429,7 +13033,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         sp.push_back(phys);
                     }
                     cow_slot_last_page_if_shared(chosen_slot, best_len, main_stream_);
+                    // [AF:KV_TXN] no page for the copy: the slot would write into the stored prefix, so start from zero instead
+                    if (af(AF_KV_TXN) && af_tail_shared(chosen_slot, best_len)) {
+                        --gp.af_pins;
+                        kv_pool_.release_slot(chosen_slot);
+                        reset_slot_state(chosen_slot);
+                        sess->mtp_synced = (max_mtp_k > 0);
+                    } else {
+                    // [/AF]
                     tp_sync_slot_table(chosen_slot, 0, main_stream_);
+                    af_request_start(); // [AF:MEM] [/AF]
 
                     st.restore_checkpoint(gp, sess->d_prev_chunk_h, weights_.cfg.dim, main_stream_);
                     if (tp_.active() && tp_.is_master()) {
@@ -12453,6 +13066,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         sess->req.prompt_ids.begin(), sess->req.prompt_ids.begin() + best_len);
                     prefix_cache_hits_.fetch_add(1, std::memory_order_relaxed);
                     cached_tokens_total_.fetch_add(static_cast<uint64_t>(best_len), std::memory_order_relaxed);
+                    if (af(AF_KV_TXN)) --gp.af_pins; // [AF:KV_TXN]
+                    }                                // [/AF]
                 } else if (!paged_kv_enabled_ && !tp_.active() && best_slot >= 0 && best_len > 0) {
                     const PrefixCheckpoint& ckpt = best_use_gen ? st.gen_ckpt : st.prompt_ckpt;
                     st.restore_checkpoint(ckpt, sess->d_prev_chunk_h, weights_.cfg.dim, main_stream_);
@@ -12479,6 +13094,29 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess->stats.cached_tokens = 0;
                     sess->mtp_synced = (max_mtp_k > 0);
                 }
+                // [AF:SESS]
+                sess->af_admit_seq = ++af_admit_seq;
+                sess->af_published = sess->prefill_pos;
+                if (paged_kv_enabled_ && af(AF_ADMIT_PAGES)) {
+                    sess->af_reserve_pages = admit_need_pages({sess->stats.prompt_tokens, sess->req.params.max_tokens - sess->req.af_q.generated, sess->prefill_pos},
+                                                              af_admit_limits(kv_pool_, weights_.rt.max_seq_len));
+                }
+                if (paged_kv_enabled_ && af(AF_TURN_CKPT)) {
+                    const int plen = sess->stats.prompt_tokens;
+                    if (sess->req.cache_before_suffix == 2 && plen > 2 && sess->req.images.empty()) {
+                        sess->stable_prompt_end = plen - 2;
+                        if (plen - 2 - sess->prefill_pos >= af(AF_TURN_CKPT_MIN)) sess->af_stable_stop = plen - 2;
+                    }
+                    const int ckpt_end = sess->stable_prompt_end > 0 ? sess->stable_prompt_end : plen;
+                    if (ckpt_end > sess->prefill_pos) {
+                        const std::vector<int> stable(sess->req.prompt_ids.begin(), sess->req.prompt_ids.begin() + ckpt_end);
+                        int tp = turn_checkpoint_pos(stable, sess->prefill_pos);
+                        // A long user turn before a direct answer: the entry goes to a page boundary near its end instead
+                        if (sess->stable_prompt_end > 0 && tp > 0 && ckpt_end - tp > weights_.rt.max_batch_tokens) tp = -1;
+                        sess->af_turn_pos = tp;
+                    }
+                }
+                // [/AF]
                 prompt_tokens_total_.fetch_add(
                     static_cast<uint64_t>(sess->stats.prompt_tokens), std::memory_order_relaxed);
 
@@ -12510,9 +13148,28 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         sess->vision_pending         = true;
                     }
                 }
+                // [AF:PARK] go on with the reply, and do not count its prompt twice
+                if (const auto p = sess->req.af_q.parked) {
+                    prompt_tokens_total_.fetch_sub(static_cast<uint64_t>(sess->stats.prompt_tokens), std::memory_order_relaxed);
+                    cached_tokens_total_.fetch_sub(static_cast<uint64_t>(sess->stats.cached_tokens), std::memory_order_relaxed);
+                    sess->af_parked        = p;
+                    sess->stats            = p->stats;
+                    sess->rng_step         = p->rng_step;
+                    sess->close_think_next = p->close_think_next;
+                    sess->mtp_p_ema        = p->mtp_p_ema;
+                    std::copy(std::begin(p->sw_ema), std::end(p->sw_ema), sess->sw_ema);
+                    sess->pred_cursor      = p->pred_cursor;
+                }
+                // [/AF]
                 active[chosen_slot] = std::move(sess);
             }
         }
+        // [AF:SESS]
+        for (auto& r : af_ended) if (r.on_done) r.on_done(r.af_q.stats);
+        af_ended.clear();
+        af_drop_left();
+        bool af_worked = false;
+        // [/AF]
 
         int cnt_active = 0;
         int cnt_decoding = 0;
@@ -12547,12 +13204,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const int cursor_cap_max = (scratch_.cursor_max_t > 0) ? scratch_.cursor_max_t : 2048;
         const int env_prefill_mixed_chunk = (env_prefill_mixed_chunk_raw > 0)
             ? std::max(64, std::min(cursor_cap_max, env_prefill_mixed_chunk_raw))
-            : ((is_fitq2_tp4_sched && env_fitq2_cursor_seq_sched) ? 2048 : 1024);
+            : (((is_fitq2_tp4_sched && env_fitq2_cursor_seq_sched) || af_pf_tp2) ? 2048 : 1024); // [AF:AF_PF_CURSOR_TP2]
         static const bool env_pf_cur_v2_flag = []() {
             const char* e = std::getenv("NC_PREFILL_CURSOR_V2");
             return e ? (std::atoi(e) != 0) : true;
         }();
-        const bool use_pf_cur_v2 = is_fitq2_tp4_sched && env_fitq2_cursor_seq_sched && env_pf_cur_v2_flag;
+        const bool use_pf_cur_v2 = ((is_fitq2_tp4_sched && env_fitq2_cursor_seq_sched) || af_pf_tp2) && env_pf_cur_v2_flag; // [AF:AF_PF_CURSOR_TP2]
         static const bool env_pf_cur_refit = []() {
             const char* e = std::getenv("NC_PREFILL_CURSOR_REFIT");
             return e ? (std::atoi(e) != 0) : true;
@@ -12642,6 +13299,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 q_bucket = 1; eff_q = env_pf_cur_q_c4; eff_cap = env_pf_cur_cap_c4;
             }
         }
+        // [AF:AF_PF_CURSOR_TP2]
+        if (use_pf_cur_v2 && af_pf_tp2) {
+            eff_q   = af_pf_quantum_ms(static_cast<int>(af(AF_PF_QUANTUM_FRAC)), af_dec_ema_ms);
+            eff_cap = 1.2 * eff_q;
+        }
+        // [/AF]
         if (cnt_decoding == 0) {
             pf_last_q_bucket = -1;
         } else {
@@ -12735,6 +13398,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const bool can_run_adm = (cnt_decoding == 0) || (adm_credit_ms >= 0.0);
         bool ran_adm_quantum = false;
 
+        // [AF:AF_IMG_EMBED_WINDOW] the next chunk of a prompt needs images that are not encoded yet
+        for (int s = 0; s < num_slots; ++s) {
+            if (active[s] && !active[s]->prefill_done && active[s]->af_win.needs(active[s]->prefill_pos)) active[s]->vision_pending = true;
+        }
+        // [/AF]
         // 2.0 Resumable VisionCursor (0 MiB extra scratch, sublayer-yielding under active decode!)
         if (can_run_adm && has_vision_) {
             if (vis_cursor.active && (!active[vis_cursor.slot_id] || !active[vis_cursor.slot_id]->vision_pending)) {
@@ -12745,6 +13413,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     int s = (prefill_rr + k) % num_slots;
                     if (active[s] && !active[s]->prefill_done && active[s]->vision_pending) {
                         auto& sess = *active[s];
+                        // [AF:AF_IMG_EMBED_WINDOW]
+                        if (sess.d_all_img_embeds == nullptr && af(AF_IMG_EMBED_WINDOW) != 0 && !af_window_open(s)) {
+                            sess.stats.error = "vision: no memory for the image embeddings";
+                            finish_session(s);
+                            break;
+                        }
+                        // [/AF]
                         if (sess.d_all_img_embeds == nullptr) {
                             if (vision_slab_owner_slot < 0 && scratch_.vision_embed_slab != nullptr &&
                                 sess.total_new_img_tokens <= scratch_.vision_embed_cap) {
@@ -12762,6 +13437,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         vis_cursor.img_list_pos = 0;
                         vis_cursor.embed_offset = 0;
                         vis_cursor.cur          = {};
+                        // [AF:AF_IMG_EMBED_WINDOW]
+                        if (sess.af_win.on()) {
+                            vis_cursor.img_list_pos = static_cast<size_t>(sess.af_win.next_image());
+                            vis_cursor.embed_offset = af_window_row(sess);
+                        }
+                        // [/AF]
                         break;
                     }
                 }
@@ -12780,6 +13461,30 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     bool img_done = remote_vision_
                         ? encode_vision_image(img, dst, main_stream_)
                         : step_pixtral_vision_encode(lt_handle_, *weights_.vision, img, dst, vis_cursor.cur, main_stream_);
+                    // [AF:MEM] a request whose image cannot be encoded ends with an error
+                    if (const std::string why = remote_vision_ ? af_vision_error_ : vis_cursor.cur.af_error; !why.empty()) {
+                        std::fprintf(stderr, "[engine] Request ended, image not encoded: %s\n", why.c_str());
+                        sess.stats.error = "vision: " + why;
+                        finish_session(vis_cursor.slot_id);
+                        vis_cursor = {};
+                        break;
+                    }
+                    // [/AF]
+                    // [AF:AF_IMG_EMBED_WINDOW]
+                    if (img_done && sess.af_win.on()) {
+                        int first = 0;
+                        std::vector<int> idx;
+                        sess.af_win.placed(vis_cursor.embed_offset, first, idx);
+                        if (!idx.empty()) af_upload(sess.d_img_embed_idx_full + first, idx.data(), idx.size() * sizeof(int));
+                        if (sess.af_win.needs(sess.prefill_pos)) {
+                            vis_cursor.img_list_pos++;
+                            vis_cursor.embed_offset = af_window_row(sess);
+                            vis_cursor.cur          = {};
+                        } else {
+                            sess.vision_pending = false;
+                            vis_cursor = {};
+                        }
+                    } else // [/AF]
                     if (img_done) {
                         vis_cursor.embed_offset += n_m;
                         vis_cursor.img_list_pos++;
@@ -12801,9 +13506,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 NC_CUDA_CHECK(cudaMalloc(&sess.d_img_embed_idx_full, sess.req.prompt_ids.size() * sizeof(int)));
                                 sess.owns_img_idx = true;
                             }
-                            NC_CUDA_CHECK(cudaMemcpyAsync(sess.d_img_embed_idx_full, h_img_idx.data(),
-                                                          sess.req.prompt_ids.size() * sizeof(int),
-                                                          cudaMemcpyHostToDevice, main_stream_));
+                            // [AF:ORDERED_UPLOAD]
+                            af_upload(sess.d_img_embed_idx_full, h_img_idx.data(), sess.req.prompt_ids.size() * sizeof(int));
+                            // [/AF]
                             sess.vision_pending = false;
                             vis_cursor = {};
                             break;
@@ -12828,6 +13533,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
 
             if (cur_len > 0) {
+                if (sess.req.af_score) af_score_rows(sess.req, pos, 0, cur_len); // [AF:SCORE] [/AF]
                 if (max_mtp_k > 0 && sess.mtp_synced) {
                     static const bool env_mtp_cache_only_pf = []() {
                         const char* e = std::getenv("NC_MTP_CACHE_ONLY");
@@ -12870,9 +13576,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess.prefill_pos += cur_len;
                 af_tap(sess, false, scratch_.final_hidden, pos + 1, cur_len); // [AF:E2E_TAP] [/AF]
 
+                // [AF:TURN_CKPT] both are 0 or -1 with the knob off
+                const bool af_turn_here = sess.prefill_pos == sess.af_stable_stop || sess.prefill_pos == sess.af_turn_pos;
+                const PrefixKind af_kind = af_turn_here ? PrefixKind::TURN
+                    : (sess.prefill_pos == sess.forced_ckpt_pos ? PrefixKind::FORCED : PrefixKind::INTERMEDIATE);
+                // [/AF]
                 if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
-                    (next_chunk_is_last || (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos)) &&
-                    (sess.prefill_pos % KV_PAGE_TOKENS == 0))
+                    (af_turn_here || // [AF:TURN_CKPT] [/AF]
+                    ((next_chunk_is_last || (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos)) &&
+                    (sess.prefill_pos % KV_PAGE_TOKENS == 0))))
                 {
                     bool straddles_img = false;
                     std::vector<ImageSpanKey> pfx_spans;
@@ -12888,9 +13600,18 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             scratch_.final_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim;
                         publish_global_prefix(pf_slot, sess.committed_tokens, pfx_spans,
                                               chunk_last_h, sess.mtp_synced && (max_mtp_k > 0),
-                                              true, lru_clock++, main_stream_);
+                                              true, lru_clock++, main_stream_, af_kind);
+                        sess.af_published = sess.prefill_pos; // [AF:CANCEL_PROBE] [/AF]
                     }
                 }
+                // [AF:CANCEL_PROBE]
+                if (sess.prefill_pos < prompt_len && af_left(sess)) {
+                    af_publish_partial(pf_slot, scratch_.final_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim);
+                    sess.stats.error = "cancelled";
+                    finish_session(pf_slot);
+                    return;
+                }
+                // [/AF]
             }
 
             if (sess.prefill_pos >= prompt_len) {
@@ -12906,7 +13627,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (paged_kv_enabled_) {
                         publish_global_prefix(pf_slot, sess.committed_tokens, sess.image_spans,
                                               sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
-                                              true, lru_clock++, main_stream_);
+                                              true, lru_clock++, main_stream_, PrefixKind::PROMPT_END);
                     } else {
                         st.save_checkpoint(st.prompt_ckpt, sess.committed_tokens, sess.image_spans,
                                            sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
@@ -12939,6 +13660,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess.t_decode_start = t1;
 
                 sess.stats.generated_tokens = 1;
+                // [AF:PARK]
+                if (const auto& p = sess.af_parked) {
+                    sess.stats.prefill_ms       = p->stats.prefill_ms;
+                    sess.stats.generated_tokens = p->stats.generated_tokens + 1;
+                    sess.t_decode_start         = p->t_decode_start;
+                    if (sess.close_think_next) sess.cur_tok = sess.req.think_budget.close_id();
+                    sess.close_think_next = false;
+                }
+                // [/AF]
                 generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
                 bool keep_going = sess.emit(sess.cur_tok);
                 if (!keep_going || sess.is_stop(sess.cur_tok) || sess.stats.generated_tokens >= sess.req.params.max_tokens) {
@@ -12946,6 +13676,58 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
             }
         };
+
+        // [AF:PREFILL_YIELD]
+        // Call before other work that writes the first `rows` rows of wide_streams
+        auto af_wide_guard = [&](int rows) {
+            rows = std::min(rows, af_wide.len);
+            if (!af_wide.active || rows <= af_wide.saved) return;
+            af_wide_swap(af_wide.saved, rows - af_wide.saved, false);
+            af_wide.saved = rows;
+        };
+        // A slot whose whole remaining prompt can run while the chunk waits, or -1
+        auto af_short_slot = [&]() {
+            for (int k = 0; k < num_slots; ++k) {
+                const int s = (prefill_rr + k) % num_slots;
+                if (!active[s] || active[s]->prefill_done || active[s]->vision_pending || s == af_wide.slot) continue;
+                const int plen = static_cast<int>(active[s]->req.prompt_ids.size());
+                if (plen - active[s]->prefill_pos > std::min(cursor_cap_max, weights_.rt.max_batch_tokens)) continue;
+                if (ensure_slot_kv_pages(s, plen + 2, main_stream_)) return s;
+            }
+            return -1;
+        };
+        // Goes on with the chunk until it is done or something else can run
+        auto af_run_wide = [&]() {
+            const auto& blocks = weights_.blocks;
+            const int n_blocks = static_cast<int>(blocks.size());
+            auto& sess = *active[af_wide.slot];
+            if (af_wide.saved > 0) af_wide_swap(0, af_wide.saved, true);
+            af_wide.saved = 0;
+            const int* img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + af_wide.pos) : nullptr;
+            for (int q = 0; ; ++q) {
+                int end = std::min(n_blocks, af_wide.next_block + (cnt_decoding > 0 ? 1 : std::max(1, static_cast<int>(af(AF_PREFILL_YIELD)))));
+                // Never stop between a no-FFN GDP block and the SMQA block behind it (same rule as the prefill cursor)
+                if (end < n_blocks && blocks[end - 1].spec.ffn == FfnType::NONE && blocks[end].spec.mixer == MixerType::SPARSE_MQA) ++end;
+                forward_trunk_range(scratch_.d_tokens, af_wide.len, af_wide.next_block, end, scratch_.wide_streams, false,
+                                    scratch_.final_hidden, img_idx, sess.d_all_img_embeds, af_wide.slot);
+                af_wide.next_block = end;
+                if (end >= n_blocks) break;
+                if (cnt_decoding > 0) return;
+                // One group runs and the next one is queued, so the GPU never waits for this thread
+                cudaEvent_t& mine = af_wide_ev.ev[q & 1];
+                if (!mine) NC_CUDA_CHECK(cudaEventCreateWithFlags(&mine, cudaEventDisableTiming | cudaEventBlockingSync));
+                NC_CUDA_CHECK(cudaEventRecord(mine, main_stream_));
+                if (q > 0) NC_CUDA_CHECK(cudaEventSynchronize(af_wide_ev.ev[(q - 1) & 1]));
+                if (stop_flag.load(std::memory_order_relaxed) || pending_requests_.load(std::memory_order_relaxed) > 0 ||
+                    af_left(sess) || af_short_slot() >= 0) return;
+            }
+            const AfWideChunk done = af_wide;
+            af_wide = {};
+            // Other work may have used the token buffer
+            af_upload(scratch_.d_tokens, sess.req.prompt_ids.data() + done.pos, static_cast<size_t>(done.len) * sizeof(int), /*upstream_async=*/false);
+            finish_single_prefill_chunk(done.slot, scratch_.d_tokens, done.pos, done.len, done.next_last);
+        };
+        // [/AF]
 
         // 2.1 Resume an in-progress PrefillCursor if one exists
         if (!ran_adm_quantum && pf_cursor.active && !active[pf_cursor.slot_id]) {
@@ -13009,7 +13791,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         const double e = (q_ms - env_pf_cur_f) / (v2_pred_ms - env_pf_cur_f);
                         const double adj = std::clamp(1.0 + 0.25 * (e - 1.0), 0.80, 1.25);
                         for (int c = 0; c < 3; ++c) {
-                            if (v2_cls_cnt[c] > 0) cls_r_upd[c] = std::clamp(cls_r_upd[c] * adj, 0.40, 2.50);
+                            if (v2_cls_cnt[c] > 0) cls_r_upd[c] = std::clamp(cls_r_upd[c] * adj, 0.40, af_pf_r_max); // [AF:AF_PF_CURSOR_TP2]
                         }
                     }
                     if (env_pf_cur_log) {
@@ -13039,7 +13821,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             env_packed_prefill && (max_mtp_k == 0 || env_mtp_cache_only_pf_g))
         {
             const int mixed_packed_cap = (env_packed_max_rows_mixed_raw > 0)
-                ? env_packed_max_rows_mixed_raw : (is_fitq2_tp4_sched ? 512 : 1024);
+                ? env_packed_max_rows_mixed_raw : ((is_fitq2_tp4_sched || af_pf_tp2) ? 512 : 1024); // [AF:AF_PF_CURSOR_TP2]
             const int eff_packed_max_rows = std::min(
                 (cnt_decoding > 0) ? std::min(mixed_packed_cap, env_packed_max_rows) : env_packed_max_rows,
                 (scratch_.ffn_inter_rows > 0) ? scratch_.ffn_inter_rows : env_packed_max_rows);
@@ -13054,6 +13836,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int pos = sess.prefill_pos;
                 int rem = prompt_len - pos;
                 if (rem <= 0 || rem > env_packed_max_lane) continue;
+                if (pos < sess.af_stable_stop || sess.af_parked) continue; // [AF:TURN_CKPT] stops there first [/AF]
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;
                 if (packed_rows + rem > eff_packed_max_rows) continue;
@@ -13093,11 +13876,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     row_off += rem;
                 }
 
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    scratch_.d_tokens, h_pf_tokens.data(),
-                    static_cast<size_t>(packed_rows) * sizeof(int),
-                    cudaMemcpyHostToDevice, main_stream_));
+                // [AF:ORDERED_UPLOAD]
+                af_upload(scratch_.d_tokens, h_pf_tokens.data(), static_cast<size_t>(packed_rows) * sizeof(int));
+                // [/AF]
 
+                af_wide_guard(packed_rows); // [AF:PREFILL_YIELD] [/AF]
                 forward_trunk_lanes(scratch_.d_tokens, pf_lanes.data(), B_pf, packed_rows,
                                     false, scratch_.final_hidden, /*allow_graph=*/false);
                 if (packed_rows >= 256) {
@@ -13108,6 +13891,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         NC_CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
                     }
                 }
+
+                // [AF:SCORE] in front of the drafter pass, which overwrites final_hidden on rank 1
+                for (int l = 0; l < B_pf; ++l) {
+                    auto& rq = active[packed_slots[l]]->req;
+                    if (rq.af_score) af_score_rows(rq, pf_lanes[l].start_pos, pf_lanes[l].row0, pf_lanes[l].rows);
+                }
+                // [/AF]
 
                 // Mixed cold + partial-hit MTP cache-only update (handles 1-token cold prompts & saved prev_chunk_h!)
                 if (max_mtp_k > 0) {
@@ -13153,10 +13943,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         mtp_row_off += n_mtp;
                     }
                     if (mtp_row_off > 0) {
-                        NC_CUDA_CHECK(cudaMemcpyAsync(
-                            scratch_.d_tokens, h_mtp_tokens.data(),
-                            static_cast<size_t>(mtp_row_off) * sizeof(int),
-                            cudaMemcpyHostToDevice, main_stream_));
+                        // [AF:ORDERED_UPLOAD]
+                        af_upload(scratch_.d_tokens, h_mtp_tokens.data(), static_cast<size_t>(mtp_row_off) * sizeof(int));
+                        // [/AF]
                         forward_mtp_cache_only_lanes(
                             scratch_.d_tokens, scratch_.mtp_prev_h,
                             mtp_lanes.data(), static_cast<int>(mtp_lanes.size()), mtp_row_off,
@@ -13198,7 +13987,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (paged_kv_enabled_) {
                         publish_global_prefix(s, sess.committed_tokens, sess.image_spans,
                                               sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
-                                              true, lru_clock++, main_stream_);
+                                              true, lru_clock++, main_stream_, PrefixKind::PROMPT_END);
                     } else {
                         st.save_checkpoint(st.prompt_ckpt, sess.committed_tokens, sess.image_spans,
                                            sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
@@ -13247,7 +14036,23 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         // 2.3 Single-slot chunked prefill (starts resumable PrefillCursor under active decode; unsplit 4K when idle!)
         int pf_slot = -1;
-        if (!ran_adm_quantum && !ran_packed_prefill && !pf_cursor.active && can_run_adm) {
+        // [AF:PREFILL_YIELD]
+        if (af_wide.active && !ran_adm_quantum && !ran_packed_prefill && can_run_adm) {
+            pf_slot = af_short_slot();
+            if (pf_slot >= 0) {
+                prefill_rr = (pf_slot + 1) % num_slots;
+            } else {
+                const auto t0 = std::chrono::steady_clock::now();
+                af_run_wide();
+                af_worked = true;
+                if (cnt_decoding > 0) {
+                    NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                    adm_credit_ms -= std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+            }
+        }
+        // [/AF]
+        if (!af_wide.active && /* [AF:PREFILL_YIELD] [/AF] */ !af_worked && !ran_adm_quantum && !ran_packed_prefill && !pf_cursor.active && can_run_adm) {
             // Round 28 Bet 1 (Guard 5): Under active decode, prioritize waiting short prompts ahead of long chunks
             if (cnt_decoding > 0 && use_pf_cur_v2) {
                 for (int k = 0; k < num_slots; ++k) {
@@ -13262,6 +14067,23 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
             }
+            // [AF:PREFILL_ORDER]
+            if (pf_slot < 0 && af(AF_PREFILL_ORDER)) {
+                std::vector<PrefillCand> fits, all;
+                const auto now = std::chrono::steady_clock::now();
+                for (int s = 0; s < num_slots; ++s) {
+                    if (!active[s] || active[s]->prefill_done || active[s]->vision_pending) continue;
+                    const int rem = static_cast<int>(active[s]->req.prompt_ids.size()) - active[s]->prefill_pos;
+                    all.push_back({s, rem, std::chrono::duration<double>(now - active[s]->t_prefill_start).count()});
+                    const int pages = !paged_kv_enabled_ ? 0
+                        : pages_for_tokens(static_cast<int64_t>(active[s]->prefill_pos) + std::min(rem, KV_PAGE_TOKENS) + 2, kv_pool_.page_tokens())
+                          - static_cast<int>(kv_pool_.slot_pages[s].size());
+                    if (pages <= kv_pool_.free_page_count() ||
+                        pages <= kv_pool_.free_page_count() + reclaimable_pages(af_pool_view(), af_prefix_views(false))) fits.push_back(all.back());
+                }
+                pf_slot = pick_prefill(fits.empty() ? all : fits);
+            }
+            // [/AF]
             if (pf_slot < 0) {
                 for (int k = 0; k < num_slots; ++k) {
                     int s = (prefill_rr + k) % num_slots;
@@ -13276,7 +14098,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         if (pf_slot >= 0) {
             auto& sess = *active[pf_slot];
             int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
-            const bool use_cursor_now = (cnt_decoding > 0) && env_prefill_cursor;
+            const bool use_cursor_now = (cnt_decoding > 0) && env_prefill_cursor && !af_wide.active; // [AF:PREFILL_YIELD] the chunk needs its buffer [/AF]
             int chunk_sz = use_cursor_now
                 ? std::min(env_prefill_mixed_chunk, std::min(cursor_cap_max, weights_.rt.max_batch_tokens))
                 : weights_.rt.max_batch_tokens;
@@ -13320,13 +14142,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (rem_plan > env_prefill_cursor_min_len && bucket_max >= env_prefill_cursor_min_len) {
                     const int n_blocks_dp = static_cast<int>(weights_.blocks.size());
-                    const double est_dec_ms = (q_bucket == 0) ? 34.5 : ((q_bucket == 1) ? 47.0 : 55.0);
+                    const double est_dec_ms = (af_pf_tp2 && af_dec_ema_ms > 0.0) ? af_dec_ema_ms // [AF:AF_PF_CURSOR_TP2]
+                        : ((q_bucket == 0) ? 34.5 : ((q_bucket == 1) ? 47.0 : 55.0));
                     const double max_sl_lim = (q_bucket == 0) ? eff_cap : (eff_cap + 0.5);
                     double sim_r_base[3] = {
                         std::clamp(pf_cls_r[0], 0.85, 1.15),
                         std::clamp(pf_cls_r[1], 0.85, 1.15),
                         std::clamp(pf_cls_r[2], 0.85, 1.15)
                     };
+                    for (int c = 0; c < 3 && af_pf_tp2; ++c) sim_r_base[c] = pf_cls_r[c]; // [AF:AF_PF_CURSOR_TP2]
                     struct ChunkEval { int t; double rob_wall; double max_sl; };
                     std::vector<ChunkEval> eval_cache;
                     eval_cache.reserve(40);
@@ -13453,12 +14277,25 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (aligned_end > prompt_len) aligned_end = prompt_len;
                 cur_len = std::max(1, std::min(chunk_sz, aligned_end - pos));
             }
+            // [AF:TURN_CKPT]
+            int af_target = prompt_len;
+            if (af(AF_TURN_CKPT) && paged_kv_enabled_ && cur_len > 0) {
+                if (pos < sess.af_stable_stop) af_target = sess.af_stable_stop;
+                int len = std::min(cur_len, af_target - pos);
+                if (!used_lookahead_plan && !use_balanced_pf && !use_pf_cur_v2) {
+                    len = next_prefill_chunk_len(pos, af_target, chunk_sz, sess.af_turn_pos);
+                } else if (pos < sess.af_turn_pos && pos + len > sess.af_turn_pos) {
+                    len = sess.af_turn_pos - pos;
+                }
+                if (len != cur_len) { cur_len = len; used_lookahead_plan = false; }
+            }
+            // [/AF]
             if (!used_lookahead_plan) {
                 if (sess.forced_ckpt_pos > pos && pos + cur_len > sess.forced_ckpt_pos) {
                     cur_len = sess.forced_ckpt_pos - pos;
                 }
                 next_chunk_is_last = (pos + cur_len < prompt_len) &&
-                                     ((prompt_len - (pos + cur_len)) <= chunk_sz);
+                                     ((af_target - (pos + cur_len)) <= chunk_sz); // [AF:TURN_CKPT] prompt_len upstream [/AF]
             }
 
             if (cur_len > 0) {
@@ -13481,13 +14318,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
             }
 
+            af_worked = cur_len > 0 || remaining <= 0; // [AF:KV_TXN] [/AF]
             const bool start_small_cursor =
                 use_cursor_now && use_pf_cur_v2 && env_pf_cur_small &&
                 (cur_len > 0) && (cur_len < env_prefill_cursor_min_len);
             if (use_cursor_now && (cur_len >= env_prefill_cursor_min_len || start_small_cursor)) {
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    scratch_.cursor_d_tokens, sess.req.prompt_ids.data() + pos,
-                    static_cast<size_t>(cur_len) * sizeof(int), cudaMemcpyHostToDevice, main_stream_));
+                // [AF:ORDERED_UPLOAD]
+                af_upload(scratch_.cursor_d_tokens, sess.req.prompt_ids.data() + pos, static_cast<size_t>(cur_len) * sizeof(int));
+                // [/AF]
                 const int n_blocks = static_cast<int>(weights_.blocks.size());
                 double init_blk_ms = std::max(0.5, 8.0 * (static_cast<double>(cur_len) / 1024.0));
                 double v2_pred_ms = 0.0;
@@ -13537,7 +14375,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         const double e = (q_ms - env_pf_cur_f) / (v2_pred_ms - env_pf_cur_f);
                         const double adj = std::clamp(1.0 + 0.25 * (e - 1.0), 0.80, 1.25);
                         for (int c = 0; c < 3; ++c) {
-                            if (v2_cls_cnt[c] > 0) cls_r_upd[c] = std::clamp(cls_r_upd[c] * adj, 0.40, 2.50);
+                            if (v2_cls_cnt[c] > 0) cls_r_upd[c] = std::clamp(cls_r_upd[c] * adj, 0.40, af_pf_r_max); // [AF:AF_PF_CURSOR_TP2]
                         }
                     }
                     if (env_pf_cur_log) {
@@ -13557,14 +14395,28 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         std::fflush(stderr);
                     }
                 }
+            // [AF:PREFILL_YIELD]
+            } else if (!af_wide.active && idle_chunk_path(cur_len, cursor_cap_max, seq_takes_chunk(cur_len, true, false, scratch_.wide_streams,
+                                                          scratch_.final_hidden), af(AF_PREFILL_YIELD)) == IdleChunk::SPLIT) {
+                af_upload(scratch_.d_tokens, sess.req.prompt_ids.data() + pos, cur_len * sizeof(int), /*upstream_async=*/false);
+                af_wide.active    = true;
+                af_wide.next_last = next_chunk_is_last;
+                af_wide.slot      = pf_slot;
+                af_wide.pos       = pos;
+                af_wide.len       = cur_len;
+                af_run_wide();
+                if (cnt_decoding > 0) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+            // [/AF]
             } else if (cur_len > 0) {
-                NC_CUDA_CHECK(cudaMemcpy(
-                    scratch_.d_tokens, sess.req.prompt_ids.data() + pos,
-                    cur_len * sizeof(int), cudaMemcpyHostToDevice));
+                af_wide_guard(cur_len); // [AF:PREFILL_YIELD] [/AF]
+                // [AF:ORDERED_UPLOAD]
+                af_upload(scratch_.d_tokens, sess.req.prompt_ids.data() + pos, cur_len * sizeof(int), /*upstream_async=*/false);
+                // [/AF]
                 const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
                 forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                               chunk_img_idx, sess.d_all_img_embeds, pf_slot);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, cur_len, next_chunk_is_last);
+                af_pace(); // [AF:CANCEL_PROBE] [/AF]
             } else {
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, 0, false);
             }
@@ -13579,11 +14431,25 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (active[s] && active[s]->prefill_done) {
                 if (slots_[s].cur_pos + 1 >= slots_[s].max_seq_len) {
                     finish_session(s);
+                    af_worked = true; // [AF:KV_TXN]
+                } else if (af(AF_KV_TXN) && !ensure_slot_kv_pages(s, slots_[s].cur_pos + 2, main_stream_)) {
+                    continue;         // no page for the next row: wait until another session gives one back [/AF]
                 } else {
                     dec_slots.push_back(s);
                 }
             }
         }
+        // [AF:KV_TXN] each prompt gets a turn before the pool counts as exhausted
+        if (!dec_slots.empty() || af_worked || ran_adm_quantum) {
+            af_idle_rounds = 0;
+        } else if (af(AF_KV_TXN)) {
+            adm_credit_ms = std::max(adm_credit_ms, 0.0);
+            if (++af_idle_rounds > num_slots + 1) {
+                af_break_stall();
+                af_idle_rounds = 0;
+            }
+        }
+        // [/AF]
         if (dec_slots.empty()) continue;
 
         const int B = static_cast<int>(dec_slots.size());
@@ -13591,6 +14457,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const int D = weights_.cfg.dim;
         const size_t dim_bytes = static_cast<size_t>(D) * sizeof(__nv_bfloat16);
         const bool has_mxfp4_draft = (weights_.lm_head_draft.data != nullptr);
+        af_wide_guard(std::max(128, scratch_.max_win_slots)); // [AF:PREFILL_YIELD] more than a decode step uses [/AF]
 
         // Runtime A/B knobs (read once at first decode tick; safe defaults for production!)
         static const bool env_use_pca = []() {
@@ -13690,6 +14557,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             return std::max(0.05f, target_temp * sc);
         };
+        // [AF:AF_DRAFT_CAL_ALL] The proposal of the chain, step and v5 paths. The arena stores the resulting q, so any value
+        // here keeps the output distribution exact.
+        const bool af_draft_cal = is_fitq2_tp2_dec && af(AF_DRAFT_CAL_ALL) != 0;
+        auto af_path_draft_temp = [&](float target_temp, int d) -> float {
+            return af_draft_cal ? compute_draft_temp(target_temp, d) : std::max(0.05f, target_temp * env_draft_temp_d[d]);
+        };
+        const float af_path_minp_cap = af_draft_cal ? 0.01f : 0.002f;
+        // [/AF]
         static const int env_fitq2_pca_kloc = []() {
             const char* e = std::getenv("NC_FITQ2_PCA_KLOC");
             return e ? std::atoi(e) : 1024; // 1024/rank x 2 ranks = 2048 global shortlist (exact match to TP=4 512x4; avoids +1-2.5ms rerank tax!)
@@ -13790,7 +14665,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 depth_in, max_mtp_k, device_.is_spark, can_use_pca, has_mxfp4_draft,
                 env_pca_max_b, weights_.pca_draft_head.rank, env_pca_k, env_mtp_cache_only, used_k,
                 weights_.cfg.is_flash() && tp_.active(),
-                weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() == 4);
+                weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() == 4,
+                is_fitq2_tp2_dec && af(AF_ALLOC_TP2_CAL) != 0);
         } else if (env_alloc_v2) {
             allocate_multi_stream_depths_v2(
                 depth_in, max_mtp_k, device_.is_spark, can_use_pca, has_mxfp4_draft,
@@ -13813,6 +14689,30 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const char* e = std::getenv("NC_FLASH_V5_ADAPTIVE_K4");
             return e ? (std::atoi(e) != 0) : true;
         }();
+
+        // [AF:AF_MULTI] What the fused multi lane graph may take besides sampled lanes with an MTP draft
+        const int  af_mix    = is_fitq2_tp2_dec ? static_cast<int>(af(AF_MULTI_MIXED)) : 0; // 1 context, 2 copy, 4 greedy
+        const bool af_k0_on  = is_fitq2_tp2_dec && af(AF_MULTI_K0) != 0;
+        const bool af_b8_tp2 = is_fitq2_tp2_dec && af(AF_MULTI_B8_TP2) != 0;
+        if (af_b8_tp2 && B >= 5 && B <= 8 && is_flash_tp_srv && can_use_pca && tp4_graph_dedup_warmed_ && max_mtp_k > 0) {
+            // The host allocator may plan no draft for some of 5 to 8 lanes, which would close the graph for all of them.
+            // The graph picks depths itself, so ask for one token wherever the lane can take it.
+            bool ok = true;
+            for (int b = 0; b < B && ok; ++b) {
+                const auto& ss = *active[dec_slots[b]];
+                ok = !ss.req.tool_header.active() && ss.mtp_synced && slots_[dec_slots[b]].mtp_hidden_synced &&
+                     (use_stochastic_spec[b] || (af_mix & 4) != 0) && (!ss.close_think_next || af_k0_on) &&
+                     (depth_in[b].copy_k == 0 || used_k[b] == 0 || ((af_mix & 2) != 0 && used_k[b] <= 3)) &&
+                     (depth_in[b].kv_headroom >= 1 || af_k0_on);
+            }
+            for (int b = 0; b < B && ok; ++b) {
+                if (used_k[b] == 0 && depth_in[b].kv_headroom >= 1 && !active[dec_slots[b]]->close_think_next) {
+                    used_k[b] = 1;
+                    depth_in[b].copy_k = 0; // the allocator turned the copy down
+                }
+            }
+        }
+        // [/AF]
 
         int max_gpu_draft_k = 0;
         bool any_spec = false;
@@ -13876,7 +14776,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             return e ? (std::atoi(e) != 0) : true;
         }();
         const bool is_fitq2_tp4_dec = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
-        const int v7_multi_max_b = (is_fitq2_tp4_dec && env_v7_fused_multi_b8) ? 8 : 4;
+        const int v7_multi_max_b = ((is_fitq2_tp4_dec && env_v7_fused_multi_b8) || af_b8_tp2) ? 8 : 4; // [AF:AF_MULTI_B8_TP2]
         bool can_v7_fused_multi =
             env_v7_fused_multi && !env_pv_telemetry && env_block_verify &&
             is_flash_tp_srv && (B >= 2 && B <= v7_multi_max_b) && can_use_pca &&
@@ -13884,10 +14784,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             tp4_mtp_graph_enabled_ && tp4_trunk_graph_enabled_ &&
             enable_dist_stoch_verify_ && tp4_graph_dedup_warmed_ &&
             (env_stop_gate_pmax <= 0.0f);
+        // [AF:AF_MULTI] Lane kind inside the fused graph (nc::afm::KIND_*), -1 = the lane keeps the batch out of it
+        auto af_lane_kind = [&](int b) -> int {
+            if (!active[dec_slots[b]]->mtp_synced || !slots_[dec_slots[b]].mtp_hidden_synced) return -1;
+            const int g = use_stochastic_spec[b] ? 0 : afm::KIND_GREEDY;
+            if (g != 0 && (af_mix & 4) == 0) return -1;
+            if (used_copy_draft[b]) return ((af_mix & 2) != 0 && used_k[b] <= 3) ? (afm::KIND_COPY | g) : -1;
+            if (used_k[b] >= 1) return afm::KIND_MTP | g;
+            return af_k0_on ? (afm::KIND_PLAIN | g) : -1;
+        };
+        // [/AF]
         if (can_v7_fused_multi) {
             for (int b = 0; b < B; ++b) {
                 if (used_copy_draft[b] || !use_stochastic_spec[b] || used_k[b] < 1 ||
                     !slots_[dec_slots[b]].mtp_hidden_synced) {
+                    if (af_lane_kind(b) >= 0) continue; // [AF:AF_MULTI]
                     can_v7_fused_multi = false;
                     break;
                 }
@@ -13899,6 +14810,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             can_use_pca && weights_.pca_draft_head.enabled && (weights_.pca_draft_head.rank == 256) &&
             tp4_mtp_graph_enabled_ && enable_dist_stoch_verify_ && (env_stop_gate_pmax <= 0.0f);
 
+        // [AF:AF_KV_RESERVE_FIX] Draft tokens each lane has pages for. The graphs pick depths on the GPU and would otherwise
+        // write rows past the reserved pages when the pool runs dry.
+        const bool af_res_fix = af(AF_KV_RESERVE_FIX) != 0;
+        std::vector<int> af_k_res(B, 99);
+        // [/AF]
         if (paged_kv_enabled_) {
             const int v6_k_res    = is_fitq2_tp2_dec ? 5 : 4;
             const int multi_k_res = is_fitq2_tp2_dec ? 4 : 3;
@@ -13911,7 +14827,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (!ensure_slot_kv_pages(s, pos_before[b] + k_need + 2, main_stream_)) {
                     if (k_need > used_k[b] && ensure_slot_kv_pages(s, pos_before[b] + used_k[b] + 2, main_stream_)) {
                         // Fall back to non-expanded used_k[b]
+                        if (af_res_fix) af_k_res[b] = used_k[b]; // [AF:AF_KV_RESERVE_FIX]
                     } else {
+                        if (af_res_fix) can_v7_fused_multi = false; // [AF:AF_KV_RESERVE_FIX]
                         used_k[b] = 0;
                         gpu_drafted_k[b] = 0;
                         lane_k_sparse[b] = 0;
@@ -13919,6 +14837,17 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
             }
+            // [AF:KV_TXN] the fused graphs choose the depth on the GPU, up to kv_headroom, so it must not pass the held pages
+            if (af(AF_KV_TXN)) {
+                for (int b = 0; b < B; ++b) {
+                    const int room = held_page_headroom(static_cast<int>(kv_pool_.slot_pages[dec_slots[b]].size()),
+                                                        kv_pool_.page_tokens(), pos_before[b]);
+                    depth_in[b].kv_headroom = std::min(depth_in[b].kv_headroom, room);
+                    // A plain lane never drafts (AF_MULTI_K0) and needs the pages of its one row only, which it has
+                    if (used_k[b] < 1 && af_lane_kind(b) < 0) can_v7_fused_multi = false;
+                }
+            }
+            // [/AF]
             max_gpu_draft_k = 0;
             any_spec = false;
             any_sparse_draft = false;
@@ -13962,6 +14891,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool all_gpu_drafts_synced = true;
         bool ran_fused_cond_b1 = false;
         bool ran_fused_multi   = false;
+        int32_t af_ran_flags   = 0;  // [AF:AF_MULTI] flags and lane kinds of the graph that ran
+        int32_t af_ran_kind[8] = {}; // [AF:AF_MULTI]
 
         // Round 6 Bet #2: Zero-Sync 4-Rank CUDA 13 Conditional Super-Graph (1 TCP hop, 0 mid-chain syncs!)
         // Executes MTP(d=0..3) + GPU IF/SWITCH stopping-time gate + TRUNK+VERIFY(R=2..5) inside ONE graph!
@@ -14017,6 +14948,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (env_cond_fixed_k >= 1 && env_cond_fixed_k <= k_cap_v6) {
                 k_max_c = std::min(env_cond_fixed_k, depth_in[0].kv_headroom);
             }
+            k_max_c = std::min(k_max_c, af_k_res[0]); // [AF:AF_KV_RESERVE_FIX]
             const bool long_ctx_c = (pos_before[0] + 2 > dsa_topk) || (mtp_base_pos[0] + 1 > dsa_topk);
             if (!long_ctx_c) {
                 // Clamp k_max_c so neither trunk (pos_before + k + 1) nor MTP (mtp_base_pos + k) crosses 2048!
@@ -14116,6 +15048,29 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             for (int b = 0; b < B; ++b) {
                 int km = std::min(multi_k_cap, depth_in[b].kv_headroom);
                 if (env_multi_fixed_k >= 1 && env_multi_fixed_k <= 3) km = std::min(env_multi_fixed_k, depth_in[b].kv_headroom);
+                km = std::min(km, af_k_res[b]); // [AF:AF_KV_RESERVE_FIX]
+                // [AF:AF_MULTI_MIXED] The long context graph treats every row by its own length, so one lane past dsa_topk
+                // selects it for the batch and no lane needs a depth limit at the boundary.
+                const int af_kd = (af_mix != 0 || af_k0_on) ? af_lane_kind(b) : 0;
+                const int af_kk = af_kd & afm::KIND_MASK;
+                if (af_kd < 0) { ok_multi = false; break; }
+                if (af_kk != afm::KIND_MTP) km = used_k[b]; // fixed depth: copy length or 0
+                if ((af_mix & 1) != 0) {
+                    const bool l = (pos_before[b] + km + 1 > dsa_topk) || (mtp_base_pos[b] + std::max(1, km) > dsa_topk);
+                    (l ? any_long : any_short) = true;
+                    if (km < 1 && af_kk == afm::KIND_MTP) ok_multi = false;
+                    k_max_m[b] = km;
+                    continue;
+                }
+                if (af_kk != afm::KIND_MTP) {
+                    const bool l0 = pos_before[b] + 1 > dsa_topk, l1 = pos_before[b] + km + 1 > dsa_topk;
+                    const bool l2 = mtp_base_pos[b] + 1 > dsa_topk;
+                    if (l0 != l1 || l0 != l2) ok_multi = false;
+                    (l0 ? any_long : any_short) = true;
+                    k_max_m[b] = km;
+                    continue;
+                }
+                // [/AF]
                 bool is_l = (pos_before[b] + 2 > dsa_topk) || (mtp_base_pos[b] + 1 > dsa_topk);
                 if (is_l) {
                     any_long = true;
@@ -14127,7 +15082,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (km < 1) ok_multi = false;
                 k_max_m[b] = km;
             }
-            if (any_long && any_short) ok_multi = false; // Landmine #13: never mix <=2048 & >2048 lanes!
+            if (any_long && any_short && (af_mix & 1) == 0) ok_multi = false; // Landmine #13: never mix <=2048 & >2048 lanes!
 
             if (ok_multi) {
                 static const float env_b8_cliff = []() {
@@ -14174,6 +15129,27 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 mcfg.cost_k4_ms      = (B == 2) ? 3.20f : 3.00f;
                 mcfg.q_k4_thresh     = 0.60f;
                 mcfg.cliff_16_ms     = (B >= 5 && is_fitq2_tp4_dec) ? env_b8_cliff : 0.0f;
+                // [AF:AF_MULTI]
+                if (af_b8_tp2 && B >= 5) {
+                    const int64_t r_tps = (B == 5) ? af(AF_MULTI_B8_RHO5) : ((B == 6) ? af(AF_MULTI_B8_RHO6)
+                                         : ((B == 7) ? af(AF_MULTI_B8_RHO7) : af(AF_MULTI_B8_RHO8)));
+                    mcfg.rho         = 1e-3f * static_cast<float>(r_tps) * env_multi_rho_scale;
+                    mcfg.cost_k2_ms  = 1e-3f * static_cast<float>(af(AF_MULTI_B8_C2_US));
+                    mcfg.cost_k3_ms  = 1e-3f * static_cast<float>(af(AF_MULTI_B8_C3_US));
+                    mcfg.cliff_16_ms = 1e-3f * static_cast<float>(af(AF_MULTI_B8_CLIFF_US));
+                }
+                mcfg.af_cost_k1_ms = 1e-3f * static_cast<float>(af(AF_MULTI_K0_C1_US));
+                mcfg.af_flags      = af_multi_graph_flags();
+                mcfg.af_lanes      = std::min(num_slots, afm::MAX_LANES);
+                for (int b = 0; b < B && (af_mix != 0 || af_k0_on); ++b) {
+                    mcfg.af_kind[b] = af_lane_kind(b);
+                    if (mcfg.af_kind[b] != afm::KIND_MTP) mcfg.af_flags |= afm::F_ACTIVE;
+                    if (used_copy_draft[b]) {
+                        mcfg.af_copy_k[b] = used_k[b];
+                        for (int i = 0; i < used_k[b] && i < 4; ++i) mcfg.af_copy_tok[b][i] = verify_window[b][i + 1];
+                    }
+                }
+                // [/AF]
 
                 int32_t m_sids[8] = {}, m_pos[8] = {}, m_itoks[8] = {};
                 for (int b = 0; b < B; ++b) {
@@ -14203,6 +15179,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     B, m_sids, m_pos, m_itoks, any_long, has_mxfp4_draft, pca_loc_k, mcfg);
                 if (ran_fused_multi) {
                     for (int b = 0; b < B; ++b) gpu_draft_synced_mask |= (1u << b);
+                    af_ran_flags = mcfg.af_flags;                                      // [AF:AF_MULTI]
+                    for (int b = 0; b < B; ++b) af_ran_kind[b] = mcfg.af_kind[b];      // [AF:AF_MULTI]
                 }
             }
         }
@@ -14214,7 +15192,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 const int s0 = dec_slots[0];
                 auto& sess0  = *active[s0];
                 const auto& params0 = sess0.req.params;
-                const int kv_hr = depth_in[0].kv_headroom;
+                const int kv_hr = std::min(depth_in[0].kv_headroom, af_k_res[0]); // [AF:AF_KV_RESERVE_FIX]
                 const int max_valid_adap = mtp_base_pos[0] + 4;
                 const int min_valid_adap = mtp_base_pos[0] + 1;
                 const bool crossing_2048_adap = (max_valid_adap > weights_.cfg.dsa_topk) && (min_valid_adap <= weights_.cfg.dsa_topk);
@@ -14236,9 +15214,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         dd.out_win_idx  = d_abs + 1;
                         dd.logical_lane = 0;
                         dd.draft_depth  = d_abs;
-                        dd.temperature  = std::max(0.05f, params0.temperature * env_draft_temp_d[d_abs]);
+                        dd.temperature  = af_path_draft_temp(params0.temperature, d_abs); // [AF:AF_DRAFT_CAL_ALL]
                         dd.min_p        = (env_draft_minp_d[d_abs] >= 0.0f) ? env_draft_minp_d[d_abs]
-                                          : ((params0.min_p > 0.0f) ? std::min(params0.min_p, 0.002f) : 0.002f);
+                                          : ((params0.min_p > 0.0f) ? std::min(params0.min_p, af_path_minp_cap) : 0.002f);
                         dd.greedy       = 0;
                         dd.rng_key      = params0.seed;
                         dd.rng_step     = lane_rng_step[0];
@@ -14456,11 +15434,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             dd.logical_lane = b;
                             dd.draft_depth  = d;
                             dd.temperature  = use_stochastic_spec[b]
-                                ? std::max(0.05f, params.temperature * env_draft_temp_d[d])
+                                ? af_path_draft_temp(params.temperature, d) // [AF:AF_DRAFT_CAL_ALL]
                                 : params.temperature;
                             dd.min_p        = use_stochastic_spec[b]
                                 ? ((env_draft_minp_d[d] >= 0.0f) ? env_draft_minp_d[d]
-                                   : ((params.min_p > 0.0f) ? std::min(params.min_p, 0.002f) : 0.002f))
+                                   : ((params.min_p > 0.0f) ? std::min(params.min_p, af_path_minp_cap) : 0.002f))
                                 : params.min_p;
                             dd.greedy       = use_stochastic_spec[b] ? 0 : 1;
                             dd.rng_key      = params.seed;
@@ -14521,11 +15499,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         dd.logical_lane = b;
                         dd.draft_depth  = d;
                         dd.temperature  = use_stochastic_spec[b]
-                            ? std::max(0.05f, params.temperature * env_draft_temp_d[d])
+                            ? af_path_draft_temp(params.temperature, d) // [AF:AF_DRAFT_CAL_ALL]
                             : params.temperature;
                         dd.min_p        = use_stochastic_spec[b]
                             ? ((env_draft_minp_d[d] >= 0.0f) ? env_draft_minp_d[d]
-                               : ((params.min_p > 0.0f) ? std::min(params.min_p, 0.002f) : 0.002f))
+                               : ((params.min_p > 0.0f) ? std::min(params.min_p, af_path_minp_cap) : 0.002f))
                             : params.min_p;
                         dd.greedy       = use_stochastic_spec[b] ? 0 : 1;
                         dd.rng_key      = params.seed;
@@ -14624,7 +15602,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         NC_CUDA_CHECK(cudaGraphDestroy(graph));
                         mit = mtp_draft_graphs_.emplace(mkey, exec).first;
                     }
-                    NC_CUDA_CHECK(cudaGraphLaunch(mit->second, main_stream_));
+                    af_launch_graph(mit->second); // [AF:RDMA_ORDER] [/AF]
                 } else {
                     bool all_greedy_d = true;
                     for (int ai = 0; ai < B_d; ++ai) {
@@ -14905,7 +15883,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 NC_CUDA_CHECK(cudaGraphDestroy(graph));
                 eit = ext_trunk_graphs_.emplace(ekey, exec).first;
             }
-            NC_CUDA_CHECK(cudaGraphLaunch(eit->second, main_stream_));
+            af_launch_graph(eit->second); // [AF:RDMA_ORDER] [/AF]
             for (int l = 0; l < B; ++l) {
                 auto& st = slots_[verify_lanes[l].slot_id];
                 st.cur_pos += verify_lanes[l].rows;
@@ -15078,10 +16056,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             int cur_r0 = 0;
             max_gpu_draft_k = 0;
             for (int b = 0; b < B; ++b) {
-                const int ck = std::max(1, std::min(k_max_m_rb, scratch_.h_pin_chosen_k[b]));
+                const int ck = std::max((af_ran_flags & afm::F_K0) ? 0 : 1, std::min(k_max_m_rb, scratch_.h_pin_chosen_k[b])); // [AF:AF_MULTI_K0]
                 used_k[b]            = ck;
                 gpu_drafted_k[b]     = ck;
                 lane_k_sparse[b]     = ck;
+                // [AF:AF_MULTI] The depth 0 wave wrote one MTP cache row for every lane, whatever the lane verified.
+                if ((af_ran_kind[b] & afm::KIND_MASK) != afm::KIND_MTP || ck == 0) gpu_drafted_k[b] = 1;
+                if (af_ran_kind[b] != afm::KIND_MTP) lane_k_sparse[b] = 0;
+                // [/AF]
                 verify_lanes[b].row0 = cur_r0;
                 verify_lanes[b].rows = ck + 1;
                 cur_r0              += ck + 1;
@@ -15194,6 +16176,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::vector<bool> lane_stopped(B, false);
         std::vector<SpecLane> catchup_lanes;
         std::vector<int> h_catchup_toks;
+        std::vector<int32_t> af_cu_src; // [AF:AF_MTP_CATCHUP_NOBCAST] see af_mtp_catchup()
+        bool af_cu_local = tp_.active() && tp_.is_master() && env_mtp_cache_only && af(AF_MTP_CATCHUP_NOBCAST) != 0;
         int total_catchup_rows = 0;
         int total_newly_emitted = 0;
 
@@ -15231,7 +16215,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     ntok = sess.req.think_budget.close_id();
                     sess.close_think_next = false;
                 }
-                last_slot = tau;
+                last_slot = af(AF_THINK_COMMIT_FIX) ? accepted : tau; // [AF:THINK_COMMIT_FIX] they differ after the break above [/AF]
                 sess.cur_tok = ntok;
                 sess.stats.generated_tokens++;
                 total_newly_emitted++;
@@ -15347,6 +16331,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             af_tap(sess, true, scratch_.final_hidden + static_cast<size_t>(r0) * D, pos_before[b] + 1, committed_count[b]); // [AF:E2E_TAP] [/AF]
 
+            // [AF:AF_MULTI_K0] The graph always writes the snapshot ring, also for a lane with one row.
+            if (k == 0 && ran_fused_multi) {
+                commit_gdp_spec_snapshot(last_slot, s, /*broadcast=*/false);
+                if ((af_ran_kind[b] & afm::KIND_MASK) == afm::KIND_MTP) sess.sw_ema[0] = afm::ema_after_k0(sess.sw_ema[0]);
+            }
+            // [/AF]
             if (k > 0) {
                 // Zero-copy GDP ring buffer rotation (always rotate when write_ring=1 i.e. rows = k+1 > 1!)
                 // Batch TCP COMMIT_GDP across all active lanes after the loop (1 TCP hop instead of B hops!).
@@ -15358,7 +16348,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (sess.mtp_synced && max_mtp_k > 0) {
                 const int g = gpu_drafted_k[b];
                 const int c = committed_count[b];
-                if (!stopped) {
+                if (!stopped || af(AF_STOP_CATCHUP)) { // [AF:STOP_CATCHUP] so that the stored prefix can draft [/AF]
                     if (c > g) {
                         const int n_cu = c - g;
                         catchup_lanes.push_back(SpecLane{s, total_catchup_rows, n_cu, mtp_base_pos[b] + g});
@@ -15370,6 +16360,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + (j - g)) * D,
                                 src_h, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
                             h_catchup_toks.push_back(verify_window[b][j]);
+                            af_cu_src.push_back((j == 0) ? (-1 - s) : (r0 + j - 1));        // [AF:AF_MTP_CATCHUP_NOBCAST]
+                            if (j == 0 && !st.mtp_hidden_synced) af_cu_local = false;       // the worker's copy is stale
                         }
                         total_catchup_rows += n_cu;
                     }
@@ -15386,13 +16378,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         generation_tokens_total_.fetch_add(static_cast<uint64_t>(total_newly_emitted), std::memory_order_relaxed);
 
+        // [AF:AF_MTP_CATCHUP_NOBCAST] Before COMMIT_GDP, which replaces the slot states this reads. The hidden states of the
+        // trunk pass survive it: neither rank's cache-only pass writes final_hidden.
+        if (af_cu_local && total_catchup_rows > 0 && total_catchup_rows <= scratch_.max_win_slots) {
+            af_mtp_catchup(catchup_lanes.data(), static_cast<int>(catchup_lanes.size()), total_catchup_rows,
+                           h_catchup_toks.data(), af_cu_src.data());
+            total_catchup_rows = 0;
+        }
+        // [/AF]
         // Send ONE batched COMMIT_GDP + worker-resident d_mtp_hidden sync TCP command for all B lanes!
         // Runs strictly BEFORE forward_mtp_cache_only_lanes (which reuses scratch_.final_hidden on workers).
         if (tp_.active() && tp_.is_master()) {
             int32_t triplets[96]; // (slot_id, gdp_commit_idx or -1, final_hidden_row)
             for (int b = 0; b < B; ++b) {
                 triplets[b * 3 + 0] = dec_slots[b];
-                triplets[b * 3 + 1] = (used_k[b] > 0) ? last_commit_slot[b] : -1;
+                triplets[b * 3 + 1] = (used_k[b] > 0 || ran_fused_multi) ? last_commit_slot[b] : -1; // [AF:AF_MULTI_K0]
                 triplets[b * 3 + 2] = verify_lanes[b].row0 + last_commit_slot[b];
             }
             TpCmdHeader hdr{};
@@ -15406,10 +16406,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         // Execute ONE single batched MTP KV catch-up pass across ALL lanes that need it!
         // Round 2 Step 2.2: Cache-only MTP skips Q[0..4095], DSA scoring, SMQA attn, wo, shared & routed MoE!
         if (total_catchup_rows > 0) {
+            // [AF:ORDERED_UPLOAD] no sync follows, and the next step rewrites h_pin_toks at once
+            if (af(AF_ORDERED_UPLOAD)) {
+                af_upload(scratch_.d_tokens, h_catchup_toks.data(), static_cast<size_t>(total_catchup_rows) * sizeof(int32_t));
+            } else {
+            // [/AF]
             for (int i = 0; i < total_catchup_rows; ++i) scratch_.h_pin_toks[i] = h_catchup_toks[i];
             NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, scratch_.h_pin_toks,
                                           static_cast<size_t>(total_catchup_rows) * sizeof(int32_t),
                                           cudaMemcpyHostToDevice, main_stream_));
+            } // [AF:ORDERED_UPLOAD] [/AF]
             if (env_mtp_cache_only) {
                 forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.mtp_prev_h,
                                              catchup_lanes.data(), static_cast<int>(catchup_lanes.size()),
@@ -15443,6 +16449,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         auto t_prof_end = std::chrono::steady_clock::now();
         {
             double dec_ms = std::chrono::duration<double, std::milli>(t_prof_end - t_prof_0).count();
+            af_dec_ema_ms = af_pf_step_ema(af_dec_ema_ms, dec_ms); // [AF:AF_PF_CURSOR_TP2]
             if (env_adm_credit_pct >= 100) {
                 adm_credit_ms = std::max(adm_credit_ms, 1.0);
             } else {
@@ -15471,6 +16478,22 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
     }
 
+    af_admin_.close(af_error_reply("shutting_down: the engine is stopping")); // [AF:ADMIN] nobody runs a command from here on [/AF]
+    // [AF:GRACEFUL_STOP] store what is finished, and tell every client
+    if (af(AF_GRACEFUL_STOP)) {
+        for (int s = 0; s < num_slots; ++s) {
+            if (!active[s]) continue;
+            if (!active[s]->prefill_done && active[s]->mtp_synced && max_mtp_k > 0 && af_mid_chunk(s) == 0) {
+                af_publish_partial(s, active[s]->d_prev_chunk_h);
+            }
+            active[s]->stats.error = "shutting_down: the engine is stopping";
+        }
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        af_closed_ = true;
+        af_end_queue("shutting_down: the engine is stopping", af_ended);
+    }
+    for (auto& r : af_ended) if (r.on_done) r.on_done(r.af_q.stats);
+    // [/AF]
     for (int s = 0; s < num_slots; ++s) finish_session(s);
 }
 
@@ -15491,12 +16514,15 @@ void NemoChonkEngine::run_tp_worker_loop() {
         }
         TpOp op = static_cast<TpOp>(hdr.op);
         if (op == TpOp::SHUTDOWN) {
+            PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH] rank 0 hangs up next
             std::printf("[tp] Worker rank %d received SHUTDOWN.\n", tp_.rank());
             break;
         }
 
+        if (af_worker_command(hdr, payload)) continue; // [AF:ADMIN] [/AF]
         switch (op) {
             case TpOp::RESET_SLOT: {
+                af_request_start(); // [AF:MEM] [/AF]
                 int s = hdr.a;
                 if (s >= 0 && s < static_cast<int>(slots_.size())) {
                     slots_[s].reset(main_stream_);
@@ -15506,7 +16532,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
             case TpOp::KV_COPY_PAGE: {
                 uint32_t old_phys = static_cast<uint32_t>(hdr.a);
                 uint32_t new_phys = static_cast<uint32_t>(hdr.b);
-                launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.page_capacity,
+                launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.layer_pages(), // [AF:AF_KV_SPLIT] was page_capacity [/AF]
                                         old_phys, new_phys, main_stream_, kv_pool_.num_layers);
                 break;
             }
@@ -15539,6 +16565,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 break;
             }
             case TpOp::RESTORE_PREFIX: {
+                af_request_start(); // [AF:MEM] [/AF]
                 int s = hdr.a;
                 int gidx = hdr.b;
                 int blen = hdr.c;
@@ -15592,6 +16619,12 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 }
                 break;
             }
+            // [AF:PREFILL_YIELD]
+            case TpOp::AF_WIDE_SWAP: {
+                af_wide_swap(hdr.a, hdr.b, hdr.c != 0);
+                break;
+            }
+            // [/AF]
             case TpOp::FORWARD_TRUNK_RANGE: {
                 int s = hdr.a;
                 int T = hdr.b;
@@ -15600,12 +16633,19 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 bool use_cursor = (hdr.e & 1) != 0;
                 bool rec_spec   = (hdr.e & 2) != 0;
                 bool has_mm     = (hdr.e & 4) != 0;
-                int  v5_seq_ov  = (hdr.e & 8) ? 1 : 0;
+                int  v5_seq_ov  = ((hdr.e & 8) ? 1 : 0) | ((hdr.e & 16) ? 2 : 0);   // [AF:SEQ_TRUNK] [/AF]
                 if (payload.size() >= sizeof(int32_t) && s >= 0 && s < static_cast<int>(slots_.size())) {
                     int32_t cur_pos_wire = 0;
                     std::memcpy(&cur_pos_wire, payload.data(), sizeof(cur_pos_wire));
                     slots_[s].cur_pos = cur_pos_wire;
                 }
+                // [AF:AF_PF_CURSOR_TP2] The size of this buffer depends on the knob, and rank 0 chooses the chunk.
+                if (use_cursor && T > scratch_.cursor_max_t) {
+                    std::fprintf(stderr, "[tp] Fatal: prefill chunk of %d tokens, this rank has room for %d. Are the AF_ settings equal on both ranks?\n",
+                                 T, scratch_.cursor_max_t);
+                    std::abort();
+                }
+                // [/AF]
                 __nv_bfloat16* wide_buf = use_cursor ? scratch_.cursor_wide_streams : scratch_.wide_streams;
                 const int* tok_ptr = nullptr;
                 if (start_blk == 0) {
@@ -15712,6 +16752,14 @@ void NemoChonkEngine::run_tp_worker_loop() {
                                              lanes.data(), num_lanes, total_rows, false);
                 break;
             }
+            case TpOp::AF_MTP_CATCHUP: { // [AF:AF_MTP_CATCHUP_NOBCAST]
+                const int nl = hdr.a, nr = hdr.b;
+                const auto* w = reinterpret_cast<const int32_t*>(payload.data());
+                lanes.resize(nl);
+                for (int l = 0; l < nl; ++l) lanes[l] = SpecLane{w[l * 4], w[l * 4 + 1], w[l * 4 + 2], w[l * 4 + 3]};
+                af_mtp_catchup(lanes.data(), nl, nr, w + nl * 4, w + nl * 4 + nr);
+                break;
+            }
             case TpOp::RUN_LM_HEAD: {
                 int T = hdr.a;
                 bool use_draft = (hdr.b != 0);
@@ -15745,9 +16793,9 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 }
                 const int num_slots = static_cast<int>(slots_.size());
                 DraftLaneDesc* d_dd = scratch_.d_draft_descs + draft_depth * num_slots;
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    d_dd, payload.data(), static_cast<size_t>(B_d) * sizeof(DraftLaneDesc),
-                    cudaMemcpyHostToDevice, main_stream_));
+                // [AF:ORDERED_UPLOAD]
+                af_upload(d_dd, payload.data(), static_cast<size_t>(B_d) * sizeof(DraftLaneDesc));
+                // [/AF]
                 run_lm_head_draft_dist(B_d, use_draft, draft_depth, active_props, max_local_k, nullptr, d_dd, use_pca);
                 break;
             }
@@ -15756,17 +16804,17 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 int B = hdr.b;
                 uint32_t copy_mask = static_cast<uint32_t>(hdr.c);
                 const size_t rows_bytes = static_cast<size_t>(R) * sizeof(ParallelVerifyRowDesc);
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    scratch_.d_pv_rows, payload.data(), rows_bytes, cudaMemcpyHostToDevice, main_stream_));
+                // [AF:ORDERED_UPLOAD]
+                af_upload(scratch_.d_pv_rows, payload.data(), rows_bytes);
+                // [/AF]
                 if (copy_mask != 0u && payload.size() >= rows_bytes + static_cast<size_t>(B * Scratchpad::WIN_STRIDE) * sizeof(int32_t)) {
                     const int32_t* h_win = reinterpret_cast<const int32_t*>(payload.data() + rows_bytes);
                     for (int l = 0; l < B && l < 32; ++l) {
                         if ((copy_mask >> l) & 1u) {
-                            NC_CUDA_CHECK(cudaMemcpyAsync(
-                                scratch_.d_verify_window + l * Scratchpad::WIN_STRIDE,
-                                h_win + l * Scratchpad::WIN_STRIDE,
-                                static_cast<size_t>(Scratchpad::WIN_STRIDE) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, main_stream_));
+                            // [AF:ORDERED_UPLOAD]
+                            af_upload(scratch_.d_verify_window + l * Scratchpad::WIN_STRIDE, h_win + l * Scratchpad::WIN_STRIDE,
+                                      static_cast<size_t>(Scratchpad::WIN_STRIDE) * sizeof(int32_t));
+                            // [/AF]
                         }
                     }
                 }
@@ -15798,10 +16846,10 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 const int stride_map = scratch_.max_win_slots;
                 int32_t* d_map_d = scratch_.d_idx_map + draft_depth * stride_map;
                 DraftLaneDesc* d_dd = scratch_.d_draft_descs + draft_depth * num_slots;
-                NC_CUDA_CHECK(cudaMemcpyAsync(d_map_d, payload.data() + b_lanes, b_map,
-                                              cudaMemcpyHostToDevice, main_stream_));
-                NC_CUDA_CHECK(cudaMemcpyAsync(d_dd, payload.data() + b_lanes + b_map, b_descs,
-                                              cudaMemcpyHostToDevice, main_stream_));
+                // [AF:ORDERED_UPLOAD]
+                af_upload(d_map_d, payload.data() + b_lanes, b_map);
+                af_upload(d_dd, payload.data() + b_lanes + b_map, b_descs);
+                // [/AF]
                 if (draft_depth == 0 && !all_greedy && active_props > 0) {
                     NC_CUDA_CHECK(cudaMemsetAsync(
                         scratch_.draft_arena.bitsets, 0,
@@ -15912,12 +16960,20 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 bool long_ctx    = (flags & 1) != 0;
                 bool use_draft   = (flags & 2) != 0;
                 const auto* pay  = reinterpret_cast<const FusedMultiSpecWirePayload*>(payload.data());
-                run_fused_multi_spec_flash_graph(
+                const bool af_ran = run_fused_multi_spec_flash_graph(
                     B, pay->slot_ids, pay->pos_before, pay->init_toks,
                     long_ctx, use_draft, max_local_k, pay->multi_cfg);
+                // [AF:AF_MULTI] Rank 0 is inside the graph already. Without this rank it would wait forever.
+                if (!af_ran && pay->multi_cfg.af_flags != 0) {
+                    std::fprintf(stderr, "[tp] Fatal: this rank refused the multi lane graph (B=%d, flags=0x%x). Are the AF_ settings equal on both ranks?\n",
+                                 B, static_cast<unsigned>(pay->multi_cfg.af_flags));
+                    std::abort();
+                }
+                // [/AF]
                 break;
             }
             case TpOp::VISION_ENCODE: {
+                if (af_vision_worker(hdr, payload)) break; // [AF:AF_VISION_STATUS] [/AF]
                 ImageInput img{};
                 img.height = hdr.a;
                 img.width  = hdr.b;
@@ -15949,6 +17005,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
             }
             default:
                 std::fprintf(stderr, "[tp] Worker rank %d unknown TpOp %u\n", tp_.rank(), hdr.op);
+                if (af(AF_PAIR_CHECK)) std::_Exit(70); // [AF:PAIR_CHECK] rank 0 would wait for a collective that never comes [/AF]
                 break;
         }
     }
