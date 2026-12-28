@@ -70,6 +70,27 @@ static void disk_restart() {
     CHECK(s.restores == 4 && s.restore_failures == 0, "%llu read, %llu failed", (unsigned long long)s.restores, (unsigned long long)s.restore_failures);
 }
 
+// Nothing comes after the last request, and its prefixes still go to disk soon.
+static void disk_idle() {
+    Bench b(2);
+    b.start();
+    wait_ready(b);
+    for (int i = 0; i < 6; ++i) {
+        Ask a;
+        a.prompt = text(2240 + i, 2000 + 700 * i);
+        a.max_tokens = i % 2 ? 1 : 30;
+        const auto r = b.submit(a);
+        b.wait({r});
+        for (int k = 0; k < 200 && disk_stats(b).writes < static_cast<uint64_t>(i) + 1; ++k) usleep(10000);
+        CHECK(disk_stats(b).writes >= static_cast<uint64_t>(i) + 1, "%llu written after request %d", (unsigned long long)disk_stats(b).writes, i);
+        usleep(20000);
+        const auto wanted = [&] { std::lock_guard<std::mutex> l(b.e->queue_mu_); int n = 0; for (auto& e : b.e->global_prefixes_) n += e.len > 0 && e.af_disk == DiskCopy::WANTED; return n; }();
+        CHECK(wanted == 0, "%d prefixes wait although nothing is written, request %d", wanted, i);
+        b.expect(a, *r);
+    }
+    b.finish();
+}
+
 // Three requests need the same prefix at the same time, a fourth one can start at once.
 static void disk_shared() {
     first_life("-disk_first_life");

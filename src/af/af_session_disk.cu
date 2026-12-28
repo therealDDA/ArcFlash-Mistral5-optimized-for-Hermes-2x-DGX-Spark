@@ -330,6 +330,7 @@ void NemoChonkEngine::af_disk_published(int idx) {
     }
     e.af_disk = DiskCopy::WANTED;
     af_disk_->busy = true;
+    af_disk_->woken = true;  // one more round before the scheduler sleeps, which starts to write
 }
 
 bool NemoChonkEngine::af_disk_begin_write(int idx) {
