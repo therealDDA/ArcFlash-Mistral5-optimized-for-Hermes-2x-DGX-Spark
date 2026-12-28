@@ -958,7 +958,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         paged_kv_enabled_ = true;
     }
 
-    if (!kvs_configure(rt)) return false; // [AF:AF_KV_SPLIT] [/AF]
+    // [AF:AF_KV_SPLIT]
+    if (!kvs_configure(rt)) return false;
+    if (af_arena_wanted()) kvs_use_caller_scratch(); // the arena has a place for the gather scratch
+    // [/AF]
 
     const auto& cfg = weights_.cfg;
     const int tp = rt.tp_world;
@@ -1215,7 +1218,9 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     af_mem_mark("state"); // [AF:AF_MEM_REPORT] [/AF]
     allocate_scratchpads();
     // [AF:AF_KV_SPLIT]
-    if (!kvs_attach(reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES, kvs_scratch_need())) return false;
+    void* const kvs_buf = kvs_.cfg.scratch == KVS_SCRATCH_BOUND ? af_sa_.ptr(AfBuf::kvs_hist)
+                                                                : reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES;
+    if (!kvs_attach(kvs_buf, kvs_scratch_need())) return false;
     // [/AF]
     if (!seq_attach()) return false;        // [AF:SEQ_TRUNK] [/AF]
     af_mem_mark("scratch"); // [AF:AF_MEM_REPORT] [/AF]
