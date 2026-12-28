@@ -12708,6 +12708,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     };
 
     int prefill_rr = 0;
+    uint64_t af_tail_seq = 0; // [AF:TURN_TAIL] af_admit_seq of the prompt that keeps its turn, 0 = none [/AF]
 
     // [AF:SESS]
     uint64_t af_admit_seq = 0;
@@ -14173,8 +14174,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         // [/AF]
         if (pf_slot < 0 && !af_wide.active && /* [AF:PREFILL_YIELD] [/AF] */ !af_worked && !ran_adm_quantum && !ran_packed_prefill && !pf_cursor.active && can_run_adm) {
+            // [AF:TURN_TAIL] once, also if it finds no page now
+            for (int s = 0; s < num_slots && af_tail_seq != 0; ++s) {
+                if (!active[s] || active[s]->af_admit_seq != af_tail_seq || active[s]->prefill_done || active[s]->vision_pending) continue;
+                pf_slot = s;
+                prefill_rr = (s + 1) % num_slots;
+            }
+            af_tail_seq = 0;
+            // [/AF]
             // Round 28 Bet 1 (Guard 5): Under active decode, prioritize waiting short prompts ahead of long chunks
-            if (cnt_decoding > 0 && use_pf_cur_v2) {
+            if (pf_slot < 0 && cnt_decoding > 0 && use_pf_cur_v2) {
                 for (int k = 0; k < num_slots; ++k) {
                     int s = (prefill_rr + k) % num_slots;
                     if (active[s] && !active[s]->prefill_done && !active[s]->vision_pending) {
@@ -14399,6 +14408,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (aligned_end > prompt_len) aligned_end = prompt_len;
                 cur_len = std::max(1, std::min(chunk_sz, aligned_end - pos));
             }
+            const int af_uncut = cur_len; // [AF:TURN_TAIL] [/AF]
             // [AF:TURN_CKPT]
             int af_target = prompt_len;
             if (af(AF_TURN_CKPT) && paged_kv_enabled_ && cur_len > 0) {
@@ -14439,6 +14449,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                          ((prompt_len - (pos + cur_len)) <= std::min(chunk_sz, 2048));
                 }
             }
+
+            // [AF:TURN_TAIL] A chunk that would have finished the prompt ends at a checkpoint. The rest runs next, as if the chunk had not been cut
+            if (af(AF_TURN_TAIL) && cur_len > 0 && pos + cur_len < prompt_len && pos + af_uncut >= prompt_len &&
+                (pos + cur_len == sess.af_stable_stop || pos + cur_len == sess.af_turn_pos)) {
+                af_tail_seq = sess.af_admit_seq;
+                prefill_rr  = pf_slot;
+            }
+            // [/AF]
 
             af_worked = cur_len > 0 || remaining <= 0; // [AF:KV_TXN] [/AF]
             const bool start_small_cursor =

@@ -115,6 +115,7 @@ AF_KNOB(AF_COW_STRICT, RUNTIME, FIX, 0, 1, 0, 1, "never store a prefix whose las
 AF_KNOB(AF_EVICT_POLICY, RUNTIME, FIX, 0, 1, 0, 1, "evict superseded intermediate prefixes before the oldest one")
 AF_KNOB(AF_TURN_CKPT, RUNTIME, FIX, 0, 1, 0, 1, "publish a prefix before the transient direct answer suffix and after the last [INST]")
 AF_KNOB(AF_TURN_CKPT_MIN, RUNTIME, SAME_BITS, 1, 1, 1, 1048576, "new tokens a direct answer prompt needs before AF_TURN_CKPT stores its stable part")
+AF_KNOB(AF_TURN_TAIL, RUNTIME, SAME_BITS, 0, 0, 0, 1, "when AF_TURN_CKPT cuts the last chunk of a prompt at a checkpoint, its rest runs next instead of waiting behind other prompts")
 AF_KNOB(AF_STOP_CATCHUP, RUNTIME, FIX, 0, 1, 0, 1, "finish the drafter rows of a stopped reply so that its stored prefix keeps drafting")
 AF_KNOB(AF_IMG_SHA, RUNTIME, FIX, 0, 1, 0, 1, "key cached images by SHA-256 of size and pixels instead of a weak 64-bit hash")
 AF_KNOB(AF_ADMIT_PAGES, RUNTIME, FIX, 0, 1, 0, 1, "admit a request only when the KV pool can hold its prompt and a bounded reply")

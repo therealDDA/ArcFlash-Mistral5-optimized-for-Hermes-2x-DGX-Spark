@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -1002,6 +1003,90 @@ static void burst_leaves() {
     CHECK(b.e->af_held_rounds_ == 1, "%ld rounds without a decode step", b.e->af_held_rounds_);
 }
 
+// The chunks of single prompts in the order in which they start: "prompt:first row+rows"
+struct Chunks {
+    std::mutex m;
+    std::string order;
+    std::map<int, char> name;  // slot
+    Chunks() {
+        toy_on_block = [this](int slot, int pos, int rows, int block) {
+            if (block != 0) return;
+            std::lock_guard<std::mutex> l(m);
+            const char c = name.emplace(slot, static_cast<char>('A' + name.size())).first->second;
+            order += (order.empty() ? "" : " ") + std::string(1, c) + ":" + std::to_string(pos) + "+" + std::to_string(rows);
+        };
+    }
+    ~Chunks() { toy_on_block = nullptr; }
+};
+
+// Two direct answers beside a reply. The first prompt is complete but for its last two tokens when the second one would get its turn.
+static void tail_direct() {
+    Chunks c;
+    Bench b(4);
+    Ask old;
+    old.prompt = text(2400, 300);
+    old.max_tokens = 300;
+    old.stop = {-1};
+    auto asks = shorts(2401, 2);
+    for (auto& a : asks) a.suffix = 2;
+    std::vector<std::shared_ptr<Reply>> rs;
+    old.hook = [&] { rs = submit_all(b, asks); };
+    old.hook_at = 5;
+    b.start();
+    auto r0 = b.submit(old);
+    b.wait({r0});
+    b.wait(rs);
+    b.finish();
+    b.expect(old, *r0);
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("two direct answers beside a reply", rs);
+    CHECK(c.order == "A:0+300 B:0+981 B:981+2 C:0+981 C:981+2", "%s", c.order.c_str());
+}
+
+// Four prompts with a system prompt of 700 tokens on an idle engine: the first client does not wait for the first parts of all others.
+static void tail_turn() {
+    Chunks c;
+    Bench b(4);
+    std::vector<Ask> asks(4);
+    for (int i = 0; i < 4; ++i) { asks[i].prompt = text(2410 + i, 699) + std::vector<int>{3} + text(2420 + i, 283); asks[i].max_tokens = 4; asks[i].stop = {-1}; }
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    CHECK(c.order.rfind("A:0+700 A:700+283 B:0+700 B:700+283 ", 0) == 0, "%s", c.order.c_str());
+}
+
+// A long prompt that is cut at a turn does not get a second chunk for it: without the cut the chunk would not have finished it either.
+static void tail_long() {
+    Chunks c;
+    Bench b(4);
+    std::vector<Ask> asks(2);
+    asks[0].prompt = text(2430, 3999) + std::vector<int>{3} + text(2431, 5000);
+    asks[1].prompt = text(2432, 983);
+    for (auto& a : asks) a.max_tokens = 4;
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    CHECK(c.order.rfind("A:0+4000 B:0+983 ", 0) == 0, "%s", c.order.c_str());
+}
+
+// Eight direct answers to 200 tokens. With AF_TURN_CKPT_MIN=257 they are packed as in the original engine, two at a time (512 rows).
+static void direct_packed() {
+    Chunks c;
+    Bench b(8);
+    auto asks = shorts(2440, 8, 24, 200);
+    for (auto& a : asks) a.suffix = 2;
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    CHECK(c.order.empty(), "single prompts: %s", c.order.c_str());
+}
+
 // Prompts for the packed path, single ones, one of two cursor chunks and a long one. The long one is not read while the replies stand still:
 // its chunks have the size of the cursor beside replies, not the one of an idle engine.
 static void burst_sizes() {
@@ -1081,6 +1166,19 @@ static std::vector<Case>& cases() {
         {"share_long_v2_on", nullptr, SHARE "AF_PF_CURSOR_TP2=1 TOY_STEPS=47", "", share_long_prompt},
         {"share_no_pages", nullptr, SHARE "AF_ADMIT_PAGES=0 NC_KV_POOL_PAGES=12", "", share_no_pages},
 #undef SHARE
+#define TAIL "AF_STRICT_SUMS=1 AF_TURN_TAIL=1"
+        {"tail_direct", "AF_TURN_TAIL=0", TAIL, "two tokens wait for the whole prompt of another client", tail_direct},
+        {"tail_direct_v2", nullptr, TAIL " AF_PF_CURSOR_TP2=1", "", tail_direct},  // this cursor lets 256 tokens or less pass anyway
+        {"tail_turn", "AF_TURN_TAIL=0", TAIL, "the first parts of all prompts come before the first reply", tail_turn},
+        {"tail_long", nullptr, TAIL, "", tail_long},
+#undef TAIL
+        {"direct_packed", "AF_TURN_CKPT_MIN=1", "AF_TURN_CKPT_MIN=257", "every prompt is read alone, and again for its last two tokens", direct_packed},
+#define STARTS "AF_PF_BURST_HOLD_MS=300 AF_PF_SHORT_SHARE=80 AF_TURN_TAIL=1 AF_TURN_CKPT_MIN=257 AF_PREFILL_ORDER=1 "
+        {"mixed_load_starts", nullptr, STARTS, "", mixed_load},
+        {"mixed_load_starts_v2", nullptr, STARTS "AF_PF_CURSOR_TP2=1 AF_PREFILL_YIELD=3 AF_PARK=1 AF_ADMIT_BYPASS=2 AF_ADMIT_OUT=16 NC_KV_POOL_PAGES=80", "", mixed_load},
+        {"tight_pool_starts", nullptr, STARTS "NC_KV_POOL_PAGES=40 AF_ADMIT_PAGES=0", "", tight_pool},
+        {"park_starts", nullptr, STARTS "AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=24", "", park},
+#undef STARTS
         {"admin_at_stop", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_at_stop},
         {"admin_while_parked", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1 AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=16", "", admin_while_parked},
         {"admin_beside_prewarm", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_beside_prewarm},
