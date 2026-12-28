@@ -198,7 +198,7 @@ class LimitsHttpTest(unittest.TestCase):
         for text, want in cases.items():
             with self.subTest(text=text):
                 engine = ScriptedEngine(think_len=3)
-                engine.stream_tokens = lambda req, keepalive_s=0.0, text=text: iter([{"error": text}])
+                engine.stream_tokens = lambda req, keepalive_s=0.0, text=text: (ev for ev in [{"error": text}])
                 status, payload = self.post(engine)
                 err = json.loads(payload)["error"]
                 self.assertEqual((status, err["type"], err["message"]), (*want, text))
