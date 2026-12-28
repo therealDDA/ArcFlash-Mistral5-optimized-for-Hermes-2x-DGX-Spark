@@ -75,7 +75,7 @@ differs per row, page and expert, a page table that is not the identity, and cou
 | `EMU_STREAMS` | `eager` | every operation completes at submission |
 | | `async` | streams run concurrently on host threads, as on hardware |
 | | `lazy` | nothing runs until the host waits, and then only what the wait needs. Finds missing waits |
-| | `rand` | deferred, executed in a random legal order. Finds missing event dependencies. |
+| | `rand` | deferred, executed in a random legal order. Finds missing event dependencies. What is ready also runs when the host has made no call for 20 ms |
 | `EMU_LOCKSTEP` | `full`, `cp`, `off` | see "Warps" below |
 | `EMU_ON_ERROR` | `abort`, `continue` | stop at the first checker error or go on and exit with 97 at the end |
 | `EMU_UNINIT` | `warn`, `error`, `off` | reads of shared memory nobody wrote, and of device memory with `EMU_TRACK_INIT=1` |

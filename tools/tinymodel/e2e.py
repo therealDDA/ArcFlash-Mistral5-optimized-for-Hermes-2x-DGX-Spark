@@ -184,8 +184,9 @@ def cmd_run(a):
     res = {"knobs": knobs, "emu": {k: v for k, v in sorted(env.items()) if k.startswith("EMU_")}, "model": a.model, "scenarios": {}, "skipped": [], "problem": None}
     prompts, ranks, t0 = Prompts(a.model), Ranks(a, env), time.time()
     if env.get("EMU_TRANSLATE_ONLY") == "1":            # both ranks leave at the first kernel launch
-        for p in ranks.p:
-            p.wait()
+        if any([p.wait() for p in ranks.p]):
+            print("the engine ended before the first kernel launch, end of rank0.log:\n" + "\n".join("    " + l[:200] for l in open(ranks.log(0), errors="replace").read().splitlines()[-5:]))
+            return 1
         print("\n".join(sorted(l for r in (0, 1) for l in open(ranks.log(r), errors="replace").read().splitlines() if "translated" in l) or ["nothing to translate"]))
         return 0
     try:
