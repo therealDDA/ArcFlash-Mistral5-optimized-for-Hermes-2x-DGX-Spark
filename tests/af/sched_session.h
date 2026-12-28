@@ -710,7 +710,9 @@ static void disk_soak() {
     for (size_t i = 0; i < t.size(); ++i) t[i].prompt = (i % 3 == 0 ? text(4000, 1500) : std::vector<int>{}) + text(4001 + static_cast<int>(i), 300 + rng() % 3500);
     struct Sent { Ask a; std::shared_ptr<Reply> r; bool leaves; std::shared_ptr<std::atomic<bool>> gone; };
     std::vector<Sent> all;
-    for (int round = 0; round < 8; ++round) {
+    // How much goes to disk depends on the load of the host, so a slow one gets more rounds
+    const auto enough = [&] { const TierStats s = disk_stats(b); return s.writes > 5 && s.restores > 0; };
+    for (int round = 0; round < 8 || (round < 40 && !enough()); ++round) {
         if (b.e->af_disk_) { std::lock_guard<std::mutex> l(b.e->af_disk_->tier->mu_); b.e->af_disk_->tier->failures_ = 0; }  // no pause after a failure
         std::vector<std::shared_ptr<Reply>> now;
         for (auto& x : t) {
