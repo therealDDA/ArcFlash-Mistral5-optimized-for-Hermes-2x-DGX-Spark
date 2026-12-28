@@ -394,17 +394,22 @@ class Launcher(unittest.TestCase):
         return p
 
     def test_interrupted_start_leaves_nothing(self):
-        """Ctrl-C, a lost terminal, and Ctrl-C with "| tee", where the reader of our output is gone at that moment."""
+        """Ctrl-C, a lost terminal, and Ctrl-C with "| tee", where the reader of our output is gone at that moment. Each of them twice."""
         import signal
         import subprocess
         lab = self.lab
         lab.flag("fault", "stuck")
+        for r in (0, 1):
+            lab.flag(f"node{r}/slow_stop", "2")
         for sig, tee in ((signal.SIGINT, False), (signal.SIGHUP, False), (signal.SIGINT, True)):
             lab.forget()
             p = self.begin("--no-smoke", "AF_BOOT_TIMEOUT=80", **({"stdout": subprocess.PIPE} if tee else {}))
             if tee:
                 p.stdout.close()
-            os.kill(p.pid, sig)
+            os.killpg(p.pid, sig)                       # like a terminal, to the children too
+            time.sleep(1.5)
+            self.assertIsNone(p.poll())
+            os.killpg(p.pid, sig)                       # impatient, while the first rank is being stopped
             self.assertEqual(p.wait(60), 130, (sig, tee))
             self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}), (sig, tee))
             self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/memguard.pid"))
