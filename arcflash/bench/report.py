@@ -32,7 +32,7 @@ def counts(rec: dict) -> dict:
             reps[r["case"]] = reps.get(r["case"], 0) + 1
             left = suites.COMMON_RATE if r["case"].startswith("decode/") and r["metrics"] and suites.apart(r) else ()
             for k, v in r["metrics"].items():
-                if k not in left:
+                if k not in left and math.isfinite(v):
                     got.setdefault((r["case"], k), []).append(v)
         rec["_values"] = got
         rec["_medians"] = {k: stats.median(v) for k, v in got.items() if len(v) == reps[k[0]]}
@@ -50,14 +50,20 @@ def ran(recs: list, case: str) -> list:
     return [r for r in recs if any(x["case"] == case for x in r["runs"])]
 
 
-def absent(recs: list, case: str, metric: str) -> str:
-    """Why these visits have no number of this kind that can be used, or nothing"""
+def usable(recs: list, case: str, metric: str) -> int:
+    """The repetitions whose number counts"""
+    return sum(len(counts(r).get((case, metric), [])) for r in recs)
+
+
+def absent(recs: list, case: str, metric: str, sides=()) -> str:
+    """Why these visits have no number of this kind that can be used, or nothing. sides: those of the control and those of the arm, to say which of them lack it"""
+    each = lambda count: f": {count(sides[0])} of the control, {count(sides[1])} of the arm" if sides else ""
     if len(have := ran(recs, case)) < len(recs):
-        return f"the case ran only in {len(have)} of {len(recs)} visits"
-    k, n = sum(len(counts(r).get((case, metric), [])) for r in recs), sum(x["case"] == case for r in recs for x in r["runs"])
+        return f"the case ran only in {len(have)} of {len(recs)} visits" + each(lambda some: len(ran(some, case)))
+    k, n = usable(recs, case, metric), sum(x["case"] == case for r in recs for x in r["runs"])
     if k == n:
         return ""
-    good = f"only in {k} of {n} repetitions" if k else ""
+    good = f"only in {k} of {n} repetitions" + each(lambda some: usable(some, case, metric)) if k else ""
     if case.startswith("decode/") and metric in suites.COMMON_RATE:
         return f"all clients wrote together for long enough {good or 'in no repetition'}"
     return f"recorded {good}" if good else "not recorded"
@@ -374,10 +380,11 @@ class Result:
         """({(case, metric): (control value, arm value, Effect)}, {(case, metric): why there is none}). Together these are all cases of all visits of the arm
         and its controls, so that nothing is left out without a word."""
         use = self.blocks_of([arm])
-        visits, out, lost = [r for x, rs, y in use for r in (x, *rs, y)], {}, {}
+        sides = [list({r["id"]: r for r in some}.values()) for some in ([r for x, _, y in use for r in (x, y)], [r for _, rs, _ in use for r in rs])]     # neighbouring blocks share a control
+        visits, out, lost = sorted(sides[0] + sides[1], key=lambda r: r["id"]), {}, {}
         for case, metric in main_metrics(visits) + ([(c, m) for c in dict.fromkeys(c for c, _ in main_metrics(visits)) for m, _ in suites.MORE[c.split("/")[0]]] if every else []):
             better = dict(suites.MAIN[case.split("/")[0]] + suites.MORE[case.split("/")[0]])[metric]
-            if why := absent(visits, case, metric):
+            if why := absent(visits, case, metric, sides):
                 lost[(case, metric)] = why
             elif (points := self.points(use, case, metric, better)) is None:
                 lost[(case, metric)] = "a value of 0 cannot be compared"
@@ -640,10 +647,13 @@ def compare(a: Result, b: Result) -> str:
             rows.append([*k, *("-" if v is None else fmt(v) for v in got), "-" if None in got or not p else f"{100 * (q / p - 1):+.1f}%", ", ".join(notes)])
         if len(rows) > 1:
             out += [arm, grid(rows), ""]
+    if len(out) == 4:
+        out += ["no case in common", ""]
+    for name, x, y in (("A", a, b), ("B", b, a)):
+        if only := [k for k in x.run["arms"] if k not in y.run["arms"]]:
+            out.append(f"only in {name}: {', '.join(only)}")
     for name, r in (("A", a), ("B", b)):
         s = next((v for v in r.visits.values() if v["arm"] == BASE and v.get("settings")), None)
         if s:
             out.append(f"settings {name}: " + " ".join(f"{k}={v}" for k, v in {**s["settings"], **s["knobs"]}.items() if k not in ("AF_WORKER", "AF_MODEL_DIR", "AF_WORKER_MODEL_DIR")))
-    if len(out) < 7:
-        out.append("no case in common")
     return "\n".join(out)

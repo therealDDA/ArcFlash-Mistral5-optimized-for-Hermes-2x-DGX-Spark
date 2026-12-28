@@ -993,7 +993,7 @@ class Verdicts(unittest.TestCase):
         word, why = res.decision("a")
         self.assertEqual(word, "MIXED", why)
         self.assertIn("worse: decode/c8 whole_tok_s -50.0%", why)
-        self.assertIn("Not judged: decode/c8 tok_s (all clients wrote together for long enough only in 2 of 4 repetitions)", why)
+        self.assertIn("Not judged: decode/c8 tok_s (all clients wrote together for long enough only in 2 of 4 repetitions: 2 of the control, 0 of the arm)", why)
         self.assertRegex(report.table(res), r"decode/c8 +tok_s( +-){5} +not judged, all clients wrote together")
         self.assertRegex(report.table(res), r"decode/c8 +whole_tok_s +120.0 +60.0 +-50.0% .*LOSS")
         self.assertIn("from the question to the last word for 1 client +5.0%, 8 clients -50.0%", self.sheet_speed(res))
@@ -1010,6 +1010,7 @@ class Verdicts(unittest.TestCase):
         self.assertIn("decode/c8 tok_s not comparable (0 of 2 visits)", report.table(res))
         res = self.folder([self.c8(60)], [self.c8(120, 140)])
         self.assertIn("decode/c8 whole_tok_s +100.0%", res.decision("a")[1])
+        self.assertIn("only in 2 of 4 repetitions: 0 of the control, 2 of the arm)", res.decision("a")[1])
 
     def test_one_repetition_or_one_visit_without_overlap(self):
         good = [self.c8(120, 140), self.c8(118, 139)]
@@ -1065,13 +1066,30 @@ class Verdicts(unittest.TestCase):
 
     def test_names_come_from_every_visit(self):
         res = self.folder([self.C1(42)], [self.C1(42)], control2=[self.C1(42), self.plain("prefill/4096", tok_s=3000.0)])
-        self.assertEqual(res.skipped("a"), {("prefill/4096", "tok_s"): "the case ran only in 1 of 4 visits"})
+        self.assertEqual(res.skipped("a"), {("prefill/4096", "tok_s"): "the case ran only in 1 of 4 visits: 1 of the control, 0 of the arm"})
         self.assertEqual(res.decision("a")[0], "OPEN", "it can change everything")
         res = self.folder([self.C1(42)], [self.C1(44.1)], control2=[self.C1(42), self.plain("prefill/4096", tok_s=3000.0)], touches=["decode/*"])
-        self.assertEqual(res.decision("a"), ("KEEP", "decode/c1 tok_s +5.0%, decode/c1 whole_tok_s +5.0%. Not judged: prefill/4096 (the case ran only in 1 of 4 visits)"))
+        self.assertEqual(res.decision("a"), ("KEEP", "decode/c1 tok_s +5.0%, decode/c1 whole_tok_s +5.0%. Not judged: prefill/4096 (the case ran only in 1 of 4 visits: 1 of the control, 0 of the arm)"))
         burst = lambda **m: self.plain("burst/5", last_ttft_ms=900.0, **m)
         res = self.folder([burst(pause_ms=100.0)], [burst(pause_ms=100.0)], arm2=[burst()])
-        self.assertIn("burst/5 pause_ms (recorded only in 3 of 4 repetitions)", res.decision("a")[1])
+        self.assertIn("burst/5 pause_ms (recorded only in 3 of 4 repetitions: 2 of the control, 1 of the arm)", res.decision("a")[1])
+
+    def test_a_number_that_is_none(self):
+        """NaN compares as false with everything, so it must not get as far as a verdict"""
+        nan = float("nan")
+        for control, arm in ((nan, 60), (120, nan), (float("inf"), 60)):
+            res = self.folder([self.C1(42), self.c8(control, control)], [self.C1(44.1), self.c8(arm, arm)])
+            self.assertEqual(res.decision("a")[0], "OPEN", (control, arm))
+            self.assertIn("decode/c8 whole_tok_s (recorded only in 2 of 4 repetitions", res.decision("a")[1])
+
+    def test_blocks_that_share_a_control(self):
+        """before a a between a a after: the visit in the middle is one visit"""
+        res = self.folder([self.c8(120, 140)], [self.c8(121)])
+        for i in (5, 6, 7):
+            res.visits[i] = {**json.loads(json.dumps(res.visits[(i - 1) % 3 + 1])), "id": i, "t0": 100.0 * i, "t1": 100.0 * i + 50}
+        res.state["blocks"].append({"arm": "a", "block": 1, "before": 4, "arms": [5, 6], "after": 7})
+        self.assertEqual([res.visits[i]["arm"] for i in range(1, 8)], ["base", "a", "a", "base", "a", "a", "base"])
+        self.assertIn("only in 3 of 7 repetitions: 3 of the control, 0 of the arm", res.skipped("a")[("decode/c8", "tok_s")])
 
     def test_a_knob_for_the_start_touches_one_of_the_numbers(self):
         """Prompts that are read faster beside running replies move whole_tok_s of decode and not tok_s. That is no drift of the machine."""
@@ -1089,6 +1107,8 @@ class Verdicts(unittest.TestCase):
         self.assertRegex(text, r"decode/c8 +tok_s +- +140.0 +- +A: all clients wrote together for long enough in no repetition")
         self.assertRegex(text, r"decode/c8 +whole_tok_s +91.0 +100.0 +\+9.9%")
         self.assertRegex(text, r"decode/c1 +whole_tok_s +- +39.9 +- +not in A")
+        text = report.compare(a, self.folder([self.c8(91.0)], [self.c8(94.0)], name="b"))
+        self.assertRegex(text, r"\nonly in A: a\nonly in B: b$")
 
     def test_progress_and_solo_name_it_too(self):
         said = []
