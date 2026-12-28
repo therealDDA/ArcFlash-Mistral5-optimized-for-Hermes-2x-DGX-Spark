@@ -94,12 +94,13 @@ char fault_for(FakeQp* q, const Wr& w, u64* ms) {
     return 0;
 }
 
-ibv_wc_status deliver(const Wr& w) {
+ibv_wc_status deliver(const FakeQp* q, const Wr& w) {
     size_t off = 0; pid_t pid = (pid_t)(w.rkey >> 8);
     auto put = [&](const void* src, size_t n) -> ibv_wc_status {
         u64 dst = w.raddr + off; off += n;
         if (pid == getpid()) {
             { std::lock_guard<std::mutex> l(g_mu); auto it = g_mrs.find(w.rkey); if (it == g_mrs.end() || dst < it->second->base || dst + n > it->second->base + it->second->len) { report(1, "RDMA write of %zu bytes to 0x%llx is outside the remote memory region", n, (unsigned long long)dst); return IBV_WC_REM_ACCESS_ERR; } }
+            race_nic_store((const void*)dst, n, q->qp.qp_num);
             if (n == 8 && !(dst & 7)) { u64 v; memcpy(&v, src, 8); __atomic_store_n((u64*)dst, v, __ATOMIC_RELEASE); }
             else { memcpy((void*)dst, src, n); __atomic_thread_fence(__ATOMIC_RELEASE); }
             return IBV_WC_SUCCESS;
@@ -128,7 +129,7 @@ void finish_wr(FakeQp* q, const Wr& w) {
     if (f == 'c') g_cut_until[q->dev & 3] = ms ? t + ms * 1000000ull : ~0ull;
     // Link down or far end gone: hold everything back for as long as the NIC would retry. A short cut only costs time.
     while (g_cut_until[q->dev & 3].load() > now_ns() || !dest_ready(q)) { if (q->broken || q->stop || now_ns() - t > retry_ns()) { blocked = true; break; } std::this_thread::sleep_for(std::chrono::microseconds(200)); }
-    if (blocked) s = IBV_WC_RETRY_EXC_ERR; else if (f == 'e') s = IBV_WC_REM_ACCESS_ERR; else if (f != 'x') s = deliver(w);
+    if (blocked) s = IBV_WC_RETRY_EXC_ERR; else if (f == 'e') s = IBV_WC_REM_ACCESS_ERR; else if (f != 'x') s = deliver(q, w);
     activity++;
     if (s != IBV_WC_SUCCESS) { q->broken_until = now_ns(); q->broken = true; qp_tab()->ready[q->qp.qp_num & 0xffff] = 0; }
     else if (!w.signaled) return;
