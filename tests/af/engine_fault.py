@@ -37,7 +37,10 @@ def start(a, name):
     os.makedirs(out, exist_ok=True)
     env = dict(os.environ, AF_TINY_MODEL="1", NC_RDMA_PROXY_CPU="-1", AF_RDMA_SILENT_MS="4000", AF_RDMA_STALL_MS="120000", AF_RDMA_SELFTEST_MS="300000")
     env.pop("AF_E2E_TAP", None)
-    for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "900"), ("EMU_ON_ERROR", "continue")):   # as e2e.py run
+    # As e2e.py run. EMU_FADD=exact is what makes two undisturbed runs give the same tokens: some kernels add floats with atomicAdd
+    # in the order in which the blocks come. Needs the emulator of stream e2e (6b6810d).
+    for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "900"), ("EMU_ON_ERROR", "continue"),
+                 ("EMU_THREAD_ORDER", "rev"), ("EMU_FADD", "exact")):
         env.setdefault(k, v)
     r = e2e.Ranks(SimpleNamespace(bin=a.bin, model=a.model, out=out, max_seq_len=16384, max_batch=1024, slots=4, mtp=3, no_pca=False), env)
     print(f"  {name}: ready after {r.wait_ready(1800):.0f} s", flush=True)
@@ -60,20 +63,25 @@ def main():
     a = ap.parse_args()
     (many, one), failed = requests(e2e.Prompts(a.model)), 0
 
-    r = start(a, "reference")
-    refs = []
-    for bodies in (one, many):
-        ref, th = send(r, bodies)
-        for t in th:
-            t.join()
-        if any("done" not in o for o in ref):
-            r.stop()
-            sys.exit(f"the undisturbed run failed: {ref}")
-        refs.append([o["tokens"] for o in ref])
-        print(f"  reference: {[len(t) for t in refs[-1]]} tokens, checker errors so far {sum(len(e2e.checker_lines(r.log(k))[0]) for k in (0, 1))}", flush=True)
-    r.stop()
+    names = [c for c in a.cases or CASES if c != "reference"]     # "reference" alone: only the undisturbed run
 
-    for name in [c for c in a.cases or CASES if c != "reference"]:   # "reference" alone: only the undisturbed run
+    def undisturbed(label, waves):
+        r, got = start(a, label), []
+        for bodies in waves:
+            ref, th = send(r, bodies)
+            for t in th:
+                t.join()
+            if any("done" not in o for o in ref):
+                r.stop()
+                sys.exit(f"the undisturbed run failed: {ref}")
+            got.append([o["tokens"] for o in ref])
+            print(f"  {label}: {[len(t) for t in got[-1]]} tokens, checker errors so far {sum(len(e2e.checker_lines(r.log(k))[0]) for k in (0, 1))}", flush=True)
+        r.stop()
+        return got
+
+    refs = undisturbed("reference", [one] if names and all(CASES[c][2] is not None for c in names) else [one, many])
+
+    for name in names:
         who, sig, resume, codes, limit, busy = CASES[name]
         bodies, ref = (one, refs[0]) if resume is not None else (many, refs[1])
         r = start(a, name)
@@ -82,7 +90,7 @@ def main():
             time.sleep(0.002)
         t0 = time.time()
         os.kill(r.p[who].pid, sig)
-        problems, info = [], ""
+        problems, info, differ = [], "", False
         if resume is not None:
             time.sleep(resume)
             os.kill(r.p[who].pid, signal.SIGCONT)
@@ -90,9 +98,12 @@ def main():
                 t.join(600)
             if [o["tokens"] for o in outs] != ref or any("done" not in o for o in outs):
                 problems.append(f"tokens differ from the undisturbed run: {[o['tokens'] for o in outs]} against {ref}")
+                differ = True
             if r.dead():
                 problems.append(f"rank {r.dead()} ended")
             r.stop()
+            if differ and undisturbed("control", [one])[0] != ref:
+                problems.append("two undisturbed runs differ as well: this says nothing about the pause")
             info = f"{len(ref[0])} tokens, no alarm"
         else:
             other, end = 1 - who, {}

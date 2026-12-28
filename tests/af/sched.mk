@@ -16,16 +16,20 @@ REPLACED := 4initE 19forward_trunk_rangeE 19forward_trunk_lanesE 17forward_mtp_l
   28run_trunk_verify_flash_graphE 26run_fused_spec_flash_graphE 32run_fused_multi_spec_flash_graphE
 WEAK := $(foreach s,$(REPLACED),--weaken-symbol='$(E)$(s)*')
 
-# .cu files with kernels are left out. The toy has host functions for the ones that the scheduler launches. A .cu and a .cpp file may
-# have the same name.
-AF := $(patsubst src/af/%.cpp,$(B)/afh_%.o,$(wildcard src/af/*.cpp)) $(patsubst src/af/%.cu,$(B)/af_%.o,$(shell grep -L '__global__' src/af/*.cu))
-COMMON := $(B)/engine_weak.o $(B)/fs_weak.o $(B)/toy_engine.o $(filter-out %/afh_af_session_fs.o,$(AF))
+# af_score.cu, session_pages.cu, af_prewarm_step() and the reads and writes of session files are replaced by the toy. Files with kernels
+# need nvcc. A .cu and a .cpp file may have the same name.
+AF_CU := $(filter-out src/af/af_score.cu src/af/session_pages.cu,$(wildcard src/af/*.cu))
+AF_GPU := $(patsubst src/af/%.cu,$(B)/af_%.o,$(shell grep -l '__global__' $(AF_CU)))
+AF := $(patsubst src/af/%.cpp,$(B)/afh_%.o,$(filter-out src/af/af_session_fs.cpp,$(wildcard src/af/*.cpp))) $(B)/fs_weak.o \
+  $(patsubst src/af/%.cu,$(B)/af_%.o,$(filter-out src/af/af_decode.cu,$(AF_CU))) $(B)/af_decode_weak.o
+COMMON := $(B)/engine_weak.o $(B)/toy_engine.o $(AF)
 # every part of the emulator runtime except its libnccl replacement, which is a library of its own
 RT := $(patsubst $(EMU)/%.cpp,$(B)/%.o,$(filter-out %/emu_nccl.cpp,$(wildcard $(EMU)/emu_*.cpp)))
 LINK = $(CXX) -o $@ $(filter %.o,$^) -L$(B) -lgpuemu -Wl,-rpath,'$$ORIGIN' -Wl,--unresolved-symbols=ignore-all -pthread -lrt -ldl
 
-all: $(B)/sched_harness $(B)/sched_daemon
+all: $(B)/sched_harness $(B)/sched_daemon $(B)/rdma_order
 run: all
+	EMU_HOME=$(CURDIR)/$(EMU) EMU_STREAMS=async $(B)/rdma_order
 	EMU_HOME=$(CURDIR)/$(EMU) $(B)/sched_harness
 	EMU_HOME=$(CURDIR)/$(EMU) python3 tests/af/daemon_test.py $(B)/sched_daemon
 
@@ -33,16 +37,24 @@ $(B)/sched_harness: $(COMMON) $(B)/sched_harness.o $(B)/libgpuemu.so
 	$(LINK)
 $(B)/sched_daemon: $(COMMON) $(B)/main.o $(B)/shm_ring.o $(B)/libgpuemu.so
 	$(LINK)
+# the owner of the RDMA channel, without the engine
+$(B)/rdma_order: $(B)/rdma_order.o $(B)/af_rdma_order.o $(B)/afh_af_rdma_order.o $(B)/afh_af_knobs.o $(B)/afh_af_sha256.o $(B)/libgpuemu.so
+	$(LINK)
 $(B)/main.o: src/main.cpp | $(B)
 	$(CCACHE) $(CXX) $(CXXFLAGS) -c $< -o $@
 $(B)/shm_ring.o: src/shm_ring.c | $(B)
 	$(CC) -O1 -g1 -Iinclude -c $< -o $@
+NVCC := $(CCACHE) nvcc -std=c++17 -gencode arch=compute_121a,code=compute_121a --no-compress --use_fast_math $(INC) -MMD -MP
 $(B)/engine.o: src/engine.cu | $(B)
-	$(CCACHE) nvcc -std=c++17 -gencode arch=compute_121a,code=compute_121a --no-compress --use_fast_math $(INC) -MMD -MP -Xcompiler "$(KEEP) -Wall -Wno-unused-parameter -pthread" -c $< -o $@
+	$(NVCC) -Xcompiler "$(KEEP) -Wall -Wno-unused-parameter -pthread" -c $< -o $@
 $(B)/engine_weak.o: $(B)/engine.o
 	objcopy -w $(WEAK) $< $@
 $(B)/fs_weak.o: $(B)/afh_af_session_fs.o
 	objcopy -w --weaken-symbol='_ZN2nc7PosixFs4readE*' --weaken-symbol='_ZN2nc7PosixFs5writeE*' $< $@
+$(AF_GPU): $(B)/af_%.o: src/af/%.cu | $(B)
+	$(NVCC) -Xcompiler "-Wall -Wno-unused-parameter -pthread" -c $< -o $@
+$(B)/af_decode_weak.o: $(B)/af_af_decode.o
+	objcopy -w --weaken-symbol='$(E)15af_prewarm_stepE*' $< $@
 $(B)/af_%.o: src/af/%.cu | $(B)
 	$(CCACHE) $(CXX) $(CXXFLAGS) -x c++ -c $< -o $@
 $(B)/afh_%.o: src/af/%.cpp | $(B)

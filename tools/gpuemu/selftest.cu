@@ -436,8 +436,11 @@ static std::vector<Case> cases() {
         {"no false alarm with the event wait", "EMU_STREAMS=lazy", "fresh", [=] {
              cudaStream_t a, b; CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking)); cudaEvent_t e; CK(cudaEventCreate(&e)); auto *x = buf(), *y = buf(); CK(cudaDeviceSynchronize()); ok_fill<<<8, 32, 0, a>>>(x, 7); CK(cudaEventRecord(e, a)); CK(cudaStreamWaitEvent(b, e, 0)); ok_copy<<<8, 32, 0, b>>>(x, y);
              uint32_t v; CK(cudaMemcpyAsync(&v, y, 4, cudaMemcpyDeviceToHost, b)); CK(cudaStreamSynchronize(b)); if (v == 7) { std::fprintf(stderr, "fresh\n"); return 97; } return 0; }},
+        {"streams go on while the host makes no calls", "EMU_STREAMS=rand", "all arrived", [=] {
+             uint32_t* h; CK(cudaMallocHost(&h, 8 * 128)); memset(h, 0, 8 * 128); volatile uint32_t* v = h; for (int i = 0; i < 8; i++) { cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)); ok_fill<<<1, 32, 0, s>>>(h + 32 * i, 7); }
+             int left = 256; for (int n = 0; n < 300 && left; n++) { usleep(10000); left = 0; for (int i = 0; i < 256; i++) left += v[i] != 7; } std::printf(left ? "%d missing\n" : "all arrived\n", left); std::fflush(stdout); if (left) _exit(0); return 97; }},
         // EMU_ORDER: order(wait) fills a buffer on stream a and reads it on stream b, with or without the event in between
-        {"missing event wait, order checker", "EMU_ORDER=1", "no order between ok_fill", [=] { order_case(false, false); return 0; }},
+        {"missing event wait, order checker", "EMU_ORDER=1 EMU_STREAMS=eager", "no order between ok_fill", [=] { order_case(false, false); return 0; }},
         {"order checker accepts the event wait", "EMU_ORDER=1", " 0 unordered pairs", [=] { order_case(true, false); return 97; }},
         {"order checker accepts host synchronisation", "EMU_ORDER=1", " 0 unordered pairs", [=] { order_case(false, true); return 97; }},
         {"order checker, host waits for one stream while the other is still pending", "EMU_ORDER=1 EMU_STREAMS=lazy", "no order between ok_fill", [=] {

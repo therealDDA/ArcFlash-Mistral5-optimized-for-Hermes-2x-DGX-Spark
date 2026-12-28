@@ -90,9 +90,9 @@ bool NemoChonkEngine::seq_attach() {
     if (seq_wire_.usable == 0) return refuse("AF_TP2_SEQ_TRUNK=1 does not fit this model, build or configuration, set it to 0");
 
     seq_trunk_.init(weights_, b, seq_wire_.stripe_pairs, seq_wire_.unit_stripes);
-    prefill_numeric_mode_tag_ |= SEQ_MODE_TAG;
     std::printf("[seq-trunk] Two-rank sequence-parallel prefill on for chunks of %d to %d rows (stripes of %d rows, units of %d stripes).\n",
                 SEQ_MIN_ROWS, b.max_batch, seq_wire_.stripe_pairs * SEQ_PAIR_ROWS, seq_wire_.unit_stripes);
+    if (af(AF_PREFILL_YIELD) > 0) std::printf("[seq-trunk] AF_PREFILL_YIELD has no effect: this trunk runs every idle chunk whole (idle_chunk_path in include/af_sched_policy.h).\n");
     std::fflush(stdout);
     return true;
 }
@@ -109,15 +109,33 @@ void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat1
         weights_, tp_.rdma_dev(), SeqTrunkStreams{main_stream_, moe_stream_, rdma_stream_}, lt_handle_, T, wide_buf, out_final_hidden,
         [&](int bi, const __nv_bfloat16* normed, int rows, __nv_bfloat16* out, bool precomputed) {
             const auto& blk = weights_.blocks[bi];
+            // [AF:AF_KV_SPLIT_PRELAUNCH] The history of the next block, gathered on the RDMA stream while this mixer runs. A block without
+            // FFN has no experts, so nothing else needs the scratch pages or the channel now.
+            const DecoderBlockWeights* nb = bi + 1 < static_cast<int>(weights_.blocks.size()) ? &weights_.blocks[bi + 1] : nullptr;
+            if (blk.spec.ffn == FfnType::NONE && nb != nullptr && nb->spec.mixer == MixerType::SPARSE_MQA) {
+                kvs_prelaunch(nb->spec.smqa_idx, slot_idx, st.cur_pos, rows);
+            }
+            // [/AF]
             if (blk.spec.mixer == MixerType::GDP) {
                 run_gdp_layer(blk.gdp, blk.spec.gdp_idx, normed, rows, /*record_spec_snapshots=*/false, out, slot_idx,
                               /*defer_allreduce=*/true, precomputed);
             } else {
+                // [AF:AF_KV_SPLIT] not gathered ahead (AF_KV_SPLIT_PRELAUNCH=0): now, but still behind the shortcut all-gather, which may be open [/AF]
+                if (kvs_.on && kvs_.ready_layer < 0) kvs_gather_on_rdma_stream(blk.spec.smqa_idx, slot_idx, st.cur_pos, rows);
                 run_sparse_mqa_layer(blk.smqa, blk.spec.smqa_idx, normed, rows, st.cur_pos, out, slot_idx,
                                      /*defer_allreduce=*/true, precomputed);
             }
         },
-        [&](__nv_bfloat16* buf, size_t count, cudaStream_t stream) { tp_.allreduce_bf16_inplace(buf, count, stream, /*profile_ar=*/false); });
+        [&](__nv_bfloat16* buf, size_t count, cudaStream_t stream) { tp_.allreduce_bf16_inplace(buf, count, stream, /*profile_ar=*/false); },
+        // [AF:MEM] the history of a block behind one without FFN is gathered ahead
+        [&](int bi, bool mixer_launched) {
+            const auto& bl    = weights_.blocks;
+            const int   none  = bl[bi].spec.mixer == MixerType::SPARSE_MQA ? bi - 1 : bi;
+            const bool  early = (af_sa_.features() & AF_AR_KVS) != 0 && none >= 0 && none + 1 < static_cast<int>(bl.size()) &&
+                                bl[none].spec.ffn == FfnType::NONE && bl[none + 1].spec.mixer == MixerType::SPARSE_MQA;
+            af_phase_seq(bi, mixer_launched, T, early);
+        });
+        // [/AF]
 }
 
 } // namespace nc

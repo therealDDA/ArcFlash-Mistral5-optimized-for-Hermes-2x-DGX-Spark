@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 D = 5632
 REC = struct.Struct("<IiiiiiQQ")                        # AfTapRecord in include/af_tap.h
 SCENARIOS = ["chat", "sampled", "prefix", "streams", "boundary", "long", "chunks"]     # run by default
-EXTRA = ["cold", "copy", "yield", "mix8"]
+EXTRA = ["cold", "wide", "copy", "yield", "mix8"]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -59,6 +59,9 @@ def scenario(name, p, scale):
         return [[req(base() + p.make(14, 81)[1:] + p.make(15, 1201)[1:], n(4))]]
     if name == "cold":                                  # the same length without a cached prefix
         return [[req(p.make(26, 3300), n(4))]]
+    if name == "wide":                                  # needs --max-batch 2304: one chunk of 2,055 rows behind a cached prefix (AF_TP2_SEQ_TRUNK)
+        a = p.make(27, 260)
+        return [[req(a, 2)], [req(a + p.make(28, 2056)[1:], n(4))]]
     if name == "copy":                                  # repeated text, one lane at a time: drafts copied from the prompt
         a = p.make(16, 60)
         return [[req(a + a[1:] + a[1:30], n(20))], [req(a + a[1:] + a[1:40], n(20), 0.8, 21)]]
@@ -181,8 +184,9 @@ def cmd_run(a):
     res = {"knobs": knobs, "emu": {k: v for k, v in sorted(env.items()) if k.startswith("EMU_")}, "model": a.model, "scenarios": {}, "skipped": [], "problem": None}
     prompts, ranks, t0 = Prompts(a.model), Ranks(a, env), time.time()
     if env.get("EMU_TRANSLATE_ONLY") == "1":            # both ranks leave at the first kernel launch
-        for p in ranks.p:
-            p.wait()
+        if any([p.wait() for p in ranks.p]):
+            print("the engine ended before the first kernel launch, end of rank0.log:\n" + "\n".join("    " + l[:200] for l in open(ranks.log(0), errors="replace").read().splitlines()[-5:]))
+            return 1
         print("\n".join(sorted(l for r in (0, 1) for l in open(ranks.log(r), errors="replace").read().splitlines() if "translated" in l) or ["nothing to translate"]))
         return 0
     try:

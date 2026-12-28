@@ -25,6 +25,7 @@ An unknown `AF_` name stops the start, with a suggestion, because a typing error
 |---|---|---|---|---|---|---|
 | `AF_POOL_TOKENS` | 1,638,400 | 1,638,400 | 4,194,304 | 4,194,304 | 4,194,304 | 4,194,304 |
 | `AF_KV_SPLIT` | 0 | 0 | 2 | 2 | 2 | 2 |
+| `AF_KV_SPLIT_DECODE` | | | 0 | 0 | 0 | 0 |
 | `AF_SLOTS` | 4 | 8 | 8 | 8 | 8 | 8 |
 | `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 16 |
 | `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 4 |
@@ -37,6 +38,12 @@ plan that a start prints adds the weights and work buffers, and one estimated ro
 
 A preset is a text file in `arcflash/presets`. A speed switch moves from `max.conf` to the other presets only after it has a row
 in [RESULTS.md](RESULTS.md).
+
+`AF_KV_SPLIT_DECODE=0` means that tokens are written without CUDA graphs, because the graphs cannot read a split pool yet. The switches of
+`max` that act on graphs do nothing until then, and a start names them.
+
+The engine refuses some combinations, such as `AF_VISION_ARENA_ALIAS=1` without `AF_SCRATCH_ARENA=1`. They stand beside the
+switches in `include/af_knobs.def`. The launcher reads the same lines and stops before it touches a container.
 
 ### Can a switch change the output?
 
@@ -58,8 +65,8 @@ comes from. In the presets they are:
 | Preset | Switches that can change tokens |
 |---|---|
 | `upstream`, `sprint` | none |
-| `turbo`, `agents`, `quality` | `AF_KV_SPLIT` |
-| `max` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_CURSOR_TP2`, `AF_PREFILL_YIELD`, `AF_TP2_SEQ_TRUNK` |
+| `turbo`, `agents`, `quality` | `AF_KV_SPLIT`, `AF_KV_SPLIT_DECODE` |
+| `max` | while writing: `AF_KV_SPLIT`, `AF_KV_SPLIT_DECODE`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_CURSOR_TP2`, `AF_TP2_SEQ_TRUNK` |
 
 ## Try one switch
 

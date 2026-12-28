@@ -631,6 +631,121 @@ static void prefill_yield_cancel() {
     b.expect(big, *again);
 }
 
+static std::string admin(Bench& b, const char* rest) { return b.e->af_admin(std::string("{\"af\":") + rest + "}"); }
+static bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
+
+// A command waits while a reply runs, and the engine stops. Nobody would run the command any more, so it has to be answered at once.
+static void admin_at_stop() {
+    Bench b(2);
+    Ask a;
+    a.prompt = text(1800, 300);
+    a.max_tokens = 4000;
+    a.stop = {-1};
+    b.start();
+    auto r = b.submit(a);
+    while (r->t_first == 0) std::this_thread::yield();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string early, late;
+    std::thread t([&] { early = admin(b, "\"clear_prefixes\",\"seconds\":60"); });
+    while (!b.e->af_admin_.pending()) std::this_thread::yield();
+    b.finish();
+    t.join();
+    late = admin(b, "\"clear_prefixes\",\"seconds\":60");
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(has(early, "shutting_down") && has(late, "shutting_down"), "%s%s", early.c_str(), late.c_str());
+    CHECK(s < 30, "the commands were answered after %.0f s", s);
+}
+
+// The pool holds one of two long replies, so one is requeued until the other has ended. A command that waits for an idle engine must not
+// come between: the requeued reply has begun.
+static void admin_while_parked() {
+    Bench b(2);
+    std::vector<Ask> asks(2);
+    for (int i = 0; i < 2; ++i) { asks[i].prompt = text(1810 + i, 700); asks[i].max_tokens = 2500; asks[i].stop = {-1}; }
+    b.start();
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    while (rs[0]->t_first == 0 || rs[1]->t_first == 0) std::this_thread::yield();
+    const std::string said = admin(b, "\"clear_prefixes\",\"seconds\":60");
+    { std::lock_guard<std::mutex> l(b.m); CHECK(rs[0]->done && rs[1]->done, "the command ran in the middle of a reply"); }
+    b.wait(rs);
+    b.finish();
+    CHECK(has(said, "\"ok\":true"), "%s", said.c_str());
+    for (int i = 0; i < 2; ++i) b.expect(asks[i], *rs[i]);
+}
+
+// An idle engine captures graphs one by one. A command goes between two of them.
+static void admin_beside_prewarm() {
+    Bench b(2);
+    std::atomic<int> steps{0};
+    toy_on_idle = [&] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); return ++steps < 1000; };
+    b.start();
+    while (steps < 3) std::this_thread::yield();
+    const std::string said = admin(b, "\"clear_prefixes\",\"seconds\":60");
+    const int at = steps;
+    CHECK(has(said, "\"ok\":true") && at < 200, "%s after %d graphs", said.c_str(), at);
+    toy_on_idle = nullptr;
+    b.finish();
+}
+
+// Short prompts that are scored and one that is not, packed into one prefill step.
+static void score_packed() {
+    Bench b(4);
+    std::vector<std::string> said(2);
+    std::vector<std::thread> ts;
+    for (int i = 0; i < 2; ++i) ts.emplace_back([&b, &said, i] {
+        std::string ids;
+        for (int t : text(1820 + i, 120 + 40 * i)) ids += (ids.empty() ? "" : ",") + std::to_string(t);
+        said[static_cast<size_t>(i)] = admin(b, ("\"score\",\"ids\":[" + ids + "]").c_str());
+    });
+    Ask a;
+    a.prompt = text(1830, 90);
+    auto r = b.submit(a);
+    while (b.e->pending_requests_.load() < 3) std::this_thread::yield();
+    b.start();
+    for (auto& t : ts) t.join();
+    b.wait({r});
+    b.finish();
+    b.expect(a, *r);
+    for (const auto& s : said) CHECK(has(s, "\"ok\":true"), "%s", s.c_str());
+    CHECK(toy.scored == 119 + 159 && toy.score_bad == 0, "%ld rows, %ld wrong", toy.scored.load(), toy.score_bad.load());
+}
+
+// A lane whose reasoning budget is used up writes the closing token alone. The others keep drafting in the same fused step.
+static void plain_lanes() {
+    Bench b(4);
+    std::vector<Ask> asks(8);
+    for (int i = 0; i < 8; ++i) {
+        asks[i].prompt = text(1840 + i, 60 + i); asks[i].max_tokens = 40; asks[i].stop = {-1};
+        if (i % 2) asks[i].think = {6 + i, 34, 35, true};
+    }
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    std::printf("  %ld lanes without a draft in %ld fused steps\n", toy.plain_lanes.load(), toy.fused_steps.load());
+    CHECK(toy.plain_lanes > 0);
+}
+
+// With the sequence trunk an idle chunk runs whole, also with AF_PREFILL_YIELD. TOY_SEQ=0: without that trunk.
+static void yield_beside_seq() {
+    Bench b(2, 32768, 16384);
+    const char* seq = std::getenv("TOY_SEQ");
+    b.e->seq_trunk_.ready_ = seq == nullptr || std::atoi(seq) != 0;
+    b.e->seq_wire_.max_batch = 16384;
+    Ask a;
+    a.prompt = text(1850, 20000);
+    b.start();
+    auto r = b.submit(a);
+    b.wait({r});
+    b.finish();
+    b.e->seq_trunk_.ready_ = false;
+    b.expect(a, *r);
+    CHECK(toy.split_chunks == 0, "%ld groups", toy.split_chunks.load());
+}
+
 #include "sched_session.h"
 
 static std::vector<Case>& cases() {
@@ -656,6 +771,12 @@ static std::vector<Case>& cases() {
         {"prefill_yield_mix", nullptr, "AF_PREFILL_YIELD=1", "", prefill_yield_mix},
         {"prefill_yield_cancel", nullptr, "AF_PREFILL_YIELD=2", "", prefill_yield_cancel},
         {"prefill_order", "AF_PREFILL_ORDER=0", "AF_PREFILL_ORDER=1", "", prefill_order},
+        {"yield_beside_seq", "TOY_SEQ=0", "AF_PREFILL_YIELD=2", "the chunk is cut", yield_beside_seq},
+        {"plain_lanes", "AF_MULTI_K0=0", "AF_MULTI_K0=1", "one lane without a draft sends the batch to the eager path", plain_lanes},
+        {"admin_at_stop", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_at_stop},
+        {"admin_while_parked", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1 AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=16", "", admin_while_parked},
+        {"admin_beside_prewarm", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_beside_prewarm},
+        {"score_packed", nullptr, "AF_SCORE=1", "", score_packed},
 #define DISK "AF_SESSION_DISK=1 AF_SESSION_DISK_FLOOR_GIB=0 AF_SESSION_DISK_GIB=1 AF_SESSION_STAGING_MIB=32 "
         {"-disk_first_life", nullptr, DISK, "", disk_first_life},
         {"disk_restart", "AF_SESSION_DISK=0", DISK, "every conversation starts from zero after a restart", disk_restart},
@@ -669,6 +790,8 @@ static std::vector<Case>& cases() {
         {"disk_hangs_1", "AF_SESSION_RESTORE_MS=60000", DISK "TOY_RANK=1 AF_SESSION_RESTORE_MS=300", "requests wait for a disk that hangs", disk_hangs},
         {"disk_cancel", nullptr, DISK, "", disk_cancel},
         {"disk_cancel_copy", nullptr, DISK, "", disk_cancel_copy},
+        {"disk_admin_clear", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1", "", disk_admin<false>},
+        {"disk_admin_knob", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1", "", disk_admin<true>},
         {"disk_write_errors_0", nullptr, DISK "TOY_RANK=0", "", disk_write_errors},
         {"disk_write_errors_1", nullptr, DISK "TOY_RANK=1", "", disk_write_errors},
         {"disk_rotation_4", "AF_SESSION_DISK=0", DISK "TOY_CLIENTS=4 NC_KV_POOL_PAGES=60 NC_PREFIX_GLOBAL_LRU=12", "a client that returns starts from zero", disk_rotation},

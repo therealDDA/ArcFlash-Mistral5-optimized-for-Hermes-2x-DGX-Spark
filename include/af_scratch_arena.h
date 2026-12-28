@@ -13,7 +13,7 @@ namespace nc {
 // Any two buffers are disjoint on their first AF_ARENA_SMALL_ROWS rows, whatever the phase. Covers decode graphs (up to 32 rows),
 // packed prefill (up to 512) and every prefill chunk below 1024 rows, which use other stream orders than the phase table.
 constexpr int      AF_ARENA_SMALL_ROWS = 1024;
-constexpr int      AF_ARENA_PAUSE_ROWS = 2048;         // the same window with AF_AR_PAUSE, equal to Scratch::cursor_max_t
+constexpr int      AF_ARENA_PAUSE_ROWS = 2048;         // the same window with AF_AR_PAUSE. Longer chunks beside a held one: clear_of_held()
 constexpr uint64_t AF_ARENA_ALIGN      = 1ULL << 20;
 constexpr uint64_t AF_ARENA_GUARD      = 64ULL << 10;  // AF_SCRATCH_CANARY: guard bytes behind every buffer
 constexpr int      AF_ARENA_ITERS      = 3000;
@@ -118,6 +118,8 @@ public:
     void track(AfBuf b, void* ptr, uint64_t bytes);  // records a separate allocation (arena off), for the poison mode
 
     bool analyse(std::string& err);      // liveness only, for tracked allocations. plan() includes it
+    // After plan(): no other buffer touches wide_streams with the rows of a chunk of up to `rows`, so such chunks can run beside a held one
+    bool clear_of_held(int rows, std::string& err) const;
 
     // ---- debug modes, after plan() + bind() or track() + analyse() ----
     // Registered bytes that no phase needs any more when `ph` starts: poison them. Overlap with a live buffer is left out.

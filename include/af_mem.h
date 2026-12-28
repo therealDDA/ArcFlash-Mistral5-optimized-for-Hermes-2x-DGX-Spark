@@ -41,6 +41,8 @@ struct AfMemSetup {
     bool     pca = true;              // PCA draft head file present
     int      arena = 0;               // AF_SCRATCH_ARENA
     bool     canary = false, moe_early = false, seq_trunk = false, prefill_yield = false;
+    bool     pf_cursor = false;       // AF_PF_CURSOR_TP2: 4096 cursor rows instead of 2048
+    bool     ffn_full = false;        // AF_FFN_ROWS_FIX away from the pipelined prefill path: normed_ffn and ffn_inter hold a whole chunk
     bool     ws_lazy = false;
     bool     vision = true;           // the checkpoint has a vision tower
     int      vision_rank = 1;
@@ -49,6 +51,8 @@ struct AfMemSetup {
 
     bool vision_here() const { return vision && rank == vision_rank; }
 };
+// The setting that leaves the pipelined TP=2 prefill path (AF_ASWITCH in af_arena.def), or an empty string.
+std::string af_slow_prefill_switch();
 // Everything except model paths and `pca`, from the knobs and the environment.
 AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg);
 

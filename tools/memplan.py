@@ -39,16 +39,22 @@ IMAGE_RING_MIB = 81.4   # shared memory for incoming images
 # --------------------------------------------------------------------------------------------------------------------------------
 # configuration. Names are those of the launcher and of include/af_knobs.def, defaults are upstream's
 # --------------------------------------------------------------------------------------------------------------------------------
+# Settings of the engine that leave the pipelined prefill path when they are 0: AF_ASWITCH in include/af_arena.def
+SWITCHES = ("NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_WIDE_FFN NC_GDP_WY_FUSE_CONV NC_PREFILL_RDMA_OVERLAP NC_PREFILL_RDMA_WIN2 "
+            "NC_PREFILL_P2B_PIPE NC_FITQ2_MOE_OG10 NC_FITQ2_MOE_M64 NC_FITQ2_MOE_K128 NC_FITQ2_MOE_OGROUPED NC_MTP_CACHE_ONLY").split()
 DEFAULTS = {
     "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
     "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_HTTP_WORKERS": 2,
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
-    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_PREFILL_YIELD": 0, "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0,
+    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1,
+    "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0,
     "NC_PREFILL_BF16_SHADOW": 2, "NC_FITQ2_PCA_U8_SHADOW": 1, "NC_FITQ2_OPTC_SHADOW": 1, "NC_FITQ2_TP2_VISION_RANK1": 1,
     # not settings of the engine, only of the plan
     "PLAN_PCA": 1, "PLAN_VISION": 1, "PLAN_IMAGES": 8, "PLAN_IMAGE_SIDE": 1540, "PLAN_SESSIONS_MIB": 0, "PLAN_MTP_LATENT": "bf16",
+    "PLAN_FFN_FULL": 0,      # set by settle()
+    "NC_DENSE_PREFILL_MX8": 0, **dict.fromkeys(SWITCHES, 1),
 }
 ALIASES = {
     "NC_SPARK_MEM_RESERVE_GIB": "AF_RESERVE_GIB", "NC_PREFIX_GLOBAL_LRU": "AF_PREFIX_ENTRIES",
@@ -126,6 +132,17 @@ def make_config(pairs, notes, where="--set"):
     cfg = dict(DEFAULTS)
     for k, v in pairs:
         set_key(cfg, k, v, notes, where)
+    return cfg
+
+
+def settle(cfg, notes):
+    """What the engine makes of settings that exclude each other: away from the pipelined prefill path there is no arena, and
+    AF_FFN_ROWS_FIX gives the FFN scratch all rows of a chunk. Same rule as af_mem_setup()."""
+    slow = [f"{n}=0" for n in SWITCHES if not cfg[n]] + ["NC_DENSE_PREFILL_MX8"] * bool(cfg["NC_DENSE_PREFILL_MX8"] & 15)
+    if not slow:
+        return cfg
+    cfg = dict(cfg, AF_SCRATCH_ARENA=0, AF_SCRATCH_CANARY=0, AF_VISION_ARENA_ALIAS=0, PLAN_FFN_FULL=int(bool(cfg["AF_FFN_ROWS_FIX"])))
+    notes.append(f"{slow[0]} changes the prefill path: no scratch arena" + ", FFN scratch for a whole chunk" * cfg["PLAN_FFN_FULL"])
     return cfg
 
 
@@ -277,7 +294,7 @@ def weights(T, rank, cfg):
                 count["gdp"] += 1
                 o = 2560 // tp
                 fitq("gdp_wqkv_gate", p + ".attention.wq.weight", 30720 // tp, D, f"L{i}.in.attention.wq.signs")
-                a.add("gdp_decay_beta", 160 // tp * D * 2)
+                a.add("gdp_decay_beta", 160 // (1 if cfg["AF_TP2_SEQ_TRUNK"] else tp) * D * 2)
                 fitq("gdp_wo", p + ".attention.wo.weight", D, o, f"L{i}.in.attention.wo.signs")
                 a.add("gdp_misc", 28160 // tp * 4 * 2 + 40 // tp * 2 * 2 + o * 2)
                 optc["gdp_wo"].append(D * o)
@@ -435,12 +452,13 @@ def scratch_separate(B, cfg, rank):
     """Buffers that never move into the arena."""
     slots = max(1, cfg["AF_SLOTS"])
     win, props = max(32, slots * 8), max(5, slots * 4)
+    cursor = min(4096 if cfg["AF_PF_CURSOR_TP2"] else 2048, B)
     s = {"d_tokens": B * 4, "w_dequant": 128 * MiB, "mtp_hidden": min(B, 2048) * D * 2, "mtp_prev_h": max(win, 2048) * D * 2,
          "logits_f32": 32 * V * 4, "logits_local_f32": 32 * (V // 2) * 4, "mtp_draft_probs": 4 * V * 4,
-         "cursor_wide_streams": min(2048, B) * 3 * D * 2}
+         "cursor_wide_streams": cursor * 3 * D * 2}
     small = D * 2 + 16 * 256 * 4 + V * 4 + 2 * 16 * 4096 * 4 + win * 4 * (4 + 6)
     small += props * (4096 * 4 + 4096 * 8 + 4 + 8 + 8192 * 4) + 32 * 64 * (4 + 4 + 8 * 3 + 4)
-    small += max(32 * 2048, 16384) * 8 + props * 4096 * 4 + slots * D * 2 * 2 + min(2048, B) * 4
+    small += max(32 * 2048, 16384) * 8 + props * 4096 * 4 + slots * D * 2 * 2 + cursor * 4
     s["small_buffers"] = small
     if cfg["PLAN_VISION"]:
         if has_vision(cfg, rank):
@@ -456,7 +474,8 @@ def scratch_upstream(B, cfg):
     off_fh = 16 * MiB + mib(ro)
     off_iqf = max(2 * MiB + mib(sao), off_fh) + mib(ro) + mib(B * 8192) + mib(B * 2048)
     og10 = ((L >> 7) * 164 + 31) & ~31
-    return {"wide_streams": B * 3 * D * 2, "normed_a": ro, "normed_b": ro, "normed_ffn": min(B, 1024) * D * 2, "mixer_out": ro,
+    ffn = lambda rows: B if cfg["PLAN_FFN_FULL"] else min(B, rows)
+    return {"wide_streams": B * 3 * D * 2, "normed_a": ro, "normed_b": ro, "normed_ffn": ffn(1024) * D * 2, "mixer_out": ro,
             "shared_out": ro, "gdp_qkv_gate": B * 15360 * 2, "gdp_qkv_conv": min(B, 2048) * 14080 * 2, "gdp_dec_beta": B * 160,
             "gdp_attn_out": B * 2560, "gdp_norm_out": B * 2560, "idx_weights": B * 32, "idx_scores": 32 * cfg["AF_CTX"] * 4,
             "moe_router_logits": B * E * 4, "moe_topk": B * TOPK_MOE * 8, "moe_latent_in": B * L * 2,
@@ -464,7 +483,7 @@ def scratch_upstream(B, cfg):
             "moe_accum_f32": min(B, 2048) * L * 4, "moe_latent_o": B * L * 2, "moe_latent_n": B * L * 2,
             "moe_x_grouped": max(B * TOPK_MOE * 4, 32 * TOPK_MOE * L * 2),
             "moe_o_grouped": max(B * TOPK_MOE * og10, 32 * TOPK_MOE * L * 2), "moe_gather": B * TOPK_MOE * 8,
-            "ffn_inter": min(B, 512) * 22528, "mtp_embed": min(B, 2048) * D * 2, "mtp_concat": min(B, 2048) * 4 * D,
+            "ffn_inter": ffn(512) * 22528, "mtp_embed": min(B, 2048) * D * 2, "mtp_concat": min(B, 2048) * 4 * D,
             "mtp_res": min(B, 2048) * D * 2}
 
 
@@ -1008,7 +1027,7 @@ def run(argv=None):
         print(f"{'free GiB: steady / shadows / during an image':46s}{'rank 0':>22s}{'rank 1':>22s}")
         for p in sorted(glob.glob(os.path.join(glob.escape(A.presets), "*.conf"))):
             name = os.path.basename(p)[:-5]
-            ranks, errors = judge(make_config(preset_pairs(name) + env + pairs, [], "preset"), [])
+            ranks, errors = judge(settle(make_config(preset_pairs(name) + env + pairs, [], "preset"), []), [])
             cells = "".join(f"{r['steady'] / GiB:8.2f} /{sum(r['shadows'].values()) / GiB:5.2f} /{r['transient'] / GiB:6.2f}" for r in ranks)
             print(f"{name:46s}{cells}  {'REFUSED: ' + '; '.join(errors) if errors else 'fits'}")
             worst = max(worst, 3 if errors else 0)
@@ -1017,6 +1036,7 @@ def run(argv=None):
     cfg = make_config((preset_pairs(A.preset) if A.preset else []) + env, notes, "preset")
     for k, v in pairs:
         set_key(cfg, k, v, notes, "--set")
+    cfg = settle(cfg, notes)
     if A.inventory:
         for r in (0, 1):
             w, sh = weights(T, r, cfg)

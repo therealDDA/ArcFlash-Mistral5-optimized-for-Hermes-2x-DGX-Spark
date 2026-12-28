@@ -171,8 +171,17 @@ static void rows() {
     CHECK(multi_trunk_rows(false, true) == 4);
 }
 
+static void idle_chunk() {
+    CHECK(idle_chunk_path(16384, 2048, false, 0) == IdleChunk::WHOLE);
+    CHECK(idle_chunk_path(16384, 2048, false, 4) == IdleChunk::SPLIT);
+    CHECK(idle_chunk_path(2048, 2048, false, 4) == IdleChunk::WHOLE);     // fits a cursor slice, a pause gains nothing
+    CHECK(idle_chunk_path(16384, 2048, true, 4) == IdleChunk::SEQ);       // the sequence trunk is not split
+    CHECK(idle_chunk_path(16384, 2048, true, 0) == IdleChunk::SEQ);
+}
+
 int main() {
     rows();
+    idle_chunk();
     admission();
     limits();
     order();

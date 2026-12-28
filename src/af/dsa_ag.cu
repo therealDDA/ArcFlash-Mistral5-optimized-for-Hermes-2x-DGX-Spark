@@ -2,6 +2,7 @@
 // A row is a plane of topk uint16 followed by a plane of topk * b / 8 bytes. Eight positions make one 16-byte vector in the
 // first plane and exactly b bytes in the second one, which is the work item of one thread.
 
+#include "af_rdma_order.h"
 #include "af_trunk.h"
 
 namespace nc {
@@ -176,6 +177,7 @@ void launch_af_dsa_topk_allgather_packed(
     const RdmaDevChannel& ch, int32_t* idx_topk_long, int topk, const DsaSpRound& round, int64_t end_pos, cudaStream_t stream)
 {
     if (round.xfer_rows <= 0 || topk <= 0) return;
+    RdmaUse use(ch, "dsa_topk_allgather_packed", stream);
     const int bits     = af_dsa_high_bits(end_pos);
     const int sentinel = af_dsa_has_sentinel(end_pos, bits) ? 1 : 0;
     switch (bits) {

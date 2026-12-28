@@ -214,7 +214,12 @@ std::string af_check_set(const std::vector<std::pair<std::string, std::string>>&
         }
         out.push_back(w);
     }
-    return "";
+    // The combinations that no start would accept
+    const std::string why = af_rule_refusal([&](AfKnob k) {
+        for (const auto& e : out) if (e.id == static_cast<int>(k)) return e.value;
+        return af_get(k);
+    });
+    return why;
 }
 
 bool af_apply_set(const AfKnobWire* w, size_t n) {
@@ -236,6 +241,7 @@ std::string AfAdminQueue::submit(Job job, double seconds, const std::function<vo
     e->job = std::move(job);
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!closed_.empty()) return closed_;
         q_.push_back(e);
         waiting_.fetch_add(1, std::memory_order_release);
     }
@@ -271,6 +277,17 @@ void AfAdminQueue::run(const std::function<void(Job&)>& work) {
         }
         cv_.notify_all();
     }
+}
+
+void AfAdminQueue::close(const std::string& reply) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        closed_ = reply;
+        for (auto& e : q_) { e->job.reply = reply; e->state = DONE; }
+        waiting_.fetch_sub(static_cast<int>(q_.size()), std::memory_order_release);
+        q_.clear();
+    }
+    cv_.notify_all();
 }
 
 void af_progress() {

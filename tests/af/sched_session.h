@@ -296,6 +296,29 @@ static void disk_cancel_copy() {
     for (auto& x : more) { b.expect(x.ask(), *x.r); CHECK(x.r->st.cached_tokens >= 3000); }
 }
 
+// An admin command runs while a prefix is being read. Its bytes were computed with the settings that the engine started with.
+template <bool KNOB> static void disk_admin() {
+    first_life("-disk_first_life");
+    auto t = four_talks();
+    const int had = static_cast<int>(t[2].prompt.size());
+    Bench b(4);
+    b.start();
+    toy_slow_scatter_us = 100000;
+    t[2].next(2550, 300);
+    const auto r = b.submit(t[2].ask());
+    while (toy_scatters < 2) usleep(100);
+    const std::string said = admin(b, KNOB ? "\"knobs\",\"set\":{\"AF_ALLOC_EXP_US\":691}" : "\"clear_prefixes\"");
+    CHECK(has(said, "\"ok\":true"), "%s", said.c_str());
+    b.wait({r});
+    b.expect(t[2].ask(), *r);
+    CHECK(KNOB ? r->st.cached_tokens == 0 : r->st.cached_tokens >= had, "%d tokens found", r->st.cached_tokens);
+    toy_slow_scatter_us = 0;
+    t[2].next(2551, 200);
+    turn(b, t, true);
+    b.finish();
+    for (auto& x : t) b.expect(x.ask(), *x.r);
+}
+
 // Writes fail on one rank, now with a full disk and now with an I/O error. No text changes, and nothing half written is used.
 static void disk_write_errors() {
     const int rank = atoi(getenv("TOY_RANK"));

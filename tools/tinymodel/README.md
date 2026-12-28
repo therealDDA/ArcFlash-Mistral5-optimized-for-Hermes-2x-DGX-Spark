@@ -41,6 +41,7 @@ scenarios with `-s`.
 | `long` | the same prompt and 80 tokens more | prefill across the limit, DSA selection in decode |
 | `chunks` | the same and 1,200 tokens more, greedy | two chunks entirely behind the DSA limit |
 | `cold` * | 3,300 tokens that nothing has cached | four chunks in one request |
+| `wide` * | 260 tokens, then 2,055 more; needs `-e '--max-batch 2304' -g 8` | one chunk wide enough for `AF_TP2_SEQ_TRUNK` behind a cached prefix |
 | `copy` * | repeated text, greedy and sampled | drafts copied from the prompt |
 | `yield` * | 3,400 tokens, and 60 tokens a moment later | a short request arriving while a long prompt is read |
 | `mix8` * | 8 at once, needs `-e '--slots 8'` | greedy, sampled, repeating and short lanes together, one of them past 2,048 tokens |
@@ -100,6 +101,24 @@ A knob in the SAME_BITS class must give identical rows. For the other classes re
   final hidden state then differs by 3 to 4 percent in the median and 14 percent at most (521 prefill rows of one run). A knob that changes shapes on
   purpose moves within that range. More than that is a reason to look closer.
 - Which requests of `streams`, `yield` and `mix8` share a batch depends on host time. Compare tokens there, not bits, or use `--serial`.
+
+## State of 2026-12-28
+
+Host times of the emulator with a second job on the same machine. They differ by a factor of two between runs and say nothing about the GPU.
+
+| Run | Start | `chat` | `sampled` | `prefix` | `streams` | Result |
+|---|---|---|---|---|---|---|
+| original engine, `AF_NEUTRAL=1` | 50 s | 58 s | 209 s | | | no checker report, 23 of 47 sampled drafts accepted |
+| the same, blocks and streams in random order | 77 s | 95 s | 373 s | | | tokens and all 124 hidden states equal to the first run |
+| merged tree `f0748614a`, `AF_NEUTRAL=1` | 152 s | 110 s | 427 s | | | tokens and all 124 hidden states equal to the first run |
+| original engine before `EMU_FADD` and `EMU_THREAD_ORDER` were set | 43 s | 32 s | 324 s | 669 s | 741 s | no checker report, but no useful speculation in sampled lanes |
+
+`-r REV` for the original engine is any commit of `wip/e2e` up to 71a5ac7: upstream sources, the two test hooks, and the stride of the PCA draft head for
+small vocabularies. Not run with this version: `boundary`, `long`, `chunks`, the changed `prefix`, `cold`, `copy`, `yield`, the presets `medium` and `wide`, and
+`EMU_RACE`, `EMU_ORDER` and `EMU_TRACK_INIT` over the whole engine.
+
+A comparison of PTX needs care: nvcc 13.3 gives two different register numberings for `fitq_moe_w1_a8_imma_prefill64_kernel` when the same source is compiled
+several times.
 
 ## Limits
 

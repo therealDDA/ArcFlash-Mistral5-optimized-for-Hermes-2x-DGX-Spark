@@ -12,11 +12,16 @@
 //   off       value that reproduces upstream behaviour exactly (used by AF_NEUTRAL=1)
 //   default   value used when the variable is unset
 // AF_SKNOB(name, class, "default", "help") declares a string knob.
+// AF_RULE("NAME=value NAME!=value", "message") refuses settings for which every condition holds. The engine stops with the message
+// before it loads the weights, and the launcher before it starts anything.
 #ifndef AF_KNOB
 #define AF_KNOB(name, klass, numerics, off, def, lo, hi, help)
 #endif
 #ifndef AF_SKNOB
 #define AF_SKNOB(name, klass, def, help)
+#endif
+#ifndef AF_RULE
+#define AF_RULE(when, message)
 #endif
 
 // --- foundation ---
@@ -55,6 +60,7 @@ AF_KNOB(AF_NODE_PRIO_TP2, GRAPH, SAME_BITS, 0, 0, 0, 1, "TP=2: low graph node pr
 AF_KNOB(AF_GRAPH_CANON, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: one set of trunk graphs for every lane count of the multi lane graph")
 AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: capture the multi lane graphs while the engine is idle")
 // --- rdma ---
+AF_KNOB(AF_RDMA_ORDER, BOOT, FIX, 0, 1, 0, 2, "order collectives of different streams on the RDMA channel, which carries one at a time; 2 = also stop with both names when a second one opens; 0 = upstream (AF_KV_SPLIT turns 1 on)")
 AF_KNOB(AF_PEER_WATCH, BOOT, FIX, 0, 1, 0, 1, "end this rank in bounded time (exit code 75) when the other rank dies, hangs up or its link fails; 0 = spin forever as upstream")
 AF_KNOB(AF_PEER_EXIT_MS, BOOT, FIX, 0, 3000, 0, 60000, "longest time between a detected peer failure and the end of this process; 0 = leave as soon as the GPU is released, no deadline")
 AF_KNOB(AF_RDMA_SILENT_MS, BOOT, FIX, 0, 30000, 0, 3600000, "a collective waits and the RDMA proxy of the peer answers no probe for this long: peer lost; 0 = never")
@@ -81,6 +87,11 @@ AF_KNOB(AF_KV_SPLIT_PRELAUNCH, BOOT, SAME_BITS, 1, 1, 0, 1, "with AF_KV_SPLIT=2:
 AF_KNOB(AF_KV_SPLIT_UNION_TOKENS, BOOT, SAME_BITS, 0, 0, 0, 4194304, "with AF_KV_SPLIT=2: longest sequence the gather scratch covers, 0 = MAX_SEQ_LEN")
 AF_KNOB(AF_KV_SPLIT_CHECK, BOOT, SAME_BITS, 0, 0, 0, 1, "with AF_KV_SPLIT=2: compare page tables between the ranks before every gather and poison the dump page (slow)")
 AF_SKNOB(AF_KV_SPLIT_SCRATCH, BOOT, "own", "with AF_KV_SPLIT=2: own = gather scratch behind the pool, moe = inside the routed MoE buffer (saves about 320 MB)")
+AF_RULE("AF_KV_SPLIT=1", "AF_KV_SPLIT=1 is not supported. Use 2 (rows and index split across both ranks) or 0 (replicated)")
+// Goes away together with KVS_QP_DECODE_READY = false (include/af_kv_split.h), tests/test_af_kv_split.cpp compares the two.
+AF_RULE("AF_KV_SPLIT=2 AF_KV_SPLIT_DECODE=1", "AF_KV_SPLIT_DECODE=1 (query parallel decode) is not part of this build. Set AF_KV_SPLIT_DECODE=0")
+AF_RULE("AF_KV_SPLIT=2 AF_KV_SPLIT_SCRATCH=moe AF_SCRATCH_ARENA!=0", "AF_KV_SPLIT_SCRATCH=moe lies in a buffer that AF_SCRATCH_ARENA shares with others. Use AF_KV_SPLIT_SCRATCH=own")
+AF_RULE("AF_KV_SPLIT=2 AF_KV_SPLIT_SCRATCH=moe AF_SCRATCH_POISON!=0", "AF_KV_SPLIT_SCRATCH=moe lies in a buffer that AF_SCRATCH_POISON overwrites. Use AF_KV_SPLIT_SCRATCH=own")
 // --- trunk ---
 AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "prefill: compute wide residual and next mixer projections in stripes of this many 512-row all-reduce pairs, 0 = one split")
 AF_KNOB(AF_MOE_EARLY, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill: start the routed experts of GDP blocks next to the mixer instead of after it")
@@ -135,6 +146,12 @@ AF_KNOB(AF_SESSION_LANES, BOOT, SAME_BITS, 4, 4, 1, 32, "threads per rank for se
 AF_KNOB(AF_SESSION_WRITE_MIBS, RUNTIME, SAME_BITS, 0, 0, 0, 100000, "limit for writing session files in MiB/s per rank (0 = none)")
 AF_KNOB(AF_SESSION_FLUSH_MS, RUNTIME, SAME_BITS, 20000, 20000, 0, 600000, "longest time a stop waits for session files that are being written")
 AF_KNOB(AF_SESSION_STRICT_BUILD, BOOT, SAME_BITS, 0, 0, 0, 1, "session files of another build of the engine are not used")
+AF_RULE("AF_SESSION_DISK!=0 AF_ORDERED_UPLOAD=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_ORDERED_UPLOAD is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_KV_TXN=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_KV_TXN is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_COW_STRICT=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_COW_STRICT is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_TURN_CKPT=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_TURN_CKPT is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_IMG_SHA=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_IMG_SHA is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_ADMIT_PAGES=0", "AF_SESSION_DISK=1 needs AF_ADMIT_PAGES, which finds room for the pages that are read")
 AF_KNOB(AF_THINK_COMMIT_FIX, RUNTIME, FIX, 0, 1, 0, 1, "commit only the emitted drafts when the thinking budget closes a reply's reasoning")
 // --- mem ---
 AF_KNOB(AF_SCRATCH_ARENA, BOOT, SAME_BITS, 0, 0, 0, 2, "phase bound scratch buffers share one allocation (include/af_arena.def): 1 = for the features that are on at startup, 2 = also for AF_MOE_EARLY and AF_PREFILL_YIELD switched on later")
@@ -149,6 +166,7 @@ AF_SKNOB(AF_SHADOW_ORDER, BOOT, "bf16,u8,optc", "order in which the optional sha
 AF_KNOB(AF_SHADOW_SYMMETRIC, BOOT, SAME_BITS, 0, 0, 0, 1, "both ranks choose the optional shadows with the smaller of their two memory budgets")
 AF_KNOB(AF_VISION_COMPACT, BOOT, SAME_BITS, 0, 0, 0, 1, "work buffers of the vision tower share memory where they are never used together, 534 instead of 889 MiB for a 1540 px image")
 AF_KNOB(AF_VISION_ARENA_ALIAS, BOOT, SAME_BITS, 0, 0, 0, 1, "with AF_SCRATCH_ARENA and the vision tower on rank 1: its work buffers use the scratch arena instead of memory of their own")
+AF_RULE("AF_VISION_ARENA_ALIAS!=0 AF_SCRATCH_ARENA=0", "AF_VISION_ARENA_ALIAS=1 needs AF_SCRATCH_ARENA=1")
 AF_KNOB(AF_VISION_STATUS, BOOT, FIX, 0, 1, 0, 1, "rank 1 reports whether an image was encoded, so that a failure ends the request with an error. Upstream answers with zero embeddings or repeats the image forever")
 AF_SKNOB(AF_VISION_RESIDENCY, BOOT, "resident", "encoder layers of the vision tower (3.05 GiB): resident = always in memory, stream = read from disk for every image, cached = like stream, but kept while there is free memory and images keep coming")
 AF_KNOB(AF_VISION_IDLE_S, BOOT, SAME_BITS, 60, 60, 0, 86400, "with AF_VISION_RESIDENCY=cached: seconds after the last image until the first request that frees the layers")
@@ -162,3 +180,4 @@ AF_KNOB(AF_SCORE, BOOT, SAME_BITS, 0, 0, 0, 1, "accept the score command on the 
 
 #undef AF_KNOB
 #undef AF_SKNOB
+#undef AF_RULE
