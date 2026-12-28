@@ -124,6 +124,9 @@ SUPPORT_KNOBS = {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1"}
 # Socket commands for arcflash/bench/ab.py. No preset sets them.
 BENCH_KNOBS = {"AF_ALLOW_RUNTIME_KNOBS": "1", "AF_SCORE": "1"}
 
+# Classes whose knobs trade exactness for speed. The owner decides on each of them, so nothing turns one on without saying so.
+NUMERIC = ("PREFILL_NUM", "DECODE_NUM")
+
 # Upstream variables that a launch setting owns. Setting them directly would silently win over the shown value.
 OWNED_NC = {
     "NC_KV_POOL_PAGES": "AF_POOL_TOKENS",
@@ -376,6 +379,11 @@ def hint(name: str, known) -> str:
     return f", did you mean {near[0]}?" if near else ""
 
 
+def can_change(values: dict, registry: dict) -> list[str]:
+    """["AF_X=1 (DECODE_NUM)"] for every knob in `values` that is on and can change a token."""
+    return [f"{n}={v} ({registry[n].numerics})" for n, v in sorted(values.items()) if n in registry and registry[n].numerics in NUMERIC and v != registry[n].off]
+
+
 def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], presets: str, *, home: str = "~",
             root: str = "", need_pair: bool = True, env_names: set | None = None) -> dict:
     errors: list[str] = []
@@ -485,7 +493,11 @@ def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], preset
         if dead:
             warnings.append("set but never read by this engine: " + ", ".join(dead))
 
-    plan = {"schema": 1, "profile": prof, "about": preset.about, "unmeasured": preset.unmeasured, "neutral": int(neutral),
+    changers = can_change({n: r["value"] for n, r in knobs.items()}, registry)
+    if changers:
+        notes.append("can change tokens: " + ", ".join(f"{t}, {knobs[t.split('=')[0]]['source']}" for t in changers))
+
+    plan = {"schema": 1, "can_change": changers, "profile": prof, "about": preset.about, "unmeasured": preset.unmeasured, "neutral": int(neutral),
             "neutral_source": neutral_src, "settings": settings, "knobs": knobs, "passthrough": passthrough,
             "skipped": skipped, "http": {n: pick(n)[1] for n in HTTP_ENV if pick(n)[1]},
             "errors": errors, "warnings": warnings, "notes": notes}

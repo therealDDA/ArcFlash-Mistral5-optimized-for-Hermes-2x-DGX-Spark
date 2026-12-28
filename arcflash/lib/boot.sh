@@ -734,6 +734,7 @@ af_cmd_start() {
   trap - INT TERM
   af_start_watchdog
   log "up: $AF_PROFILE, $AF_POOL_TOKENS tokens, $AF_SLOTS slots, engine $af_engine_id, $af_url/v1"
+  log "$(af_json "$af_plan" 'print("knobs that can change tokens: " + (", ".join(d["can_change"]) or "none is on"))')"
   (( code == 0 )) || warn "the pair is up, but the smoke test failed. Look at the lines above before you use it"
   exit "$code"
 }

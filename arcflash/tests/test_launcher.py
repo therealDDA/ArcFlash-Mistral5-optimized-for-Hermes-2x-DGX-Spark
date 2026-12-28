@@ -41,6 +41,7 @@ class Launcher(unittest.TestCase):
         want = self.shown()
         self.ok(lab.start())
         self.assertIn("up: turbo, 4194304 tokens, 8 slots", lab.out)
+        self.assertIn("knobs that can change tokens: AF_KV_SPLIT=2 (DECODE_NUM)\n", lab.out)
         runs = lab.runs()
         self.assertEqual([n for n, _ in runs], [1, 0], "rank 1 starts first")
         self.assertEqual(runs[0][1], want["r1"], "the live command of rank 1 differs from the dry run")
@@ -71,6 +72,7 @@ class Launcher(unittest.TestCase):
     def test_second_start_replaces_the_pair_and_ships_nothing(self):
         lab = self.lab
         self.ok(lab.start("sprint"))
+        self.assertIn("knobs that can change tokens: none is on\n", lab.out)
         lab.forget()
         self.ok(lab.start("sprint", "AF_SLOTS=4"))
         self.assertIn("rank 1 has the same build", lab.out)

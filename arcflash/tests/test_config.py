@@ -49,6 +49,15 @@ class Resolve(unittest.TestCase):
         self.assertEqual((p["knobs"]["AF_AR_TRAIN"]["value"], p["knobs"]["AF_AR_TRAIN"]["source"]), ("1", "local"))
         self.assertEqual(self.clean(local={"AF_AR_TRAIN": "1"}, env={"AF_AR_TRAIN": "0"})["knobs"]["AF_AR_TRAIN"]["value"], "0")
 
+    def test_knobs_that_can_change_tokens_are_named(self):
+        """No preset turns one on silently. The launcher prints the note at every start."""
+        p = self.clean(cli={"AF_MOE_M128": "2", "AF_AR_TRAIN": "4"})
+        self.assertEqual(p["can_change"], ["AF_KV_SPLIT=2 (DECODE_NUM)", "AF_MOE_M128=2 (PREFILL_NUM)"])
+        self.assertIn("can change tokens: AF_KV_SPLIT=2 (DECODE_NUM), preset, AF_MOE_M128=2 (PREFILL_NUM), cli", p["notes"])
+        for profile in ("sprint", "upstream"):
+            p = self.clean(cli={"AF_PROFILE": profile})
+            self.assertEqual((p["can_change"], [n for n in p["notes"] if "tokens:" in n]), ([], []), profile)
+
     def test_unknown_names(self):
         self.errors("unknown setting AF_SLOTZ (local), did you mean AF_SLOTS?", local={"AF_SLOTZ": "1"})
         self.errors("unknown setting AF_AR_TRIAN (env), did you mean AF_AR_TRAIN?", env={"AF_AR_TRIAN": "1"})
