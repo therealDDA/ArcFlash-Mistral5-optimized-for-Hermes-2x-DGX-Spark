@@ -126,17 +126,23 @@ static int cuts() {
 
 static void held() {
     AfHeldPack<Lane> h;
+    auto room = [](int free) { return [=](int want) { return want <= free; }; };
     auto first = af_pack_piece(1, 512, 8192, 2048, -1, 256, -1, true);
-    CHECK(h.add(lim, 1, 1, 512, first, 256, 2, 1, 400, 800));
-    CHECK(h.pages == 1 && h.ms == 400 && h.plan.n == 1 && h.plan.rows == 255);
+    // Aligned cut, one new page and one publication copy. A refusal must leave the plan untouched.
+    CHECK(!h.add(lim, 1, 1, 512, first, 256, 2, room(1), 400, 800));
+    CHECK(h.pages == 0 && h.plan.n == 0 && h.ms == 0);
+    CHECK(h.add(lim, 1, 1, 512, first, 256, 2, room(2), 400, 800));
+    CHECK(h.pages == 2 && h.ms == 400 && h.plan.n == 1 && h.plan.rows == 255);
+    CHECK(h.credit_ms[0] == 400.0 * 255 / 511);
     auto next = af_pack_piece(0, 257, 8192, 2048, -1, -1, -1, false);
     for (double cost : {400.01, -1., std::numeric_limits<double>::quiet_NaN()})
-        CHECK(!h.add(lim, 2, 0, 257, next, 256, 1, 3, cost, 800));
-    CHECK(!h.add(lim, 2, 0, 257, next, 256, 1, 2, 400, 800));  // growth plus partial-page clone
-    CHECK(!h.add(lim, 1, 0, 257, next, 256, 1, 3, 400, 800));
-    CHECK(h.pages == 1 && h.ms == 400 && h.plan.n == 1 && h.plan.rows == 255);
-    CHECK(h.add(lim, 2, 0, 257, next, 256, 1, 3, 400, 800));
-    CHECK(h.pages == 3 && h.ms == 800 && h.plan.n == 2 && h.plan.rows == 512);
+        CHECK(!h.add(lim, 2, 0, 257, next, 256, 1, room(4), cost, 800));
+    CHECK(!h.add(lim, 2, 0, 257, next, 256, 1, room(3), 400, 800));  // growth plus partial-page clone
+    CHECK(!h.add(lim, 1, 0, 257, next, 256, 1, room(4), 400, 800));
+    CHECK(h.pages == 2 && h.ms == 400 && h.plan.n == 1 && h.plan.rows == 255);
+    CHECK(h.add(lim, 2, 0, 257, next, 256, 1, room(4), 400, 800));
+    CHECK(h.pages == 4 && h.ms == 800 && h.plan.n == 2 && h.plan.rows == 512);
+    CHECK(h.credit_ms[0] == 400.0 * 255 / 511 && h.credit_ms[1] == 400);
     CHECK(h.piece[0].tail && h.piece[0].next_last && !h.piece[1].tail && !h.piece[1].next_last);
 }
 

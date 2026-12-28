@@ -12600,6 +12600,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::shared_ptr<AfParkedReply> af_parked;  // AF_PARK: this session goes on with an earlier reply
         bool af_short = false;       // a new prompt that had at most one cursor buffer of rows to compute when it was admitted
         int af_pack_tail = -1;       // [AF:AF_PF_PACK] exact position of a cut still owed a turn [/AF]
+        bool af_pack_credit = false; // [AF:AF_PF_PACK] a partly estimated time cannot train the whole-prompt predictor [/AF]
         double af_read_ms = 0.0;     // AF_PF_BURST_HOLD_MS: time and rows of its chunks that have run without a decode step
         int  af_read_rows = 0;
         // [/AF]
@@ -14123,6 +14124,19 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const int* host[AF_PACK_LANES]{};
             const double budget = static_cast<double>(af(AF_PF_BURST_HOLD_MS)) - af_burst.held_ms();
             const int page = kv_pool_.page_tokens();
+            int available = kv_pool_.free_page_count();
+            bool counted = false;
+            // No prefix or page table changes while forming the plan. Count reclaimable pages at most once,
+            // and only for a candidate that fits the row and time limits. af_has_pages still does the reservation.
+            auto enough = [&](int needed) {
+                if (needed > available && !counted) {
+                    available += reclaimable_pages(af_pool_view(), af_prefix_views(false));
+                    counted = true;
+                }
+                if (needed > available && env_pf_cur_log)
+                    std::fprintf(stderr, "[PF_PACK_PAGES] lanes=%d need=%d available=%d\n", plan.n + 1, needed, available);
+                return needed <= available;
+            };
             for (int s = af_hold_slot; s >= 0 && plan.n < AF_PACK_LANES;) {
                 const auto& a = *active[s];
                 const int pos = a.prefill_pos;
@@ -14135,7 +14149,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                                a.af_stable_stop, a.af_turn_pos, af(AF_TURN_CKPT) != 0);
                 const int owned = static_cast<int>(kv_pool_.slot_pages[s].size());
                 if (!cut.rows || (end + 1) / page >= kv_pool_.max_slot_pages() ||
-                    !held.add(lim, s, pos, end, cut, page, owned, kv_pool_.free_page_count(), af_rest_ms(s), budget)) break;
+                    !held.add(lim, s, pos, end, cut, page, owned, enough, af_rest_ms(s), budget)) break;
                 host[plan.n - 1] = a.req.prompt_ids.data() + pos;
                 s = -1;
                 for (int k = 0; k < num_slots; ++k) {
@@ -14172,6 +14186,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (!active[s]) continue;
                     if (held.piece[i].tail && af(AF_TURN_TAIL)) active[s]->af_pack_tail = x.start_pos + x.rows;
                     finish_single_prefill_chunk(s, scratch_.d_tokens + x.row0, x.start_pos, x.rows, held.piece[i].next_last, x.row0);
+                    if (active[s] && !active[s]->prefill_done) {
+                        active[s]->af_read_rows += x.rows;
+                        active[s]->af_read_ms   += held.credit_ms[i];
+                        active[s]->af_pack_credit = true;
+                    }
                 }
                 af_in_pack = nullptr;
                 af_pace();
@@ -14843,6 +14862,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 const bool     af_timed = af_hold_on && sess.af_short && cnt_decoding == 0;
                 const double   af_before_ms = sess.af_read_ms;
                 const int      af_rows = sess.af_read_rows + cur_len;
+                const bool     af_measured = !sess.af_pack_credit; // [AF:AF_PF_PACK] capture before the last chunk can free the slot [/AF]
                 const uint64_t af_seq  = sess.af_admit_seq;
                 if (af_timed) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                 const auto af_t0 = std::chrono::steady_clock::now();
@@ -14861,7 +14881,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (a && a->af_admit_seq == af_seq && !a->prefill_done) {
                         a->af_read_ms   = af_before_ms + ms;
                         a->af_read_rows = af_rows;
-                    } else if (af_rows > 256) {
+                    } else if (af_rows > 256 && af_measured) { // [AF:AF_PF_PACK] only single-prompt timings [/AF]
                         af_prompt_ms.set((af_before_ms + ms) / af_n_blocks, af_rows);
                     }
                 }

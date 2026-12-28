@@ -55,7 +55,13 @@ std::string NemoChonkEngine::af_health_fields() const {
            ",\"af_score\":" + std::to_string(af(AF_SCORE));
     char b[48];
     std::snprintf(b, sizeof(b), ",\"af_digest\":\"%016llx\"", static_cast<unsigned long long>(af_digest()));
-    return out + b;
+    out += b;
+    if (af(AF_PF_PACK)) {
+        out += ",\"af_packed_passes\":" + std::to_string(af_packed_passes_.load(std::memory_order_relaxed)) +
+               ",\"af_packed_lanes\":" + std::to_string(af_packed_lanes_.load(std::memory_order_relaxed)) +
+               ",\"af_packed_faults\":" + std::to_string(af_packed_faults_.load(std::memory_order_relaxed));
+    }
+    return out;
 }
 
 bool NemoChonkEngine::af_wait_idle(double seconds) {

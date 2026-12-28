@@ -659,9 +659,9 @@ private:
     int32_t  af_prewarm_flags_         = -1;    // [AF:AF_GRAPH_PREWARM]
     int      af_prewarm_next_          = 0;     // [AF:AF_GRAPH_PREWARM]
     long     af_held_rounds_           = 0;     // [AF:PF_BURST_HOLD] rounds without a decode step, for the tests
-    long     af_packed_passes_         = 0;     // [AF:AF_PF_PACK] complete held prefill passes
-    long     af_packed_lanes_          = 0;     // number of pieces inside them
-    long     af_packed_faults_         = 0;     // lanes stopped at the all-row guard [/AF]
+    std::atomic<long> af_packed_passes_{0};     // [AF:AF_PF_PACK] complete held prefill passes, also read by health
+    std::atomic<long> af_packed_lanes_{0};      // number of pieces inside them
+    std::atomic<long> af_packed_faults_{0};     // lanes stopped at the all-row guard [/AF]
     long     af_short_rounds_          = 0;     // [AF:PF_SHORT_SHARE] rounds with the larger share, for the tests
 
     std::mutex queue_mu_;
