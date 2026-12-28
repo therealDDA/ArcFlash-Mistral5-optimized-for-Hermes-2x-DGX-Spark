@@ -248,11 +248,16 @@ static inline u32 pick_lane(Cta* c, u32 r, u32 from) {
     u32 n = (u32)(rnd(c->rng) % __builtin_popcount(r)); while (n--) r &= r - 1; return __builtin_ctz(r);
 }
 // Lanes parked at a lockstep point run only when no other lane of the warp can, smallest instruction index first.
-// This is the usual model of SIMT reconvergence: whoever is behind catches up before the others go on.
+// This is the usual model of SIMT reconvergence: whoever is behind catches up before the others go on. All lanes that wait
+// at the chosen instruction execute it before another one is chosen, else a lane that takes a loop back edge would get
+// ahead of the rest of its group.
 static inline Thr* pick_next(Warp* w, u32 r, u32 from) {
     u32 n = r & ~w->soft; if (EMU_LIKELY(n)) return w->t + pick_lane(w->c, n, from);
-    u32 best = ~0u, m = 0; for (u32 x = r; x; x &= x - 1) { u32 l = __builtin_ctz(x), pc = w->t[l].pc; if (pc < best) { best = pc; m = 0; } if (pc == best) m |= 1u << l; }
-    u32 l = pick_lane(w->c, m, from); w->soft &= ~(1u << l); return w->t + l;
+    u32 m = w->low & r;
+    if (!m) {
+        u32 best = ~0u; for (u32 x = r; x; x &= x - 1) { u32 l = __builtin_ctz(x), pc = w->t[l].pc; if (pc < best) { best = pc; m = 0; } if (pc == best) m |= 1u << l; }
+    }
+    u32 l = pick_lane(w->c, m, from); w->low = m & ~(1u << l); w->soft &= ~(1u << l); return w->t + l;
 }
 static inline void switch_out(Thr* t) {
     Warp* w = t->w; Cta* c = t->c; u32 r = w->ready & ~w->spun; void* dst;
@@ -323,7 +328,7 @@ static Cta* cta_start(Grid* g, u32 idx) {
     if (c->race) { memset(c->race, 0, (ssize / 4 + 1) * sizeof(RaceCell)); memset(race_reads(c), 0, (ssize / 4 + 1) * sizeof(RaceRead)); }
     for (u32 w = 0; w < c->nwarp; w++) {
         Warp* W = &c->warps[w]; u32 n = std::min(32u, nthr - 32 * w);
-        W->t = &c->thr[32 * w]; W->c = c; W->id = w; W->n = n; W->live = W->ready = n == 32 ? ~0u : (1u << n) - 1; W->spun = W->soft = 0;
+        W->t = &c->thr[32 * w]; W->c = c; W->id = w; W->n = n; W->live = W->ready = n == 32 ? ~0u : (1u << n) - 1; W->spun = W->soft = W->low = 0;
         W->bar_mask = 0; W->wepoch = 1; W->ngrp = 0;
     }
     for (u32 i = 0; i < nthr; i++) {
