@@ -2095,6 +2095,12 @@ __global__ void dense_draft_compact_kernel(
     }
 }
 
+// [AF:NAN_GUARD] What the maximum searches start with. It is left when no logit of the row compares, which means the row is NaN. The next
+// kernel reads the embedding of the drafted token before the host sees it, so this value must not get into the verify window: a draft row
+// without a best token drafts token 0. The verifier then judges it as a fixed proposal (probability 1, no other candidates).
+constexpr int32_t AF_NO_TOKEN = 0x7fffffff;
+// [/AF]
+
 __global__ void dense_draft_finalize_kernel(
     const DraftLaneDesc* __restrict__ descs,
     const float* __restrict__ tile_max,
@@ -2130,6 +2136,7 @@ __global__ void dense_draft_finalize_kernel(
         } else {
             s_gmax = s_wv[0]; s_argmax = s_wi[0];
         }
+        if (s_argmax == AF_NO_TOKEN) s_argmax = 0;   // [AF:NAN_GUARD] [/AF]
     }
     __syncthreads();
 
@@ -3132,7 +3139,7 @@ __global__ void scatter_greedy_draft_tokens_kernel(
 {
     int b = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (b < B_d) {
-        d_verify_window[descs[b].out_win_idx] = d_argmax[b];
+        d_verify_window[descs[b].out_win_idx] = (d_argmax[b] == AF_NO_TOKEN) ? 0 : d_argmax[b];   // [AF:NAN_GUARD] [/AF]
     }
 }
 
@@ -3273,6 +3280,7 @@ __global__ void dist_draft_finalize_kernel(
 
     float   gmax_f  = tile_max[b * PARALLEL_VERIFY_TILES + 0];
     int32_t gargmax = tile_argmax[b * PARALLEL_VERIFY_TILES + 0];
+    if (gargmax == AF_NO_TOKEN) gargmax = 0;   // [AF:NAN_GUARD] [/AF]
 
     if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) {
         if (tid == 0) d_verify_window[d.out_win_idx] = gargmax;
@@ -3496,16 +3504,17 @@ __global__ void dist_pca_draft_finalize_kernel(
 
     int32_t raw_cnt = arena_counts[eff_slot];
     if (raw_cnt > SPARSE_DRAFT_MAX_K) raw_cnt = SPARSE_DRAFT_MAX_K;
-    if (raw_cnt <= 0) {
-        if (tid == 0) {
-            d_verify_window[d.out_win_idx] = 0;
-            if (out_stats != nullptr && is_stoch) {
-                DraftRowStats z{};
-                out_stats[d.prop_slot] = z;
-            }
-        }
-        return;
-    }
+    // [AF:NAN_GUARD] No candidate at all (the prefilter drops NaN when the draft min_p is above 0), or below no candidate that compares
+    auto no_candidate = [&] {
+        if (tid != 0) return;
+        d_verify_window[d.out_win_idx] = 0;
+        if (!is_stoch) return;
+        arena_counts[d.prop_slot]    = 0;
+        arena_sampled_q[d.prop_slot] = 1.0;
+        if (out_stats != nullptr) out_stats[d.prop_slot] = DraftRowStats{};
+    };
+    if (raw_cnt <= 0) { no_candidate(); return; }
+    // [/AF]
 
     int32_t* out_ids   = arena_ids   + static_cast<int64_t>(eff_slot) * SPARSE_DRAFT_MAX_K;
     double*  out_probs = arena_probs + static_cast<int64_t>(eff_slot) * SPARSE_DRAFT_MAX_K;
@@ -3544,6 +3553,7 @@ __global__ void dist_pca_draft_finalize_kernel(
 
     const double  gmax    = s_dval[0];
     const int32_t gargmax = s_didx[0];
+    if (gargmax == AF_NO_TOKEN) { no_candidate(); return; }   // [AF:NAN_GUARD] [/AF]
 
     if (!is_stoch) {
         if (tid == 0) d_verify_window[d.out_win_idx] = gargmax;
