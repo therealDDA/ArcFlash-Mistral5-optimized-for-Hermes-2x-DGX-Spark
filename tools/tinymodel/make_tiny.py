@@ -284,10 +284,11 @@ def main():
     bf("tok_embeddings.weight", a.signal * aim + np.sqrt(1 - a.signal ** 2) * rng.standard_normal((V, D), np.float32))
     norm("norm.weight"); gate3("wide_residual_readout.read_logit", 0.0)
 
-    # MTP layer: BF16 matrices, MXFP4 experts
+    # MTP layer: BF16 matrices, MXFP4 experts. The projection of (token, hidden state) is larger than the updates of the layer, so that
+    # the drafts follow next[]. With equal size sampled drafts were almost never accepted.
     for nm in ("mtp_norm_e", "mtp_norm_h", "mtp_norm", "mtp_layers.0.attention_norm", "mtp_layers.0.ffn_norm"):
         norm(nm + ".weight")
-    lin = SparseRows(0.9, 0.45); w.put("mtp_linear.weight", "BF16", lin, [D, 2 * D])
+    lin = SparseRows(2.4, 0.8); w.put("mtp_linear.weight", "BF16", lin, [D, 2 * D])
     q = "mtp_layers.0"
     gauss(q + ".attention.wq.weight", 8192, D); gauss(q + ".attention.wk.weight", 256, D); gauss(q + ".attention.wv.weight", 256, D)
     gauss(q + ".attention.wo.weight", D, 8192); indexer(q + ".attention", False); router(q)

@@ -45,6 +45,11 @@ void gemm(int m, int n, int k, const void* A, cudaDataType ta, s64 lda, bool tra
     if ((sa || sb) && k % 128) die("cuBLASLt MX GEMM with K %% 128 != 0 is not emulated");
     if (sa && !check_span(sa, lt_off(m - 1, k / 32 - 1, k) + 1, "GEMM scales A")) return;
     if (sb && !check_span(sb, lt_off(n - 1, k / 32 - 1, k) + 1, "GEMM scales B")) return;
+    for (int i = 0; i < (tra ? m : k); i++) foot_note((const u8*)A + (size_t)i * lda * ea, (size_t)(tra ? k : m) * ea, false);
+    for (int i = 0; i < (trb ? k : n); i++) foot_note((const u8*)B + (size_t)i * ldb * eb, (size_t)(trb ? n : k) * eb, false);
+    for (int i = 0; i < n; i++) { if (beta != 0) foot_note((const u8*)C + (size_t)i * ldc * ec, (size_t)m * ec, false); foot_note((u8*)D + (size_t)i * ldc * ec, (size_t)m * ec, true); }
+    if (sa) foot_note(sa, lt_off(m - 1, k / 32 - 1, k) + 1, false);
+    if (sb) foot_note(sb, lt_off(n - 1, k / 32 - 1, k) + 1, false);
     std::vector<f32> a((size_t)m * k), b((size_t)n * k);
     auto pack = [&](std::vector<f32>& d, int rows, const void* p, cudaDataType t, s64 ld, bool tr, const u8* sc, size_t e) {
         parallel(rows, [&](int r0, int r1) { for (int r = r0; r < r1; r++) { f32* q = &d[(size_t)r * k]; for (int i = 0; i < k; i++) { q[i] = get((const u8*)p + (tr ? r * ld + i : i * ld + r) * e, t); if (sc) q[i] *= ue8m0_f(sc[lt_off(r, i >> 5, k)]); } } });
