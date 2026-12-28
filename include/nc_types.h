@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -440,6 +441,15 @@ struct FusedMultiSpecCfg {
     uint8_t*        kv_cache[8];
     uint8_t*        idx_cache[8];
     const uint32_t* page_table[8];
+    // [AF:AF_MULTI] All zero = upstream. Meaning of the bits: include/af_multi_decide.h.
+    int32_t af_flags;                // nc::afm::F_*
+    int32_t af_lanes;                // lane count captured in the trunk graph (AF_GRAPH_CANON), 0 = B
+    int32_t af_prewarm_rows;         // trunk row count to capture with F_PREWARM
+    float   af_cost_k1_ms;           // cost of the first draft row (AF_MULTI_K0)
+    int32_t af_kind[8];              // nc::afm::KIND_*
+    int32_t af_copy_k[8];            // draft length of copy lanes
+    int32_t af_copy_tok[8][4];       // draft tokens of copy lanes
+    // [/AF]
 };
 
 struct FusedMultiSpecState {

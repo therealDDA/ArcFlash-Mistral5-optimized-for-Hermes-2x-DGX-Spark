@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_rdma.h"
 #include "nc_types.h"
 
@@ -1799,13 +1800,14 @@ __global__ void __launch_bounds__(256) rdma_dist_verify_gather_kernel(
     double* __restrict__ out_tile_best_key,
     int32_t* __restrict__ out_tile_best_id,
     float* __restrict__ out_single_lgt,
-    float* __restrict__ out_target_lgt)
+    float* __restrict__ out_target_lgt,
+    int max_pairs) // [AF:AF_PAIR_CAP_FIX] was the constant 16384
 {
     const uint64_t s = rdma_next_seq(ch);
     const int slot   = rdma_slot(s);
     const uint32_t sum_off  = 16u;
     const uint32_t pair_off = sum_off + static_cast<uint32_t>(R * sizeof(RdmaVerifySummary));
-    const uint32_t max_p    = 16384u;
+    const uint32_t max_p    = static_cast<uint32_t>(max_pairs);
     uint32_t my_cnt         = static_cast<uint32_t>(local_pair_cnt[0]);
     if (my_cnt > max_p) my_cnt = max_p;
 
@@ -6855,14 +6857,15 @@ void launch_rdma_dist_verify_gather(
     int32_t* out_tile_best_id,
     float* out_single_lgt,
     float* out_target_lgt,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int max_pairs)
 {
     if (R <= 0) return;
     rdma_dist_verify_gather_kernel<<<1, 256, 0, stream>>>(
         ch, local_summaries, local_pairs, local_pair_cnt, single_owner_per_row,
         R, tile_stride, sparse_max_k,
         out_tile_z_in, out_tile_z_out, out_tile_best_key, out_tile_best_id,
-        out_single_lgt, out_target_lgt);
+        out_single_lgt, out_target_lgt, max_pairs);
 }
 
 void launch_rdma_fused_allreduce_wide_residual(

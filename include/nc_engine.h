@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <atomic>
@@ -203,6 +204,12 @@ public:
         int num_lanes,
         int total_rows,
         bool allow_graph = true);
+
+    // [AF:AF_DECODE] src/af/af_decode.cu
+    int32_t af_multi_graph_flags() const;
+    bool af_prewarm_step();
+    void af_mtp_catchup(const SpecLane* lanes, int num_lanes, int total_rows, const int32_t* toks, const int32_t* src);
+    // [/AF]
 
     const DeviceProfile& device() const { return device_; }
     const ModelWeights& weights() const { return weights_; }
@@ -454,6 +461,9 @@ private:
     uint32_t rdma_l2pf_bytes_          = 0;
     int      pf_plan_ctas_             = 0;
     uint32_t pf_plan_kib_              = 4096;
+    bool     af_mtp_inputs_local_      = false; // [AF:AF_MTP_CATCHUP_NOBCAST] inputs are on every rank already
+    int32_t  af_prewarm_flags_         = -1;    // [AF:AF_GRAPH_PREWARM]
+    int      af_prewarm_next_          = 0;     // [AF:AF_GRAPH_PREWARM]
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;

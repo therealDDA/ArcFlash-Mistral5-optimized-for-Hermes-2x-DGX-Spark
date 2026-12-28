@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -742,6 +743,7 @@ void launch_rdma_dist_verify_gather(
     int32_t* out_tile_best_id,                // [R * tile_stride]
     float* out_single_lgt,                    // [R]
     float* out_target_lgt,                    // [max_props * sparse_max_k]
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int max_pairs = 16384);                   // [AF:AF_PAIR_CAP_FIX] size limit of local_pairs, equal on all ranks
 
 } // namespace nc
