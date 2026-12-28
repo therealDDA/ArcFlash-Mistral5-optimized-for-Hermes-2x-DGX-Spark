@@ -71,6 +71,9 @@ AF_KNOB(AF_MOE_CHASE, RUNTIME, SAME_BITS, 0, 0, 0, 1024, "with AF_MOE_M128: run 
 AF_KNOB(AF_MOE_CHASE_LAG, RUNTIME, SAME_BITS, 4, 4, 0, 63, "expert chunks between the first and the second matrix in AF_MOE_CHASE, limited to ring - 1")
 AF_KNOB(AF_MOE_CHASE_RING, RUNTIME, SAME_BITS, 8, 8, 1, 64, "ring slots of AF_MOE_CHASE, 473 KB each at the Flash TP=2 shape")
 AF_KNOB(AF_LMHEAD_M32, GRAPH, SAME_BITS, 0, 0, 0, 1, "read the lm_head weights once for 17 to 32 rows instead of once per 16 rows")
+// --- e2e ---
+AF_KNOB(AF_TINY_MODEL, BOOT, SAME_BITS, 0, 0, 0, 1, "tests only: accept a checkpoint with Flash dimensions and any number of blocks as a Flash model (tools/tinymodel)")
+AF_SKNOB(AF_E2E_TAP, BOOT, "", "tests only: file that receives the final hidden state of every committed row (include/af_tap.h)")
 
 #undef AF_KNOB
 #undef AF_SKNOB
