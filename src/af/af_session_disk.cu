@@ -54,7 +54,12 @@ CudaTierGpu::~CudaTierGpu() {
 void CudaTierGpu::attach() { NC_CUDA_CHECK(cudaSetDevice(device_)); }
 
 uint8_t* CudaTierGpu::alloc_host(size_t bytes) {
-    if (cudaHostAlloc(&host_, bytes + SESS_BLOCK, cudaHostAllocDefault) != cudaSuccess) { host_ = nullptr; return nullptr; }
+    if (cudaHostAlloc(&host_, bytes + SESS_BLOCK, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();  // or the next check after a launch would find this error
+        host_ = nullptr;
+        return nullptr;
+    }
+    host_bytes_ = bytes;
     return reinterpret_cast<uint8_t*>(sess_round(reinterpret_cast<uintptr_t>(host_)));
 }
 
@@ -95,14 +100,18 @@ bool numeric_knob(const AfKnobInfo& k) {
            (k.numerics == AfNum::FIX && k.lo == 0 && k.hi == 1);
 }
 
-// Upstream settings that say where, when or how fast something runs. Everything else that starts with NC_ counts as numerics.
+// Upstream settings that say where, when or how fast something runs, those of the HTTP server, which can be in the environment here too,
+// and secrets. Everything else that starts with NC_ counts as numerics.
 bool ignored_env(const std::string& name) {
     for (const char* n : {"NC_TP_RANK", "NC_TP_MASTER", "NC_TP_MASTER_PORT", "NC_TP_SPIN", "NC_KV_POOL_PAGES", "NC_PREFIX_GLOBAL_LRU",
                           "NC_SPARK_MEM_RESERVE_GIB", "NC_STEP_PROFILE", "NC_PREFILL_PROFILE", "NC_PREFILL_CURSOR_LOG", "NC_PV_TELEMETRY",
                           "NC_RDMA_PROXY_CPU", "NC_RDMA_HCAS", "NC_RDMA_HOP_TS", "NC_STREAM_PRIO", "NC_ASYNC_IPC", "NC_ADMISSION_CREDIT_PCT",
-                          "NC_PREFILL_QUANTUM_MS", "NC_PACKED_COALESCE_MS", "NC_DUMP_MTP_H", "NC_DUMP_MTP_H_MAX"}) {
+                          "NC_PREFILL_QUANTUM_MS", "NC_PACKED_COALESCE_MS", "NC_DUMP_MTP_H", "NC_DUMP_MTP_H_MAX", "NC_ALLOW_LOCAL_IMAGES",
+                          "NC_ALLOW_REMOTE_IMAGES", "NC_MAX_BODY_BYTES", "NC_MAX_IMAGE_BYTES", "NC_DEFAULT_MAX_TOKENS", "NC_MAX_OUTPUT_TOKENS",
+                          "NC_DEFAULT_REASONING_EFFORT", "NC_THINKING_BUDGET", "NC_IPC_TIMEOUT", "NC_DIRECT_PREFIX_CACHE", "NC_HTTP_WORKER_ID"}) {
         if (name == n) return true;
     }
+    for (const char* w : {"KEY", "TOKEN", "SECRET", "PASSW", "CREDENTIAL"}) if (name.find(w) != std::string::npos) return true;
     const std::string timing = "NC_PREFILL_CURSOR_";
     return name.compare(0, timing.size(), timing) == 0 && name.size() > 3 && name.compare(name.size() - 3, 3, "_MS") == 0;
 }
@@ -247,6 +256,7 @@ void NemoChonkEngine::af_disk_start() {
     }
     d->tier = std::make_unique<SessionTier>(c, *d->gpu, wake);
     d->tier->start();
+    af_mem_note("sessions", d->gpu->host_bytes());
     af_disk_ = std::move(d);
 }
 
@@ -309,8 +319,18 @@ void NemoChonkEngine::af_disk_forget(PrefixCheckpoint& e) {
         --e.af_pins;
         d.reads.erase(d.reads.begin() + static_cast<std::ptrdiff_t>(i));
     }
-    if (e.af_disk == DiskCopy::WANTED) ++d.missed;
+    const bool wanted = e.af_disk == DiskCopy::WANTED;
     e.af_disk = DiskCopy::NO;
+    if (!wanted) return;
+    // A longer one may have been left out because this one was to be written
+    bool instead = false;
+    for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
+        const PrefixCheckpoint& o = global_prefixes_[static_cast<size_t>(i)];
+        if (i == idx || o.af_disk != DiskCopy::NO || !begins(e, o)) continue;
+        af_disk_published(i);
+        instead |= o.af_disk == DiskCopy::WANTED;
+    }
+    if (!instead) ++d.missed;
 }
 
 // A prefix was stored in entry `idx`, or found there again. Does it go to disk?
@@ -353,32 +373,59 @@ bool NemoChonkEngine::af_disk_begin_write(int idx) {
     return true;
 }
 
-// Starts to read `ref` for the queued request. False: not now. `never` is set if waiting would not help.
-bool NemoChonkEngine::af_disk_begin_read(ConcurrentRequest& r, const CkptRef& ref, int len, int active_sessions, int owed_pages, bool& never) {
+// Starts to read `ref` for request `at` of the queue. PAGES: later, when there are pages for it and for the requests before it.
+// GONE: look it up again. NEVER: waiting would not help.
+NemoChonkEngine::AfDiskStart NemoChonkEngine::af_disk_begin_read(size_t at, const CkptRef& ref, int len, int active_sessions, int owed_pages) {
     AfSessionDisk& d = *af_disk_;
+    const ConcurrentRequest& r = pending_queue_[at];
     // Pages that are in RAM with the same bytes are shared. Take them first, so that nothing below evicts them.
     const std::vector<int64_t> have = d.tier->resident(ref, kv_pool_.page_uid, kv_pool_.refcount);
     const int n_pages = pages_for_tokens(len, kv_pool_.page_tokens());
-    if (static_cast<int>(have.size()) != n_pages - 1) return false;  // just deleted
+    if (static_cast<int>(have.size()) != n_pages - 1) return AfDiskStart::GONE;  // just deleted
     int shared = 0;
     for (int64_t p : have) if (p >= 0) { kv_pool_.inc_ref(static_cast<uint32_t>(p)); ++shared; }
-    auto undo = [&] { for (int64_t p : have) if (p >= 0) kv_pool_.dec_ref(static_cast<uint32_t>(p)); return false; };
 
+    // Requests that come first keep the pages they wait for and the prefixes they will use. Without this a read could take the pages that
+    // the head of the queue needs, while the request it is for may not pass the head. AF_ADMIT_BYPASS lets some pass, as in af_admit_front().
     const AdmitLimits lim = af_admit_limits(kv_pool_, weights_.rt.max_seq_len);
-    AdmitState st;
-    st.active_sessions = active_sessions;
-    st.free_pages      = kv_pool_.free_page_count();
-    st.owed_pages      = owed_pages;
-    st.reclaimable     = active_sessions > 0 ? reclaimable_pages(af_pool_view(), af_prefix_views(false)) : 0;
-    const Admit verdict = admit_request({static_cast<int>(r.prompt_ids.size()), r.params.max_tokens - r.af_q.generated, shared * lim.page_tokens}, st, lim);
-    if (verdict == Admit::REJECT) { never = true; return undo(); }
-    if (verdict != Admit::YES) return undo();
-    const bool room = af_make_room(n_pages - shared, false);
-    const int idx = room ? af_prefix_target() : -1;
-    if (idx < 0) {
-        never = active_sessions == 0 && d.writes.empty() && d.reads.empty();
-        return undo();
+    auto ask = [&](const ConcurrentRequest& q, int cached) { return AdmitAsk{static_cast<int>(q.prompt_ids.size()), q.params.max_tokens - q.af_q.generated, cached}; };
+    std::vector<int> pinned;
+    int first = 0, first_pages = 0;
+    bool strict = false;
+    for (size_t i = 0; i < at; ++i) {
+        ConcurrentRequest& q = pending_queue_[i];
+        if (q.prompt_ids.empty() || (q.af_q.disk && q.af_q.disk->state == AfDiskAsk::READING)) continue;  // the latter are in owed_pages
+        af_match_prefix(q);
+        if (admit_request(ask(q, q.af_q.match_len), {}, lim) == Admit::REJECT) continue;
+        if (first == 0) strict = std::chrono::duration<double>(AfSessionDisk::Clock::now() - q.af_q.since).count() > 10.0;
+        ++first;
+        first_pages += std::max(0, admit_need_pages(ask(q, 0), lim) - q.af_q.match_len / lim.page_tokens);
+        if (q.af_q.match_idx >= 0) pinned.push_back(q.af_q.match_idx);
     }
+    if (!strict && first <= af(AF_ADMIT_BYPASS)) first = first_pages = 0;
+    for (int i : pinned) ++global_prefixes_[static_cast<size_t>(i)].af_pins;
+    auto undo = [&](AfDiskStart why) {
+        for (int i : pinned) --global_prefixes_[static_cast<size_t>(i)].af_pins;
+        for (int64_t p : have) if (p >= 0) kv_pool_.dec_ref(static_cast<uint32_t>(p));
+        return why;
+    };
+
+    AdmitState st;
+    st.active_sessions = active_sessions + first;
+    st.free_pages      = kv_pool_.free_page_count();
+    st.owed_pages      = owed_pages + first_pages;
+    st.reclaimable     = st.active_sessions > 0 ? reclaimable_pages(af_pool_view(), af_prefix_views(false)) : 0;
+    const Admit verdict = admit_request(ask(r, shared * lim.page_tokens), st, lim);
+    if (verdict == Admit::REJECT) return undo(AfDiskStart::NEVER);
+    if (verdict != Admit::YES) return undo(AfDiskStart::PAGES);
+    bool room = af_make_room(n_pages - shared, false);
+    // The head of the queue, and nothing runs. Prefixes that are being copied to disk are free in a moment. One that was read for a request
+    // behind this one stays until that request starts, which cannot be before this one.
+    if (st.active_sessions == 0 && std::all_of(d.writes.begin(), d.writes.end(), [](const auto& w) { return w.copied; }))
+        while (!room && af_disk_yield()) room = af_make_room(n_pages - shared, false);
+    const int idx = room ? af_prefix_target() : -1;
+    if (idx < 0) return undo(st.active_sessions == 0 && d.writes.empty() && d.reads.empty() ? AfDiskStart::NEVER : AfDiskStart::PAGES);
+    for (int i : pinned) --global_prefixes_[static_cast<size_t>(i)].af_pins;
     PrefixCheckpoint& e = global_prefixes_[static_cast<size_t>(idx)];
     clear_global_prefix_entry(e);
 
@@ -392,12 +439,12 @@ bool NemoChonkEngine::af_disk_begin_read(ConcurrentRequest& r, const CkptRef& re
         uids.push_back(kv_pool_.page_uid[phys]);
     }
     const uint64_t job = d.tier->restore(ref, idx, e.pages, skip, uids);
-    if (job == 0) { clear_global_prefix_entry(e); return false; }
+    if (job == 0) { clear_global_prefix_entry(e); return AfDiskStart::GONE; }
     af_disk_tell(TpOp::AF_TIER_RESTORE, job, idx, len, ref, e.pages, skip);
     ++e.af_pins;
     e.af_disk = DiskCopy::READING;
     d.reads.push_back({job, idx, ref, len, false, AfSessionDisk::Clock::now()});
-    return true;
+    return AfDiskStart::STARTED;
 }
 
 void NemoChonkEngine::af_disk_events(uint64_t& lru) {
@@ -405,6 +452,7 @@ void NemoChonkEngine::af_disk_events(uint64_t& lru) {
     for (auto& ev : d.tier->poll()) {
         const auto w = std::find_if(d.writes.begin(), d.writes.end(), [&](const auto& x) { return x.job == ev.job; });
         const auto r = std::find_if(d.reads.begin(), d.reads.end(), [&](const auto& x) { return x.job == ev.job; });
+        if (r != d.reads.end()) d.read_end = AfSessionDisk::Clock::now();
         switch (ev.type) {
         case TierEvent::READY: break;
         case TierEvent::COPIED:
@@ -483,52 +531,62 @@ void NemoChonkEngine::af_disk_round(int active_sessions, int owed_pages, uint64_
     const auto longest = std::chrono::milliseconds(af(AF_SESSION_RESTORE_MS));
     const int64_t gain = af(AF_SESSION_MIN_GAIN);
 
-    // Requests whose read has ended, or that have waited long enough
+    // Requests whose read has ended, or that have waited long enough. The time counts from the last read that came to its end, so that the
+    // last of many requests does not give up on a disk that works.
     for (auto& q : pending_queue_) {
         AfDiskAsk* a = q.af_q.disk.get();
         if (a == nullptr || a->state == State::OPEN || a->state == State::DONE) continue;
-        const bool late = now - a->since > longest;
+        const bool late = a->state != State::PAGES && now - std::max(a->since, d.read_end) > longest;
         if (a->state == State::READING) {
             const auto r = std::find_if(d.reads.begin(), d.reads.end(), [&](const auto& x) { return x.job == a->job; });
-            if (r == d.reads.end() || (!r->ready && (late || !may_read))) { a->state = State::DONE; a->pages = 0; a->job = 0; }
+            if (r != d.reads.end() && (r->ready || (!late && may_read))) continue;
+            // One that had to give its pages back starts again when there is room, but not for ever
+            const bool again = r == d.reads.end() && std::find(d.yielded.begin(), d.yielded.end(), a->job) != d.yielded.end() && ++a->yields < 4;
+            a->state = again ? State::OPEN : State::DONE;
+            a->pages = 0;
+            a->job = 0;
+            a->tier_epoch = 0;
         } else if (late || !may_read) {
             a->state = State::DONE;
         }
     }
+    d.yielded.clear();
     // Reads that nobody waits for any more
     for (size_t i = 0; i < d.reads.size();) {
         const auto r = d.reads[i];
         if (std::any_of(pending_queue_.begin(), pending_queue_.end(), [&](const auto& q) { return q.af_q.disk && q.af_q.disk->job == r.job; })) { ++i; continue; }
         PrefixCheckpoint& e = global_prefixes_[static_cast<size_t>(r.entry)];
         if (r.ready) { --e.af_pins; d.reads.erase(d.reads.begin() + static_cast<std::ptrdiff_t>(i)); }
-        else clear_global_prefix_entry(e);
+        else { clear_global_prefix_entry(e); d.read_gone = now; }
     }
 
-    // Look the queue up in the index, and start to read what the first ones need
-    int looked = 0;
-    for (auto& q : pending_queue_) {
-        if (!may_read || ++looked > 64) break;
+    // Look the queue up in the index, and start to read what the first ones need. Who comes behind one that waits for pages waits too.
+    int in_line = 0;
+    for (size_t at = 0; at < std::min<size_t>(64, pending_queue_.size()) && may_read; ++at) {
+        ConcurrentRequest& q = pending_queue_[at];
         const int n = static_cast<int>(q.prompt_ids.size());
         if (n < af(AF_SESSION_DISK_MIN) || q.af_score) continue;
-        if (q.af_q.disk && q.af_q.disk->state != State::OPEN && q.af_q.disk->state != State::WAIT) continue;
+        if (q.af_q.disk && (q.af_q.disk->state == State::READING || q.af_q.disk->state == State::DONE)) continue;
         af_match_prefix(q);
         if (n - q.af_q.match_len < gain) { if (q.af_q.disk) q.af_q.disk->state = State::OPEN; continue; }
         if (!q.af_q.disk) af_disk_prepare(q);  // a reply that was parked
         AfDiskAsk& a = *q.af_q.disk;
-        auto wait = [&] { if (a.state == State::OPEN) { a.state = State::WAIT; if (a.since == AfSessionDisk::Clock::time_point{}) a.since = now; } };
+        auto wait = [&] { if (a.state != State::WAIT) { a.state = State::WAIT; a.since = now; } };
         if (!d.tier->ready()) {
             if (now < d.start_by) wait();
             else a.state = State::OPEN;
             continue;
         }
-        const bool room = d.tier->can_restore() && now >= d.quiet_until;
+        const bool room = d.tier->can_restore();
         const uint64_t epoch = d.tier->epoch();
         if (a.state == State::OPEN && a.tier_epoch == epoch && a.ram_epoch == af_prefix_epoch_) continue;
         if (a.state == State::WAIT && !room) {
             // Only reads that were given up are left, so the disk hangs
-            if (d.reads.empty() && !d.tier->can_restore() && now - a.since > std::chrono::seconds(1)) a.state = State::DONE;
+            if (d.reads.empty() && now - std::max(a.since, d.read_gone) > std::chrono::seconds(1)) a.state = State::DONE;
             continue;
         }
+        const bool full = now < d.quiet_until || in_line > af(AF_ADMIT_BYPASS);
+        if (a.state == State::PAGES && full) { ++in_line; continue; }
         SessionTier::Hit hit;
         if (!d.tier->find(a.keys, q.prompt_ids.data(), n, a.spans, q.af_q.match_len + static_cast<int>(gain) - 1, hit)) {
             a.state      = State::OPEN;
@@ -536,17 +594,23 @@ void NemoChonkEngine::af_disk_round(int active_sessions, int owed_pages, uint64_
             a.ram_epoch  = af_prefix_epoch_;
             continue;
         }
-        wait();
         auto r = std::find_if(d.reads.begin(), d.reads.end(), [&](const auto& x) { return x.ref == hit.ref; });
         if (r == d.reads.end()) {
-            bool never = false;
-            if (!room) continue;
-            if (!af_disk_begin_read(q, hit.ref, hit.len, active_sessions, owed_pages + af_disk_owed(q.af_q.id), never)) {
-                if (never) a.state = State::DONE;
-                continue;
+            if (!room) { wait(); continue; }
+            const AfDiskStart s = full ? AfDiskStart::PAGES
+                                       : af_disk_begin_read(at, hit.ref, hit.len, active_sessions, owed_pages + af_disk_owed(q.af_q.id));
+            if (s == AfDiskStart::GONE) wait();
+            if (s == AfDiskStart::NEVER) a.state = State::DONE;
+            if (s == AfDiskStart::PAGES) {
+                if (a.state != State::PAGES) a.cold_since = {};
+                a.state = State::PAGES;
+                a.gain  = hit.len - q.af_q.match_len;
+                ++in_line;
             }
+            if (s != AfDiskStart::STARTED) continue;
             r = d.reads.end() - 1;
         }
+        if (a.state != State::WAIT) a.since = now;
         a.state = State::READING;
         a.job   = r->job;
         a.pages = std::max(0, admit_need_pages({n, q.params.max_tokens - q.af_q.generated, 0}, af_admit_limits(kv_pool_, weights_.rt.max_seq_len)) -
@@ -567,13 +631,27 @@ void NemoChonkEngine::af_disk_round(int active_sessions, int owed_pages, uint64_
     d.pinned = static_cast<int>(d.reads.size() + std::count_if(d.writes.begin(), d.writes.end(), [](const auto& w) { return !w.copied; }));
 }
 
-// Is the request waiting for its prefix?
+// Is the request waiting for the disk?
 bool NemoChonkEngine::af_disk_holds(const ConcurrentRequest& r) const {
     const AfDiskAsk* a = r.af_q.disk.get();
-    if (a == nullptr || a->state == AfDiskAsk::OPEN || a->state == AfDiskAsk::DONE) return false;
+    if (a == nullptr || (a->state != AfDiskAsk::WAIT && a->state != AfDiskAsk::READING)) return false;
     if (a->state == AfDiskAsk::WAIT) return true;
     for (const auto& x : af_disk_->reads) if (x.job == a->job) return !x.ready;
     return true;  // given up a moment ago, the next round lets it go
+}
+
+// Does the request wait for the pages that its stored prefix needs? It then keeps its place in line, and requests behind it wait too.
+// `could_start`: there is room to compute it without the prefix. That can only be when many of its pages are in RAM already or while
+// other prefixes are being copied to disk. It does not wait longer for the read than the read saves, at a guessed 3 tokens per ms.
+bool NemoChonkEngine::af_disk_in_line(ConcurrentRequest& r, bool could_start) const {
+    AfDiskAsk* a = r.af_q.disk.get();
+    if (a == nullptr || a->state != AfDiskAsk::PAGES) return false;
+    const auto now = AfSessionDisk::Clock::now();
+    if (!could_start || now < af_disk_->quiet_until) { a->cold_since = {}; return true; }
+    if (a->cold_since == AfSessionDisk::Clock::time_point{}) a->cold_since = now;
+    if (now - a->cold_since < std::chrono::milliseconds(std::min<int64_t>(af(AF_SESSION_RESTORE_MS), a->gain / 3))) return true;
+    a->state = AfDiskAsk::DONE;
+    return false;
 }
 
 // Pages that requests with a read will need when they start, except request `id`
@@ -593,7 +671,6 @@ bool NemoChonkEngine::af_disk_yield() {
         const auto& e = entry(a);
         return std::any_of(e.pages.begin(), e.pages.end(), [&](uint32_t p) { return kv_pool_.refcount[p] == 1; }) && (b < 0 || e.lru_seq < entry(b).lru_seq);
     };
-    d.quiet_until = AfSessionDisk::Clock::now() + std::chrono::milliseconds(500);
     int best = -1;
     for (size_t i = 0; i < d.writes.size(); ++i) {
         if (!d.writes[i].copied && worse(d.writes[i].entry, best < 0 ? -1 : d.writes[static_cast<size_t>(best)].entry)) best = static_cast<int>(i);
@@ -612,6 +689,8 @@ bool NemoChonkEngine::af_disk_yield() {
         }
         if (best < 0) continue;
         const auto r = d.reads.begin() + best;
+        d.yielded.push_back(r->job);
+        d.quiet_until = AfSessionDisk::Clock::now() + std::chrono::milliseconds(500);
         if (ready) { --entry(r->entry).af_pins; d.reads.erase(r); }
         else clear_global_prefix_entry(entry(r->entry));
         return true;
@@ -631,7 +710,8 @@ bool NemoChonkEngine::af_disk_busy() const { return af_disk_ && af_disk_->busy; 
 void NemoChonkEngine::af_disk_wait() {
     if (!af_disk_) return;
     std::unique_lock<std::mutex> lk(queue_mu_);
-    if (std::none_of(pending_queue_.begin(), pending_queue_.end(), [&](const auto& q) { return af_disk_holds(q); })) return;
+    if (std::none_of(pending_queue_.begin(), pending_queue_.end(), [&](const auto& q) {
+            return af_disk_holds(q) || (q.af_q.disk && q.af_q.disk->state == AfDiskAsk::PAGES); })) return;
     queue_cv_.wait_for(lk, std::chrono::milliseconds(5), [&] { return af_disk_woken(); });
 }
 

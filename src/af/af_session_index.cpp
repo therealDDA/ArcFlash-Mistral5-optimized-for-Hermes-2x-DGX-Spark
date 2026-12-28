@@ -66,7 +66,21 @@ const CkptMeta* SessionIndex::get(const CkptRef& ref) const {
 
 const SegMeta* SessionIndex::segment(const Key16& id) const {
     const auto it = segs_.find(id);
-    return it == segs_.end() ? nullptr : &it->second.meta;
+    return it == segs_.end() || it->second.bad ? nullptr : &it->second.meta;
+}
+
+void SessionIndex::condemn(const Key16& id) {
+    const auto it = segs_.find(id);
+    if (it == segs_.end()) return;
+    it->second.bad = true;
+    forget_pages(it->second.meta);
+}
+
+void SessionIndex::forget_pages(const SegMeta& s) {
+    for (const auto& k : s.keys) {
+        const auto it = page_at_.find(k);
+        if (it != page_at_.end() && it->second.seg == s.id) page_at_.erase(it);
+    }
 }
 
 bool SessionIndex::page(const Key16& key, SegRef& at) const {
@@ -111,10 +125,7 @@ void SessionIndex::release_segments(const std::vector<SegRef>& refs, std::vector
 bool SessionIndex::drop_if_unused(const Key16& id) {
     const auto s = segs_.find(id);
     if (s == segs_.end() || s->second.refs > 0 || s->second.held > 0) return false;
-    for (const auto& k : s->second.meta.keys) {
-        const auto it = page_at_.find(k);
-        if (it != page_at_.end() && it->second.seg == id) page_at_.erase(it);
-    }
+    forget_pages(s->second.meta);
     bytes_ -= s->second.meta.bytes;
     segs_.erase(s);
     return true;

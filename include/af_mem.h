@@ -48,6 +48,7 @@ struct AfMemSetup {
     int      vision_rank = 1;
     bool     vis_compact = false, vis_alias = false, vis_streamed = false;
     int64_t  debt_mib = 0;            // AF_MEM_DEBT_MIB
+    int64_t  session_mib = 0;         // AF_SESSION_STAGING_MIB with AF_SESSION_DISK=1
 
     bool vision_here() const { return vision && rank == vision_rank; }
 };

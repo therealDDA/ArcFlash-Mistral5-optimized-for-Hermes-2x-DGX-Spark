@@ -578,11 +578,13 @@ private:
     void af_disk_round(int active_sessions, int owed_pages, uint64_t& lru);
     void af_disk_events(uint64_t& lru);
     bool af_disk_begin_write(int idx);
-    bool af_disk_begin_read(ConcurrentRequest& r, const CkptRef& ref, int len, int active_sessions, int owed_pages, bool& never);
+    enum class AfDiskStart : uint8_t { STARTED, PAGES, GONE, NEVER };
+    AfDiskStart af_disk_begin_read(size_t at, const CkptRef& ref, int len, int active_sessions, int owed_pages);
     void af_disk_cancel(uint64_t job);
     void af_disk_tell(TpOp op, uint64_t job, int entry, int len, const CkptRef& ref, const std::vector<uint32_t>& phys, const std::vector<uint8_t>& skip);
     bool af_disk_yield();
     bool af_disk_holds(const ConcurrentRequest& r) const;
+    bool af_disk_in_line(ConcurrentRequest& r, bool could_start) const;
     int  af_disk_owed(uint64_t id) const;
     bool af_disk_woken() const;
     void af_disk_wait();

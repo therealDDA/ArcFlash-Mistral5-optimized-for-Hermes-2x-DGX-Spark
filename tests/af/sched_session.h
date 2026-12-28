@@ -55,6 +55,8 @@ static void disk_first_life() {
 // A new process finds what the last one stored, on both ranks, and the text goes on as if nothing had happened.
 static void disk_restart() {
     if (disk_dir().size()) first_life("-disk_first_life");
+    setenv("NC_API_KEY", "another one", 1);  // the files do not depend on settings of the HTTP server, and a secret is not looked at
+    setenv("NC_MAX_OUTPUT_TOKENS", "99", 1);
     auto t = four_talks();
     std::vector<int> had;
     for (int i = 0; i < 4; ++i) { had.push_back(static_cast<int>(t[i].prompt.size())); t[i].next(2100 + i, 200 + 50 * i); }
@@ -396,9 +398,228 @@ static void disk_rotation() {
     CHECK(cached >= best * 9 / 10);
 }
 
+// A long reply holds the pool for much longer than AF_SESSION_RESTORE_MS. A request whose prefix is on disk waits for pages in line, as
+// any other does, and still gets its prefix. A small request that came later does not pass it.
+static void disk_full_pool() {
+    first_life("-disk_first_life");
+    auto t = four_talks();
+    const int had = static_cast<int>(t[3].prompt.size());
+    t[3].next(2700, 200);
+    Bench b(8);
+    b.start();
+    wait_ready(b);
+    Ask hold, small;
+    hold.prompt = text(2701, 9000);
+    hold.max_tokens = 5000;
+    hold.stop = {-1};
+    hold.token_us = 300;
+    small.prompt = text(2702, 300);
+    small.max_tokens = 8;
+    const auto h = b.submit(hold);
+    while (h->t_first == 0) usleep(100);
+    const auto x = b.submit(t[3].ask()), s = b.submit(small);
+    b.wait({h, x, s});
+    const TierStats st = disk_stats(b);
+    b.finish();
+    b.expect(hold, *h);
+    b.expect(t[3].ask(), *x);
+    b.expect(small, *s);
+    CHECK(x->st.cached_tokens >= had, "%d of %d tokens found, %llu read", x->st.cached_tokens, had, (unsigned long long)st.restores);
+    CHECK(s->t_first >= h->t_done, "a later request passed one that waits for pages: %ld, the pool was free at %ld, the first one began at %ld",
+          s->t_first, h->t_done, x->t_first);
+}
+
+// A cold request at the head waits for pages. One behind it, whose prefix is on disk, must not take them, and loses nothing by it.
+static void disk_behind_cold() {
+    first_life("-disk_first_life");
+    auto t = four_talks();
+    const int had = static_cast<int>(t[3].prompt.size());
+    t[3].next(2710, 200);
+    Bench b(8);
+    b.start();
+    wait_ready(b);
+    Ask hold, head;
+    hold.prompt = text(2711, 6000);
+    hold.max_tokens = 2500;
+    hold.stop = {-1};
+    hold.token_us = 200;
+    head.prompt = text(2712, 13000);
+    head.max_tokens = 200;
+    head.stop = {-1};
+    head.token_us = 200;
+    const auto a = b.submit(hold);
+    while (a->t_first == 0) usleep(100);
+    const auto h = b.submit(head), x = b.submit(t[3].ask());
+    b.wait({a, h, x});
+    const TierStats st = disk_stats(b);
+    b.finish();
+    b.expect(hold, *a);
+    b.expect(head, *h);
+    b.expect(t[3].ask(), *x);
+    CHECK(x->st.cached_tokens >= had, "%d of %d tokens found, %llu read", x->st.cached_tokens, had, (unsigned long long)st.restores);
+    CHECK(st.restores == 1 && x->t_first >= h->t_first, "%llu read", (unsigned long long)st.restores);
+}
+
+// A prefix has been read and waits for the only slot, when a request that needs the same pages comes to the head of the queue, as a parked
+// reply does. Neither may block the other, and neither loses its prefix.
+static void disk_passed() {
+    const std::string pool = getenv("NC_KV_POOL_PAGES");
+    setenv("NC_KV_POOL_PAGES", "256", 1);
+    first_life("-disk_first_life");
+    setenv("NC_KV_POOL_PAGES", pool.c_str(), 1);
+    auto t = four_talks();
+    const int had[2] = {static_cast<int>(t[2].prompt.size()), static_cast<int>(t[3].prompt.size())};
+    for (int i = 2; i < 4; ++i) t[i].next(2730 + i, 200);
+    Bench b(1);
+    b.start();
+    wait_ready(b);
+    Ask hold;
+    hold.prompt = text(2735, 300);
+    hold.max_tokens = 2000;
+    hold.stop = {-1};
+    hold.token_us = 2000;
+    std::atomic<bool> gone{false};
+    hold.cancelled = [&] { return gone.load(); };
+    const auto h = b.submit(hold);
+    while (h->t_first == 0) usleep(100);
+    const auto y = b.submit(t[3].ask());
+    for (int k = 0; k < 1000 && disk_stats(b).restores == 0; ++k) usleep(1000);
+    CHECK(disk_stats(b).restores == 1);
+    auto x = std::make_shared<Reply>();
+    {
+        ConcurrentRequest q = b.request(t[2].ask(), x);
+        b.e->af_disk_prepare(q);
+        std::lock_guard<std::mutex> l(b.e->queue_mu_);
+        q.af_q.id = ++b.e->af_request_seq_;
+        b.e->pending_queue_.push_front(std::move(q));
+        b.e->pending_requests_ = 2;
+    }
+    usleep(50000);
+    gone = true;
+    b.wait({h, x, y});
+    b.finish();
+    b.expect(t[2].ask(), *x);
+    b.expect(t[3].ask(), *y);
+    CHECK(x->st.cached_tokens >= had[0] && y->st.cached_tokens >= had[1], "%d of %d and %d of %d", x->st.cached_tokens, had[0], y->st.cached_tokens, had[1]);
+}
+
+// The end of a prompt waits to be written, so the end of the reply 30 tokens later does not need a file. Then the first one leaves RAM
+// before its turn comes, and the second one has to go to disk instead.
+static void disk_evicted_unwritten() {
+    std::atomic<bool> hold{false};
+    toy_on_disk = [&](bool write, int r, const std::string&) {
+        for (int k = 0; k < 1000 && write && r == 0 && hold; ++k) usleep(10000);
+        return 0;
+    };
+    Bench b(2);
+    b.start();
+    wait_ready(b);
+    hold = true;
+    Ask first, a;
+    first.prompt = text(2720, 1500);
+    a.prompt = text(2721, 2000);
+    a.max_tokens = 30;
+    a.stop = {-1};
+    const auto r0 = b.submit(first);
+    b.wait({r0});
+    const auto r = b.submit(a);
+    b.wait({r});
+    int longer = 0;
+    {
+        std::lock_guard<std::mutex> l(b.e->queue_mu_);  // the scheduler is idle
+        for (auto& e : b.e->global_prefixes_) if (e.len > 2000) { longer = e.len; CHECK(e.af_disk == DiskCopy::NO); }
+        for (auto& e : b.e->global_prefixes_) if (e.len == 2000) { CHECK(e.af_disk == DiskCopy::WANTED); b.e->clear_global_prefix_entry(e); break; }
+    }
+    hold = false;
+    b.finish();
+    std::string ckpt, seg;
+    CHECK(longer > 2000 && find_prefix(0, longer, ckpt, seg), "%d tokens", longer);
+    CHECK(b.e->af_disk_->missed == 0);
+    close_disk(b);
+}
+
+// Eight conversations come back at the same time after a restart, and the pool holds about three of them. Small requests keep coming.
+static std::vector<Talk> eight_talks() {
+    std::vector<Talk> t(8);
+    for (int i = 0; i < 8; ++i) t[i].prompt = text(2800 + i, 3000 + 400 * i);
+    return t;
+}
+static void disk_first_eight() {
+    Bench b(4);
+    b.start();
+    wait_ready(b);
+    auto t = eight_talks();
+    for (size_t i = 0; i < t.size(); ++i) {  // the toy computes faster than it writes, so the next one waits
+        b.wait({b.submit(t[i].ask())});
+        for (int k = 0; k < 500 && disk_stats(b).writes < i + 1; ++k) usleep(10000);
+    }
+    b.finish();
+    const TierStats s = disk_stats(b);
+    CHECK(s.writes >= 8 && s.write_failures == 0, "%llu written, %llu failed", (unsigned long long)s.writes, (unsigned long long)s.write_failures);
+}
+static void disk_eight_slots() {
+    first_life("-disk_first_eight");
+    auto t = eight_talks();
+    std::vector<int> had;
+    for (int i = 0; i < 8; ++i) { had.push_back(static_cast<int>(t[i].prompt.size())); t[i].next(2810 + i, 100 + 30 * i); }
+    Bench b(8);
+    b.start();
+    wait_ready(b);
+    std::vector<std::shared_ptr<Reply>> rs;
+    std::vector<Ask> asked;
+    for (auto& x : t) { asked.push_back(x.ask(300)); asked.back().token_us = 500; asked.back().stop = {-1}; rs.push_back(b.submit(asked.back())); }
+    const auto big = rs;
+    std::mt19937 rng(28);
+    const auto all_big = [&] { std::lock_guard<std::mutex> l(b.m); for (auto& r : big) if (!r->done) return false; return true; };
+    int small = 0;
+    for (; small < 400 && !all_big(); ++small) {
+        Ask a;
+        a.prompt = text(2900 + small, 50 + static_cast<int>(rng() % 900));
+        a.max_tokens = 10 + static_cast<int>(rng() % 40);
+        asked.push_back(a);
+        rs.push_back(b.submit(a));
+        while (!all_big() && b.e->pending_requests_ > 6) usleep(1000);
+    }
+    b.wait(rs);
+    const TierStats s = disk_stats(b);
+    b.finish();
+    for (size_t i = 0; i < rs.size(); ++i) b.expect(asked[i], *rs[i]);
+    for (int i = 0; i < 8; ++i) CHECK(rs[i]->st.cached_tokens >= had[i], "conversation %d found %d of %d tokens", i, rs[i]->st.cached_tokens, had[i]);
+    std::printf("  %d small requests came meanwhile. %llu read, %llu failed\n", small, (unsigned long long)s.restores, (unsigned long long)s.restore_failures);
+    CHECK(s.restores == 8, "%llu read", (unsigned long long)s.restores);
+}
+
+// Eight long prefixes come from a slow disk one after the other. All of that takes longer than AF_SESSION_RESTORE_MS, no single one does.
+static void disk_queue() {
+    first_life("-disk_first_eight");
+    auto t = eight_talks();
+    std::vector<int> had;
+    for (int i = 0; i < 8; ++i) { had.push_back(static_cast<int>(t[i].prompt.size())); t[i].next(2850 + i, 100); }
+    std::atomic<bool> slow{false};
+    toy_on_disk = [&](bool write, int r, const std::string& path) {
+        if (slow && !write && r == 0 && path.find("/ckpt/") != std::string::npos) usleep(40000);
+        return 0;
+    };
+    Bench b(8);
+    b.start();
+    wait_ready(b);
+    slow = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    turn(b, t, true);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    b.finish();
+    close_disk(b);
+    std::printf("  %.1f s\n", s);
+    for (int i = 0; i < 8; ++i) {
+        b.expect(t[i].ask(), *t[i].r);
+        CHECK(t[i].r->st.cached_tokens >= had[i], "conversation %d found %d of %d tokens", i, t[i].r->st.cached_tokens, had[i]);
+    }
+    CHECK(s > 0.8, "the disk was not slow enough for this test: %.1f s", s);
+}
+
 // Everything at once in a pool that is too small: persists, restores, evictions, clients that leave, a slow disk that sometimes fails.
 static void disk_soak() {
-    Bench b(4);
+    Bench b(getenv("TOY_SLOTS") ? atoi(getenv("TOY_SLOTS")) : 4);
     std::mt19937 rng(static_cast<unsigned>(atoi(getenv("TOY_SEED"))));
     std::atomic<unsigned> ops{0};
     toy_on_disk = [&](bool write, int r, const std::string&) {
@@ -407,7 +628,7 @@ static void disk_soak() {
         return (k >> 4) % 211 == 0 ? (write && r == 0 ? ENOSPC : EIO) : 0;
     };
     b.start();
-    std::vector<Talk> t(7);
+    std::vector<Talk> t(getenv("TOY_CLIENTS") ? static_cast<size_t>(atoi(getenv("TOY_CLIENTS"))) : 7);
     for (size_t i = 0; i < t.size(); ++i) t[i].prompt = (i % 3 == 0 ? text(4000, 1500) : std::vector<int>{}) + text(4001 + static_cast<int>(i), 300 + rng() % 3500);
     struct Sent { Ask a; std::shared_ptr<Reply> r; bool leaves; std::shared_ptr<std::atomic<bool>> gone; };
     std::vector<Sent> all;
