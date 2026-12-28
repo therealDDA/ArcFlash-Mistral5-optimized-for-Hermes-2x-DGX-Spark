@@ -25,6 +25,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -206,7 +207,7 @@ def group_key(arm) -> str:
 
 def width(c: suites.Case) -> int:
     """How many clients a case has at once, for the warm-up."""
-    return {"decode": lambda: int(c.name.split("/c")[1].split("@")[0]), "fanout": lambda: int(c.name.split("/")[1]), "mixed": lambda: 3, "crosstalk": lambda: 8}.get(c.suite, lambda: 1)()
+    return {"decode": lambda: int(re.match(r"decode/c(\d+)", c.name)[1]), "burst": lambda: suites.RUNNING + int(c.name.split("/")[1]), "fanout": lambda: int(c.name.split("/")[1]), "mixed": lambda: 3, "crosstalk": lambda: 8}.get(c.suite, lambda: 1)()
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -431,8 +432,8 @@ class Runner:
     def progress(self, r):
         m = r["metrics"]
         if m:
-            k, v = next(iter(m.items()))
-            self.say(f"    {r['case']:<16} {k} {v:,.1f}")
+            why = suites.apart(r) if r["suite"] == "decode" else ""
+            self.say(f"    {r['case']:<16} " + "  ".join(f"{k} {m[k]:,.1f}" if k in m else f"{k} -" for k, _ in suites.MAIN[r["suite"]]) + (f"  (tok_s does not count, {why})" if why else ""))
         elif "found" in r:
             self.say(f"    {r['case']:<16} {r['found']} of {r['of']} codes")
         elif r["suite"] in ("crosstalk", "paused"):

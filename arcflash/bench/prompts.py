@@ -8,7 +8,7 @@ Runs as a separate program with the server's python, because the tokenizer needs
 
 Kinds: text     prose from the sentence templates below, exactly N tokens, starts with BOS and a salt of 64 tokens that no other seed shares
        piece    the same without BOS and salt, to be appended to something
-       chat     a writing task with notes, about N tokens, in the chat format
+       chat     a writing task with notes, about N tokens, in the chat format. "system": M puts a system prompt of about M tokens in front
        needle   about N tokens of prose in the chat format with NEEDLES at DEPTHS and a question that asks for all of them
        code     a message of about N tokens that begins with a code word of its own and ends with the request to repeat it. "word" is the
                 number of the code word, "common": [N, seed] puts N tokens in front that other messages share, "colour": "red" adds a
@@ -105,6 +105,8 @@ class Words:
 
     def encode_chat(self, messages, reasoning_effort="low"):
         ids, images = [1, 3], []
+        if len(messages) > 1:                               # a system prompt
+            ids[1:1] = [17, *self.encode_text(messages[0]["content"]), 18]
         for part in messages[-1]["content"] if isinstance(messages[-1]["content"], list) else [{"type": "text", "text": messages[-1]["content"]}]:
             if part["type"] == "text":
                 ids += self.encode_text(part["text"])
@@ -127,9 +129,9 @@ def pieces(tok, r: random.Random, n: int) -> list[int]:
     return out[:n]
 
 
-def direct(tok, content) -> tuple[list, list]:
+def direct(tok, content, system="") -> tuple[list, list]:
     """(token ids, pictures) of a message that is answered without thinking first, as the HTTP server sends it for reasoning_effort "none"."""
-    ids, images = tok.encode_chat([{"role": "user", "content": content}], reasoning_effort="low")
+    ids, images = tok.encode_chat([*([{"role": "system", "content": system}] if system else []), {"role": "user", "content": content}], reasoning_effort="low")
     return [*ids, *tok.empty_thinking_block()], images
 
 
@@ -179,9 +181,11 @@ def build(tok, want: dict) -> list[int] | dict:
     if kind == "chat":
         # The notes are different for every seed, the task decides what the reply is like.
         task = TASKS[want.get("topic", 0) % len(TASKS)]
-        notes = tok.decode_ids(pieces(tok, r, max(8, n - 80))) if not isinstance(tok, Words) else prose(r, n - 40)
+        text = lambda k: tok.decode_ids(pieces(tok, r, max(8, k))) if not isinstance(tok, Words) else " ".join(prose(r, k).split()[:k])
+        notes = text(n - 80)
+        rules = "You are the writer of a small archive. House rules:\n\n" + text(want["system"] - 10) if want.get("system") else ""
         return direct(tok, f"Notes from the archive:\n\n{notes}\n\nUsing the mood of these notes, write {task}. Write at least 2,000 words of continuous prose "
-                           "without headings or lists.")[0]
+                           "without headings or lists.", rules)[0]
     if kind == "needle":
         body = pieces(tok, r, n) if not isinstance(tok, Words) else None
         parts, at = [], 0

@@ -23,9 +23,11 @@ SECTIONS = ("YOUR DECISION", "TURN ON", "KEEP ON", "MEASURE AGAIN", "LEAVE OFF",
 CLASS = {"SAME_BITS": "no", "PREFILL_NUM": "yes, last digits while reading", "DECODE_NUM": "yes, last digits or word choice while writing", "FIX": "only where they were wrong"}
 TESTS = {"score": "likelihood of a text", "needle": "codes hidden in a long prompt", "agree": "replies against the exact path", "exact": "same tokens", "paused": "a prompt read with pauses",
          "crosstalk": "many requests at once"}
-CASES = {("prefill", "tok_s"): "reading {}", ("decode", "tok_s"): "writing for {}", ("mixed", "stream_tok_s"): "3 replies while a {} prompt is read",
+CASES = {("prefill", "tok_s"): "reading {}", ("decode", "tok_s"): "writing for {}", ("decode", "whole_tok_s"): "from the question to the last word for {}", ("mixed", "stream_tok_s"): "3 replies while a {} prompt is read",
          ("mixed", "prefill_tok_s"): "a {} prompt read beside 3 replies", ("late", "short_ttft_ms"): "wait of a short request behind a {} prompt", ("late", "prefill_tok_s"): "that {} prompt itself",
+         ("burst", "last_ttft_ms"): "first word for {} short questions beside 3 replies", ("burst", "pause_ms"): "pause of 3 replies when {} short questions arrive",
          ("fanout", "last_ttft_ms"): "first word for {} clients with a common beginning", ("sessions", "turn_ttft_ms"): "first word of a turn, {} conversations"}
+ASKED = {"direct": "answered without thinking", "short": "with short questions", "system": "with a system prompt"}     # suites.ASKS
 WORDS = {"KEEP": "faster", "NO GAIN": "no gain", "HURTS": "slower", "MIXED": "faster and slower", "FAILED": "failed a check", "OPEN": "not clear", "PASSED": "checks passed", "NEEDED": "needed",
          "NO EFFECT": "no effect", "DROP": "better without it"}
 HEAD = ("knob", "what it does", "can it change answers?", "speed (+ is faster)", "quality", "memory left", "recommendation")
@@ -43,11 +45,12 @@ def size(n: int) -> str:
 def case_name(case: str, metric: str) -> tuple[str, str]:
     """("reading {}", "128K")"""
     suite, what = case.split("/")
+    what, _, kind = what.partition("+")
     n, at, more = what.partition("@")
     if suite == "decode":
         n = n[1:]
-        what = clients(n) + (f" with {size(int(more))} each" if at else "")
-    elif suite in ("fanout", "sessions"):
+        what = clients(n) + (f" with {size(int(more))} each" if at else "") + (f" {ASKED[kind]}" if kind else "")
+    elif suite in ("burst", "fanout", "sessions"):
         what = n
     else:
         what = size(int(n))
@@ -74,17 +77,20 @@ def listed(cases: list) -> list:
 # ----------------------------------------------------------------------------------------------------------------------
 def speed(res, arm: str, flip=False) -> tuple[list, list]:
     """(lines, changes in percent that count). flip: the arm turned a part off, so what the part gives is the other way round."""
-    eff, ver = res.effects(arm), res.verdicts(arm)
+    (eff, lost), ver = res.compared(arm), res.verdicts(arm)
     gain = lambda k: 100 * (math.exp(-eff[k][2].effect if flip else eff[k][2].effect) - 1)
+    text = lambda k: f"{gain(k):+.1f}%" if math.isfinite(gain(k)) else "nothing without it"
     of = lambda *words: [k for k, v in ver.items() if v in words]
     moved, noisy, flat, not_shown = of("WIN", "LOSS"), of("NOISY"), of("FLAT"), of("NOT SHOWN")
-    lines = listed([(*case_name(*k), f"{gain(k):+.1f}%") for k in moved])
+    lines = listed([(*case_name(*k), text(k)) for k in moved])
     if noisy:
-        lines.append("cannot tell: " + ", ".join(listed([(*case_name(*k), f"{gain(k):+.1f}%") for k in noisy])))
+        lines.append("cannot tell: " + ", ".join(listed([(*case_name(*k), text(k)) for k in noisy])))
     if not_shown:
-        lines.append("other cases moved as much: " + ", ".join(listed([(*case_name(*k), f"{gain(k):+.1f}%") for k in not_shown])))
+        lines.append("other cases moved as much: " + ", ".join(listed([(*case_name(*k), text(k)) for k in not_shown])))
     if flat:
         lines.append(f"no change above {max(eff[k][2].limit_percent for k in flat):.1f}%: " + ", ".join(listed([(*case_name(*k), "") for k in flat])))
+    for why in dict.fromkeys(lost.values()):
+        lines.append("not judged: " + ", ".join(listed([(*case_name(*k), "") for k, x in lost.items() if x == why])) + f" ({why})")
     return lines, [gain(k) for k in moved]
 
 
@@ -116,13 +122,13 @@ def quality(res, arm: str) -> list:
     why = res.state["failed"].get(arm) or res.check_failure(arm)
     if why and not any(k == "bad" for k, _ in out):
         out.insert(0, ("bad", why))
-    out += [("open", f"NOT TESTED: {TESTS.get(s, s)}") for s in d.get("untested", []) if res.effects(arm)]
+    out += [("open", f"NOT TESTED: {TESTS.get(s, s)}") for s in d.get("untested", []) if res.blocks_of([arm])]
     return sorted(out, key=lambda x: ("bad", "open", "ok").index(x[0]))
 
 
 def memory(res, arm: str) -> tuple[str, float | None]:
     """(text, the lower one of both ranks)"""
-    m = res.memory(arm) if res.effects(arm) else None
+    m = res.memory(arm) if res.blocks_of([arm]) else None
     if m is None:
         return "", None
     text = " and ".join(f"{b:.1f}" for _, b in m) + " GiB"
