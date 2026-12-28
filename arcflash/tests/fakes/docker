@@ -36,8 +36,8 @@ def load(name):
     except OSError:
         return None
     if c["State"]["Running"] and c.get("Pid") and not alive(c["Pid"]):      # the fake engine crashed, or it lost the other rank
-        code = 139
-        if os.path.exists(os.path.join(STATE, "exit_code")):
+        code = c.get("Ending", 139)         # or a docker stop that has not written the end yet
+        if code in (0, 139) and os.path.exists(os.path.join(STATE, "exit_code")):
             with open(os.path.join(STATE, "exit_code")) as f:
                 code = int(f.read())
         c["State"].update(Running=False, Status="exited", ExitCode=code)
@@ -93,6 +93,8 @@ def opt(name, default=None):
 
 def end(c, code, gently=False):
     if pid := c.get("Pid"):
+        c["Ending"] = code
+        save(c)
         try:
             os.kill(pid, signal.SIGTERM if gently else signal.SIGKILL)
         except OSError:
@@ -101,8 +103,9 @@ def end(c, code, gently=False):
         while gently and alive(pid) and time.time() < limit:
             time.sleep(0.02)
         if gently and alive(pid):
+            code = c["Ending"] = 137
+            save(c)
             os.kill(pid, signal.SIGKILL)
-            code = 137
         elif gently and not code and os.path.exists(os.path.join(STATE, "exit_code")):
             with open(os.path.join(STATE, "exit_code")) as f:
                 code = int(f.read())
@@ -242,7 +245,8 @@ def main():
         c = load(argv[-1])
         if c is None:
             fail("no such container")
-        end(c, 137)
+        if c["State"]["Running"]:
+            end(c, 137)
         os.unlink(path(argv[-1]))
     elif a == "wait":
         while (c := load(argv[-1])) and c["State"]["Running"]:
