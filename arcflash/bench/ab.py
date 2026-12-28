@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ARCFLASH = os.path.dirname(HERE)
@@ -44,6 +45,7 @@ import suites  # noqa: E402
 BASE = mx.BASE
 BOOT_SECONDS = 200          # estimate: load, self tests and graph capture of one start
 OVERHEAD = 35               # estimate per visit: cooling, clearing, warm-up
+STRICT_OVERHEAD = 15        # the same without cooling
 RETRIES = 2                 # repeats of a disturbed visit
 WARM_LIMIT = 300            # seconds for each step of the warm-up
 # Settings of every benchmark start: no visitors from outside, no watchdog that restarts behind our back.
@@ -56,6 +58,10 @@ class Down(Exception):
 
 class Give(Exception):
     """The run cannot go on."""
+
+
+class Pause(Exception):
+    """The budget is used up."""
 
 
 def now_iso() -> str:
@@ -162,6 +168,10 @@ class Prompts:
         return self.call("decode", ids)
 
 
+def group_key(arm) -> str:
+    return hashlib.sha256(repr(arm.group).encode()).hexdigest()[:10]
+
+
 def width(c: suites.Case) -> int:
     """How many clients a case has at once, for the warm-up."""
     return {"decode": lambda: int(c.name.split("/c")[1].split("@")[0]), "fanout": lambda: int(c.name.split("/")[1]), "mixed": lambda: 3, "crosstalk": lambda: 8}.get(c.suite, lambda: 1)()
@@ -193,7 +203,7 @@ class Runner:
         return bool(self.opts.get("budget")) and time.time() - self.t0 > 60 * self.opts["budget"]
 
     def key(self, arm) -> str:
-        return hashlib.sha256(repr(arm.group).encode()).hexdigest()[:10]
+        return group_key(arm)
 
     # ---- engine state ----
     def boot(self, group, name: str, env: dict):
@@ -257,7 +267,7 @@ class Runner:
     # ---- one visit ----
     def visit(self, group, arm, kind: str, cases: list, compare=None) -> dict:
         """Runs the cases once and stores the record. Repeats it when the machine was disturbed. Raises Down when the engine is lost.
-        kind: speed, check, solo, or settle, which is a speed visit that is not counted."""
+        kind: speed, check, solo, or settle, which is a speed visit that is not counted. strict is a check in which heat does not matter."""
         name, env = (BASE, {}) if arm is None else (arm.name, arm.env)
         once = kind in ("solo", "settle")
         for attempt in range(1 if once else RETRIES + 1):
@@ -279,7 +289,8 @@ class Runner:
                            knobs={**{k: v["value"] for k, v in boot["plan"]["knobs"].items() if v["value"] != v["off"]},
                                   **{k: v for k, v in group.base_env.items() if k in self.opts["registry"]}, **({} if arm is None else arm.env)},
                            boot={r: {k: v for k, v in (facts.get(r) or {}).items() if k != "af_knobs"} for r in ("rank0", "rank1")}, smoke_failed=boot.get("smoke_failed"))
-                self.cool()
+                if kind != "strict":
+                    self.cool()
                 self.clear()
                 h0 = ec.health(self.sock) or {}
                 rec["temp_start"] = self.sampler.hottest()
@@ -289,7 +300,7 @@ class Runner:
                 t0 = time.time()
                 ctx = suites.Context(self.sock, self.prompts, self.decoder.decode, self.say, self.clear)
                 live["fresh"] = False
-                live["checked"] |= kind == "check"
+                live["checked"] |= kind in ("check", "strict")
                 for c in cases:
                     for rep in range(c.reps):
                         try:
@@ -320,9 +331,10 @@ class Runner:
             self.sampler.wait(5, t0)                                    # a visit can be shorter than the time between two lines
             samples = self.sampler.between(t0, time.time())
             rec.update(t0=t0, t1=t1, ended=now_iso(), epoch=h1.get("af_epoch"), host=metrics.summary(samples))
-            blind = metrics.unobserved(samples, t0, t1)
+            blind = metrics.unobserved(samples, t0, t1) if kind != "strict" else []
             rec["problems"] += blind
-            rec["disturbed"] += metrics.disturbed(rec["host"], (compare or {}).get("host"))
+            if kind != "strict":
+                rec["disturbed"] += metrics.disturbed(rec["host"], (compare or {}).get("host"))
             if self.pair.guard_lines() != guard:
                 rec["disturbed"].append("the memory guard reported low memory")
             if h1 and h1.get("af_digest") != h0.get("af_digest"):
@@ -471,8 +483,89 @@ class Runner:
         """Why the checks of an arm fail, judged by the records so far."""
         return report.Result(self.out).check_failure(arm.name)
 
+    # ---- strict ----
+    def strict(self) -> str:
+        """Every arm against its control, bit by bit. Returns "done", "paused" or why nothing can be proven."""
+        s = self.st.setdefault("strict", {"controls": {}, "visits": [], "stop": ""})
+        self.save()
+        groups: dict = {}
+        for a in sorted(self.arms, key=lambda a: not a.runtime):
+            groups.setdefault(a.group, []).append(a)
+        self.prepare([c for a in self.arms for c in suites.expand(a.specs)])
+        try:
+            for n, g in enumerate(groups.values()):
+                if why := self.off_off(g[0]):
+                    self.say(f"  off against off differs, {why}")
+                    if not n:
+                        s["stop"] = why
+                        self.save()
+                        return why
+                    continue
+                for a in g:
+                    if a.runtime:
+                        self.part([a])
+                for label in dict.fromkeys(a.together or a.name for a in g if not a.runtime):
+                    self.part([a for a in g if not a.runtime and label == (a.together or a.name)])
+        except Pause:
+            return "paused"
+        finally:
+            self.sampler.close()
+        return "done"
+
+    def off_off(self, arm) -> str:
+        """The control twice. If it does not repeat itself, a difference of an arm says nothing about its knob."""
+        ids = self.st["strict"]["controls"].setdefault(self.key(arm), [])
+        while len(ids) < 2:
+            self.say(f"\noff, {'first' if not ids else 'second'} time{''.join(f' {k}={v}' for k, v in arm.base_env.items())}")
+            rec = self.bits(arm, None)
+            if isinstance(rec, str):
+                raise Give(f"the engine was lost twice with the control settings: {rec}")
+            if rec["problems"] or rec["disturbed"]:
+                raise Give(f"the control gives no valid result: {(rec['problems'] + rec['disturbed'])[0]}")
+            ids.append(rec["id"])
+            self.save()
+        return report.Result(self.out).off_off(self.key(arm))
+
+    def bits(self, group, arm) -> dict | str:
+        """One visit, once more if the engine is lost. The reason if it is lost again."""
+        for _ in range(2):
+            if self.over():
+                raise Pause
+            try:
+                return self.visit(group, arm, "strict", suites.expand(group.specs))
+            except Down as e:
+                why = str(e)
+                self.say(f"  the engine was lost: {e}")
+        return why
+
+    def part(self, arms: list):
+        """Arms that share a start. When it gives other bits, both halves run on their own, down to the single knob."""
+        names, visits = [a.name for a in arms], self.st["strict"]["visits"]
+        v = next((v for v in visits if v["arms"] == names), None)
+        if v is None:
+            one = arms[0] if len(arms) == 1 else replace(arms[0], name="+".join(names), env={k: x for a in arms for k, x in a.env.items()})
+            self.say(f"\n{one.name}: {' '.join(f'{k}={x}' for k, x in one.env.items())}")
+            rec = self.bits(one, one)
+            v = {"arms": names, "group": self.key(one), "visit": None, "lost": rec} if isinstance(rec, str) else {"arms": names, "group": self.key(one), "visit": rec["id"]}
+            visits.append(v)
+            self.save()
+        what, why = report.Result(self.out).bits(v)
+        self.say(f"  {'equal, bit by bit' if what == 'same' else why}")
+        if what == "same":
+            return
+        if len(arms) > 1:
+            for half in (arms[:len(arms) // 2], arms[len(arms) // 2:]):
+                self.part(half)
+        elif what == "changed" and "again" not in v:
+            self.say("  the control once more, before the knob is blamed")
+            rec = self.bits(arms[0], None)
+            v["again"] = None if isinstance(rec, str) else rec["id"]
+            self.save()
+
     def run(self) -> str:
         """Returns "done" or "paused"."""
+        if self.m.strict:
+            return self.strict()
         self.save()
         todo = [(a, b) for g in self.groups() for b in range(self.m.blocks) for a in (g if b % 2 == 0 else g[::-1])]
         done = {(x["arm"], x["block"]) for x in self.st["blocks"]}
@@ -532,7 +625,26 @@ class Runner:
 # ----------------------------------------------------------------------------------------------------------------------
 # Plan
 # ----------------------------------------------------------------------------------------------------------------------
+def estimate_strict(arms: list) -> dict:
+    """Without taking a shared start apart, which needs up to two more starts for each halving."""
+    seconds, starts, visits, groups = 0.0, 0, 0, {}
+    for a in arms:
+        groups.setdefault(a.group, []).append(a)
+    switched = []
+    for g in groups.values():
+        shared = len({a.together or a.name for a in g if not a.runtime})
+        begun = any(a.runtime for a in g) and g[0].start in switched
+        switched += [g[0].start] if any(a.runtime for a in g) else []
+        n = 2 + sum(a.runtime for a in g) + shared
+        starts += shared + (not begun)
+        visits += n
+        seconds += n * (sum(c.seconds for c in suites.expand(g[0].specs)) + STRICT_OVERHEAD)
+    return {"visits": visits, "starts": starts, "minutes": (seconds + starts * BOOT_SECONDS) / 60}
+
+
 def estimate(m: mx.Matrix, arms: list) -> dict:
+    if m.strict:
+        return estimate_strict(arms)
     seconds, starts, visits, seen, started = 0.0, 0, 0, {}, []
     for a in arms:
         cases = suites.expand(a.specs)
@@ -555,7 +667,7 @@ def show_plan(m: mx.Matrix, arms: list, skipped: list, engine: str) -> str:
     out = [f"{m.name}: {m.about}", f"preset {m.profile}{''.join(f' {k}={v}' for k, v in m.env.items())}, engine {engine}", ""]
     w = max([len(a.name) for a in arms] + [4])
     for a in arms:
-        bits = "same tokens" if a.same_bits else "+".join(c for c in a.classes if c in af_config.NUMERIC) or "tokens may change"
+        bits = f"group {a.together}" if a.together else "same tokens" if a.same_bits else "+".join(c for c in a.classes if c in af_config.NUMERIC) or "tokens may change"
         on = f" on top of {' '.join(f'{k}={v}' for k, v in a.base_env.items())}" if a.base_env else ""
         out.append(f"  {a.name:<{w}}  {'switch ' if a.runtime else 'restart'}  {bits:<17}  {' '.join(f'{k}={v}' for k, v in a.env.items())}{on}")
     for a in skipped:
@@ -564,6 +676,10 @@ def show_plan(m: mx.Matrix, arms: list, skipped: list, engine: str) -> str:
     out.append("")
     for s, names in specs.items():
         out.append(f"cases{'' if len(specs) == 1 else ' of ' + ', '.join(names)}: " + ", ".join(f"{c.name}{f' x{c.reps}' if c.reps > 1 else ''}" for c in suites.expand(list(s))))
+    if m.strict:
+        out += ["order: the control twice, then every arm once. Arms with the same start run together and are taken apart only if that start gives other bits",
+                f"{e['visits']} visits, {e['starts']} starts of the engine, about {e['minutes'] / 60:.1f} h (estimate from upstream's published speeds)"]
+        return "\n".join(out)
     order = " ".join([BASE, *(x for a in arms[:3] for x in (a.name, a.name, BASE))]) + (" ..." if len(arms) > 3 else "")
     out += [f"order: {order}{f', {m.blocks} times' if m.blocks > 1 else ''}",
             f"{e['visits']} visits, {e['starts']} starts of the engine, about {e['minutes'] / 60:.1f} h (estimate from upstream's published speeds)"]
@@ -603,6 +719,9 @@ def choose(m: mx.Matrix, a, registry: dict) -> tuple[list, list]:
             x.missing = mx.check_env({**x.base_env, **x.env}, registry, f"--set, arm {x.name}")
             mx.classify(x, registry)
     mx.check_suites(m, "--suites or --set")
+    if m.strict:
+        for x in m.arms:
+            mx.check_strict(x, suites.expand(x.specs), [], "--suites or --set")
     if a.blocks:
         m.blocks = a.blocks
     if a.restarts:
@@ -630,6 +749,13 @@ def cmd_check(knobs: str, say=print) -> int:
             if not m.covers and m.profile != "upstream" and (left := x.untested()):
                 say(f"FAIL  {name}: {x.name} {'must not' if x.same_bits else 'can'} change tokens and does not run {', '.join(left)}")
                 bad += 1
+        if m.strict:
+            left, extra = mx.unproven(m, reg)
+            for n in left:
+                say(f"FAIL  {name}: {n} is SAME_BITS and has neither an arm nor a reason in leaves_out")
+            for n in extra:
+                say(f"FAIL  {name}: leaves_out names {n}, which is no SAME_BITS knob or has an arm")
+            bad += len(left) + len(extra)
         if m.covers:
             left, extra = mx.uncovered(m, reg)
             for n in left:
@@ -740,11 +866,17 @@ def plan_or_run(a, ap, pair_class) -> int:
     m = mx.load(a.what[0], registry)
     arms, skipped = choose(m, a, registry)
     engine = (live or {}).get("engine_id") or "not built"
+    if m.strict and mx.STRICT in m.missing:
+        why = f"this engine has no {mx.STRICT}. Without it two runs of the same input do not have to give the same bits, so no knob can be proven. Nothing was started"
+        if a.cmd == "run":
+            raise Give(why)
+        print(show_plan(m, m.arms, [], engine) + f"\n\n{why}")
+        return 0
     print(show_plan(m, arms, skipped, engine) if arms else
           "\n".join(["no arm can run with this engine", *(f"  {x.name} needs {', '.join(x.missing)}" for x in skipped)]))
     if a.cmd == "plan":
         return 0
-    if skipped and not a.skip_missing:
+    if skipped and not a.skip_missing and not m.strict:
         raise Give("some arms need knobs that this engine does not have, see above. --skip-missing leaves them out")
     if not arms:
         return 1
@@ -763,7 +895,9 @@ def plan_or_run(a, ap, pair_class) -> int:
         write_json(os.path.join(out, "run.json"), {"schema": 1, "matrix": m.name, "about": m.about, "profile": m.profile, "env": m.env, "ablation": bool(m.covers), "engine": engine, "started": now_iso(),
                    "args": {k: getattr(a, k) for k in keep}, "blocks": m.blocks,
                    "arms": {x.name: {"env": x.env, "base_env": x.base_env, "touches": x.touches, "about": x.about, "same_bits": x.same_bits, "runtime": x.runtime,
-                                    "changes": x.changes, "classes": x.classes, "untested": [] if m.covers else x.untested()} for x in arms},
+                                    "changes": x.changes, "classes": x.classes, "untested": [] if m.covers else x.untested(), "group": group_key(x),
+                                    "missing": x.missing} for x in (m.arms if m.strict else arms)},
+                   "strict": m.strict, "leaves_out": m.leaves_out,
                    "control_changes": af_config.can_change(resolved["knobs"], registry)})
     r = Runner(m, arms, out, pair, {"settings": resolved["settings"], "registry": registry, "budget": a.budget, "cool_c": float(c), "cool_s": float(s or 60)})
     print(f"\nresults: {out}")
@@ -777,6 +911,9 @@ def plan_or_run(a, ap, pair_class) -> int:
         print(f"\nstopped: {e}\nGo on after fixing it with: {again}")
         return 1
     print("\n" + report.table(report.Result(out)))
+    if end not in ("done", "paused"):
+        print("\nstopped: off against off differs, so a difference says nothing about a knob. No knob was compared")
+        return 1
     print("\nThe pair is still up with benchmark settings (local address only). Start a preset or run ./stop-arcflash.sh" if end == "done" else f"\npaused. Go on with: {again}")
     return 0
 

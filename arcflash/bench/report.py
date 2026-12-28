@@ -73,7 +73,7 @@ class Result:
                 self.state = json.load(f)
         except (OSError, ValueError) as e:
             raise ReportError(f"{folder} holds no result: {e}") from None
-        self.visits = {}
+        self.visits, self._scores = {}, {}
         for p in sorted(glob.glob(os.path.join(folder, "visit-*.json"))):
             with open(p, encoding="utf-8") as f:
                 r = json.load(f)
@@ -87,8 +87,10 @@ class Result:
         return mine, [r for r in good if r["arm"] == BASE and mine and r["group"] == mine[-1]["group"]]
 
     def scores(self, run: dict) -> dict:
-        with open(os.path.join(self.folder, run["file"]), encoding="utf-8") as f:
-            return json.load(f)
+        if run["file"] not in self._scores:
+            with open(os.path.join(self.folder, run["file"]), encoding="utf-8") as f:
+                self._scores[run["file"]] = json.load(f)
+        return self._scores[run["file"]]
 
     def exact(self, arm: str) -> dict | None:
         """{"equal": n, "stable": n, "unstable": [...], "different": [(case, first differing token)]}"""
@@ -193,6 +195,89 @@ class Result:
                         f"allowed is {SCORE_LIMIT}")
         return ""
 
+    # ---- strict: bit by bit ----
+    @staticmethod
+    def crowded(case: str) -> bool:
+        """Requests that run together. Which of them share a step depends on when they arrive, so not even equal settings have to give equal bits."""
+        return case == "exact/eight" or case.startswith("crosstalk/") and case != "crosstalk/alone"
+
+    def change(self, x: dict, y: dict) -> str:
+        """The first number of a case that differs between two records, or nothing"""
+        if x["suite"] == "score":
+            a, b = self.scores(x), self.scores(y)
+            for key, what in (("nll", "likelihood"), ("top", "first choice")):
+                if d := [i for i, (p, q) in enumerate(zip(a[key], b[key])) if p != q]:
+                    return f"{x['case']}: the {what} of token {d[0] + 1} is {a[key][d[0]]!r} instead of {b[key][d[0]]!r}, {len(d)} of {len(a[key])} differ"
+            return ""
+        for i, (p, q) in enumerate(zip(x["tokens"], y["tokens"])):
+            if p != q:
+                return f"{x['case']}{f', reply {i + 1}' if len(x['tokens']) > 1 else ''}: other tokens from number {stats.first_difference(p, q)} on"
+        return ""
+
+    def against(self, group: str, visit: int, steady=False) -> dict:
+        """{"same": [cases], "changed": ["what"], "varies": [cases that the control does not repeat], "rounded": [scores with too few digits]}"""
+        first, second = (self.visits[i]["runs"] for i in self.state["strict"]["controls"][group][:2])
+        out: dict = {"same": [], "changed": [], "varies": [], "rounded": []}
+        for x, a, b in zip(self.visits[visit]["runs"], first, second):
+            if x.get("wrong"):
+                out["changed"].append(mixed(x))
+            elif "skipped" in x or "skipped" in a or "skipped" in b or steady and self.crowded(x["case"]):
+                continue
+            elif self.crowded(x["case"]) and self.change(b, a):
+                out["varies"].append(x["case"])
+            elif why := self.change(x, a):
+                out["changed"].append(why)
+            else:
+                out["rounded" if x["suite"] == "score" and x.get("digits", 6) < 9 else "same"].append(x["case"])
+        return out
+
+    def off_off(self, group: str) -> str:
+        """Why the two controls of a group do not agree, or nothing"""
+        ids = self.state["strict"]["controls"].get(group, [])
+        return next(iter(self.against(group, ids[0])["changed"] + self.against(group, ids[1], steady=True)["changed"]), "") if len(ids) > 1 else ""
+
+    def bits(self, v: dict) -> tuple[str, str]:
+        """(same, changed or broken, the first difference) of one visit of a strict run"""
+        if v["visit"] is None:
+            return "broken", f"the engine was lost twice: {v['lost']}"
+        rec = self.visits[v["visit"]]
+        if bad := rec["problems"] + rec["disturbed"]:
+            return "broken", bad[0]
+        changed = self.against(v["group"], v["visit"])["changed"]
+        return ("changed", changed[0]) if changed else ("same", "")
+
+    def proof(self, arm: str) -> tuple[str, str]:
+        """(PROVEN, DIFFERENT or NOT COMPARED, reason)"""
+        no, d, s = "NOT COMPARED", self.run["arms"][arm], self.state.get("strict")
+        if d.get("missing"):
+            return no, f"this engine has no {', '.join(d['missing'])}"
+        if s and (why := s["stop"] or self.off_off(d["group"])):
+            return no, f"the control does not repeat itself, {why}"
+        mine = sorted((v for v in s["visits"] if arm in v["arms"]), key=lambda v: len(v["arms"])) if s else []
+        if not mine:
+            return no, "not run yet"
+        v = mine[0]
+        more = [x for x in v["arms"] if x != arm]
+        what, why = self.bits(v)
+        if what != "same" and more:
+            return no, f"one start together with {', '.join(more)} was not taken apart yet: {why}"
+        if what == "broken":
+            return no, why
+        if what == "changed":
+            if v.get("again") and (other := self.against(v["group"], v["again"], steady=True)["changed"]):
+                return no, f"the control gave other bits too when it ran again, {other[0]}"
+            return "DIFFERENT", why
+        small = lambda x: min((u for u in s["visits"] if x in u["arms"]), key=lambda u: len(u["arms"]))
+        for u in mine[1:]:
+            if self.bits(u)[0] != "same" and all(self.bits(small(x))[0] == "same" for x in u["arms"]):
+                return "DIFFERENT", f"only together with {', '.join(x for x in u['arms'] if x != arm)}: {self.bits(u)[1]}"
+        got = self.against(v["group"], v["visit"])
+        if not any(suites.matches(c, d["touches"]) for c in got["same"]):
+            left = [c for c in got["varies"] + got["rounded"] if suites.matches(c, d["touches"])]
+            return no, (f"it acts in {', '.join(left)}, where the control does not repeat itself or the engine prints rounded numbers" if left else "no case ran in which it acts")
+        return "PROVEN", (f"{len(got['same'])} cases equal" + (f", in one start with {', '.join(more)}" if more else "") +
+                          (f". Not compared: {', '.join(got['varies'] + got['rounded'])}" if got["varies"] + got["rounded"] else ""))
+
     # ---- speed ----
     def blocks_of(self, arms) -> list:
         """[(control before, arm visits, control after)] as records"""
@@ -262,6 +347,8 @@ class Result:
     def decision(self, arm: str) -> tuple[str, str]:
         """(word, reason). KEEP, NO GAIN, HURTS, MIXED, OPEN, PASSED or FAILED. An ablation turns parts off, there the first three are
         DROP, NO EFFECT and NEEDED and speak about the part. An arm that must not change anything is SAME or MOVED."""
+        if self.run.get("strict"):
+            return self.proof(arm)
         word, why = self.judge(arm)
         return ABLATION.get(word, word) if self.run.get("ablation") else word, why
 
@@ -325,7 +412,30 @@ def grid(rows: list) -> str:
     return "\n".join("  " + "  ".join(str(c).ljust(w[i]) if i in (0, len(w) - 1) else str(c).rjust(w[i]) for i, c in enumerate(r)).rstrip() for r in rows)
 
 
+def strict_table(res: Result) -> str:
+    run, s = res.run, res.state.get("strict") or {"controls": {}, "stop": ""}
+    out = [f"{run['matrix']}  preset {run['profile']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}",
+           "No speed. PROVEN: every token id and every likelihood is the same number as with the knob off. This holds for the cases that ran.", ""]
+    pairs = [(k, res.off_off(k)) for k, ids in s["controls"].items() if len(ids) > 1]
+    if not pairs:
+        out.append("off against off: not run yet")
+    for k, why in pairs:
+        first = res.against(k, s["controls"][k][0])
+        base = next((d["base_env"] for d in run["arms"].values() if d["group"] == k), {})
+        out.append(f"off against off{''.join(f' {n}={v}' for n, v in base.items())}: " + (f"DIFFERENT, {why}" if why else f"equal in {len(first['same'] + first['rounded'])} cases" + (
+            f", requests that run together vary: {', '.join(first['varies'])}" if first["varies"] else "")))
+    decided = {a: res.decision(a) for a in run["arms"]}
+    out += ["", *(f"  {a:<{max(map(len, run['arms']))}}  {w:<12}  {' '.join(f'{k}={v}' for k, v in run['arms'][a]['env'].items())}\n"
+                  f"  {'':<{max(map(len, run['arms']))}}  {'':<12}  {why}" for a, (w, why) in decided.items()), ""]
+    words = [w for w, _ in decided.values()]
+    out.append(", ".join(f"{words.count(w)} {w}" for w in ("PROVEN", "DIFFERENT", "NOT COMPARED")) + f" of {len(words)} arms")
+    out += [f"left out: {names}: {why}" for names, why in run.get("leaves_out", {}).items()]
+    return "\n".join(out)
+
+
 def table(res: Result, every=False) -> str:
+    if res.run.get("strict"):
+        return strict_table(res)
     run = res.run
     good = [r for r in res.visits.values() if r["arm"] == BASE and r["kind"] == "speed" and "failed" not in r and not r["problems"]]
     out = [f"{run['matrix']}  preset {run['profile']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}"]

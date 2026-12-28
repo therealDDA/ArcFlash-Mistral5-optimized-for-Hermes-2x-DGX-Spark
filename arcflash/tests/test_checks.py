@@ -145,5 +145,134 @@ class Paused(test_ab.Bench):
         self.assertRegex(" ".join(res.decision("yield")), r"^OPEN .*quality was not tested here: paused$")
 
 
+class Strict(test_ab.Bench):
+    """The knobs of class SAME_BITS, bit by bit. AF_FAST and AF_NOTHING are switched, the four others need a start and share it."""
+    ARMS = {"fast": {"env": {"AF_FAST": 1}}, "nothing": {"env": {"AF_NOTHING": 1}, "touches": ["crosstalk/4"]},
+            **{f"b{i}": {"env": {f"AF_B{i}": 1}, "group": "start"} for i in range(1, 5)}}
+    SUITES = ["exact 100 2048 repeat turns", "score 3000", "crosstalk 4"]
+    EXTRA = {"strict": True, "env": {"AF_STRICT_SUMS": 1}, "groups": {"start": {"together": True}}}
+
+    def setUp(self):
+        super().setUp()
+        self.knobs(test_ab.KNOBS + 'AF_KNOB(AF_STRICT_SUMS, GRAPH, PREFILL_NUM, 0, 0, 0, 1, "sums in a fixed order")\n' +
+                   "".join(f'AF_KNOB(AF_B{i}, BOOT, SAME_BITS, 0, 0, 0, 1, "needs a restart")\n' for i in range(1, 5)))
+
+    def knobs(self, text):
+        test_ab.write(f"{self.dir}/knobs.def", text)
+
+    def sim(self, **d):
+        super().sim(**{"noise": 1e-6, **d})
+
+    def go(self, *args, **more):
+        return super().go(*args, **{**self.EXTRA, **more})
+
+    def words(self, res):
+        return {a: res.decision(a)[0] for a in res.run["arms"]}
+
+    def test_every_knob_is_proven(self):
+        """The sums of this engine depend on the order, so without the switch no likelihood would be the same twice."""
+        res = self.go()
+        self.assertEqual(self.words(res), dict.fromkeys(self.ARMS, "PROVEN"), self.text)
+        self.assertEqual(self.order(res), ["base", "base", "fast", "nothing", "b1+b2+b3+b4"], "off against off comes first, and the four share a start")
+        self.assertEqual([b[1] for b in FakePair.boots], [{"AF_STRICT_SUMS": "1"}, {"AF_STRICT_SUMS": "1", **{f"AF_B{i}": "1" for i in range(1, 5)}}])
+        self.assertEqual({r["kind"] for r in res.visits.values()}, {"strict"}, "no speed is measured")
+        self.assertIn("off against off: equal in 7 cases", self.text)
+        self.assertIn("in one start with b2, b3, b4", res.decision("b1")[1])
+        self.assertIn("6 PROVEN, 0 DIFFERENT, 0 NOT COMPARED of 6 arms", self.text)
+
+    def test_the_knob_that_changes_a_bit_is_named(self):
+        self.sim(nll={"AF_B3": 1e-8}, tokens={"AF_FAST": 17})
+        res = self.go()
+        self.assertEqual(self.words(res), {**dict.fromkeys(self.ARMS, "PROVEN"), "fast": "DIFFERENT", "b3": "DIFFERENT"}, self.text)
+        self.assertEqual(res.decision("fast")[1], "exact/100: other tokens from number 17 on")
+        self.assertRegex(res.decision("b3")[1], r"^score/3000: the likelihood of token 1 is 1e-08 instead of 0.0, 2999 of 2999 differ$")
+        self.assertEqual(self.order(res), "base base fast base nothing b1+b2+b3+b4 b1+b2 b3+b4 b3 base b4".split(), "halves, then single knobs, and the control again before a knob is blamed")
+
+    def test_off_against_off_differs(self):
+        self.sim(restless=True)
+        res = self.go(expect=1)
+        self.assertEqual(self.order(res), ["base", "base"], "nothing else is started")
+        self.assertEqual(self.words(res), dict.fromkeys(self.ARMS, "NOT COMPARED"), self.text)
+        self.assertRegex(self.text, r"off against off: DIFFERENT, score/3000: the likelihood of token 1 is \S+ instead of \S+, 2999 of 2999 differ")
+        self.assertIn("stopped: off against off differs, so a difference says nothing about a knob", self.text)
+
+    def test_requests_that_run_together_may_vary(self):
+        """Their steps depend on when they arrive. A knob that acts only there is not proven by the other cases."""
+        self.sim(wobble=True)
+        res = self.go()
+        self.assertEqual(self.words(res), {**dict.fromkeys(self.ARMS, "PROVEN"), "nothing": "NOT COMPARED"}, self.text)
+        self.assertIn("it acts in crosstalk/4, where the control does not repeat itself", res.decision("nothing")[1])
+        self.assertIn("requests that run together vary: crosstalk/4", self.text)
+
+    def test_mixed_prompts_are_no_proof(self):
+        self.sim(mixed=["AF_NOTHING"])
+        res = self.go("--arms", "fast,nothing")
+        self.assertEqual(self.words(res), {"fast": "PROVEN", "nothing": "DIFFERENT"}, self.text)
+        self.assertIn("PROMPTS MIXED", res.decision("nothing")[1])
+
+    def test_a_difference_only_together(self):
+        self.sim(tokens={"AF_B1+AF_B3": 5})
+        res = self.go("--arms", "b1,b2,b3,b4")
+        self.assertEqual(self.words(res), dict.fromkeys(["b1", "b2", "b3", "b4"], "DIFFERENT"), self.text)
+        self.assertEqual(res.decision("b2")[1], "only together with b1, b3, b4: exact/100: other tokens from number 5 on")
+
+    def test_a_knob_that_ends_the_engine(self):
+        self.sim(crash={"knob": "AF_B2", "times": 99, "tokens": 300})
+        res = self.go("--arms", "b1,b2,b3")
+        self.assertEqual(self.words(res), {"b1": "PROVEN", "b2": "NOT COMPARED", "b3": "PROVEN"}, self.text)
+        self.assertRegex(res.decision("b2")[1], "^the engine was lost twice: ")
+
+    def test_an_engine_without_the_switch(self):
+        self.knobs(test_ab.KNOBS)
+        arms = {"fast": self.ARMS["fast"]}
+        self.go(arms=arms, groups={}, expect=1)
+        self.assertIn("this engine has no AF_STRICT_SUMS. Without it two runs of the same input do not have to give the same bits", self.text)
+        self.assertEqual(FakePair.boots, [])
+        self.go(arms=arms, groups={}, cmd="plan")
+        self.assertRegex(self.text, r"(?s)order: the control twice, then every arm once.*this engine has no AF_STRICT_SUMS")
+
+    def test_a_missing_knob_and_rounded_numbers(self):
+        self.sim(rounded=True)
+        res = self.go("--suites", "score 3000", arms={"fast": self.ARMS["fast"], "new": {"env": {"AF_FUTURE": 1}}}, groups={})
+        self.assertEqual(res.decision("new"), ("NOT COMPARED", "this engine has no AF_FUTURE"))
+        self.assertEqual(res.decision("fast")[0], "NOT COMPARED", self.text)
+        self.assertIn("the engine prints rounded numbers", res.decision("fast")[1])
+
+    def test_paused_and_resumed(self):
+        old, seen = ab.Runner.part, []
+
+        def part(r, arms):
+            seen.append([a.name for a in arms])
+            if len(seen) == 4:
+                raise ab.Pause
+            return old(r, arms)
+        self.sim(tokens={"AF_B3": 5})
+        self.swap(ab.Runner, "part", part)
+        res = self.go()
+        self.assertIn("paused. Go on with", self.text)
+        self.assertEqual({w for w in self.words(res).values()}, {"PROVEN", "NOT COMPARED"})
+        self.assertIn("was not taken apart yet", res.decision("b1")[1])
+        n = len(res.visits)
+        res = self.go("--resume", self.out)
+        self.assertEqual(self.words(res), {**dict.fromkeys(self.ARMS, "PROVEN"), "b3": "DIFFERENT"}, self.text)
+        self.assertEqual(self.order(res)[n:], ["b1+b2", "b3+b4", "b3", "base", "b4"], "what was compared is not run again")
+
+    def test_mistakes_in_a_strict_matrix(self):
+        for arms, more, want in (({"a": {"env": {"AF_WIDE": 1}}}, {}, "can change tokens"), ({"a": {"env": {"AF_FAST": 1}, "group": "start"}}, {}, "nothing to share"),
+                                 ({"a": {"env": {"AF_FAST": 1}, "group": "x"}}, {}, "no group"), (None, {"suites": ["prefill 100"]}, "no numbers to compare"),
+                                 ({"a": {"env": {"AF_B1": 1, "AF_ORDER": "b"}, "group": "start"}, "b": {"env": {"AF_B2": 1, "AF_ORDER": "c"}, "group": "start"}}, {}, "shares a start with a")):
+            self.go(arms=arms, expect=2, **more)
+            self.assertIn(want, self.text)
+
+    def test_every_same_bits_knob_is_in_the_shipped_matrix(self):
+        reg = test_ab.af_config.load_registry(os.path.join(test_ab.REPO, "include/af_knobs.def"))
+        m = test_ab.mx.load("strict", reg)
+        self.assertEqual(test_ab.mx.unproven(m, reg), ([], []))
+        self.assertLess(ab.estimate(m, m.arms)["minutes"], 100, "there has to be room to take a start apart within two hours")
+        self.assertEqual(m.missing, [] if "AF_STRICT_SUMS" in reg else ["AF_STRICT_SUMS"])
+        m.leaves_out.popitem()
+        self.assertTrue(test_ab.mx.unproven(m, reg)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

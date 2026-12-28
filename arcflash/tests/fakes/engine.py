@@ -5,7 +5,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   scale     real seconds per simulated second (0: answers at once)      stamp      adds the simulated times to the token lines
   drift     relative change of all speeds per real second, from t0 on   effects    {"AF_X": {"prefill": 0.05, "decode": 0.02, "decode8": 0.1}}
   needs     {"AF_X": "AF_Y"}: X has no effect without Y                 refuse     ["AF_X"] answers every request with an error
-  tokens    {"AF_X": 17} other tokens from number 17 on, 0.01: every 100th token is another one
+  tokens    {"AF_X": 17} other tokens from number 17 on, 0.01: every 100th token is another one. "AF_X+AF_Y": only with both on
   wobble    tokens differ between runs when several requests are active, "always": in every run
   blind     ["AF_X"] loses one of the hidden codes                      nll        {"AF_X": 0.01} added to every likelihood
   crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20}        hang       the same, but it only stops answering
@@ -16,6 +16,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
             likelihoods, other tokens from number 5 on
   noise     1e-6: likelihoods that differ by this from run to run, while AF_STRICT_SUMS is off or, with "restless", always
 
+  rounded   likelihoods without "digits", as older engines
   deaf      code words are not repeated                                 no_vision  requests with pictures are refused
 
 A reply begins with the code word of its prompt ("The code word is X") and the colour of its picture.
@@ -224,7 +225,7 @@ class Engine:
             if x := SIM.get("noise") if SIM.get("restless") or not self.on("AF_STRICT_SUMS") else 0:
                 add += x * (1 + time.time_ns() % 97)
             nll = [round((i * 7919 % 1000) / 250 + add, 9) for i in range(len(d["ids"]) - 1)]
-            return {"ok": True, "digits": 9, "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": self.first_choices(d["ids"])}
+            return {"ok": True, **({} if SIM.get("rounded") else {"digits": 9}), "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": self.first_choices(d["ids"])}
         return no(f"unknown command {name}")
 
     # ---- scheduler ----
@@ -244,7 +245,7 @@ class Engine:
     def token(self, r, i):
         if i < len(r["say"]):
             return r["say"][i]
-        salt = "".join(k for k, at in SIM.get("tokens", {}).items() if self.on(k) and (i >= at if at >= 1 else i % round(1 / at) == 1))
+        salt = "".join(k for k, at in SIM.get("tokens", {}).items() if all(map(self.on, k.split("+"))) and (i >= at if at >= 1 else i % round(1 / at) == 1))
         if r.get("paused") and i >= SIM.get("paused", {}).get("tokens", 1 << 30):
             salt += "paused"
         if SIM.get("wobble") == "always" or SIM.get("wobble") and len(self.lanes) > 1:

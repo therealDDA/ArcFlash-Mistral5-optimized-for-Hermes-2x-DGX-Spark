@@ -110,6 +110,7 @@ class Case:
     seconds: float                                  # estimate for one repetition
     run: Callable[[Context, int], list]             # one dict per measured thing
     wants: dict = field(default_factory=dict)       # prompt id -> want of prompts.py
+    parts: list = field(default_factory=list)       # names of its results, where they are more than its own
 
     @property
     def check(self) -> bool:
@@ -310,7 +311,7 @@ def exact(names: list) -> Case:
     if "eight" in names:
         wants |= {f"exact/eight/{i}": {"kind": "chat", "tokens": 300 + 60 * i, "seed": f"exact/eight/{i}", "topic": i} for i in range(8)}
         seconds += 8 * decode_seconds(1, 128) + decode_seconds(8, 128) + 2
-    case = Case("exact", "exact", 1, seconds, run, wants)
+    case = Case("exact", "exact", 1, seconds, run, wants, [f"exact/{n}" for n in names])
     return case
 
 
@@ -351,7 +352,7 @@ def score(n: int, _reps=1, lanes=0) -> Case:
         if wrong:
             raise wrong[0]
         out = {"case": name, "prompt_sha256": sha(ids), "prompt_tokens": len(ids) + sum(s.done["prompt_tokens"] for s in ss), "problems": [], "metrics": {},
-               "mean_nll": sum(r["nll"]) / len(r["nll"]), "nll": r["nll"], "top": r["top"]}
+               "mean_nll": sum(r["nll"]) / len(r["nll"]), "nll": r["nll"], "top": r["top"], "digits": r.get("digits", 6)}
         return [out]
     wants = {f"score/{n}": {"kind": "source", "tokens": n, "seed": "score"}, **{f"{name}/{i}": {"kind": "chat", "tokens": 400, "seed": f"{name}/{i}", "topic": i} for i in range(lanes)}}
     case = Case("score", name, 1, n / PREFILL_TOK_S * (2 if lanes else 1) + 10, run, wants)
@@ -525,7 +526,7 @@ def crosstalk(names: list) -> Case:
     each = lambda n, kind: sum(SIZES[i % len(SIZES)] + (COMMON if kind == "prefix" and not i else 0) for i in range(n)) / PREFILL_TOK_S
     seconds = sum(each(*p) + decode_seconds(1, REPLY) * p[0] for p in {source(*p): p for p in plans}.values())
     seconds += sum(BURSTS * (each(*p) + decode_seconds(8, p[0] * REPLY) / 8 + (OPENER / PREFILL_TOK_S if p[1] == "queued" else 0)) for p in plans)
-    case = Case("crosstalk", "crosstalk", 1, seconds + 5, run, wants)
+    case = Case("crosstalk", "crosstalk", 1, seconds + 5, run, wants, ["crosstalk/alone", *(label(*p) for p in plans)])
     return case
 
 
