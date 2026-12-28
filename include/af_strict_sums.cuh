@@ -1,9 +1,10 @@
 #pragma once
 // AF_STRICT_SUMS: a debug switch that makes two runs of the same request on the same engine give the same bits.
 //
-// Upstream leaves three things to the order in which blocks happen to finish: float atomicAdd into the row sums of the feed forward
-// layers, float atomicAdd of ten experts into one token row, and the order and the ties of the DSA top-k lists that attention sums over.
-// Nothing here replaces an upstream kernel. The launchers run the same kernels as always, and the ones declared below run behind them
+// Upstream leaves four things to the order in which blocks happen to finish: float atomicAdd into the row sums of the feed forward
+// layers, float atomicAdd of ten experts into one token row, the order and the ties of the DSA top-k lists that attention sums over, and,
+// without the PCA draft head, which draft candidates are kept when a rank has more of them than places.
+// Nothing here changes an upstream kernel. The launchers run the same kernels as always, and the ones declared below run behind them
 // and put the result into one fixed order. The kernels are in src/af/strict_sums.cu, the calls are marked [AF:AF_STRICT_SUMS].
 
 #include "nc_kernels.cuh"
@@ -51,6 +52,12 @@ struct AfStrictCands {        // what the long prefill path keeps per row (DsaPr
 // Rows whose candidates do not hold every tie are scored and selected again, with the formula of the upstream repair kernel.
 void af_strict_topk_cands(const AfStrictCands& c, const uint8_t* q_fp8, const float* weights, const uint8_t* idx_k_cache,
                           const uint32_t* page_table, int n_heads, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream);
+
+// Draft candidates of this rank, instead of dist_draft_local_compact_kernel: the columns that pass min_p, in ascending order. Of more than
+// max_k the lowest ones stay. The count goes on beyond max_k, as upstream's does.
+struct RdmaSparsePair;
+void af_strict_draft_pairs(const float* logits, int B, int cols, int col0, int max_k, const DraftLaneDesc* descs, const float* tile_max,
+                           RdmaSparsePair* pairs, int32_t* cnts, int32_t* prop_slots, cudaStream_t stream);
 
 struct AfStrictStats {
     uint32_t lists, ties, rescans, wrong;   // rows put in order, of these with ties at the edge, scored again, not a correct top-k
