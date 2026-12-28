@@ -5,6 +5,7 @@
 
 #include "af_session_fs.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <functional>
@@ -26,7 +27,7 @@ public:
     uint64_t steps = 0;                // operations that change something, or that make a change durable
     uint64_t power_off_at = 0;         // 0: never. The operation with this number and all later ones fail
     uint64_t capacity = 1ull << 40;
-    bool     off = false;
+    std::atomic<bool> off{false};
     std::vector<std::string> trace;    // of the steps, if keep_trace
     bool     keep_trace = false;
     std::function<int(const std::string& op, const std::string& path)> fault;  // returns 0 or an errno to fail with
@@ -61,17 +62,19 @@ public:
         n->durable_ = n->names_;
         return n;
     }
-    std::vector<uint8_t>* contents(const std::string& path) {
+    std::vector<uint8_t>* contents(const std::string& path) {  // for use while nothing runs
+        std::lock_guard<std::mutex> lk(mu_);
         const auto it = names_.find(path);
         return it == names_.end() ? nullptr : &it->second->data;
     }
     std::vector<std::string> files() const {
+        std::lock_guard<std::mutex> lk(mu_);
         std::vector<std::string> v;
         for (const auto& kv : names_) if (!kv.second->dir) v.push_back(kv.first);
         return v;
     }
-    void remove(const std::string& path) { names_.erase(path); durable_.erase(path); }
-    uint64_t used() const { uint64_t n = 0; for (const auto& kv : names_) n += kv.second->data.size(); return n; }
+    void remove(const std::string& path) { std::lock_guard<std::mutex> lk(mu_); names_.erase(path); durable_.erase(path); }
+    uint64_t used() const { std::lock_guard<std::mutex> lk(mu_); uint64_t n = 0; for (const auto& kv : names_) n += kv.second->data.size(); return n; }
 
     // --- SessFs ---
     int open(const std::string& path, Mode mode, bool) override {

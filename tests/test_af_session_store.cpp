@@ -465,6 +465,8 @@ static void index_model() {
                 const uint64_t budget = ix.bytes() * (50 + rng() % 60) / 100, need = rng() % 500;
                 const CkptRef held = model[rng() % model.size()].ref;
                 ix.hold(held);
+                const std::vector<SegRef> plan = ix.get(model[rng() % model.size()].ref)->refs;  // of a checkpoint in the making
+                ix.hold_segments(plan);
                 const uint64_t before = ix.bytes();
                 std::vector<CkptRef> out;
                 if (ix.pick_victims(need, budget, out)) {
@@ -472,6 +474,7 @@ static void index_model() {
                     CHECK(std::find(out.begin(), out.end(), held) == out.end());
                     ix.remove(out, gone);
                     CHECK(ix.bytes() + need <= budget);
+                    for (const auto& r : plan) CHECK(ix.segment(r.seg) != nullptr);
                     // The oldest ones that are not held
                     uint64_t newest = 0;
                     for (const auto& r : out) for (const auto& m : model) if (m.ref == r) newest = std::max(newest, m.order);
@@ -481,6 +484,9 @@ static void index_model() {
                     CHECK(ix.bytes() == before);
                 }
                 ix.release(held);
+                std::vector<Key16> unused;
+                ix.release_segments(plan, unused);
+                for (const auto& s : unused) CHECK(ix.segment(s) == nullptr);
             } else {
                 Inventory inv;
                 for (const auto& m : model) inv.ckpts.push_back(*ix.get(m.ref));

@@ -29,11 +29,13 @@ public:
     bool page(const Key16& key, SegRef& at) const;
 
     void touch(const CkptRef& ref, int64_t now);
-    // A checkpoint or segment that a job uses is not chosen for deletion
+    // A checkpoint that is being read is not chosen for deletion
     void hold(const CkptRef& ref);
     void release(const CkptRef& ref);
-    void hold_segment(const Key16& id) { ++held_segs_[id]; }
-    void release_segment(const Key16& id);
+    // Segments that a checkpoint in the making refers to stay when their last checkpoint goes. release_segments() takes the ones
+    // out that nothing uses by then and adds them to `gone`.
+    void hold_segments(const std::vector<SegRef>& refs);
+    void release_segments(const std::vector<SegRef>& refs, std::vector<Key16>& gone);
 
     // Checkpoints to delete, least recently used first, so that `need` more bytes fit into `budget`. False if that is impossible,
     // and then nothing should be deleted.
@@ -52,10 +54,10 @@ public:
     std::string check() const;                 // "" or a broken invariant, for tests
 
 private:
-    struct Seg  { SegMeta meta; int refs = 0; };
+    struct Seg  { SegMeta meta; int refs = 0, held = 0; };
     struct Ckpt { CkptMeta meta; int held = 0; uint64_t order = 0; };
     bool matches(const CkptMeta& c, const int32_t* tokens, int n, const std::vector<SessSpan>& spans) const;
-    void drop_page_keys(const SegMeta& s);
+    bool drop_if_unused(const Key16& id);
 
     int page_tokens_;
     std::unordered_map<Key16, Seg, Key16Hash> segs_;
@@ -63,7 +65,6 @@ private:
     std::unordered_map<Key16, CkptRef, Key16Hash> by_id_;
     std::unordered_multimap<Key16, CkptRef, Key16Hash> by_last_;  // key of the last sealed page
     std::unordered_map<Key16, SegRef, Key16Hash> page_at_;
-    std::unordered_map<Key16, int, Key16Hash> held_segs_;
     uint64_t bytes_ = 0, epoch_ = 1, order_ = 0;
 };
 

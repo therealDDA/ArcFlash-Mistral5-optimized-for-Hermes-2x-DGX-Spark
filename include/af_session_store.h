@@ -10,6 +10,7 @@
 #include "af_session_fs.h"
 #include "af_session_key.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -169,7 +170,7 @@ private:
     uint64_t    man_bytes_ = 0, live_bytes_ = 0, seq_ = 0;
     std::map<Key16, SegMeta>    segs_;
     std::map<CkptRef, CkptMeta> ckpts_;
-    bool        broken_ = false;
+    std::atomic<bool> broken_{false};
 };
 
 // What both ranks can still serve: checkpoints that rank 0 has committed and rank 1 has too, with all their segments on both, and

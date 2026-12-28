@@ -93,9 +93,31 @@ void SessionIndex::release(const CkptRef& ref) {
     if (it != ckpts_.end() && it->second.held > 0) --it->second.held;
 }
 
-void SessionIndex::release_segment(const Key16& id) {
-    const auto it = held_segs_.find(id);
-    if (it != held_segs_.end() && --it->second <= 0) held_segs_.erase(it);
+void SessionIndex::hold_segments(const std::vector<SegRef>& refs) {
+    for (const auto& r : refs) {
+        const auto it = segs_.find(r.seg);
+        if (it != segs_.end()) ++it->second.held;
+    }
+}
+
+void SessionIndex::release_segments(const std::vector<SegRef>& refs, std::vector<Key16>& gone) {
+    for (const auto& r : refs) {
+        const auto it = segs_.find(r.seg);
+        if (it != segs_.end() && it->second.held > 0) --it->second.held;
+        if (drop_if_unused(r.seg)) gone.push_back(r.seg);
+    }
+}
+
+bool SessionIndex::drop_if_unused(const Key16& id) {
+    const auto s = segs_.find(id);
+    if (s == segs_.end() || s->second.refs > 0 || s->second.held > 0) return false;
+    for (const auto& k : s->second.meta.keys) {
+        const auto it = page_at_.find(k);
+        if (it != page_at_.end() && it->second.seg == id) page_at_.erase(it);
+    }
+    bytes_ -= s->second.meta.bytes;
+    segs_.erase(s);
+    return true;
 }
 
 bool SessionIndex::pick_victims(uint64_t need, uint64_t budget, std::vector<CkptRef>& out) const {
@@ -108,16 +130,13 @@ bool SessionIndex::pick_victims(uint64_t need, uint64_t budget, std::vector<Ckpt
     std::sort(order.begin(), order.end(), [](const Ckpt* a, const Ckpt* b) { return a->order < b->order; });
     std::unordered_map<Key16, int, Key16Hash> refs;
     for (const Ckpt* c : order) {
-        // A segment that a running job refers to has to stay, so its checkpoints stay as well
-        const auto& r = c->meta.refs;
-        if (!held_segs_.empty() && std::any_of(r.begin(), r.end(), [&](const SegRef& x) { return held_segs_.count(x.seg) != 0; })) continue;
         out.push_back(c->meta.ref);
         left -= c->meta.bytes;
         std::set<Key16> once;
-        for (const auto& x : r) {
-            if (!once.insert(x.seg).second) continue;
-            const Seg& s = segs_.at(x.seg);
-            if (++refs[x.seg] == s.refs) left -= s.meta.bytes;
+        for (const auto& r : c->meta.refs) {
+            if (!once.insert(r.seg).second) continue;
+            const Seg& s = segs_.at(r.seg);
+            if (++refs[r.seg] == s.refs && s.held == 0) left -= s.meta.bytes;
         }
         if (left + need <= budget) return true;
     }
@@ -147,13 +166,6 @@ std::vector<CkptRef> SessionIndex::superseded(const std::vector<Key16>& keys, co
     return v;
 }
 
-void SessionIndex::drop_page_keys(const SegMeta& s) {
-    for (const auto& k : s.keys) {
-        const auto it = page_at_.find(k);
-        if (it != page_at_.end() && it->second.seg == s.id) page_at_.erase(it);
-    }
-}
-
 void SessionIndex::remove(const std::vector<CkptRef>& ckpts, std::vector<Key16>& segs) {
     for (const auto& ref : ckpts) {
         const auto it = ckpts_.find(ref);
@@ -168,11 +180,8 @@ void SessionIndex::remove(const std::vector<CkptRef>& ckpts, std::vector<Key16>&
         for (const auto& r : c.refs) {
             if (!once.insert(r.seg).second) continue;
             const auto s = segs_.find(r.seg);
-            if (s == segs_.end() || --s->second.refs > 0) continue;
-            bytes_ -= s->second.meta.bytes;
-            drop_page_keys(s->second.meta);
-            segs.push_back(r.seg);
-            segs_.erase(s);
+            if (s != segs_.end()) --s->second.refs;
+            if (drop_if_unused(r.seg)) segs.push_back(r.seg);
         }
         ckpts_.erase(it);
         ++epoch_;
@@ -196,7 +205,7 @@ std::string SessionIndex::check() const {
         bytes += kv.second.meta.bytes;
     }
     for (const auto& kv : segs_) {
-        if (kv.second.refs != refs[kv.first] || kv.second.refs == 0) return "wrong reference count of a segment";
+        if (kv.second.refs != refs[kv.first] || (kv.second.refs == 0 && kv.second.held == 0)) return "wrong reference count of a segment";
         bytes += kv.second.meta.bytes;
     }
     if (bytes != bytes_) return "wrong byte count";
