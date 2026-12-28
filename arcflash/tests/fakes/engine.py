@@ -4,11 +4,12 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
 
   scale     real seconds per simulated second (0: answers at once)      stamp      adds the simulated times to the token lines
   drift     relative change of all speeds per real second, from t0 on   effects    {"AF_X": {"prefill": 0.05, "decode": 0.02, "decode8": 0.1}}
-  tokens    {"AF_X": 17} other tokens from number 17 on                 wobble     tokens differ between runs when several requests are active
+  needs     {"AF_X": "AF_Y"}: X has no effect without Y                 refuse     ["AF_X"] answers every request with an error
+  tokens    {"AF_X": 17} other tokens from number 17 on, 0.01: every 100th token is another one
+  wobble    tokens differ between runs when several requests are active
   blind     ["AF_X"] loses one of the hidden codes                      nll        {"AF_X": 0.01} added to every likelihood
   crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20}        hang       the same, but it only stops answering
   sticky    clear_prefixes forgets nothing                              foreign    prompt tokens of somebody else per request
-  refuse    ["AF_X"] answers every request with an error
 
 FAKE_STATE/health.json replaces the health reply. One request is prefilled at a time, the others get a token between its chunks."""
 import array
@@ -55,6 +56,7 @@ class Engine:
         self.lock = threading.Condition()
         self.pending, self.lanes, self.jobs = [], [], []
         self.store = set()
+        self.said = []          # (length, key) of the prompts answered last
         self.now = 0.0          # simulated seconds
         self.epoch = self.prompt = self.cached = self.generated = 0
 
@@ -65,7 +67,7 @@ class Engine:
     def speed(self, what, lanes=1):
         f = 1.0 + SIM.get("drift", 0) * (time.time() - SIM.get("t0", time.time()))
         for k, e in SIM.get("effects", {}).items():
-            if self.on(k):
+            if self.on(k) and self.on(SIM.get("needs", {}).get(k, k)):
                 f *= 1 + e.get(what, 0) + (e.get(f"decode{lanes}", 0) if what == "decode" else 0)
         return f * (2877.0 if what == "prefill" else {1: 50.2, 2: 80.0, 3: 98.0, 4: 111.7}.get(lanes, 140.0))
 
@@ -161,7 +163,7 @@ class Engine:
                 return no(f"{r['cached']} prompt tokens came from a stored prefix")
             add = sum(v for k, v in SIM.get("nll", {}).items() if self.on(k))
             nll = [round((i * 7919 % 1000) / 250 + add, 6) for i in range(len(d["ids"]) - 1)]
-            return {"ok": True, "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": [i % 500 for i in range(len(nll))]}
+            return {"ok": True, "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": self.first_choices(d["ids"])}
         return no(f"unknown command {name}")
 
     # ---- scheduler ----
@@ -181,10 +183,22 @@ class Engine:
     def token(self, r, i):
         if i < len(r["say"]):
             return r["say"][i]
-        salt = "".join(k for k, at in SIM.get("tokens", {}).items() if self.on(k) and i >= at)
+        salt = "".join(k for k, at in SIM.get("tokens", {}).items() if self.on(k) and (i >= at if at >= 1 else i % round(1 / at) == 1))
         if SIM.get("wobble") and len(self.lanes) > 1:
             salt += str(time.time_ns())
-        return 5 + int.from_bytes(hashlib.sha256(f"{r['key']}{i}{salt}".encode()).digest()[:4], "big") % 100000
+        return self.word(r["key"], i, salt)
+
+    @staticmethod
+    def word(key, i, salt=""):
+        return 5 + int.from_bytes(hashlib.sha256(f"{key}{i}{salt}".encode()).digest()[:4], "big") % 100000
+
+    def first_choices(self, ids):
+        """What an exact model would say after every position: known where the text is a reply that was given before."""
+        top = [i % 500 for i in range(len(ids) - 1)]
+        for n, key in self.said:
+            if n < len(ids) and hashlib.sha256(array.array("i", ids[:n]).tobytes()).hexdigest() == key:
+                top[n - 1:] = [self.word(key, i) for i in range(len(ids) - n)]
+        return top
 
     def emit(self, r):
         d = {"token": self.token(r, r["n"])}
@@ -208,6 +222,7 @@ class Engine:
         with self.lock:
             self.lanes.remove(r)
         if r["conn"]:
+            self.said = [*self.said[-63:], (len(r["ids"]), r["key"])]
             self.send(r["conn"], {"done": True, "prompt_tokens": len(r["ids"]), "cached_tokens": r["cached"], "generated_tokens": n, "prefill_ms": r["ms"],
                                   "decode_ms": 1000 * (self.now - r["first"]), "mtp_cycles": n // 2, "mtp_drafted": n, "mtp_accepted": n // 2})
         r["done"].set()

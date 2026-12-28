@@ -53,6 +53,15 @@ class Arm:
     runtime: bool = False           # can be switched without a restart
     same_bits: bool = True          # has to give the control's tokens
     missing: list = field(default_factory=list)     # knobs this engine does not have
+    changes: list = field(default_factory=list)     # knobs this arm turns on that can change tokens, "AF_X=1 (DECODE_NUM)"
+    classes: list = field(default_factory=list)     # numerics classes of all knobs it sets
+    start: dict = field(default_factory=dict)       # the part of base_env that needs a start of the engine
+
+    def untested(self) -> list:
+        """Suites that a knob of its class needs and this arm does not run."""
+        have = {c.suite for c in suites.expand(self.specs)}
+        need = [s for k, v in suites.QUALITY.items() if any(k in c for c in self.changes) for s in v]
+        return [s for s in dict.fromkeys(need) if s not in have]
 
     @property
     def group(self) -> tuple:
@@ -114,6 +123,21 @@ def classify(arm: Arm, registry: dict):
     arm.runtime = all(n in registry and registry[n].klass == "RUNTIME" and registry[n].is_int for n in arm.env)
     arm.same_bits = all((registry[n].numerics == "SAME_BITS" or not registry[n].is_int) if n in registry else
                         n in af_config.LAUNCH and n not in NUMERIC_SETTINGS for n in arm.env)
+    arm.start = {n: v for n, v in arm.base_env.items() if not (n in registry and registry[n].klass == "RUNTIME" and registry[n].is_int)}
+    own = dict(arm.env)
+    if "AF_PROFILE" in own and own["AF_PROFILE"] != "upstream":
+        own = {**af_config.load_preset(os.path.join(ARCFLASH, "presets"), own["AF_PROFILE"]).values, **own}
+    arm.changes = af_config.can_change(own, registry)
+    arm.classes = sorted({registry[n].numerics for n in arm.env if n in registry and registry[n].is_int} | {c.split("(")[1][:-1] for c in arm.changes})
+
+
+def check_suites(m: Matrix, where: str):
+    """The commands behind some suites do not exist in upstream's engine, which would take them for a request to generate."""
+    for a in m.arms:
+        bad = [c.suite for c in suites.expand(a.specs) if c.suite in suites.COMMANDS]
+        for env in ({**m.env, **a.base_env}, {**m.env, **a.base_env, **a.env}):
+            if bad and (env.get("AF_PROFILE", m.profile) == "upstream" or env.get("AF_NEUTRAL") == "1"):
+                raise MatrixError(f"{where}, arm {a.name}: {bad[0]} needs commands that an engine with upstream's behaviour does not have")
 
 
 def load(name: str, registry: dict) -> Matrix:
@@ -161,6 +185,7 @@ def load(name: str, registry: dict) -> Matrix:
                 raise MatrixError(f"{where}: touches {t!r}, no case is called so{', did you mean ' + near[0] if near else ''}")
         classify(arm, registry)
         m.arms.append(arm)
+    check_suites(m, label)
     return m
 
 

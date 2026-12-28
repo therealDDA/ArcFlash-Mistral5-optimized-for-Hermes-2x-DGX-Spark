@@ -6,6 +6,7 @@
   ab.py run --resume FOLDER         goes on after an interruption
   ab.py solo PRESET --suites ...    one start, every case once, no comparison. For a soak or a first look
   ab.py report FOLDER               the result table, --all with every metric
+  ab.py sheet FOLDER...             one row per knob for the owner's decision: class, speed, quality, memory, result
   ab.py compare FOLDER FOLDER       two results of different days. Not an A/B test, only a comparison of absolute numbers
   ab.py check [FILE]                every matrix against the presets and the knob list, by default that of this source tree
 
@@ -198,32 +199,35 @@ class Runner:
     def boot(self, group, name: str, env: dict):
         self.live = None
         self.say(f"  starting the pair for {name}")
-        boot = self.pair.boot(self.m.profile, bench_env(self.m.profile, {**self.m.env, **group.base_env, **env}, self.opts["registry"]), smoke=not self.st.get("booted"))
+        base = group.start if group.runtime else group.base_env
+        boot = self.pair.boot(self.m.profile, bench_env(self.m.profile, {**self.m.env, **base, **env}, self.opts["registry"]), smoke=not self.st.get("booted"))
         self.st["booted"] = True
         self.sock = os.path.join(boot["plan"]["settings"]["AF_RUN_DIR"]["value"], "engine.sock")
         h = ec.health(self.sock)
         if h is None:
             raise Down("the engine does not answer after the start")
         self.live = {"boot": boot, "arm": name, "fresh": True, "checked": False, "health": h, "admin": bool(h.get("af_admin")) and bool(h.get("af_runtime_knobs")),
-                     "warm": False, "id": boot["started"]}
+                     "warm": False, "id": boot["started"], "start": group.start if group.runtime else None}
 
     def switch(self, group, name: str, env: dict):
-        """Sets every knob that any arm of this group changes, so that nothing is left over from the arm before."""
+        """Sets every knob that any arm without a restart changes, so that nothing is left over from the arm before."""
         own = {**self.m.env, **group.base_env, **env}
         resolved = self.live["boot"]["plan"]["knobs"]
-        want = {n: int(own[n], 0) if n in own else int(str(resolved[n]["value"]), 0) for a in self.arms if a.group == group.group for n in a.env}
+        names = {n for a in self.arms if a.runtime for n in (*a.env, *(set(a.base_env) - set(a.start)))}
+        want = {n: int(own[n], 0) if n in own else int(str(resolved[n]["value"]), 0) for n in sorted(names)}
         r = ec.command(self.sock, "knobs", 200, set=want)
         self.live.update(arm=name, fresh=True, health=ec.health(self.sock) or {})
         self.live["digest"] = r["digest"]
 
     def ensure(self, group, name: str, env: dict, fresh: bool):
         if group.runtime:
-            if self.live is None:
+            if self.live is None or self.live["start"] != group.start:
                 self.boot(group, BASE, {})
                 if not self.live["admin"]:
                     raise Give("this engine does not accept knob changes, use --restarts")
-            if self.live["arm"] != name or "digest" not in self.live:
+            if (self.live["arm"], self.live.get("group")) != (name, self.key(group)):
                 self.switch(group, name, env)
+                self.live["group"] = self.key(group)
         elif self.live is None or self.live["arm"] != name or (fresh and not self.live["fresh"]):
             self.boot(group, name, env)
 
@@ -270,7 +274,8 @@ class Runner:
                 facts = boot.get("facts") or {}
                 rec.update(boot_id=live["id"], engine=boot["engine"], image=boot.get("image"), env_digest=boot.get("env_digest"), profile=boot["plan"]["settings"]["AF_PROFILE"]["value"],
                            settings={k: v["value"] for k, v in boot["plan"]["settings"].items() if v["source"] != "default"},
-                           knobs={**{k: v["value"] for k, v in boot["plan"]["knobs"].items() if v["value"] != v["off"]}, **({} if arm is None else arm.env)},
+                           knobs={**{k: v["value"] for k, v in boot["plan"]["knobs"].items() if v["value"] != v["off"]},
+                                  **{k: v for k, v in group.base_env.items() if k in self.opts["registry"]}, **({} if arm is None else arm.env)},
                            boot={r: {k: v for k, v in (facts.get(r) or {}).items() if k != "af_knobs"} for r in ("rank0", "rank1")}, smoke_failed=boot.get("smoke_failed"))
                 self.cool()
                 self.clear()
@@ -491,14 +496,15 @@ class Runner:
         out: dict = {}
         for a in self.arms:
             out.setdefault(a.group, []).append(a)
-        return sorted(out.values(), key=lambda g: not g[0].runtime)      # one start first, restarts later
+        starts = [str(g[0].start) for g in out.values()]
+        return sorted(out.values(), key=lambda g: (not g[0].runtime, starts.index(str(g[0].start)) if g[0].runtime else 0))      # few starts first, restarts later
 
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Plan
 # ----------------------------------------------------------------------------------------------------------------------
 def estimate(m: mx.Matrix, arms: list) -> dict:
-    seconds, starts, visits, seen = 0.0, 0, 0, {}
+    seconds, starts, visits, seen, started = 0.0, 0, 0, {}, []
     for a in arms:
         cases = suites.expand(a.specs)
         speed = sum(c.seconds * c.reps for c in cases if not c.check)
@@ -508,7 +514,8 @@ def estimate(m: mx.Matrix, arms: list) -> dict:
         v = (3 * m.blocks + (1 if new else 0)) if speed else 0
         k = (1 + (2 if new else 0)) if checks else 0
         visits += v + k
-        starts += (1 if new else 0) if a.runtime else (v or k)
+        starts += (a.start not in started) if a.runtime else (v or k)
+        started += [a.start] if a.runtime else []
         seconds += v * (speed + OVERHEAD) + k * (checks + OVERHEAD)
     return {"visits": visits, "starts": starts, "minutes": (seconds + starts * BOOT_SECONDS) / 60}
 
@@ -518,7 +525,7 @@ def show_plan(m: mx.Matrix, arms: list, skipped: list, engine: str) -> str:
     out = [f"{m.name}: {m.about}", f"preset {m.profile}{''.join(f' {k}={v}' for k, v in m.env.items())}, engine {engine}", ""]
     w = max([len(a.name) for a in arms] + [4])
     for a in arms:
-        bits = "same tokens" if a.same_bits else "tokens may change"
+        bits = "same tokens" if a.same_bits else "+".join(c for c in a.classes if c in af_config.NUMERIC) or "tokens may change"
         on = f" on top of {' '.join(f'{k}={v}' for k, v in a.base_env.items())}" if a.base_env else ""
         out.append(f"  {a.name:<{w}}  {'switch ' if a.runtime else 'restart'}  {bits:<17}  {' '.join(f'{k}={v}' for k, v in a.env.items())}{on}")
     for a in skipped:
@@ -565,6 +572,7 @@ def choose(m: mx.Matrix, a, registry: dict) -> tuple[list, list]:
         for x in m.arms:
             x.missing = mx.check_env({**x.base_env, **x.env}, registry, f"--set, arm {x.name}")
             mx.classify(x, registry)
+    mx.check_suites(m, "--suites or --set")
     if a.blocks:
         m.blocks = a.blocks
     if a.restarts:
@@ -588,6 +596,10 @@ def cmd_check(knobs: str, say=print) -> int:
             continue
         missing = sorted({n for a in m.arms for n in m.missing + a.missing})
         say(f"ok    {name}: {len(m.arms)} arms, about {estimate(m, m.arms)['minutes'] / 60:.1f} h (estimate)" + (f", not in this engine: {', '.join(missing)}" if missing else ""))
+        for x in m.arms:
+            if not m.covers and m.profile != "upstream" and (left := x.untested()):
+                say(f"FAIL  {name}: {x.name} can change tokens ({', '.join(x.changes)}) and does not run {', '.join(left)}")
+                bad += 1
         if m.covers:
             left, extra = mx.uncovered(m, reg)
             for n in left:
@@ -600,7 +612,7 @@ def cmd_check(knobs: str, say=print) -> int:
 
 def main(argv=None, pair_class=Pair) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("plan", "run", "solo", "report", "compare", "check"))
+    ap.add_argument("cmd", choices=("plan", "run", "solo", "report", "sheet", "compare", "check"))
     ap.add_argument("what", nargs="*")
     ap.add_argument("--arms"); ap.add_argument("--suites", nargs="+"); ap.add_argument("--blocks", type=int); ap.add_argument("--set", action="append")
     ap.add_argument("--restarts", action="store_true"); ap.add_argument("--skip-missing", action="store_true"); ap.add_argument("--budget", type=float)
@@ -610,6 +622,9 @@ def main(argv=None, pair_class=Pair) -> int:
     try:
         if a.cmd == "check":
             return cmd_check(a.what[0] if a.what else registry_path(None))
+        if a.cmd == "sheet":
+            print(report.sheet([report.Result(x) for x in a.what]))
+            return 0
         if a.cmd in ("report", "compare"):
             if len(a.what) != (1 if a.cmd == "report" else 2):
                 ap.error(f"{a.cmd} needs {'one folder' if a.cmd == 'report' else 'two folders'}")
@@ -646,8 +661,10 @@ def solo(a, ap, pair_class) -> int:
     resolved = pair.settings(preset, bench_env(preset, env, registry))
     os.makedirs(out, exist_ok=True)
     m = mx.Matrix(f"solo-{preset}", "", preset, env, [mx.Arm("solo", {}, [], specs=list(a.suites))])
+    mx.check_suites(m, "--suites")
     c, _, s = a.cool.partition(":")
-    write_json(os.path.join(out, "run.json"), {"schema": 1, "matrix": m.name, "about": "", "profile": preset, "env": env, "engine": live["engine_id"], "started": now_iso(), "arms": {}})
+    write_json(os.path.join(out, "run.json"), {"schema": 1, "matrix": m.name, "about": "", "profile": preset, "env": env, "engine": live["engine_id"], "started": now_iso(), "arms": {},
+                                               "control_changes": af_config.can_change(resolved["knobs"], registry)})
     print(f"results: {out}")
     try:
         Runner(m, m.arms, out, pair, {"settings": resolved["settings"], "registry": registry, "cool_c": float(c), "cool_s": float(s or 60)}).solo()
@@ -706,7 +723,9 @@ def plan_or_run(a, ap, pair_class) -> int:
         keep = ("arms", "suites", "blocks", "set", "restarts", "skip_missing", "cool")
         write_json(os.path.join(out, "run.json"), {"schema": 1, "matrix": m.name, "about": m.about, "profile": m.profile, "env": m.env, "ablation": bool(m.covers), "engine": engine, "started": now_iso(),
                    "args": {k: getattr(a, k) for k in keep}, "blocks": m.blocks,
-                   "arms": {x.name: {"env": x.env, "base_env": x.base_env, "touches": x.touches, "about": x.about, "same_bits": x.same_bits, "runtime": x.runtime} for x in arms}})
+                   "arms": {x.name: {"env": x.env, "base_env": x.base_env, "touches": x.touches, "about": x.about, "same_bits": x.same_bits, "runtime": x.runtime,
+                                    "changes": x.changes, "classes": x.classes, "untested": [] if m.covers else x.untested()} for x in arms},
+                   "control_changes": af_config.can_change(resolved["knobs"], registry)})
     r = Runner(m, arms, out, pair, {"settings": resolved["settings"], "registry": registry, "budget": a.budget, "cool_c": float(c), "cool_s": float(s or 60)})
     print(f"\nresults: {out}")
     again = f"python3 arcflash/bench/ab.py run --resume {out}"

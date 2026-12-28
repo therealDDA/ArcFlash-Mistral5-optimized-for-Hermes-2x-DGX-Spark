@@ -92,9 +92,9 @@ class Stream:
             self._sock = None
 
 
-def drive(path: str, streams: list, limit: float, later=()):
+def drive(path: str, streams: list, limit: float, later=(), tick=None):
     """Sends all `streams` at once and waits for every reply. `later` holds (stream, condition) pairs that are sent when condition() is
-    true, looked at after every received piece. Raises EngineDown, EngineStuck or Refused."""
+    true, looked at after every received piece, like tick(). Raises EngineDown, EngineStuck or Refused."""
     every = [*streams, *(s for s, _ in later)]
     waiting = list(later)
     sel = selectors.DefaultSelector()
@@ -123,6 +123,8 @@ def drive(path: str, streams: list, limit: float, later=()):
                 if s.done is not None and s._sock is not None:
                     sel.unregister(s._sock)
                     s.close()
+            if tick:
+                tick()
             for item in [w for w in waiting if w[1]()]:
                 waiting.remove(item)
                 begin(item[0])

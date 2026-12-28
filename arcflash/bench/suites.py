@@ -9,7 +9,10 @@
   sessions  N conversations of 12,000 tokens taking turns, the last turn edits text near the end
   needle    four codes hidden in N tokens
   exact     greedy replies whose token ids have to be the same in every arm
-  score     likelihood of N tokens of fixed text (needs AF_SCORE=1)
+  score     likelihood of N tokens of fixed text while the engine reads them (needs AF_SCORE=1)
+            16384@3: while three other replies are being written
+  agree     N clients write greedy replies, then every token is compared with the first choice of the prefill path for the same text.
+            Judges decoding where replies cannot be repeated bit by bit. 4@65536: with prompts of that length
   long      one prompt of N tokens with four codes, then eight clients of an eighth of the pool each
 
 prefill, decode, mixed, late, fanout and sessions measure speed and run in every visit. The others are checks and run once per arm.
@@ -19,6 +22,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -39,15 +43,19 @@ DEFAULTS = {
     "sessions": "4 8",
     "needle": "32768 131072",
     "exact": "100 2048 2049 16384 16385 32801 131105 repeat turns eight",
-    "score": "65536",
+    "score": "65536 16384@3",
+    "agree": "1 8",
     "long": "1000000",
 }
 SPEED = ("prefill", "decode", "mixed", "late", "fanout", "sessions")
-CHECKS = ("exact", "needle", "score", "long")
+CHECKS = ("exact", "needle", "score", "agree", "long")
+COMMANDS = ("score", "agree")       # need the socket commands of ArcFlash
+# What has to be tested before a knob that can change tokens is called good
+QUALITY = {"PREFILL_NUM": ("score", "needle"), "DECODE_NUM": ("agree",)}
 SETS = {     # names for several suites
     "quick": ["prefill 32768x2 131072x1", "decode c1x2 c4x1 c8x1"],
     "checks": ["exact 100 2048 2049 16385 32801 repeat turns", "needle 32768"],
-    "full": ["prefill", "decode", "mixed", "late", "fanout", "sessions", "exact", "needle", "score"],
+    "full": ["prefill", "decode", "mixed", "late", "fanout", "sessions", "exact", "needle", "score", "agree"],
 }
 # The numbers a verdict is made from: name of the metric and which direction is better
 MAIN = {"prefill": [("tok_s", "higher")], "decode": [("tok_s", "higher")], "mixed": [("stream_tok_s", "higher"), ("prefill_tok_s", "higher")],
@@ -298,13 +306,60 @@ def needle(lengths: list) -> Case:
     return case
 
 
-def score(n: int) -> Case:
+def score(n: int, _reps=1, lanes=0) -> Case:
+    name = f"score/{n}" + (f"@{lanes}" if lanes else "")
+
     def run(c, rep):
-        ids = c.prompts[f"score/{n}"]
-        r = ec.command(c.sock, "score", case.limit, ids=ids, top=True, seconds=case.limit)
-        return [{"case": f"score/{n}", "prompt_sha256": sha(ids), "prompt_tokens": len(ids), "mean_nll": sum(r["nll"]) / len(r["nll"]), "problems": [], "metrics": {},
-                 "nll": r["nll"], "top": r["top"]}]
-    case = Case("score", f"score/{n}", 1, n / PREFILL_TOK_S + 10, run, {f"score/{n}": {"kind": "source", "tokens": n, "seed": "score"}})
+        ids, r, wrong = c.prompts[f"score/{n}"], {}, []
+
+        def ask():
+            try:
+                r.update(ec.command(c.sock, "score", case.limit, ids=ids, top=True, seconds=case.limit))
+            except (ec.EngineDown, ec.Refused) as e:
+                wrong.append(e)
+        ec.command(c.sock, "clear_prefixes", 200)
+        ss = [ec.Stream(c.prompts[f"{name}/{i}"], 600, 0.6, 70 + i) for i in range(lanes)]
+        t = threading.Thread(target=ask)
+        if ss:
+            begun = []
+            ec.drive(c.sock, ss, case.limit, tick=lambda: begun or not all(len(s.at) >= 16 for s in ss) or (begun.append(1), t.start()))
+        else:
+            t.start()
+        t.join()
+        if wrong:
+            raise wrong[0]
+        out = {"case": name, "prompt_sha256": sha(ids), "prompt_tokens": len(ids) + sum(s.done["prompt_tokens"] for s in ss), "problems": [], "metrics": {},
+               "mean_nll": sum(r["nll"]) / len(r["nll"]), "nll": r["nll"], "top": r["top"]}
+        return [out]
+    wants = {f"score/{n}": {"kind": "source", "tokens": n, "seed": "score"}, **{f"{name}/{i}": {"kind": "chat", "tokens": 400, "seed": f"{name}/{i}", "topic": i} for i in range(lanes)}}
+    case = Case("score", name, 1, n / PREFILL_TOK_S * (2 if lanes else 1) + 10, run, wants)
+    return case
+
+
+def agree(n: int, _reps=1, context=0, tokens=256) -> Case:
+    name = f"agree/{n}" + (f"@{context}" if context else "")
+
+    def run(c, rep):
+        common, first = c.prompts.get(f"{name}/common", []), 0
+        if common:
+            first = ec.ask(c.sock, ec.Stream(common, 1), case.limit).done["prompt_tokens"]
+        ss = [ec.Stream(common + c.prompts[f"{name}/{i}"], tokens) for i in range(n)]
+        ec.drive(c.sock, ss, case.limit)
+        r = result(name, ss, cold=False)
+        r["prompt_tokens"] += first
+        same = 0
+        for s in ss:
+            ids = s.body["prompt_ids"] + s.tokens
+            ec.command(c.sock, "clear_prefixes", 200)               # the score needs every row computed
+            top = ec.command(c.sock, "score", case.limit, ids=ids, top=True, seconds=case.limit)["top"]
+            same += sum(x == y for x, y in zip(top[len(s.body["prompt_ids"]) - 1:], s.tokens))
+            r["prompt_tokens"] += len(ids)
+        r.update(first_choice=same, rows=n * tokens)
+        return [r]
+    wants = {f"{name}/{i}": {"kind": "piece", "tokens": 256, "seed": f"{name}/{i}"} if context else {"kind": "chat", "tokens": 700, "seed": f"{name}/{i}", "topic": i} for i in range(n)}
+    if context:
+        wants[f"{name}/common"] = {"kind": "text", "tokens": context - 256, "seed": f"{name}/common"}
+    case = Case("agree", name, 1, decode_seconds(n, tokens) + (n + bool(context)) * (context + 1000) / PREFILL_TOK_S + 1, run, wants)
     return case
 
 
@@ -345,15 +400,15 @@ def expand(specs: list) -> list[Case]:
             items = []
             for w in words:
                 m = re.fullmatch(r"(c?)(\d+)(?:@(\d+))?(?:x(\d+))?", w)
-                if not m or bool(m[1]) != (suite == "decode") or (m[3] and suite != "decode") or int(m[2]) < 1 or int(m[4] or 1) < 1:
+                if not m or bool(m[1]) != (suite == "decode") or (m[3] and suite not in ("decode", "score", "agree")) or int(m[2]) < 1 or int(m[4] or 1) < 1:
                     raise ValueError(f"{suite}: cannot read the case {w!r}")
                 items.append((int(m[2]), int(m[4] or 1), *([int(m[3])] if m[3] else [])))
             if suite == "needle":
                 cases = [needle([i[0] for i in items])]
-            elif suite in ("score", "long"):
-                cases = [{"score": score, "long": long}[suite](i[0]) for i in items]
+            elif suite == "long":
+                cases = [long(i[0]) for i in items]
             else:
-                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "fanout": fanout, "sessions": sessions}[suite](*i) for i in items]
+                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "fanout": fanout, "sessions": sessions, "score": score, "agree": agree}[suite](*i) for i in items]
         for c in cases:
             out.setdefault(c.name, c)
     return list(out.values())

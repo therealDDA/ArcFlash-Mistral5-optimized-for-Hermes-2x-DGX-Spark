@@ -10,6 +10,7 @@ import suites
 
 BASE = "base"
 SCORE_LIMIT = 0.002         # nats per token, for arms that may change numerics
+AGREE_LIMIT = 1.0           # percent of the tokens, for the same arms. Both limits are first guesses until there are runs on hardware
 MEMORY_STEP = 0.1           # GiB that count as a change
 ABLATION = {"KEEP": "DROP", "NO GAIN": "NO EFFECT", "HURTS": "NEEDED"}
 
@@ -90,17 +91,33 @@ class Result:
                 out.append((run["case"], run["found"], min([r["found"] for c in control for r in c["runs"] if r["case"] == run["case"]] or [run["of"]]), run["of"]))
         return out
 
-    def score(self, arm: str) -> dict | None:
+    def score(self, arm: str) -> list:
+        """One entry per case, worst first"""
         mine, control = self.checks_of(arm)
-        run = next((r for r in (mine[-1]["runs"] if mine else []) if r["suite"] == "score"), None)
-        ref = [r for c in control for r in c["runs"] if r["suite"] == "score"]
-        if run is None or not ref:
-            return None
-        a, b = self.scores(run), self.scores(ref[0])
-        d = [x - y for x, y in zip(a["nll"], b["nll"])]
-        noise = max((abs(r["mean_nll"] - ref[0]["mean_nll"]) for r in ref), default=0.0)
-        return {"mean": sum(d) / len(d), "worst": max(map(abs, d)), "top_changed": sum(x != y for x, y in zip(a["top"], b["top"])) / len(d), "control": ref[0]["mean_nll"],
-                "noise": noise, "tokens": len(d)}
+        out = []
+        for run in (mine[-1]["runs"] if mine else []):
+            ref = [r for c in control for r in c["runs"] if r["case"] == run["case"]]
+            if run["suite"] != "score" or not ref:
+                continue
+            a, b = self.scores(run), self.scores(ref[0])
+            d = [x - y for x, y in zip(a["nll"], b["nll"])]
+            noise = max(abs(r["mean_nll"] - ref[0]["mean_nll"]) for r in ref)
+            out.append({"case": run["case"], "mean": sum(d) / len(d), "worst": max(map(abs, d)), "top_changed": sum(x != y for x, y in zip(a["top"], b["top"])) / len(d),
+                        "control": ref[0]["mean_nll"], "noise": noise, "tokens": len(d)})
+        return sorted(out, key=lambda s: -s["mean"])
+
+    def agree(self, arm: str) -> list:
+        """[(case, percent of the reply that is the first choice of the prefill path, that of all controls, allowed difference)]
+        Few tokens allow more: three standard deviations of the difference of two such counts."""
+        mine, control = self.checks_of(arm)
+        out = []
+        for run in (mine[-1]["runs"] if mine else []):
+            ref = [r for c in control for r in c["runs"] if r["case"] == run["case"]]
+            if "first_choice" in run and ref:
+                k, n = sum(r["first_choice"] for r in ref), sum(r["rows"] for r in ref)
+                p = (k + 1) / (n + 2)
+                out.append((run["case"], 100 * run["first_choice"] / run["rows"], 100 * k / n, max(AGREE_LIMIT, 300 * (p * (1 - p) * (1 / n + 1 / run["rows"])) ** 0.5)))
+        return out
 
     def check_failure(self, arm: str) -> str:
         same = self.run["arms"][arm]["same_bits"]
@@ -111,9 +128,12 @@ class Result:
         for case, found, control, of in self.needles(arm):
             if found < control:
                 return f"{case}: found {found} of {of} codes, the control {control}"
-        s = self.score(arm)
-        if s and abs(s["mean"]) > max(1e-6 if same else SCORE_LIMIT, 2 * s["noise"]):
-            return f"the text got {s['mean']:+.5f} nats per token {'less' if s['mean'] > 0 else 'more'} likely, allowed is {0 if same else SCORE_LIMIT}"
+        for s in self.score(arm):
+            if abs(s["mean"]) > max(1e-6 if same and "@" not in s["case"] else SCORE_LIMIT, 2 * s["noise"]):
+                return f"{s['case']}: the text got {s['mean']:+.5f} nats per token {'less' if s['mean'] > 0 else 'more'} likely, allowed is {0 if same else SCORE_LIMIT}"
+        for case, mine, control, limit in self.agree(arm):
+            if mine < control - limit:
+                return f"{case}: {mine:.2f}% of the reply is the first choice of the prefill path, the control has {control:.2f}%, allowed are {limit:.1f} points less"
         return ""
 
     # ---- speed ----
@@ -191,6 +211,8 @@ class Result:
             return "MIXED", "better: " + ", ".join(win) + "; worse: " + ", ".join(loss)
         if loss:
             return "HURTS", ", ".join(loss)
+        if win and (left := self.run["arms"][arm].get("untested")):
+            return "OPEN", f"{', '.join(win)}. It can change tokens and its quality was not tested here: {', '.join(left)}"
         if win:
             return "KEEP", ", ".join(win)
         if noisy:
@@ -215,16 +237,20 @@ def table(res: Result, every=False) -> str:
     run = res.run
     good = [r for r in res.visits.values() if r["arm"] == BASE and r["kind"] == "speed" and "failed" not in r and not r["problems"]]
     out = [f"{run['matrix']}  preset {run['profile']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}"]
+    if run.get("control_changes"):
+        out.append("on in the control too, can change tokens: " + ", ".join(run["control_changes"]))
     decided = {a: res.decision(a) for a in run["arms"]}
     out.append("")
     out.append(grid([["arm", "result", "why"], *([a, *decided[a]] for a in run["arms"])]))
     for arm, d in run["arms"].items():
         eff, ver = res.effects(arm, every), res.verdicts(arm)
-        x, nd, sc, mem = res.exact(arm), res.needles(arm), res.score(arm), res.memory(arm) if eff else None
-        if not (eff or x or nd or sc):
+        x, nd, sc, ag, mem = res.exact(arm), res.needles(arm), res.score(arm), res.agree(arm), res.memory(arm) if eff else None
+        if not (eff or x or nd or sc or ag):
             continue
         out += ["", f"{arm}: {' '.join(f'{k}={v}' for k, v in d['env'].items())}{'' if not d['base_env'] else ', control with ' + ' '.join(f'{k}={v}' for k, v in d['base_env'].items())}"
                     f"  ({'one start' if d['runtime'] else 'restarts'})"]
+        if d.get("changes"):
+            out.append("  can change tokens: " + ", ".join(d["changes"]))
         if eff:
             rows = [["case", "metric", "control", "arm", "change", "controls differ", "verdict"]]
             for (c, m), (a, b, e) in eff.items():
@@ -238,9 +264,9 @@ def table(res: Result, every=False) -> str:
                 t += f". Not judged, the control itself varies: {', '.join(x['unstable'])}"
             out.append(t)
         out += [f"  {c}: {f} of {of} codes, control {k}" for c, f, k, of in nd]
-        if sc:
-            out.append(f"  score: {sc['mean']:+.6f} nats per token over {sc['tokens']} tokens (control {sc['control']:.4f}, its own noise {sc['noise']:.6f}), largest {sc['worst']:.3f}, "
-                       f"top token differs in {100 * sc['top_changed']:.2f}%")
+        out += [f"  {s['case']}: {s['mean']:+.6f} nats per token over {s['tokens']} tokens (control {s['control']:.4f}, its own noise {s['noise']:.6f}), largest {s['worst']:.3f}, "
+                f"top token differs in {100 * s['top_changed']:.2f}%" for s in sc]
+        out += [f"  {c}: {a:.2f}% of the reply is the first choice of the prefill path, control {b:.2f}%" for c, a, b, _ in ag]
         if mem:
             out.append("  lowest free memory: " + ", ".join(f"rank {i} {a:.2f} -> {b:.2f} GiB" for i, (a, b) in enumerate(mem)))
         notes = sorted({n for b in res.state["blocks"] if b["arm"] == arm and b["before"] for i in (b["before"], *b["arms"], b["after"]) for n in res.visits[i]["disturbed"]})
@@ -262,6 +288,25 @@ def table(res: Result, every=False) -> str:
     return "\n".join(out)
 
 
+def sheet(results: list) -> str:
+    """One row per arm: what somebody needs to decide on one knob. Speed holds the cases with a verdict, quality every check that ran."""
+    rows = [["knob", "class", "speed", "quality", "lowest free memory", "result"]]
+    for res in results:
+        for arm, d in res.run["arms"].items():
+            eff, ver, x = res.effects(arm), res.verdicts(arm), res.exact(arm)
+            speed = [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {eff[(c, m)][2].percent:+.1f}%" for (c, m), v in ver.items() if v in ("WIN", "LOSS")]
+            good = [f"tokens {x['equal']} of {x['stable']} equal"] if x else []
+            good += [f"{s['case']} {s['mean']:+.5f}" for s in res.score(arm)] + [f"{c} {a:.1f}% ({b:.1f}%)" for c, a, b, _ in res.agree(arm)]
+            good += [f"{c} {f}/{of}" for c, f, _, of in res.needles(arm)] + [f"{s} NOT TESTED" for s in d.get("untested", [])]
+            kinds = [k for k in d.get("classes", []) if k != "SAME_BITS"] or (["SAME_BITS"] if d["same_bits"] else ["launch setting that can change tokens"])
+            mem = res.memory(arm) if eff else None
+            rows.append([" ".join(f"{k}={v}" for k, v in d["env"].items()) + (f" (with {' '.join(f'{k}={v}' for k, v in d['base_env'].items())})" if d["base_env"] else ""),
+                         "+".join(kinds), ", ".join(speed) or ("nothing shown" if eff else "not measured"), ", ".join(good) or "not tested",
+                         "" if mem is None else " / ".join(f"{b:.1f}" for _, b in mem) + " GiB", ": ".join(res.decision(arm))])
+    return "\n\n".join("\n".join(f"{h + ':':<20} {v}" for h, v in zip(rows[0], r) if v) for r in rows[1:]) + (
+        "\n\nscore: nats per token against the control, positive is worse. agree: replies that are the first choice of the prefill path, control in brackets")
+
+
 def show(res: Result, every=False) -> str:
     return table(res, every) if res.run["arms"] else solo(res)
 
@@ -269,7 +314,8 @@ def show(res: Result, every=False) -> str:
 def solo(res: Result) -> str:
     """One visit without a control: what was measured and what went wrong."""
     run = res.run
-    out = [f"{run['matrix']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}", "one visit, no control: the numbers say nothing about a gain", ""]
+    out = [f"{run['matrix']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}", "one visit, no control: the numbers say nothing about a gain",
+           "knobs that can change tokens: " + (", ".join(run.get("control_changes") or []) or "none is on"), ""]
     for rec in res.visits.values():
         rows = [["case", "metric", "value"], *([c, m, fmt(v)] for (c, m), v in medians(rec).items())]
         if len(rows) > 1:
