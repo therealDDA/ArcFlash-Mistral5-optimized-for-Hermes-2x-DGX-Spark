@@ -28,6 +28,7 @@ AF_RULE("AF_KV_SPLIT=2 AF_MOE_M128=4", "AF_MOE_M128=4 is not part of this build"
 AF_KNOB(AF_MOE_M128, GRAPH, PREFILL_NUM, 0, 0, 0, 4, "prefill change")
 AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "same bits")
 AF_KNOB(AF_ORDERED_UPLOAD, RUNTIME, FIX, 0, 1, 0, 1, "a fix")
+AF_KNOB(AF_MULTI_K4_ROWFIX, GRAPH, FIX, 0, 1, 0, 1, "the fix that the preset upstream keeps")
 AF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "set by the launcher")
 """
 

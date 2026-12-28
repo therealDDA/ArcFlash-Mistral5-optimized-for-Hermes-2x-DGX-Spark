@@ -166,9 +166,27 @@ static void stalled() {
 }
 
 static void rows() {
-    CHECK(multi_trunk_rows(true, true) == 5);
-    CHECK(multi_trunk_rows(true, false) == 4);
-    CHECK(multi_trunk_rows(false, true) == 4);
+    // Upstream's four without the fix, or when no lane may draft four tokens
+    CHECK(multi_trunk_rows(false, true, 2, 7, false, false) == 4);
+    CHECK(multi_trunk_rows(true, false, 2, 6, false, false) == 4);
+    // The mixes where a bound that counts two rows for every other lane is too small
+    CHECK(multi_trunk_rows(true, true, 2, 1 + 5, true, false) == 5);
+    CHECK(multi_trunk_rows(true, true, 2, 5 + 1, true, false) == 5);
+    CHECK(multi_trunk_rows(true, true, 8, 3 + 5, false, true) == 5);   // captured for 8 lanes, 2 of them are active
+    CHECK(multi_trunk_rows(true, true, 2, 0, false, false) == 5);      // row count not known yet
+
+    // Every mix the scheduler can run: 2 to 8 active lanes, one of them may draft four tokens, the graph may be captured for more lanes
+    long mixes = 0;
+    for (int active = 2; active <= 8; ++active)
+        for (int longest = 1; longest <= 5; ++longest)
+            for (int plain = 0; plain <= 1; ++plain) {
+                const int least = plain ? 1 : 2, most = std::min(longest, 4);
+                if (longest < least) continue;
+                for (int R = longest + (active - 1) * least; R <= longest + (active - 1) * most; ++R)
+                    for (int lanes = active; lanes <= 8; ++lanes, ++mixes)
+                        CHECK(multi_trunk_rows(true, true, lanes, R, plain != 0, lanes > active) >= longest);
+            }
+    CHECK(mixes > 1000);
 }
 
 static void idle_chunk() {

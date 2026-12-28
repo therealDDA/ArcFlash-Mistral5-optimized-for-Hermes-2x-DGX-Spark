@@ -29,12 +29,17 @@ An unknown `AF_` name stops the start, with a suggestion, because a typing error
 | `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 16 |
 | `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 4 |
 | Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB |
-| ArcFlash fixes | off | on | on | on | on | on |
+| ArcFlash fixes | off, except `AF_MULTI_K4_ROWFIX` | on | on | on | on | on |
 | `AF_TURN_CKPT_MIN=257`, `AF_TURN_TAIL=1` | off | off | on | on | on | on |
 | ArcFlash speed switches | off | off | off | off | refused if they can change a token | all recommended ones, **unmeasured** |
 
 All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows. The sizes are exact arithmetic from the allocation code. The memory
 plan that a start prints adds the weights and work buffers, and one estimated row for what CUDA itself takes.
+
+`upstream` keeps one correction on, `AF_MULTI_K4_ROWFIX=1`. When several replies are written together, upstream's step does not compute the fifth row of a
+reply that drafted four tokens (its issue 49). Upstream's own engine crashes there, which we have seen on two Sparks within two runs of four sampled
+requests. This engine survives damaged numbers, so without the correction a baseline could contain wrong text and not show it. `--neutral` with another
+preset turns every correction off, this one too, and the start then warns: add `AF_MULTI_K4_ROWFIX=1` or use `AF_SLOTS=1`.
 
 A preset is a text file in `arcflash/presets`. A speed switch moves from `max.conf` to the other presets only after it has a row
 in [RESULTS.md](RESULTS.md) and the owner has said yes to it. `AF_TURN_CKPT_MIN` and `AF_TURN_TAIL` in `turbo` are not measured either. They are there because
@@ -78,7 +83,7 @@ comes from. In the presets they are:
 ```bash
 ./start-arcflash.sh AF_PROFILE=turbo AF_MOE_M128=1                 # one switch on top of turbo
 ./start-arcflash.sh AF_PROFILE=max AF_TP2_SEQ_TRUNK=0              # everything except one
-./start-arcflash.sh AF_PROFILE=upstream AF_MOE_M128=1              # one switch on top of the unchanged engine
+./start-arcflash.sh AF_PROFILE=upstream AF_MOE_M128=1              # one switch on top of upstream's behaviour
 ```
 
 A start says nothing about speed, because clocks and temperature move results by more than most switches do. `arcflash/bench/ab.py` compares two

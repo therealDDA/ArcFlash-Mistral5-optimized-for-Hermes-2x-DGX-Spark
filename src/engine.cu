@@ -14,6 +14,7 @@
 #include "af_multi_decide.h"
 #include "af_burst.h"
 #include "af_pf_quantum.h"
+#include "af_row_guard.h"
 #include "af_tap.h"
 
 #include <algorithm>
@@ -27,6 +28,7 @@
 #include <math_constants.h>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace nc {
 
@@ -810,6 +812,10 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.h_pin_multi_cfg   = static_cast<FusedMultiSpecCfg*>(alloc_host(sizeof(FusedMultiSpecCfg)));
     scratch_.h_pin_pv_oracle   = static_cast<PvOracleStats*>(alloc_host(static_cast<size_t>(max_slots_i) * sizeof(PvOracleStats)));
     scratch_.h_pin_moe_uniq_sum = static_cast<int32_t*>(alloc_host(sizeof(int32_t)));
+    // [AF:NAN_GUARD]
+    scratch_.h_pin_row_bad     = static_cast<int32_t*>(alloc_host(static_cast<size_t>(max_logits_rows) * sizeof(int32_t)));
+    scratch_.h_pin_first_bad   = static_cast<int32_t*>(alloc_host(static_cast<size_t>(SmqaLaneBatch::MAX_LANES) * sizeof(int32_t)));
+    // [/AF]
     scratch_.h_pin_gdp_lane_batch  = static_cast<GdpRingLaneBatch*>(alloc_host(sizeof(GdpRingLaneBatch)));
     new (scratch_.h_pin_gdp_lane_batch) GdpRingLaneBatch{};
     scratch_.h_pin_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc_host(7ULL * sizeof(SmqaLaneBatch)));
@@ -7766,6 +7772,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
             launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, total_rows, main_stream_);
         }
         emit_trunk_dev_kernels_flash_tp(B, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
+        af_row_guard(scratch_.final_hidden, total_rows, scratch_.h_pin_row_bad); // [AF:NAN_GUARD] [/AF]
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, total_rows, main_stream_);
         if (all_greedy) {
             launch_rdma_sharded_argmax_f32(
@@ -8362,6 +8369,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
             launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
             emit_trunk_dev_kernels_flash_tp(1, R, R, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
             if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::HEAD], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
+            af_row_guard(scratch_.final_hidden, R, scratch_.h_pin_row_bad); // [AF:NAN_GUARD] [/AF]
             launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
             if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::VERIFY], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_rdma_dist_global_max_f32(
@@ -9094,7 +9102,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const int trunk_score_stride = static_cast<int>((score_cap / (4 * B)) & ~int64_t(15));
     const int max_row_chk = allow_multi_k4 ? 5 : 4;
     // [AF:MULTI_K4_ROWFIX] the attention grids must launch the fifth row of a lane that drafts four tokens
-    const int af_trunk_rows = multi_trunk_rows(af(AF_MULTI_K4_ROWFIX) != 0, allow_multi_k4);
+    auto af_trunk_rows = [&](int lanes, int rows) {
+        return multi_trunk_rows(af(AF_MULTI_K4_ROWFIX) != 0, allow_multi_k4, lanes, rows, (af_fl & afm::F_K0) != 0, (af_fl & afm::F_CANON) != 0);
+    };
     // [/AF]
     const int max_k_chk   = allow_multi_k4 ? 4 : 3;
     if (long_ctx) {
@@ -9243,7 +9253,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
 
     SmqaLaneBatch& tsb = scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT];
     tsb.num_lanes  = B;
-    tsb.max_rows   = af_trunk_rows; // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
+    tsb.max_rows   = af_trunk_rows(B, 0); // [AF:MULTI_K4_ROWFIX] 4 upstream, the row count is decided on the GPU [/AF]
     tsb.total_rows = 2 * B;
     tsb.score_stride = trunk_score_stride;
     tsb.kv_layer_stride_rows = st0.kv_layer_stride_rows;
@@ -9304,9 +9314,10 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::TRUNK], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
-        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/af_trunk_rows, R, long_ctx, // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
+        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/af_trunk_rows(B, R), R, long_ctx, // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
                                         scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
         if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::HEAD], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
+        af_row_guard(scratch_.final_hidden, R, scratch_.h_pin_row_bad); // [AF:NAN_GUARD] [/AF]
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
         if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::VERIFY], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
         launch_rdma_dist_global_max_f32(
@@ -12540,6 +12551,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         double af_read_ms = 0.0;     // AF_PF_BURST_HOLD_MS: time and rows of its chunks that have run without a decode step
         int  af_read_rows = 0;
         // [/AF]
+        bool af_damaged = false;                   // [AF:NAN_GUARD] a bad row was committed: nothing of this slot may be stored [/AF]
 
         // Per-session prefix & adaptive speculative decoding state
         std::vector<int> committed_tokens;
@@ -12725,6 +12737,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         release_session_vision_bufs(s, sess);
 
+        // [AF:NAN_GUARD]
+        if (sess.af_damaged) {
+            NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+            const int gone = af_forget_sequence(sess.committed_tokens, sess.image_spans);
+            reset_slot_state(s);  // also the checkpoints of the slot without paged KV
+            std::fprintf(stderr, "[engine] NaN guard: slot %d was reset and %d stored prefixes of its text were dropped\n", s, gone);
+        } else // [/AF]
         // Save end-of-generation hybrid checkpoint so multi-turn/completion continuations get ~99.9% cache hit!
         // A prefix that contains the transient suffix cannot match later history [AF:TURN_CKPT]
         if (sess.stable_prompt_end == 0 && /* [/AF] */ sess.prefill_done && sess.d_mtp_hidden &&
@@ -12779,6 +12798,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         return owed;
     };
+    // [AF:NAN_GUARD] Is the token of a committed row usable? If not, the caller ends this request, and only this one. `row` is the row in
+    // the batch, `pos` its position in the text, and the token is what was read from it. Rank 1 needs no word of it, it follows the commands.
+    std::fill_n(scratch_.h_pin_row_bad, scratch_.max_logits_rows, 0);
+    std::fill_n(scratch_.h_pin_first_bad, SmqaLaneBatch::MAX_LANES, 0);
+    auto af_row_ok = [&](int s, int32_t fault, int32_t tok, int row, int pos) {
+        if (fault == ROW_OK && tok >= 0 && tok < weights_.cfg.vocab_size) return true;
+        auto& sess = *active[s];
+        sess.af_damaged  = true;
+        sess.stats.error = "numeric_fault: the model state of this request was damaged, so the reply ends here. Nothing of it was kept, it can be sent again";
+        std::fprintf(stderr, "[engine] NaN guard: slot %d, position %d, row %d of the batch, token %d: %s. The request ends with an error.\n",
+                     s, pos, row, static_cast<int>(tok), row_fault_text(fault));
+        std::fflush(stderr);
+        return false;
+    };
+    // [/AF]
     auto af_left = [&](const ActiveSession& sess) { return af(AF_CANCEL_PROBE) && sess.req.cancelled && sess.req.cancelled(); };
     // Stores the prompt up to the last finished chunk, whose last hidden row is `h`, without further writes by the slot
     auto af_publish_partial = [&](int s, const __nv_bfloat16* h) {
@@ -13820,6 +13854,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     last_h = sess.d_mtp_hidden;
                 }
 
+                af_row_guard(last_h, 1, scratch_.h_pin_first_bad); // [AF:NAN_GUARD] [/AF]
                 const bool pf_greedy = sess.req.params.greedy || (sess.req.params.temperature <= 1e-6f);
                 if (pf_greedy && !sess.req.tool_header.active() &&
                     run_lm_head_argmax(last_h, 1, false, 2, 0, scratch_.d_sampled_tok)) {
@@ -13841,6 +13876,18 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess.stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - sess.t_prefill_start).count();
                 sess.prefill_done = true;
                 sess.t_decode_start = t1;
+                // [AF:NAN_GUARD] the end of the prompt is stored already, finish_session() takes it back
+                const int32_t af_fault = std::exchange(scratch_.h_pin_first_bad[0], 0);
+                if (!af_row_ok(pf_slot, af_fault, sess.cur_tok, 0, prompt_len - 1)) {
+                    if (const auto& p = sess.af_parked) {
+                        sess.stats.prefill_ms       = p->stats.prefill_ms;
+                        sess.stats.generated_tokens = p->stats.generated_tokens;
+                        sess.t_decode_start         = p->t_decode_start;
+                    }
+                    finish_session(pf_slot);
+                    return;
+                }
+                // [/AF]
 
                 sess.stats.generated_tokens = 1;
                 // [AF:PARK]
@@ -14181,6 +14228,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
 
+                af_row_guard(scratch_.mtp_hidden, B_pf, scratch_.h_pin_first_bad); // [AF:NAN_GUARD] [/AF]
                 // ONE batched lm_head read across ALL B_pf prompts (saves 12.46 GB on 16-slot burst!)
                 run_lm_head_logits(scratch_.mtp_hidden, B_pf, false, 2, 0);
                 for (int l = 0; l < B_pf; ++l) {
@@ -14210,6 +14258,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - sess.t_prefill_start).count();
                     sess.prefill_done = true;
                     sess.t_decode_start = t1;
+                    // [AF:NAN_GUARD]
+                    const int32_t af_fault = std::exchange(scratch_.h_pin_first_bad[l], 0);
+                    if (!af_row_ok(s, af_fault, sess.cur_tok, l, sess.prefill_pos - 1)) { finish_session(s); continue; }
+                    // [/AF]
                     sess.stats.generated_tokens = 1;
                     generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
                     bool keep_going = sess.emit(sess.cur_tok);
@@ -16133,6 +16185,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 emit_trunk_dev_kernels(B, verify_max_rows, total_rows, ext_long_ctx,
                                        scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
                                        scratch_.d_dsa_shared_plan + Scratchpad::SMQA_TRUNK_SLOT);
+                af_row_guard(scratch_.final_hidden, total_rows, scratch_.h_pin_row_bad); // [AF:NAN_GUARD] [/AF]
                 launch_linear_f32_out(scratch_.final_hidden, weights_.lm_head,
                                       scratch_.logits_f32, total_rows, main_stream_);
                 launch_parallel_block_verify(
@@ -16189,6 +16242,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 forward_trunk_lanes(scratch_.d_tokens, verify_lanes.data(), B, total_rows,
                                     any_spec, scratch_.final_hidden);
             }
+            af_row_guard(scratch_.final_hidden, total_rows, scratch_.h_pin_row_bad); // [AF:NAN_GUARD] [/AF]
             if (env_pv_telemetry) {
                 set_moe_small_uniq_counter(nullptr);
             }
@@ -16286,6 +16340,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         // [/AF]
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        // [AF:NAN_GUARD] rows of rejected drafts may be marked, too, so all of them are taken out before the next step
+        const std::vector<int32_t> af_row_bad(scratch_.h_pin_row_bad, scratch_.h_pin_row_bad + scratch_.max_logits_rows);
+        std::fill_n(scratch_.h_pin_row_bad, scratch_.max_logits_rows, 0);
+        // [/AF]
         auto t_prof_sync = (env_step_prof || af_step) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; // [AF:AF_CYCLE_TRACE] [/AF]
 
         if (ran_fused_cond_b1) {
@@ -16461,6 +16519,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
             int tau      = std::max(0, std::min(k, static_cast<int>(scratch_.h_pin_pv_accepted[b])));
             int32_t ntok = scratch_.h_pin_pv_next_tok[b];
+            // [AF:NAN_GUARD] What the rows in front of the first bad one accepted is right. That row itself has no token to give, whether the
+            // verifier accepted a draft from it or drew the next token from it.
+            int af_bad = 0;
+            while (af_bad <= tau && af_row_bad[r0 + af_bad] == ROW_OK) ++af_bad;
+            if (af_bad <= tau) { tau = af_bad; ntok = -1; }
+            // [/AF]
 
             int accepted  = 0;
             bool stopped  = false;
@@ -16486,6 +16550,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.close_think_next = false;
                 }
                 last_slot = af(AF_THINK_COMMIT_FIX) ? accepted : tau; // [AF:THINK_COMMIT_FIX] they differ after the break above [/AF]
+                // [AF:NAN_GUARD]
+                if (!af_row_ok(s, af_row_bad[r0 + last_slot], ntok, r0 + last_slot, pos_before[b] + last_slot)) {
+                    stopped = true;
+                } else { // [/AF]
                 sess.cur_tok = ntok;
                 sess.stats.generated_tokens++;
                 total_newly_emitted++;
@@ -16494,6 +16562,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.stats.generated_tokens >= params.max_tokens) {
                     stopped = true;
                 }
+                } // [AF:NAN_GUARD] [/AF]
+            } else if (af_row_bad[r0 + last_slot] != ROW_OK) {
+                sess.af_damaged = true; // [AF:NAN_GUARD] the reply is complete and right, but its last committed row is bad [/AF]
             }
 
             last_commit_slot[b] = last_slot;

@@ -524,6 +524,14 @@ static void index_model() {
                 CHECK(ix.get(r)->kind == 1 && ix.get(r)->len < static_cast<int>(q.t.size()));
                 for (const auto& m : model) if (m.ref == r) CHECK(std::equal(m.t.begin(), m.t.end(), q.t.begin()));
             }
+            const std::vector<CkptRef> all = ix.prefixes(keys, q.t.data(), static_cast<int>(q.t.size()), q.spans);
+            size_t want = 0;
+            for (const auto& m : model) {
+                const bool begins = m.t.size() <= q.t.size() && std::equal(m.t.begin(), m.t.end(), q.t.begin()) && tail_spans(q.spans, 0, static_cast<int>(m.t.size())) == m.spans;
+                CHECK(std::count(all.begin(), all.end(), m.ref) == (begins ? 1 : 0));
+                want += begins;
+            }
+            CHECK(all.size() == want);
         }
     }
 }

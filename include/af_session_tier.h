@@ -114,7 +114,7 @@ public:
     void stop();  // waits for the I/O that is running. Unfinished jobs are dropped, which the next start cleans up
 
     bool ready() const { return ready_.load(std::memory_order_acquire); }
-    bool idle() const;         // no job is queued or running
+    bool idle() const;         // no job is queued or running, and no file waits to be deleted
     uint64_t epoch() const { return epoch_.load(std::memory_order_acquire); }  // changes when find() may answer differently
     TierStats stats() const;
 
@@ -128,6 +128,10 @@ public:
     std::vector<int64_t> resident(const CkptRef& ref, const std::vector<uint64_t>& page_uid, const std::vector<uint32_t>& refcount) const;
     // Starts reading into `phys`, except the pages that `skip` marks. `uids` are those of the pages.
     uint64_t restore(const CkptRef& ref, int entry, const std::vector<uint32_t>& phys, const std::vector<uint8_t>& skip, const std::vector<uint64_t>& uids);
+    // The text turned out to be damaged. No checkpoint that it starts with is found any more, also none that is being written now, and
+    // nothing new refers to their pages. The files go soon, on both ranks. Returns the ones that were stored: the caller cancels
+    // their reads.
+    std::vector<CkptRef> forget(const std::vector<int32_t>& tokens, const std::vector<SessSpan>& spans);
     std::vector<TierEvent> poll();
 
     // --- rank 1, command thread ---
@@ -199,6 +203,8 @@ private:
     std::unordered_map<uint64_t, JobPtr> jobs_;
     std::unordered_map<uint64_t, Plan>   plans_;  // rank 1: arrived before or after the job itself
     std::deque<JobPtr> writes_, reads_;
+    struct Drop { std::vector<CkptRef> ckpts; std::vector<Key16> segs; };
+    std::deque<Drop> drops_;            // out of the index already, the writer deletes the files
     int        reading_ = 0;            // restores queued or running
     uint64_t   next_job_ = 0;
     SessionIndex index_;

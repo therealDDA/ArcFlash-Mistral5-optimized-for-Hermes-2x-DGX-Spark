@@ -1252,6 +1252,101 @@ static void burst_sizes() {
     CHECK(rs[7]->s_first > 1 && widest == 2040, "a chunk of %d rows", widest.load());
 }
 
+// One row of one request is hit by a NaN. That request ends with an error, its neighbours do not notice, nothing damaged stays stored
+// (toy_check_prefixes() in finish()), and the same request runs again afterwards.
+struct Nan { Ask ask; size_t good; bool fails = true; };  // `good`: tokens of the right reply that still come out
+static void run_nan(Bench& b, const std::vector<Ask>& beside, const Nan& hit, std::function<bool(int, int)> where) {
+    toy_on_nan = std::move(where);
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (const Ask& a : beside) rs.push_back(b.submit(a));
+    auto bad = b.submit(hit.ask);
+    if (!b.sched.joinable()) b.start();  // the first group arrives at once
+    rs.push_back(bad);
+    b.wait(rs);
+    for (size_t i = 0; i < beside.size(); ++i) b.expect(beside[i], *rs[i]);
+    auto want = toy_oracle(hit.ask.prompt, hit.ask.max_tokens, {}, {}, hit.ask.stop);
+    CHECK(hit.good <= want.size());
+    want.resize(hit.good);
+    CHECK(bad->toks == want, "%zu tokens, expected %zu", bad->toks.size(), want.size());
+    CHECK((bad->st.error.rfind("numeric_fault", 0) == 0) == hit.fails, "error '%s'", bad->st.error.c_str());
+    toy_on_nan = nullptr;
+    auto again = b.submit(hit.ask);  // the damage was in the memory, not in the text
+    b.wait({again});
+    b.expect(hit.ask, *again);
+    if (hit.fails) CHECK(again->st.cached_tokens == 0, "%d tokens of a damaged request were still stored", again->st.cached_tokens);
+}
+static Ask nan_ask(int seed, int len, int max_tokens, bool greedy = false) {
+    Ask a;
+    a.prompt = text(seed, len);
+    a.max_tokens = max_tokens;
+    a.greedy = greedy;
+    a.stop = {-1};
+    return a;
+}
+static std::function<bool(int, int)> row_at(int tok, size_t pos) {
+    return [=](int t, int p) { return t == tok && p == static_cast<int>(pos); };
+}
+// The row that reads token `i` of the reply
+static std::function<bool(int, int)> reply_row(const Ask& a, size_t i) {
+    return row_at(toy_oracle(a.prompt, a.max_tokens, {}, {}, a.stop)[i], a.prompt.size() + i);
+}
+// In a decode step: beside three other lanes, alone, and in a step with greedy lanes only, which has a verifier of its own
+static void nan_decode() {
+    Bench b(4);
+    for (int i = 0; i < 3; ++i) {
+        const bool greedy = i == 2;
+        std::vector<Ask> beside;
+        for (int n = 0; n < 3 && i != 1; ++n) beside.push_back(nan_ask(2310 + 10 * i + n, 70 + 140 * n, 80, greedy));
+        const Ask a = nan_ask(2300 + i, 300 + i, 60, greedy);
+        run_nan(b, beside, {a, 21u + i}, reply_row(a, 20 + i));
+    }
+    b.finish();
+    std::printf("  fused steps %ld, eager steps %ld\n", toy.fused_steps.load(), toy.eager_steps.load());
+    const char* multi = std::getenv("NC_FLASH_V7_FUSED_MULTI");
+    CHECK((toy.fused_steps > 0) == (multi == nullptr) && toy.eager_steps > 0);
+}
+// The row behind the first token: a short prompt in a packed batch, and the last chunk of a long prompt
+static void nan_first_token() {
+    Bench b(4);
+    const Ask s = nan_ask(2400, 90, 20), l = nan_ask(2401, 5000, 20);
+    run_nan(b, {nan_ask(2410, 100, 30), nan_ask(2411, 60, 30)}, {s, 0}, row_at(s.prompt.back(), s.prompt.size() - 1));
+    run_nan(b, {nan_ask(2412, 100, 30), nan_ask(2413, 60, 30)}, {l, 0}, row_at(l.prompt.back(), l.prompt.size() - 1));
+    b.finish();
+}
+// Rows that do no harm to the reply: the row of a draft that is rejected, and the last row of a complete reply, which is committed when
+// the last token was a draft. It must not get into the stored prefix.
+static void nan_harmless() {
+    Bench b(4);
+    int rejected = 0;
+    for (int i = 0; i < 6; ++i) {
+        const Ask a = nan_ask(2500 + i, 120 + i, 40), c = nan_ask(2520 + i, 130 + i, 40);
+        const auto want = toy_oracle(a.prompt, a.max_tokens, {}, {}, a.stop);
+        size_t j = 10;
+        while (j + 1 < want.size() && want[j + 1] == toy_guess(want[j])) ++j;
+        if (j + 1 < want.size()) {
+            ++rejected;
+            run_nan(b, {nan_ask(2540 + i, 80, 40)}, {a, 40, false}, row_at(toy_guess(want[j]), a.prompt.size() + j + 1));
+        }
+        run_nan(b, {}, {c, 40, false}, reply_row(c, 39));
+    }
+    CHECK(rejected > 2);
+    b.finish();
+}
+// One of eight prompts that wait for an idle engine is hit while the replies of the burst stand still. The others start as if it were whole.
+static void nan_burst() {
+    Bench b(8);
+    for (int len : {90, 983}) {
+        std::vector<Ask> beside;
+        for (int n = 0; n < 7; ++n) beside.push_back(nan_ask(2600 + len + n, len + 10 * n, 24));
+        const Ask a = nan_ask(2590 + len, len, 24);
+        const long held = b.e->af_held_rounds_;
+        run_nan(b, beside, {a, 0}, row_at(a.prompt.back(), a.prompt.size() - 1));
+        std::printf("  prompts of %d tokens, %ld rounds without a decode step\n", len, b.e->af_held_rounds_ - held);
+        if (len > 256) CHECK(b.e->af_held_rounds_ > held, "nothing was held");
+    }
+    b.finish();
+}
+
 #include "sched_session.h"
 
 static std::vector<Case>& cases() {
@@ -1299,7 +1394,6 @@ static std::vector<Case>& cases() {
         {"burst_no_pages", nullptr, HOLD "60000 AF_ADMIT_PAGES=0 NC_KV_POOL_PAGES=12", "", burst_no_pages},
         {"burst_leaves", nullptr, HOLD "4000", "", burst_leaves},
         {"burst_sizes", "AF_PF_BURST_HOLD_MS=0", HOLD "4000", "", burst_sizes},
-#undef HOLD
 #define SHARE "AF_STRICT_SUMS=1 AF_PF_SHORT_SHARE=80 "
         {"short_share", "AF_PF_SHORT_SHARE=0", SHARE "TOY_STEPS=1", "a prompt takes four slices of one or two blocks", short_share},
         {"short_share_v2", "AF_PF_SHORT_SHARE=0", SHARE "AF_PF_CURSOR_TP2=1 TOY_STEPS=2", "a prompt takes five slices", short_share},
@@ -1330,10 +1424,19 @@ static std::vector<Case>& cases() {
         {"admin_while_parked", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1 AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=16", "", admin_while_parked},
         {"admin_beside_prewarm", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_beside_prewarm},
         {"score_packed", nullptr, "AF_SCORE=1", "", score_packed},
+        {"nan_decode", "TOY_GUARD=0", "", "the reply goes on with token 0 and the damaged state is stored", nan_decode},
+        {"nan_decode_eager", "TOY_GUARD=0", "NC_FLASH_V7_FUSED_MULTI=0 NC_FLASH_V6_COND_GRAPH=0", "the same without the fused graphs", nan_decode},
+        {"nan_first_token", "TOY_GUARD=0", "", "the reply starts with token 0 and the damaged prompt is stored", nan_first_token},
+        {"nan_harmless", "TOY_GUARD=0", "", "the damaged last row of a complete reply is stored", nan_harmless},
+        {"nan_burst", "TOY_GUARD=0", HOLD "4000", "the reply starts with token 0 and the damaged prompt is stored", nan_burst},
+        {"nan_burst_max", nullptr, HOLD "4000 AF_PF_SHORT_SHARE=80 AF_TURN_TAIL=1 AF_PREFILL_ORDER=1 AF_PF_CURSOR_TP2=1", "", nan_burst},
+        {"nan_decode_max", nullptr, HOLD "4000 AF_PF_SHORT_SHARE=80 AF_TURN_TAIL=1 AF_PREFILL_ORDER=1 AF_PF_CURSOR_TP2=1", "", nan_decode},
+#undef HOLD
 #define DISK "AF_SESSION_DISK=1 AF_SESSION_DISK_FLOOR_GIB=0 AF_SESSION_DISK_GIB=1 AF_SESSION_STAGING_MIB=32 "
         {"-disk_first_life", nullptr, DISK, "", disk_first_life},
         {"disk_restart", "AF_SESSION_DISK=0", DISK, "every conversation starts from zero after a restart", disk_restart},
         {"disk_idle", nullptr, DISK "AF_SESSION_MIN_GAIN=1", "", disk_idle},
+        {"nan_disk", "TOY_GUARD=0", DISK, "the reply starts from a damaged prefix", nan_disk},
         {"disk_shared", nullptr, DISK, "", disk_shared},
         {"-disk_killed_in_prompt", nullptr, DISK, "", disk_killed_in_prompt},
         {"disk_long_prompt", "AF_SESSION_CKPT_EVERY=0", DISK "AF_SESSION_CKPT_EVERY=4096", "a long prompt starts from zero after a crash", disk_long_prompt},

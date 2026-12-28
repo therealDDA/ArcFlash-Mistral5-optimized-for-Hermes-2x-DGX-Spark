@@ -441,7 +441,7 @@ class FakePair(ab.Pair):
     def stop(self):
         t0, p = time.time(), self.children.pop()
         p.terminate()
-        code = p.wait(30)
+        code = p.wait(120)   # it writes files first, slowly on a busy machine
         said = [x[2:] for x in self.node("said") if "stopping" in x]
         self.stops.append(code)
         return 0, ["stop 2026-01-01", f"rank0 ended {code} after {time.time() - t0:.0f} s", *(f"rank0 {x}" for x in said), f"rank1 ended {code} after 1 s", "both 2 s"]

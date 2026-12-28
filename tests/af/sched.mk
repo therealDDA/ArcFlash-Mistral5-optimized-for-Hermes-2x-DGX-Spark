@@ -16,9 +16,9 @@ REPLACED := 4initE 19forward_trunk_rangeE 19forward_trunk_lanesE 17forward_mtp_l
   28run_trunk_verify_flash_graphE 26run_fused_spec_flash_graphE 32run_fused_multi_spec_flash_graphE
 WEAK := $(foreach s,$(REPLACED),--weaken-symbol='$(E)$(s)*')
 
-# af_score.cu, session_pages.cu, af_prewarm_step() and the reads and writes of session files are replaced by the toy. Files with kernels
+# af_score.cu, af_row_guard.cu, session_pages.cu, af_prewarm_step() and the reads and writes of session files are replaced by the toy. Files with kernels
 # need nvcc. A .cu and a .cpp file may have the same name.
-AF_CU := $(filter-out src/af/af_score.cu src/af/session_pages.cu,$(wildcard src/af/*.cu))
+AF_CU := $(filter-out src/af/af_score.cu src/af/af_row_guard.cu src/af/session_pages.cu,$(wildcard src/af/*.cu))
 AF_GPU := $(patsubst src/af/%.cu,$(B)/af_%.o,$(shell grep -l '__global__' $(AF_CU)))
 AF := $(patsubst src/af/%.cpp,$(B)/afh_%.o,$(filter-out src/af/af_session_fs.cpp,$(wildcard src/af/*.cpp))) $(B)/fs_weak.o \
   $(patsubst src/af/%.cu,$(B)/af_%.o,$(filter-out src/af/af_decode.cu,$(AF_CU))) $(B)/af_decode_weak.o

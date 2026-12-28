@@ -27,6 +27,7 @@
 #include "nc_engine.h"
 #undef private
 #include "af_multi_decide.h"
+#include "af_row_guard.h"
 #include "af_session_disk.h"
 #include "af_session_pages.h"
 #include "nc_weights.h"
@@ -36,6 +37,7 @@ using namespace nc;
 ToyCounters toy;
 std::function<void(int, int, int, int)> toy_on_block;
 std::function<bool()> toy_on_idle;
+std::function<bool(int, int)> toy_on_nan;
 int toy_slow_us = 0, toy_slow_scatter_us = 0, toy_slow_gather_us = 0;
 std::atomic<int> toy_scatters{0}, toy_gathers{0};
 std::function<int(bool, int, const std::string&)> toy_on_disk;
@@ -66,7 +68,12 @@ inline uint64_t image_seed(int h, int w, const float* rgb, size_t n) {
 inline int target(uint64_t x, int tok) { return (x % 4 == 0) ? 100 + static_cast<int>((x >> 8) % 800) : toy_guess(tok); }
 inline int read_pos(uint64_t x, int i, int pos) { return static_cast<int>(mix(x, 77 + i) % static_cast<uint64_t>(pos + 1)); }
 
-struct Row { uint64_t x; int32_t tok, pos, kind, pad; };  // a hidden state. kind 1 = trunk, 2 = drafter
+struct Row { uint64_t x; int32_t tok, pos, kind, nan; };  // a hidden state. kind 1 = trunk, 2 = drafter
+inline Row text_row(int tok, int pos) {
+    if (toy_on_nan && toy_on_nan(tok, pos)) return Row{mix(embed(tok), 0xBAD), tok, pos, 0, 1};
+    return Row{embed(tok), tok, pos, 0, 0};
+}
+inline int head(const Row& r) { return r.nan ? 0 : target(r.x, r.tok); }
 struct KvRow { uint64_t x; int32_t pos, tag; };
 static_assert(sizeof(Row) <= 32 && sizeof(KvRow) == 16);
 
@@ -413,7 +420,7 @@ void send_lanes(NemoChonkEngine& e, TpOp op, const SpecLane* lanes, int n, int r
 
 // Trunk rows of one lane inside a decode step: embed, all blocks, final norm. Uses the shared wide scratch like the real step.
 void run_step_rows(const View& v, const int32_t* win, __nv_bfloat16* wide, __nv_bfloat16* out) {
-    for (int t = 0; t < v.rows; ++t) wide_row(wide, v.row0 + t) = Row{embed(win[t]), win[t], v.start + t, 0, 0};
+    for (int t = 0; t < v.rows; ++t) wide_row(wide, v.row0 + t) = text_row(win[t], v.start + t);
     for (const auto& b : specs()) run_block(v, wide, b);
     run_final(v, wide, out);
 }
@@ -421,12 +428,12 @@ void verify_rows(const __nv_bfloat16* h, int row0, int k, const int32_t* win, in
     int tau = 0;
     while (tau < k) {
         const Row& r = hid_row(h, row0 + tau);
-        if (target(r.x, r.tok) != win[tau + 1]) break;
+        if (head(r) != win[tau + 1]) break;
         ++tau;
     }
     const Row& r = hid_row(h, row0 + tau);
     *acc = tau;
-    *next = target(r.x, r.tok);
+    *next = head(r);
     for (int d = 0; d < k; ++d) sw[d] = 0.6f;
 }
 
@@ -462,8 +469,9 @@ void NemoChonkEngine::forward_trunk_range(const int* d_tok, int T, int b0, int b
     if (b0 == 0 && d_tok) {
         on_stream(main_stream_, [=] {
             for (int t = 0; t < T; ++t) {
-                const uint64_t x = (mm && d_img_idx[t] >= 0) ? hid_row(d_img, d_img_idx[t]).x : embed(d_tok[t]);
-                wide_row(wide, t) = Row{x, d_tok[t], start + t, 0, 0};
+                Row& r = wide_row(wide, t);
+                r = text_row(d_tok[t], start + t);
+                if (mm && d_img_idx[t] >= 0) r.x = hid_row(d_img, d_img_idx[t]).x;
             }
         });
         if (mm && rank == 0) tp_.broadcast_bf16(wide, static_cast<size_t>(T) * 3 * DIM, main_stream_);
@@ -557,7 +565,7 @@ void NemoChonkEngine::forward_mtp_layer(const int*, const __nv_bfloat16*, int, i
 bool NemoChonkEngine::run_lm_head_argmax(const __nv_bfloat16* h, int T, bool draft, int src, int off, int32_t* out) {
     if (draft || src == 1) return false;
     if (tp_.rank() != 0) return true;
-    on_stream(main_stream_, [=] { for (int t = 0; t < T; ++t) { const Row& r = hid_row(h, t + (src == 0 ? off : 0)); out[t] = target(r.x, r.tok); } });
+    on_stream(main_stream_, [=] { for (int t = 0; t < T; ++t) out[t] = head(hid_row(h, t + (src == 0 ? off : 0))); });
     return true;
 }
 void NemoChonkEngine::run_lm_head_logits(const __nv_bfloat16* h, int T, bool, int src, int off) {
@@ -596,6 +604,14 @@ bool NemoChonkEngine::run_lm_head_verify_dist(int, int B, bool, const ParallelVe
             verify_rows(h, ld[b].row0, ld[b].k, win + ld[b].win_base, acc + b, next + b, sw + b * NemoChonkEngine::Scratchpad::PROP_STRIDE);
     });
     return true;
+}
+// Stands for the kernel in src/af/af_row_guard.cu. TOY_GUARD=0 leaves the engine without a word of the damage.
+static void mark_nan_rows(const __nv_bfloat16* h, int rows, int32_t* bad) {
+    static const bool on = [] { const char* e = std::getenv("TOY_GUARD"); return !e || std::atoi(e) != 0; }();
+    for (int t = 0; t < rows && on; ++t) if (hid_row(h, t).nan) bad[t] = ROW_NOT_FINITE;
+}
+void NemoChonkEngine::af_row_guard(const __nv_bfloat16* h, int rows, int32_t* bad) {
+    if (tp_.rank() == 0) on_stream(main_stream_, [=] { mark_nan_rows(h, rows, bad); });
 }
 bool NemoChonkEngine::run_mtp_step_flash_graph(int, int, bool, bool, bool, bool, bool, int, int, const SpecLane*, const int32_t*, int32_t*,
                                                const DraftLaneDesc*, DraftLaneDesc*, bool) { return false; }
@@ -641,6 +657,7 @@ void fused(NemoChonkEngine& e, std::vector<FusedLane> ls, const int32_t* init, i
             p->d_chosen_k[b] = k;
             row += k + 1;
         }
+        if (rank == 0) mark_nan_rows(p->final_hidden, row, p->h_pin_row_bad);
         count_work(rank, row, toy_blocks());
     });
     auto* ck = sc.d_chosen_k;
@@ -741,7 +758,7 @@ void launch_kv_pages_scatter(uint8_t* kv, uint8_t* idx, int lp, int layers, cons
 }
 void launch_parallel_sample_one(const float* logits, int, float, float, bool, uint64_t, uint64_t, ParallelVerifyScratch&, int32_t* out,
                                 cudaStream_t s) {
-    on_stream(s, [=] { Row r; std::memcpy(&r, logits, sizeof(r)); *out = target(r.x, r.tok); });
+    on_stream(s, [=] { Row r; std::memcpy(&r, logits, sizeof(r)); *out = head(r); });
 }
 void launch_gather_draft_tokens(const int32_t* win, const int32_t* at, int32_t* out, int n, cudaStream_t s) {
     on_stream(s, [=] { for (int i = 0; i < n; ++i) out[i] = win[at[i]]; });

@@ -93,6 +93,34 @@ static void disk_idle() {
     b.finish();
 }
 
+// A NaN in the middle of a prompt: the reply is wrong, no committed row shows why, and the prefix goes to disk. The next turn starts from it,
+// and now a row does. The files must go as well, or the same turn starts from them when it is sent again, for ever.
+static void nan_disk() {
+    Bench b(2);
+    b.start();
+    wait_ready(b);
+    const Ask a = nan_ask(2600, 2600, 20);
+    toy_on_nan = [](int, int pos) { return pos == 1000; };
+    const auto first = b.submit(a);
+    b.wait({first});
+    CHECK(first->st.error.empty() && first->toks != toy_oracle(a.prompt, a.max_tokens, {}, {}, a.stop), "the damage shows already");
+    for (int k = 0; k < 400 && (disk_stats(b).writes == 0 || disk_stats(b).jobs > 0); ++k) usleep(10000);
+    CHECK(disk_stats(b).checkpoints > 0);
+    Ask next = a;
+    next.prompt = a.prompt + first->toks + text(2601, 300);
+    const int last = static_cast<int>(next.prompt.size()) + 5;
+    toy_on_nan = [=](int, int pos) { return pos == last; };
+    const auto bad = b.submit(next);
+    b.wait({bad});
+    CHECK(bad->st.error.rfind("numeric_fault", 0) == 0 && bad->st.cached_tokens > 1000, "error '%s', %d tokens from the first turn", bad->st.error.c_str(), bad->st.cached_tokens);
+    toy_on_nan = nullptr;
+    const auto again = b.submit(next);
+    b.wait({again});
+    b.expect(next, *again);
+    CHECK(again->st.cached_tokens == 0, "%d tokens of a damaged text were still stored", again->st.cached_tokens);
+    b.finish();
+}
+
 // Three requests need the same prefix at the same time, a fourth one can start at once.
 static void disk_shared() {
     first_life("-disk_first_life");
@@ -682,7 +710,9 @@ static void disk_soak() {
     for (size_t i = 0; i < t.size(); ++i) t[i].prompt = (i % 3 == 0 ? text(4000, 1500) : std::vector<int>{}) + text(4001 + static_cast<int>(i), 300 + rng() % 3500);
     struct Sent { Ask a; std::shared_ptr<Reply> r; bool leaves; std::shared_ptr<std::atomic<bool>> gone; };
     std::vector<Sent> all;
-    for (int round = 0; round < 8; ++round) {
+    // How much goes to disk depends on the load of the host, so a slow one gets more rounds
+    const auto enough = [&] { const TierStats s = disk_stats(b); return s.writes > 5 && s.restores > 0; };
+    for (int round = 0; round < 8 || (round < 40 && !enough()); ++round) {
         if (b.e->af_disk_) { std::lock_guard<std::mutex> l(b.e->af_disk_->tier->mu_); b.e->af_disk_->tier->failures_ = 0; }  // no pause after a failure
         std::vector<std::shared_ptr<Reply>> now;
         for (auto& x : t) {

@@ -177,6 +177,15 @@ std::vector<CkptRef> SessionIndex::superseded(const std::vector<Key16>& keys, co
     return v;
 }
 
+std::vector<CkptRef> SessionIndex::prefixes(const std::vector<Key16>& keys, const int32_t* tokens, int n, const std::vector<SessSpan>& spans) const {
+    std::vector<CkptRef> v;
+    for (size_t p = 0; p <= keys.size(); ++p) {
+        const auto range = by_last_.equal_range(p > 0 ? keys[p - 1] : Key16{});
+        for (auto it = range.first; it != range.second; ++it) if (matches(ckpts_.at(it->second).meta, tokens, n, spans)) v.push_back(it->second);
+    }
+    return v;
+}
+
 void SessionIndex::remove(const std::vector<CkptRef>& ckpts, std::vector<Key16>& segs) {
     for (const auto& ref : ckpts) {
         const auto it = ckpts_.find(ref);

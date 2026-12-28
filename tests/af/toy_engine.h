@@ -32,6 +32,9 @@ extern ToyCounters toy;
 
 // Runs on rank 0 in stream order before each block of a prefill range.
 extern std::function<void(int slot, int pos, int rows, int block)> toy_on_block;
+// Is the row that reads token `tok` at position `pos` hit by a NaN? On both ranks. Such a row gives token 0, as the FITQ2 head does. Its
+// recurrent state and every later row are wrong from then on but look healthy. Set it while no request runs.
+extern std::function<bool(int tok, int pos)> toy_on_nan;
 // Replaces af_prewarm_step(), which needs RDMA. Returns false when nothing is left to do.
 extern std::function<bool()> toy_on_idle;
 // Microseconds the emulated GPU needs for 1,000 rows of one block (0 = no delay). Useful with EMU_STREAMS=async.

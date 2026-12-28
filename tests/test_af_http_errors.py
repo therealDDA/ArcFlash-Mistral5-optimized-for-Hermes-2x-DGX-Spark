@@ -9,6 +9,7 @@ from test_limits import ScriptedEngine
 CASES = {"context_length_exceeded: the prompt is too long": (400, "invalid_request_error"),
          "kv_pool_exhausted: no KV pages left for this prompt": (503, "server_error"),
          "shutting_down: the engine is stopping": (503, "server_error"),
+         "numeric_fault: the model state of this request was damaged": (500, "server_error"),
          "image 0 could not be read": (500, "server_error")}
 
 

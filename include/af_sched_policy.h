@@ -69,8 +69,17 @@ struct StallChoice {
 // the most recently admitted one. A lone session ends.
 StallChoice pick_stalled(const std::vector<StallCand>& cands, int active_sessions);
 
-// Rows per lane that the attention grids of the fused 2 to 4 lane trunk graph must launch. A lane that drafts four tokens
-// verifies five rows. Upstream captures four rows in every case.
-constexpr int multi_trunk_rows(bool row_fix, bool lane_may_draft_4) { return row_fix && lane_may_draft_4 ? 5 : 4; }
+// Rows per lane that the attention grids of a fused trunk graph for 2 to 8 lanes must launch. A lane that drafts four tokens verifies
+// five rows. Upstream captures four rows in every case, and the fifth row then keeps what an earlier step left there (issue 49).
+//
+// lanes and rows: what the graph is captured for (rows of all lanes together, 0 = not known yet). plain_lanes: AF_MULTI_K0, a lane may
+// verify one row without a draft. canon: AF_GRAPH_CANON, one graph for each row count serves every mix of at most `lanes` lanes.
+// The answer does not depend on these four, and that is the point. The bound in upstream pull request 51, min(5, max(2, rows -
+// 2 * (lanes - 1))), counts two rows for every other lane and is too small as soon as one of the flags is set: lanes with 1 and 5 rows
+// are 6 rows together, which gives 4, and a graph captured for 8 lanes and 8 rows gives 2, while two active lanes can have 3 and 5. The
+// fixed bound costs no work, rows that a lane does not have return at once. tests/test_af_sched_policy.cpp tries every mix of lanes.
+constexpr int multi_trunk_rows(bool row_fix, bool lane_may_draft_4, int /*lanes*/, int /*rows*/, bool /*plain_lanes*/, bool /*canon*/) {
+    return row_fix && lane_may_draft_4 ? 5 : 4;
+}
 
 } // namespace nc

@@ -933,6 +933,54 @@ static void damaged_meanwhile() {
     }
 }
 
+// The text of `b` turns out to be damaged while it is being written. The stored prefixes it goes on from go too. `c` begins like it, but goes
+// on with another text: it stays, and nothing new may use the pages it has in common with them.
+static void forgotten() {
+    for (int world = 1; world <= 2; ++world) {
+        for (int dedup = 1; dedup <= 2; ++dedup) {
+            Pair p(world);
+            auto* gate = new GateFs;
+            gate->mkdir("/s");
+            p.fs[0].reset(gate);
+            p.tweak = [=](TierConfig& c) { c.dedup = dedup; };
+            p.start();
+            CHECK(p.d->wait_ready());
+            const auto h = prompt(1, 50), a = plus(h, 2, 50), b = plus(a, 3, 60), c = plus(h, 4, 60);
+            const int eh = p.d->compute(h);
+            CHECK(p.d->persist(eh) && p.d->settle());
+            const int ea = p.d->compute(a, eh);
+            CHECK(p.d->persist(ea) && p.d->settle());
+            CHECK(p.d->persist(p.d->compute(c, eh)) && p.d->settle() && p.tidy(6));
+            const int eb = p.d->compute(b, ea);
+            gate->hold = true;
+            CHECK(p.d->persist(eb));
+            CHECK(p.d->wait([&] { return p.d->entries[eb].job == 0 && gate->waits; }));  // copied, and not yet stored
+            CHECK(p.d->me->tier.forget(plus(b, 5, 7), {}).size() == 2);
+            for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
+            CHECK(p.d->restore(b) == -1);
+            gate->hold = false;
+            CHECK(p.d->settle());
+            CHECK(p.d->n_stored == 3 && p.d->n_not_stored == 1, "%d stored, %d not", p.d->n_stored, p.d->n_not_stored);
+            TierStats s = p.d->me->tier.stats();
+            CHECK(s.checkpoints == 1 && s.segments == 2 && s.write_failures == 0);
+            CHECK(p.tidy(3));
+            CHECK(p.d->restore(c) >= 0 && p.d->settle() && p.d->n_restored == 1);
+            // The same text again, with pages of its own
+            CHECK(p.d->persist(p.d->compute(a)) && p.d->settle());
+            CHECK(p.d->me->tier.stats().segments == 3 && p.tidy(5));
+            for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
+            CHECK(p.d->restore(a) >= 0 && p.d->settle() && p.d->n_restored == 2);
+            CHECK(p.d->me->tier.index_.check().empty());
+            p.verify();
+            // The last thing before the end
+            CHECK(p.d->me->tier.forget(a, {}).size() == 1);
+            p.restart();
+            CHECK(p.d->restore(a) == -1 && p.d->restore(c) >= 0 && p.d->settle() && p.tidy(3));
+            p.verify();
+        }
+    }
+}
+
 // Random work with small budgets, damaged files and cancels. Every restore is compared byte for byte.
 static void soak(int seconds, unsigned seed) {
     std::mt19937 rng(seed);
@@ -990,6 +1038,8 @@ static void soak(int seconds, unsigned seed) {
                 p.verify();
                 restored += p.d->n_restored; failed += p.d->n_failed; stored += p.d->n_stored; shared += p.d->shared;
                 p.restart();
+            } else if (act == 19) {
+                p.d->me->tier.forget(talks[rng() % talks.size()], {});
             }
             p.d->events();
             CHECK(p.d->off == 0);
@@ -1213,6 +1263,7 @@ int main(int argc, char** argv) {
     part("refusals", refusals);
     part("strangers", strangers);
     part("damaged meanwhile", damaged_meanwhile);
+    part("forgotten", forgotten);
     part("power loss", [&] { power_loss(scale > 1 ? 1 : 5); });
     part("soak", [&] { for (unsigned s = 1; s <= 3; ++s) soak(2 * scale, s); });
     std::printf(fails ? "test_af_session_tier: %d FAILED\n" : "test_af_session_tier: ok\n", fails);

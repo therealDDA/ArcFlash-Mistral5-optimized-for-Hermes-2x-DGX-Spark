@@ -46,6 +46,7 @@ scenarios with `-s`.
 | `copy` * | repeated text, greedy and sampled | drafts copied from the prompt |
 | `yield` * | 3,400 tokens, and 60 tokens a moment later | a short request arriving while a long prompt is read |
 | `mix8` * | 8 at once, needs `-e '--slots 8'` | greedy, sampled, repeating and short lanes together, one of them past 2,048 tokens |
+| `nan` * | 11 in seven waves, five of them read token 4019; meant for `-M '--nan-token 4019'` | damaged lanes in every kind of decode step and at the first token: they end with `numeric_fault`, their neighbours go on, nothing of them is stored |
 
 Those with a star run only when named with `-s`. `-e '--gap 2'` changes the time between the requests of a wave, `-e '--serial'` sends them one
 after the other, which is the reference for a concurrent run. `boundary`, `long` and `chunks` find the prefix of the one before in the cache.
@@ -58,6 +59,16 @@ With `AF_SCRATCH_POISON` and `AF_SCRATCH_CANARY` it needs more again: 2,304 rows
 3,475 MB) with `-g 8`, `--slots 1 --max-seq-len 4096`, `NC_PREFILL_BF16_SHADOW=0 NC_FITQ2_OPTC_SHADOW=0 NC_FITQ2_PCA_U8_SHADOW=0`.
 
 Prompts are runs of the model's own next token chain with random jumps, so drafts are accepted and rejected.
+
+`--nan-token N` writes NaN into the embedding of token N and changes nothing else. The engine needs no hook for this. 4019 is the sixth token of
+the reply that `nan` asks for, and no neighbour has it in its text. The healthy model gives the reference. There the same reply is limited to six
+tokens, because a sampled neighbour gets other tokens in other batches:
+
+```bash
+tools/tinymodel/run_e2e.sh -s nan run nan.ref
+tools/tinymodel/run_e2e.sh -s nan -M '--nan-token 4019' run nan.bad
+tools/tinymodel/run_e2e.sh compare nan.ref nan.bad      # only the rows that read token 4019 may differ
+```
 
 ## The checkpoint
 
