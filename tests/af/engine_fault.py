@@ -39,7 +39,7 @@ def start(a, name):
     env.pop("AF_E2E_TAP", None)
     for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "900"), ("EMU_ON_ERROR", "continue")):   # as e2e.py run
         env.setdefault(k, v)
-    r = e2e.Ranks(SimpleNamespace(bin=a.bin, model=a.model, out=out, max_seq_len=16384, max_batch=2048, slots=4, mtp=3, no_pca=False), env)
+    r = e2e.Ranks(SimpleNamespace(bin=a.bin, model=a.model, out=out, max_seq_len=16384, max_batch=1024, slots=4, mtp=3, no_pca=False), env)
     print(f"  {name}: ready after {r.wait_ready(1800):.0f} s", flush=True)
     return r
 
