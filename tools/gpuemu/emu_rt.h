@@ -25,7 +25,7 @@ struct Thr; struct Warp; struct Cta;
 struct EmuGVar { const char* name; u64 size; u32 align; u32 is_const; const u8* init; u64 init_len; u8* addr; };
 
 struct EmuKernelInfo {
-    u32 abi; u32 flags;                 // flags bit0: run with hardware flush-to-zero (FPCR.FZ)
+    u32 abi; u32 flags;                 // bit 0: run with hardware flush-to-zero (FPCR.FZ), bit 1: polls or publishes flags in global memory
     const char* name;
     u32 nparams; const u32* param_off; const u32* param_size; u32 param_bytes;
     u32 static_shared; u32 dyn_shared_off; u32 has_dyn_shared;
@@ -38,7 +38,7 @@ struct EmuKernelInfo {
 enum : u8 { SM_UNINIT = 0, SM_INIT = 1, SM_PENDING = 2 };
 
 // ---- race shadow (only when kernels are compiled with EMU_RACE) ---------------------------------------
-struct RaceCell { u32 w_epoch; u16 w_tid; u16 w_wepoch; };   // per 4 shared bytes: last writer
+struct RaceCell { u32 w_epoch; u16 w_tid; u16 w_wepoch; u32 w_mask; };   // per 4 shared bytes: last writer and the bytes it wrote
 
 struct CpAsync { u32 dst; u16 size; u16 pc_hi; u32 pc; u32 group; const u8* src; u8 data[16]; };
 
@@ -54,6 +54,7 @@ struct Thr {                                 // one CUDA thread
     CpAsync* cp; u32 cp_n, cp_cap;           // pending cp.async operations
     u64 poll_a[8]; u64 poll_v[8]; u32 poll_i; u32 spins;
     u32 wsync_epoch;                         // number of warp-level synchronisations passed
+    u32 unfenced, unacquired; u64 unacq_a;                // EMU_RACE: PTX line of a global store no fence has covered yet, of a polled flag no fence has followed yet
 };
 
 struct WGrp { u32 arrived, mask, pc; void (*fn)(Warp*, u32, const void*); const void* aux; };
@@ -85,6 +86,7 @@ struct Cta {
     u64 rng;
     Cta* next;
     struct FootLine* foot;                   // EMU_ORDER: cache of 64 page bitmaps
+    u64 gkey; u32 coop, atomics;             // EMU_RACE: launch and CTA number for the global shadow, cooperative kernel, CTA has used a global atomic
 };
 struct FootLine { u64 page; u64* bits; };    // 4 KiB page, 1024 bits for words loaded and 1024 for words stored
 
@@ -108,6 +110,9 @@ void emu_cp_async(Thr*, u32 dst, u64 src, u32 size, u32 srcsize, u32 pc);
 void emu_cp_commit(Thr*);
 void emu_cp_wait(Thr*, u32 keep, u32 pc);
 void emu_race_check(Thr*, u32 addr, u32 size, u32 store, u32 pc);
+void emu_grace(Thr*, u64 addr, u32 size, const void* stored, u32 pc);
+void emu_unfenced(Thr*, u64 addr, u32 pc) EMU_COLD;
+void emu_flag_store(Thr*, u64 addr); bool emu_flag_other(Thr*, u64 addr);
 void emu_set_conditional(u64 handle, u32 value);
 int  emu_vprintf(Thr*, u64 fmt, u64 args);
 void emu_assertfail(Thr*, u64 msg, u64 file, u32 line, u64 func);
@@ -193,36 +198,54 @@ EMU_INL bool gcheck(Thr* t, u64 a, u32 n, u32 kind, u32 pc) {
 #endif
     return true;
 }
+#ifdef EMU_RACE
+#define EMU_GRACE(t, a, n, v, pc) emu_grace(t, a, n, v, pc)
+#define EMU_FLAG(t, a) do { if (t->c->coop) emu_flag_store(t, a); } while (0)
+#define EMU_PUBLISH(t, a, pc) do { if (EMU_UNLIKELY(t->unfenced) && t->c->coop) emu_unfenced(t, a, pc); } while (0)
+#else
+#define EMU_GRACE(t, a, n, v, pc) (void)0
+#define EMU_PUBLISH(t, a, pc) (void)0
+#define EMU_FLAG(t, a) (void)0
+#endif
 template <class T> EMU_INL T ldg(Thr* t, u64 a, u32 pc) {
     T v;
-    if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_LOAD, pc))) memcpy(&v, (const void*)a, sizeof(T));
-    else memset(&v, 0xA5, sizeof(T));
+    if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_LOAD, pc))) {
+        EMU_GRACE(t, a, sizeof(T), nullptr, pc); memcpy(&v, (const void*)a, sizeof(T));
+    } else memset(&v, 0xA5, sizeof(T));
     return v;
 }
 template <class T> EMU_INL void stg(Thr* t, u64 a, T v, u32 pc) {
-    if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_STORE, pc))) memcpy((void*)a, &v, sizeof(T));
+    if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_STORE, pc))) { EMU_GRACE(t, a, sizeof(T), &v, pc); memcpy((void*)a, &v, sizeof(T)); }
 }
 // Polling loads (.volatile, .cv, ld.acquire): single-copy atomic, never cached by the host compiler, and
-// they feed the spin detector so that a waiting fiber gives way to the thread it waits for.
-template <class T> EMU_INL T ldg_poll(Thr* t, u64 a, u32 pc, bool acq) {
+// they feed the spin detector so that a waiting fiber gives way to the thread it waits for. acq: 1 ld.acquire, 2 .cv
+template <class T> EMU_INL T ldg_poll(Thr* t, u64 a, u32 pc, int acq) {
     T v;
     if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_LOAD, pc))) {
-        if constexpr (sizeof(T) <= 8) v = acq ? __atomic_load_n((const T*)a, __ATOMIC_ACQUIRE) : __atomic_load_n((const T*)a, __ATOMIC_RELAXED);
+        if (acq == 2) EMU_GRACE(t, a, sizeof(T), nullptr, pc);
+        if constexpr (sizeof(T) <= 8) v = acq == 1 ? __atomic_load_n((const T*)a, __ATOMIC_ACQUIRE) : __atomic_load_n((const T*)a, __ATOMIC_RELAXED);
         else memcpy(&v, (const void*)a, sizeof(T));
     } else memset(&v, 0xA5, sizeof(T));
     u64 h = 0; memcpy(&h, &v, sizeof(T) < 8 ? sizeof(T) : 8);
+#ifdef EMU_RACE
+    if (acq != 1 && t->c->coop) {
+        bool seen = emu_flag_other(t, a); for (int i = 0; i < 8; i++) seen |= t->poll_a[i] == a && t->poll_v[i] != h;    // somebody else raised it, or it changed while this thread was waiting
+        if (seen) t->unacquired = pc + 1, t->unacq_a = a;
+    }
+#endif
     emu_poll(t, a, h, pc);
     return v;
 }
 template <class T> EMU_INL void stg_rel(Thr* t, u64 a, T v, u32 pc) {
-    if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_STORE, pc))) __atomic_store_n((T*)a, v, __ATOMIC_RELEASE);
+    if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_STORE, pc))) { __atomic_store_n((T*)a, v, __ATOMIC_RELEASE); EMU_FLAG(t, a); }
     t->c->progress++;
 }
 template <class T> EMU_INL void stg_rlx(Thr* t, u64 a, T v, u32 pc) {
-    if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_STORE, pc))) __atomic_store_n((T*)a, v, __ATOMIC_RELAXED);
+    EMU_PUBLISH(t, a, pc);
+    if (EMU_LIKELY(gcheck(t, a, sizeof(T), FK_STORE, pc))) { __atomic_store_n((T*)a, v, __ATOMIC_RELAXED); EMU_FLAG(t, a); }
     t->c->progress++;
 }
-EMU_INL void emu_fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+EMU_INL void emu_fence(Thr* t) { __atomic_thread_fence(__ATOMIC_SEQ_CST); t->unfenced = t->unacquired = 0; }
 
 // ---- shared memory --------------------------------------------------------------------------------------------
 template <class T> EMU_INL bool sinit(const u8* s) {
@@ -299,11 +322,13 @@ template <AtomOp O, class T> EMU_INL T aop(T o, T b, T c) {
     } else if constexpr (O == A_FMIN) return (T)U(__builtin_fminf(F((u32)o), F((u32)b)));
     else return (T)U(__builtin_fmaxf(F((u32)o), F((u32)b)));
 }
-template <AtomOp O, class T> EMU_INL T atomg(Thr* t, u64 a, T b, T c, u32 pc, bool poll = false) {
+template <AtomOp O, class T> EMU_INL T atomg(Thr* t, u64 a, T b, T c, u32 pc, bool poll = false, bool tells = false) {
     if (EMU_UNLIKELY(!gcheck(t, a, sizeof(T), FK_ATOM, pc))) return (T)0;
-    T o = __atomic_load_n((T*)a, __ATOMIC_RELAXED), n;
+    if (tells) EMU_PUBLISH(t, a, pc);
+    t->c->atomics = 1; T o = __atomic_load_n((T*)a, __ATOMIC_RELAXED), n;
     do { n = aop<O, T>(o, b, c); } while (!__atomic_compare_exchange_n((T*)a, &o, n, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     if (n != o) t->c->progress++;
+    EMU_FLAG(t, a);
     if (poll) emu_poll(t, a, (u64)o, pc);
     return o;
 }

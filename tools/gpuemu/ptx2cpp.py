@@ -79,6 +79,7 @@ class Entry:
         self.out = []
         self.maptext = []
         self.pc = 0
+        self.coop = False
         self.used_regs = set()
         self.soft_ftz = False
         self.call_params = {}
@@ -1001,13 +1002,15 @@ class Entry:
             raise Unsupported('ld.param from unknown symbol ' + a)
         a = self.addr(o[1], 'shared' if sp == 'shared' else sp)
         poll = q['volatile'] or q['cache'] == 'cv' or q['order'] == 'acquire' or q['order'] == 'relaxed'
+        if sp == 'global' and (q['volatile'] or q['order']):
+            self.coop = True
         fn = {'global': 'ldg', 'const': 'ldg', 'shared': 'lds', 'generic': 'ldx', 'local': 'ldl'}[sp]
         tail = ''
         if poll:
             if sp == 'generic':
                 raise Unsupported('polling load through a generic address: ' + opc)
             if sp in ('global', 'const'):
-                fn, tail = 'ldg_poll', ', %d' % (q['order'] == 'acquire')
+                fn, tail = 'ldg_poll', ', %d' % (1 if q['order'] == 'acquire' else 2 if q['cache'] == 'cv' and not q['volatile'] and not q['order'] else 0)
             elif sp == 'shared':
                 fn = 'lds_poll'
         tot = n * nv
@@ -1051,6 +1054,7 @@ class Entry:
         fn = {'global': 'stg', 'shared': 'sts', 'generic': 'stx', 'local': 'stl'}[sp]
         if q['order'] in ('release', 'relaxed') or q['volatile']:
             if sp == 'global':
+                self.coop = True
                 fn = 'stg_rel' if q['order'] == 'release' else 'stg_rlx'
             elif sp != 'shared':
                 raise Unsupported(opc)
@@ -1068,6 +1072,37 @@ class Entry:
 
     ATOM = {'add': 'A_ADD', 'and': 'A_AND', 'or': 'A_OR', 'xor': 'A_XOR', 'min': 'A_MIN', 'max': 'A_MAX', 'exch': 'A_EXCH',
             'inc': 'A_INC', 'dec': 'A_DEC', 'cas': 'A_CAS'}
+
+    @staticmethod
+    def slot_atoms(stmts):
+        """Numbers of the global atomics whose result becomes part of an address (the thread has taken a slot in a list). The other ones
+        that somebody looks at count arrivals: whoever comes last goes on, so they need a fence in front of them like a flag does."""
+        names = re.compile(r'%[\w$]+')
+        flow, addr, todo = {}, set(), []
+        for i, (_, _, opc, ops) in enumerate(stmts):
+            q = opc.split('.')
+            if q[0] in ('ld', 'st', 'atom', 'red', 'cp', 'prefetch'):
+                for o in ops:
+                    if o.startswith('['):
+                        addr.update(names.findall(o))
+                if q[0] == 'atom' and 'global' in q:
+                    todo.append((i, names.findall(ops[0])))
+            elif len(ops) > 1 and q[0] not in ('setp', 'call', 'bar', 'mma'):
+                dst = names.findall(ops[0])
+                for o in ops[1:]:
+                    for x in names.findall(o):
+                        flow.setdefault(x, set()).update(dst)
+        out = set()
+        for i, start in todo:
+            seen, work = set(start), list(start)
+            while work:
+                for y in flow.get(work.pop(), ()):
+                    if y not in seen:
+                        seen.add(y)
+                        work.append(y)
+            if not start or seen & addr:
+                out.add(i)
+        return out
 
     def op_atom(self, opc, m, o, red=False):
         typ = m.pop()
@@ -1094,7 +1129,7 @@ class Entry:
         b = self.isrc(o[2], 'b%d' % n)
         c = self.isrc(o[3], 'b%d' % n) if k == 'cas' else '0'
         fn = {'global': 'atomg', 'shared': 'atoms', 'generic': 'atomx'}[sp]
-        poll = ', %s' % ('true' if k in ('cas', 'exch') and not red else 'false') if sp == 'global' else ''
+        poll = ', %s, %s' % ('true' if k in ('cas', 'exch') and not red else 'false', 'false' if red or self.pc in self.slots else 'true') if sp == 'global' else ''
         return self.set(o[0], '%s<%s, %s>(t, %s, (%s)%s, (%s)%s, %d%s)' % (fn, A, ct, a, ct, b, ct, c, self.pc, poll), 'b%d' % n)
 
     def op_red(self, opc, m, o):
@@ -1107,10 +1142,10 @@ class Entry:
         return self.set(o[0], '0', 'b64')
 
     def op_membar(self, opc, m, o):
-        return 'emu_fence();'
+        return 'emu_fence(t);'
 
     def op_fence(self, opc, m, o):
-        return 'emu_fence();'
+        return 'emu_fence(t);'
 
     # ---- control ---------------------------------------------------------------------------------------------------
     def op_bra(self, opc, m, o):
@@ -1435,6 +1470,7 @@ class Entry:
             seq.append(rec)
         self.dyn_off = align_up(self.sh_off, max([16] + list(self.dyn.values())))
         self.infer(stmts)
+        self.slots = self.slot_atoms(stmts)
         # f32 flush-to-zero policy (see emu_rt.h)
         need_soft = False
         for _, _, opc, _ in stmts:
@@ -1538,7 +1574,7 @@ class Entry:
         o.append('static const u32 po[] = {%s0};' % ''.join('%d, ' % p[0] for p in self.param_list))
         o.append('static const u32 ps[] = {%s0};' % ''.join('%d, ' % p[1] for p in self.param_list))
         o.append('extern "C" __attribute__((visibility("default"))) const EmuKernelInfo emu_info = {EMU_ABI, %d, "%s", %d, po, ps, %d, %d, %d, %d, %d, %d, %d, emu_gvars, %d, emu_entry};' % (
-            0 if self.soft_ftz else 1, self.name, len(self.param_list), self.param_bytes, self.sh_off, self.dyn_off,
+            (0 if self.soft_ftz else 1) | (2 if self.coop else 0), self.name, len(self.param_list), self.param_bytes, self.sh_off, self.dyn_off,
             1 if self.dyn else 0, A.get('maxntid', 0), A.get('minnctapersm', 0), self.pc, len(gv)))
         return '\n'.join(o) + '\n'
 

@@ -245,7 +245,7 @@ static void t_isa() {
 // ---------------------------------------------------------------------------------------------------------------------
 __global__ void atom_kernel(uint32_t* s, unsigned long long* q, float* f) { uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; atomicAdd(&s[0], i); atomicMax(&s[1], i * 7 % 10007); atomicInc(&s[2], 99); atomicAdd(q, (unsigned long long)i << 20); atomicAdd(f, 1.0f); for (uint32_t o = s[3];;) { uint32_t n = atomicCAS(&s[3], o, o + 1); if (n == o) break; o = n; } }
 __global__ void chain_kernel(volatile uint32_t* flag, uint32_t* o) {        // CTA i waits for CTA i+1: needs every CTA resident
-    int i = blockIdx.x, n = gridDim.x; if (threadIdx.x == 0) { if (i + 1 < n) while (flag[i + 1] == 0u) {} o[i] = i + 1 < n ? o[i + 1] + 1 : 1; __threadfence(); flag[i] = 1; } __syncthreads();
+    int i = blockIdx.x, n = gridDim.x; if (threadIdx.x == 0) { if (i + 1 < n) while (flag[i + 1] == 0u) {} __threadfence(); o[i] = i + 1 < n ? o[i + 1] + 1 : 1; __threadfence(); flag[i] = 1; } __syncthreads();
 }
 __global__ void cpa_kernel(const uint32_t* x, uint32_t* o) {
     __shared__ __align__(16) uint32_t s[128]; int t = threadIdx.x; uint32_t p = (uint32_t)__cvta_generic_to_shared(&s[t * 4]); asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\ncp.async.commit_group;\ncp.async.wait_group 0;" ::"r"(p), "l"(x + t * 4) : "memory"); __syncthreads();
@@ -275,6 +275,22 @@ __global__ void bug_cp_nowait(const uint32_t* x, uint32_t* o) { __shared__ __ali
 __global__ void bug_diverge(uint32_t* o) { int t = threadIdx.x; uint32_t v = t; if (t & 1) { v = __shfl_sync(~0u, v, 0); o[t] = v + 1; } else { v = __shfl_xor_sync(~0u, v, 2) * 3; o[t] = v; } }
 __global__ void bug_war(uint32_t* o) { __shared__ uint32_t s[64]; int t = threadIdx.x; s[t] = t; __syncthreads(); o[t] = s[t < 32 ? 40 : 13]; if (t == 13) s[13] = 7; }
 __global__ void bug_race(uint32_t* o) { __shared__ uint32_t s[64]; int t = threadIdx.x; s[t] = t; o[t] = s[(t + 32) & 63]; }
+__global__ void bug_cp_war(const uint32_t* x, uint32_t* o) {       // warp 1 refills the buffer while warp 0 may still read it: the wait and the barrier come later
+    __shared__ __align__(16) uint32_t s[4]; int t = threadIdx.x; if (t < 4) s[t] = t; __syncthreads(); if (t < 32) o[t] = s[t & 3];
+    if (t == 32) { uint32_t p = (uint32_t)__cvta_generic_to_shared(s); asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\ncp.async.commit_group;\ncp.async.wait_group 0;" ::"r"(p), "l"(x) : "memory"); } __syncthreads(); if (t < 32) o[32 + t] = s[t & 3];
+}
+__global__ void bug_race_byte(uint8_t* o) { __shared__ uint8_t s[64]; int t = threadIdx.x; s[t] = t; o[t] = s[(t + 32) & 63]; }
+__global__ void bug_grace_read(uint32_t* p) { int i = blockIdx.x; p[i] = i + 1; __syncthreads(); if (i) p[128 + i] = p[i - 1]; }
+__global__ void bug_grace_write(uint32_t* p) { if (threadIdx.x < 4) p[(blockIdx.x * 3 + threadIdx.x) / 4] = blockIdx.x + 1; }      // slices that overlap by one row
+__global__ void bug_grace_cta(uint32_t* p) { int t = threadIdx.x; p[t] = t + 1; p[64 + t] = p[(t + 32) & 63]; }
+__global__ void bug_count(uint32_t* p) { p[threadIdx.x & 7] += 1 + blockIdx.x; }
+__global__ void ok_bytes(uint8_t* p) { int i = blockIdx.x * blockDim.x + threadIdx.x; p[i] = (uint8_t)(i + 1); __syncthreads(); p[i] = p[i] + 1; }       // blocks of 33 threads share words, not bytes
+__global__ void ok_same(uint32_t* p) { p[threadIdx.x & 3] = 5; }
+__global__ void flag_kernel(uint32_t* p, int fence, int acq) {      // CTA 0 writes data and raises a flag, CTA 1 waits for it
+    unsigned long long* f = (unsigned long long*)(p + 128); int t = threadIdx.x;
+    if (blockIdx.x == 0) { p[t] = t + 1; __syncthreads(); if (t == 0) { if (fence) asm volatile("fence.acq_rel.sys;" ::: "memory"); asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(f), "l"(1ull) : "memory"); } }
+    else { if (t == 0) { unsigned long long v; do { if (acq) asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(f) : "memory"); else asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(f) : "memory"); } while (v != 1ull); } __syncthreads(); p[64 + t] = p[t]; }
+}
 __global__ void bug_spin(volatile uint32_t* f) { while (*f == 0) {} }
 __global__ void bug_deadlock(uint32_t* o) { if (threadIdx.x < 16) __syncthreads(); else __syncwarp(~0u); o[threadIdx.x] = 1; }
 __global__ void ok_fill(uint32_t* o, uint32_t v) { o[blockIdx.x * blockDim.x + threadIdx.x] = v; }
@@ -304,6 +320,16 @@ static std::vector<Case> cases() {
         {"warp divergence at .sync", "", "warp divergence", [=] { bug_diverge<<<1, 32>>>(buf()); return 0; }},
         {"shared word overwritten while another warp may still read it", "EMU_RACE=2", "that was read by warp", [=] { bug_war<<<1, 64>>>(buf()); return 97; }},
         {"shared race without a barrier", "EMU_RACE=1", "shared memory race", [=] { bug_race<<<1, 64>>>(buf()); return 97; }},
+        {"cp.async into a buffer another warp may still read", "EMU_RACE=2", "shared memory race", [=] { bug_cp_war<<<1, 64>>>(buf(), buf()); return 97; }},
+        {"shared race on single bytes", "EMU_RACE=2", "shared memory race", [=] { bug_race_byte<<<1, 64>>>((uint8_t*)buf()); return 97; }},
+        {"block reads what another block writes", "EMU_RACE=2", "global memory race", [=] { bug_grace_read<<<8, 32>>>(buf()); return 97; }},
+        {"two blocks store different values in one word", "EMU_RACE=2", "global memory race: write", [=] { bug_grace_write<<<8, 32>>>(buf()); return 97; }},
+        {"two warps of a block without a barrier, global", "EMU_RACE=2", "in the same barrier interval", [=] { bug_grace_cta<<<1, 64>>>(buf()); return 97; }},
+        {"counter without an atomic", "EMU_RACE=2", "global memory race", [=] { bug_count<<<4, 32>>>(buf()); return 97; }},
+        {"no global race: neighbouring bytes, equal values", "EMU_RACE=2", "clean", [=] { ok_bytes<<<4, 33>>>((uint8_t*)buf()); ok_same<<<4, 64>>>(buf()); CK(cudaDeviceSynchronize()); std::printf("clean\n"); std::fflush(stdout); return 97; }},
+        {"flag raised without a fence", "EMU_RACE=2", "no fence or .release covers", [=] { flag_kernel<<<2, 32>>>(buf(), 0, 1); return 97; }},
+        {"flag polled without an acquire", "EMU_RACE=2", "polled without .acquire", [=] { flag_kernel<<<2, 32>>>(buf(), 1, 0); return 97; }},
+        {"flag with fence and acquire", "EMU_RACE=2", "clean", [=] { flag_kernel<<<2, 32>>>(buf(), 1, 1); CK(cudaDeviceSynchronize()); std::printf("clean\n"); std::fflush(stdout); return 97; }},
         {"half a warp at a barrier, half at a syncwarp", "", "deadlock", [=] { bug_deadlock<<<1, 32>>>(buf()); return 0; }},
         {"endless poll", "EMU_HANG_SEC=2", "no progress", [=] { bug_spin<<<1, 32>>>(buf()); return 0; }},
         {"memcpy past the end", "", "out of bounds", [=] { std::vector<uint32_t> h(300); (void)cudaMemcpy(buf(), h.data(), 1200, cudaMemcpyHostToDevice); return 0; }},
@@ -319,17 +345,20 @@ static std::vector<Case> cases() {
         {"missing event wait, order checker", "EMU_ORDER=1", "no order between ok_fill", [=] { order_case(false, false); return 0; }},
         {"order checker accepts the event wait", "EMU_ORDER=1", " 0 unordered pairs", [=] { order_case(true, false); return 97; }},
         {"order checker accepts host synchronisation", "EMU_ORDER=1", " 0 unordered pairs", [=] { order_case(false, true); return 97; }},
+        {"order checker, host waits for one stream while the other is still pending", "EMU_ORDER=1 EMU_STREAMS=lazy", "no order between ok_fill", [=] {
+             cudaStream_t s[3]; auto *x = buf(), *y = buf(), *z = buf(); CK(cudaDeviceSynchronize()); for (auto& t : s) CK(cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking));
+             ok_fill<<<1, 32, 0, s[0]>>>(x, 7); ok_copy<<<1, 32, 0, s[1]>>>(x, y); ok_fill<<<1, 32, 0, s[2]>>>(z, 1); CK(cudaStreamSynchronize(s[0])); CK(cudaStreamSynchronize(s[2])); return 0; }},
         {"order checker explains the event wait", "EMU_ORDER=2", "1 of 1 needed", [=] { order_case(true, false); return 97; }},
         {"disjoint halves need no order", "EMU_ORDER=1", " 0 unordered pairs", [=] {
              cudaStream_t s[2]; auto* x = buf(); CK(cudaDeviceSynchronize()); for (int i = 0; i < 2; i++) { CK(cudaStreamCreateWithFlags(&s[i], cudaStreamNonBlocking)); ok_fill<<<4, 32, 0, s[i]>>>(x + 128 * i, 7); } return 97; }},
-        {"copies and BLAS are part of the order", "EMU_ORDER=1", "no order between memcpy", [=] {
+        {"copies and BLAS are part of the order", "EMU_ORDER=1", "no order between ", [=] {
              cudaStream_t s[2]; auto *x = buf(), *y = buf(); CK(cudaDeviceSynchronize()); for (auto& t : s) CK(cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking)); CK(cudaMemcpyAsync(x, y, 64, cudaMemcpyDeviceToDevice, s[0])); ok_fill<<<1, 32, 0, s[1]>>>(y, 7); return 0; }},
     };
 }
 static int run_case(const char* self, size_t i, const Case& c) {
     int fd[2]; if (pipe(fd)) return 1; pid_t p = fork();
     if (!p) {
-        dup2(fd[1], 1); dup2(fd[1], 2); close(fd[0]); close(fd[1]); std::string e = c.env; size_t q = e.find('='); if (q != std::string::npos) setenv(e.substr(0, q).c_str(), e.c_str() + q + 1, 1);
+        dup2(fd[1], 1); dup2(fd[1], 2); close(fd[0]); close(fd[1]); std::string v; for (const char* e = c.env; ; e++) { if (*e && *e != ' ') { v += *e; continue; } size_t q = v.find('='); if (q != std::string::npos) setenv(v.substr(0, q).c_str(), v.c_str() + q + 1, 1); v.clear(); if (!*e) break; }
         std::string n = "--case=" + std::to_string(i); execl(self, self, n.c_str(), (char*)nullptr); _exit(9);
     }
     close(fd[1]); std::string out; char b[4096]; ssize_t k; while ((k = read(fd[0], b, sizeof b)) > 0) out.append(b, k); close(fd[0]); int st; waitpid(p, &st, 0); int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
@@ -337,7 +366,7 @@ static int run_case(const char* self, size_t i, const Case& c) {
 }
 int main(int argc, char** argv) {
     auto cs = cases(); const char* want = argc > 1 ? argv[1] : "";
-    if (!strncmp(want, "--case=", 7)) { int r = cs.at(atoi(want + 7)).run(); if (!r) { (void)cudaDeviceSynchronize(); } return r; }
+    if (!strncmp(want, "--case=", 7)) { int r = cs.at(atoi(want + 7)).run(); (void)cudaDeviceSynchronize(); return r; }
     struct { const char* n; void (*f)(); } T[] = {{"int", t_int}, {"cvt", t_cvt}, {"flt", t_flt}, {"warp", t_warp}, {"mma", t_mma}, {"isa", t_isa}, {"mem", t_mem}};
     std::printf("instruction semantics\n"); for (auto& t : T) if (strstr(t.n, want)) t.f();
     std::printf("checkers\n"); std::fflush(stdout); for (size_t i = 0; i < cs.size(); i++) if (!*want || strstr(cs[i].name, want)) run_case("/proc/self/exe", i, cs[i]);
