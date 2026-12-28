@@ -15,7 +15,8 @@
 // Each arm runs warm first, then control and variant alternate A B B A. `spread` is the distance from the 10th to the 90th percentile
 // of the samples, the larger one of both arms. A difference inside the spread is "not shown". Before the timing the outputs are compared:
 // control against control, then every variant against control. Some upstream kernels add floats in the order of their atomics. If
-// the control does not repeat its own bits, that is said, and it is no finding about the knob.
+// the control does not repeat its own bits, that is said, and it is no finding about the knob, unless the variant is off by more than
+// ten times as much ("control varies far LESS", which needs a look but does not fail the run).
 //
 // What this is not: weights, activations and routing are random, so top-k positions are spread over the whole history and expert skew is
 // an assumption (lognormal, sigma 1). The engine overlaps some of these layers on two streams and with RDMA, here each one runs alone.
@@ -337,7 +338,7 @@ void print_head() {
 void report(const std::string& part, const Case& c, const Variant* v, const std::vector<double>& ctl, const std::vector<double>& ms,
             const std::string& bits, uint64_t words, double err) {
     const double a = median(ctl), b = median(ms), gain = 100.0 * (b - a) / std::max(a, 1e-9), sp = v ? std::max(spread(ctl), spread(ms)) : spread(ms);
-    const char* verdict = !v ? "" : std::fabs(gain) <= sp ? "not shown" : gain < 0 ? "faster" : "slower";
+    const char* verdict = !v ? "" : g_emu ? "emulated" : std::fabs(gain) <= sp ? "not shown" : gain < 0 ? "faster" : "slower";
     char rel[24] = "", rate[24] = "";
     if (v) std::snprintf(rel, sizeof rel, "%+.2f%%", gain);
     if (c.bytes > 0) std::snprintf(rate, sizeof rate, "%.1f", c.bytes / 1e6 / std::max(b, 1e-9));
@@ -427,7 +428,7 @@ void measure(const std::string& part, const Case& c) {
         const int n = s.rows ? std::snprintf(t, sizeof t, "%llu words, %u top-k sets differ, max err %.1e", static_cast<unsigned long long>(s.words), s.rows, s.err)
                              : std::snprintf(t, sizeof t, "%llu words differ, max err %.1e", static_cast<unsigned long long>(s.words), s.err);
         if (!v) std::snprintf(t + n, sizeof t - n, " between two control runs");
-        else if (!repeats) std::snprintf(t + n, sizeof t - n, ", control varies too");
+        else if (!repeats) std::snprintf(t + n, sizeof t - n, s.err > 10.0 * seen[0].err || s.rows > seen[0].rows ? ", control varies far LESS" : ", control varies too");
         else std::snprintf(t + n, sizeof t - n, " (%s)%s", class_name(numerics(*v)), numerics(*v) == AfNum::SAME_BITS ? " WRONG" : "");
         if (v && repeats && numerics(*v) == AfNum::SAME_BITS) ++g_wrong;
         return t;
@@ -598,6 +599,7 @@ void part_experts() {
         Case c;
         c.name = std::string("experts ") + kind + (H == g_dim.H ? "" : " width " + std::to_string(H));
         c.rows = T; c.x = H; c.graph = T <= 32; c.vars = expert_variants(T);
+        if (g_opt.tiny && T > 32 && c.vars.size() > 1 && (kind[0] == 'f' || H != g_dim.H)) c.vars.erase(c.vars.begin(), c.vars.end() - 1);
         c.bytes = 2.0 * uniq * (H / 16.0) * (L / 16.0) * 112 + 2.0 * T * 10 * H + T * 10.0 * L * (T >= 256 ? 1.29 : 0.0) + 2.0 * T * L;
         const bool defer = T >= 512;                                             // NC_FITQ2_OVERLAP_RED_SH: the reduction moves to the RDMA stream
         c.run = [=] {
@@ -1120,6 +1122,7 @@ void projection() {
     const std::vector<Part> parts = {{"GDP convolution and scan", N_GDP}, {"GDP gate, norm and wo", N_GDP}, {"wide write, GDP projections", N_GDP}, {"wide write, SMQA projections", N_SMQA},
         {"DSA index, history", N_SMQA}, {"sparse attention, history", N_SMQA}, {"router and routed_down", N_MOE}, {"experts skewed", N_MOE}, {"expert output reduction", N_MOE},
         {"routed_up", N_MOE}, {"shared expert pair", N_MOE}, {"dense FFN pair", N_DENSE}};
+    if (std::none_of(g_records.begin(), g_records.end(), [&](const Record& r) { return r.rows == T; })) return;
     std::printf("\n%sPROJECTION, not a measurement: time per layer x layers of the 52 block pattern x %d chunks of %d rows = a prompt of %d tokens on one rank.\n"
                 "Leaves out RDMA, drafter, embedding and first token, and adds up layers that the engine partly runs side by side. Expert layers count with\n"
                 "their real widths and the skewed routing, attention with the history of each chunk, both linear between the measured points.\n",
