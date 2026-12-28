@@ -15,6 +15,7 @@
 #include "af_knobs.h"
 #include "af_strict_sums.cuh"
 #include "nc_kernels.cuh"
+#include "nc_rdma.h"
 
 #include <algorithm>
 #include <cmath>
@@ -83,7 +84,7 @@ void put(Out& o, const float* p, size_t n) { const auto v = host(p, n); o.num.in
 void put(Out& o, const __nv_bfloat16* p, size_t n) { for (const auto& x : host(p, n)) o.num.push_back(__bfloat162float(x)); }
 
 struct Case {
-    std::string name;                    // family, a blank, details
+    std::string name;                    // family, a blank, details. Lists come from the DSA and from the draft candidates
     bool        orderly;                 // upstream repeats itself here: must be equal with the switch off too
     bool        graph;                   // the engine captures this one
     std::function<void()> prepare;
@@ -333,6 +334,56 @@ void dsa_cases() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Draft candidates of one rank without the PCA head: every column that passes min_p, or the first ones when there are too many
+// ---------------------------------------------------------------------------------------------------------------------
+void draft_cases() {
+    constexpr int B = 4, COLS = 9001, COL0 = 9001;               // the last 256 columns are not complete
+    auto h = floats(static_cast<size_t>(B) * COLS, -8.0f, 8.0f);
+    std::vector<float> top(static_cast<size_t>(B) * PARALLEL_VERIFY_TILES, -1e9f);
+    std::vector<DraftLaneDesc> desc(B);
+    for (int b = 0; b < B; ++b) {
+        top[static_cast<size_t>(b) * PARALLEL_VERIFY_TILES] = *std::max_element(h.begin() + b * COLS, h.begin() + (b + 1) * COLS);
+        desc[b].prop_slot = 4 * b; desc[b].temperature = 0.8f; desc[b].min_p = b == 1 ? 0.0f : 0.02f; desc[b].greedy = b == 2;
+    }
+    auto* logits = dev(h);
+    auto* d_top = dev(top);
+    auto* d_desc = dev(desc);
+    for (int cap : {64, 4096}) {
+        auto* pairs = dev<RdmaSparsePair>(static_cast<size_t>(B) * cap);
+        auto* cnt = dev<int32_t>(B);
+        auto* slot = dev<int32_t>(B);
+        g_cases.push_back({"draft candidates, " + std::to_string(cap) + " places", false, true, [=] {
+            NC_CUDA_CHECK(cudaMemset(pairs, 0, static_cast<size_t>(B) * cap * sizeof(RdmaSparsePair)));
+            NC_CUDA_CHECK(cudaMemset(cnt, 0x5A, B * 4));
+        }, [=] {
+            launch_dist_draft_local_compact(logits, B, COLS, COL0, cap, d_desc, d_top, pairs, cnt, slot, g_s);
+        }, [=] {
+            Out o;
+            o.list = host(cnt, B);
+            for (int32_t s : host(slot, B)) o.list.push_back(s);
+            for (const RdmaSparsePair& p : host(pairs, static_cast<size_t>(B) * cap)) { int32_t v[2]; std::memcpy(v, &p, 8); o.list.insert(o.list.end(), v, v + 2); }
+            return o;
+        }, [=] {
+            std::vector<int32_t> n(B, 0), v(static_cast<size_t>(B) * cap * 2, 0), slots;
+            for (int b = 0; b < B; ++b) {
+                slots.push_back(desc[b].greedy ? -1 : desc[b].prop_slot);
+                const double cut = desc[b].min_p > 0 ? top[static_cast<size_t>(b) * PARALLEL_VERIFY_TILES] + static_cast<double>(desc[b].temperature) * std::log(static_cast<double>(desc[b].min_p)) : -1e300;
+                for (int c = 0; c < COLS && !desc[b].greedy; ++c) {
+                    const float x = h[static_cast<size_t>(b) * COLS + c];
+                    if (x < cut) continue;
+                    const RdmaSparsePair p{COL0 + c, x};
+                    if (n[b] < cap) std::memcpy(&v[(static_cast<size_t>(b) * cap + n[b]) * 2], &p, 8);
+                    ++n[b];
+                }
+            }
+            n.insert(n.end(), slots.begin(), slots.end());
+            n.insert(n.end(), v.begin(), v.end());
+            return n;
+        }});
+    }
+}
+
 void setup() {
     NC_CUDA_CHECK(cudaStreamCreate(&g_s));
     warmup_fitq_workspace();
@@ -340,6 +391,7 @@ void setup() {
     ffn_cases();
     moe_cases();
     dsa_cases();
+    draft_cases();
     sync();
 }
 

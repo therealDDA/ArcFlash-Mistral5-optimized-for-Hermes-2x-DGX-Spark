@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "nc_rdma.h"
 #include "af_knobs.h"
+#include "af_strict_sums.cuh"
 
 #include <cmath>
 #include <cuda_bf16.h>
@@ -4240,6 +4241,12 @@ void launch_dist_draft_local_compact(
     cudaStream_t stream)
 {
     if (B_d <= 0) return;
+    // [AF:AF_STRICT_SUMS] upstream keeps the first max_local_k candidates that arrive
+    if (af_strict()) {
+        af_strict_draft_pairs(logits_local_f32, B_d, cols_local, global_col_offset, max_local_k, d_draft_descs, tile_max,
+                              out_local_pairs, out_local_cnts, out_row_prop_slots, stream);
+        return;
+    } // [/AF]
     cudaMemsetAsync(out_local_cnts, 0, static_cast<size_t>(B_d) * sizeof(int32_t), stream);
     dim3 g(32, B_d);
     dist_draft_local_compact_kernel<<<g, 256, 0, stream>>>(
