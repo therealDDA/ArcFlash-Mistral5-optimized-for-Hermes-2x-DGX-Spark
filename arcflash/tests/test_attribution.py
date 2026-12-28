@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import af_config as C  # noqa: E402
 
 BASE = "8300e537c9aa4bb173a377a2aa1d9ed9573b34b1"
+TAKEN = ("925c24e",)      # pull request 42 of upstream, see CREDITS.md
 MARK = "Modified for ArcFlash"
 CODE = (".cu", ".cuh", ".cpp", ".c", ".h", ".py", ".sh", ".def")
 NEVER = re.compile(r"^(README\.md|CHANGELOG\.md|LICENSE|start.*\.sh|stop.*\.sh|start\.bat|scripts/.*|docker/.*|assets/.*|tests/.*\.py)$")
@@ -92,6 +93,12 @@ class Upstream(unittest.TestCase):
         # The newest upstream state that is part of this branch
         self.base = (git("merge-base", "HEAD", "mia/main") or BASE).strip()
         self.changed = [line.split("\t") for line in git("diff", "--name-status", "--no-renames", self.base, "--").splitlines()]
+        # Not ours: files that are still as a pull request of upstream left them, taken in before upstream merged it
+        for commit in TAKEN:
+            if git("merge-base", "--is-ancestor", commit, "HEAD") is not None:
+                ours = set(git("diff", "--name-only", commit, "--").splitlines())
+                theirs = set(git("show", "--name-only", "--format=", commit).splitlines())
+                self.changed = [(s, p) for s, p in self.changed if p in ours or p not in theirs]
 
     def test_modified_files_say_so(self):
         missing = [p for s, p in self.changed if s == "M" and p.endswith(CODE) and MARK not in "\n".join(read(p).splitlines()[:60])]
