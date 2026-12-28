@@ -43,13 +43,13 @@ AF_PROFILE=turbo
 #AF_OTHER_NAME=deepseek
 #AF_OTHER_MODEL_ID=DeepSeek-V4.1-Flash-1214
 #AF_OTHER_HEALTH=http://127.0.0.1:8888/health
-#AF_OTHER_START='cd ~/ArcFlash-v150-final && PREPARE=0 ./start.sh'
-#AF_OTHER_STOP='cd ~/ArcFlash-v150-final && ./stop.sh'
+#AF_OTHER_START='cd ~/ArcFlash-v160-final && ./start.sh'
+#AF_OTHER_STOP='cd ~/ArcFlash-v160-final && ./stop.sh'
 #AF_OTHER_CONTAINERS='dsv41-1017-exl3-tf dsv41-vision'
 #AF_OTHER_IMAGES=''                                # as docker ps shows them while it runs
 
 # Everything it needs to start: the start script and the folders with its weights, on this machine and on rank 1.
-#AF_OTHER_FILES="$HOME/ArcFlash-v150-final/start.sh:$HOME/.cache/dsv41-tensorfold"
+#AF_OTHER_FILES="$HOME/ArcFlash-v160-final/start.sh:$HOME/.cache/dsv41-tensorfold"
 #AF_OTHER_WORKER_FILES="$HOME/.cache/dsv41-tensorfold"
 
 # If a unit, a timer or a watchdog starts it: how to pause that until the next boot (stop, never disable), and how to resume it. If the unit

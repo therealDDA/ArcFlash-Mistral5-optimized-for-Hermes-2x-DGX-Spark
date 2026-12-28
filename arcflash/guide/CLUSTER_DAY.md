@@ -36,8 +36,8 @@ Paste this into every new shell. Adapt the first three lines.
 
 ```bash
 W=user@spark-2                                    # rank 1, as in arcflash/local.sh
-OLD_START="cd ~/ArcFlash-v150-final && PREPARE=0 ./start.sh"       # the command that starts the other model, AF_OTHER_START of arcflash/local.sh
-OLD_STOP="cd ~/ArcFlash-v150-final && ./stop.sh"                   # and stops it, AF_OTHER_STOP
+OLD_START="cd ~/ArcFlash-v160-final && ./start.sh"                 # the command that starts the other model, AF_OTHER_START of arcflash/local.sh
+OLD_STOP="cd ~/ArcFlash-v160-final && ./stop.sh"                   # and stops it, AF_OTHER_STOP
 OLD_URL=http://127.0.0.1:8888                     # where it answers
 DAY=~/cluster-day; mkdir -p "$DAY"
 AB="python3 arcflash/bench/ab.py"
