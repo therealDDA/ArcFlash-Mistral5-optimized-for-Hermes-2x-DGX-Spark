@@ -1,3 +1,4 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "af_seq_trunk.h"   // [AF:SEQ_TRUNK] [/AF]
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -258,6 +260,13 @@ private:
         int slot_idx,
         bool defer_allreduce = false,
         bool precomputed_qkv = false);
+
+    // [AF:SEQ_TRUNK] Two-rank sequence-parallel prefill trunk, src/af/seq_engine.cu
+    bool seq_configure(const RuntimeConfig& rt);   // before the weights are loaded: both ranks must hold the same settings
+    bool seq_attach();                             // after allocate_scratchpads
+    bool seq_takes_chunk(int T, bool whole_model, bool spec_snapshots, const __nv_bfloat16* wide_buf, const __nv_bfloat16* out_final_hidden) const;
+    void run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat16* out_final_hidden, int slot_idx);
+    // [/AF]
 
     // Round 20 Bet 3: Query-Parallel 32-head SMQA on compact RDMA owner rows (ZERO normed_a AG / topk AG / wo RS!)
     void run_sparse_mqa_layer_qp(
@@ -510,6 +519,9 @@ private:
     int dense_prefill_mx8_mask_       = 0;
     int dense_prefill_fuse_mask_      = 0;
     uint32_t prefill_numeric_mode_tag_ = 0;
+    static constexpr uint32_t SEQ_MODE_TAG = 1u << 24;   // [AF:SEQ_TRUNK] set in prefill_numeric_mode_tag_ while the trunk is on
+    SeqTrunkWire seq_wire_;
+    SeqTrunk     seq_trunk_;                             // [/AF]
 
     // Round 4 P-B + Round 5 v5.4: Device-Resident Trunk+LM+PV & Static MTP Draft CUDA Graphs
     bool trunk_graph_enabled_         = false;
