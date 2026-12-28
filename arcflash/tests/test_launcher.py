@@ -390,11 +390,36 @@ class Launcher(unittest.TestCase):
         self.assertIn("No module named 'mistral_common'", self.lab.out)
 
     def test_tokenizer_package_too_old_for_the_model(self):
-        """The server would go on with a replacement tokenizer and other prompts, so this ends the start"""
+        """The server would not start, or with NC_ALLOW_FALLBACK_TOKENIZER=1 go on with a replacement and other prompts"""
         self.lab.flag("old_tokenizer")
         self.ok(self.lab.start(), 2)
         self.assertRegex(self.lab.out, r"FAIL +http.*cannot read .*tekken.json: .*Unknown version: v15")
         self.assertEqual(self.lab.runs(), [])
+        self.ok(self.lab.start("NC_ALLOW_FALLBACK_TOKENIZER=1"))
+        self.assertRegex(self.lab.out, r"WARN +http.*Unknown version: v15.*gives worse answers")
+        with open(f"{self.lab.state}/http") as f:
+            self.assertEqual(json.load(f)["fallback"], "1")
+
+    def test_check_of_the_tokenizer(self):
+        lab = self.lab
+        self.ok(lab.start("--check"))
+        self.assertRegex(lab.out, r"PASS +http.*writes this model's prompts, with tools and reasoning")
+        self.ok(lab.start("--offline"))
+        self.assertRegex(lab.out, r"SKIP +http +offline, the server's packages and the tokenizer are not tried")
+        lab.flag("no_effort")
+        self.ok(lab.start("--check"), 1)
+        self.assertRegex(lab.out, r"FAIL +http.*leaves out the reasoning effort of a chat")
+        os.unlink(f"{lab.state}/no_effort")
+        lab.flag("no_cv2")
+        self.ok(lab.start("--check"))
+        self.assertRegex(lab.out, r"WARN +http.*every request with a picture will fail: ModuleNotFoundError: No module named 'cv2'")
+        # A slow disk says nothing about the packages
+        lab.flag("slow_tokenizer", "60")
+        self.ok(lab.start("--check", env={"ARCFLASH_TOKENIZER_WAIT": "2"}))
+        self.assertRegex(lab.out, r"WARN +http +the check of the tokenizer was not done after 2 s, so nothing is known about it")
+        lab.flag("python_dies")
+        self.ok(lab.start("--check"), 1)
+        self.assertRegex(lab.out, r"FAIL +http .*ended with code 139 in the check of the server's packages: Segmentation fault")
 
     def test_reasoning_of_earlier_turns(self):
         """Kept, except where the start stands for upstream or the owner says so"""

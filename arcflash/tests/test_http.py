@@ -1,6 +1,8 @@
-"""How server/http_server.py starts: with the real server, the real tekken_tokenizer.py and the stand-in packages of fakes/packages."""
+"""How server/http_server.py starts: with the real server, the real tekken_tokenizer.py and the stand-in packages of fakes/packages.
+And lib/af_tokenizer.py, the launcher's check of the same packages."""
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -12,7 +14,8 @@ import unittest
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
+ROOT = os.path.dirname(HERE)
+REPO = os.path.dirname(ROOT)
 SERVER = os.path.join(REPO, "server")
 REFUSED = 78
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
@@ -113,6 +116,35 @@ class Server(Case):
         self.workers(2)
         p.terminate()
         self.assertEqual(p.wait(60), 0, self.said())
+
+
+class Check(Case):
+    def check(self, *args, **env):
+        p = subprocess.run([sys.executable, f"{ROOT}/lib/af_tokenizer.py", "/models/m", *args], env=self.env(**env), capture_output=True, text=True, timeout=120)
+        got = re.fullmatch(r"af_tokenizer (PASS|WARN|FAIL) (.+)\n", p.stdout)
+        self.assertTrue(got, f"one line and nothing else: {p.stdout!r} {p.stderr!r}")
+        return got.groups()
+
+    def test_what_it_finds(self):
+        for fault, allowed, kind, text in ((None, "", "PASS", "writes this model's prompts, with tools and reasoning"),
+                                           ("no_packages", "", "FAIL", "cannot run the server: ModuleNotFoundError: No module named 'mistral_common'. See guide/INSTALL.md"),
+                                           ("no_packages", "1", "WARN", "The server uses the replacement and gives worse answers"),
+                                           ("old_tokenizer", "", "FAIL", r"cannot read /models/m/tekken.json: .*Unknown version: v15\). Install 'mistral-common"),
+                                           ("old_tokenizer", "0", "FAIL", "Unknown version: v15"),
+                                           ("old_tokenizer", "1", "WARN", "Unknown version: v15.*gives worse answers"),
+                                           ("no_effort", "", "FAIL", "leaves out the reasoning effort of a chat"),
+                                           ("no_cv2", "", "WARN", "every request with a picture will fail: ModuleNotFoundError: No module named 'cv2'")):
+            with self.subTest(fault=fault, allowed=allowed):
+                if fault:
+                    self.flag(fault)
+                got = self.check(*([allowed] if allowed else []))
+                self.assertEqual(got[0], kind, got[1])
+                self.assertRegex(got[1], text)
+                if fault:
+                    os.unlink(os.path.join(self.dir, fault))
+
+    def test_reasoning_that_the_owner_leaves_out_is_no_fault_of_the_package(self):
+        self.assertEqual(self.check(NC_DROP_OLD_REASONING="1")[0], "PASS")
 
 
 if __name__ == "__main__":

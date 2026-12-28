@@ -317,21 +317,27 @@ af_check_occupied() {
   done
 }
 
+# One process tries the server's packages, the model's tokenizer and a short chat. An old mistral-common cannot read the tokenizer or leaves parts of a
+# chat out, and only the answers get worse.
 af_check_python() {
+  local allow line rc=0 limit="${ARCFLASH_TOKENIZER_WAIT:-90}"
   af_python="$AF_PYTHON"
   if [[ -z "$af_python" ]]; then
     if [[ -x "$af_root/.venv/bin/python" ]]; then af_python="$af_root/.venv/bin/python"; else af_python="$(command -v python3)"; fi
   fi
-  [[ "$af_offline" != 1 ]] || return 0
-  if ! PYTHONPATH="$af_root/server" timeout 60 "$af_python" -c 'import numpy, PIL, mistral_common, tekken_tokenizer' > /dev/null 2> "$af_tmp/py.err"; then
-    af_check FAIL http "$af_python cannot run the server: $(tail -n 1 "$af_tmp/py.err"). See guide/INSTALL.md"
-  # An old mistral-common cannot read this model's tokenizer. The server then goes on with a simple replacement, and only the answers get worse.
-  elif ! PYTHONPATH="$af_root/server" timeout 60 "$af_python" -c 'import sys
-from tekken_tokenizer import TekkenTokenizer
-sys.exit(TekkenTokenizer(sys.argv[1])._mc_tok is None)' "$AF_MODEL_DIR" > "$af_tmp/py.out" 2> "$af_tmp/py.err"; then
-    af_check FAIL http "mistral-common of $af_python cannot read $AF_MODEL_DIR/tekken.json: $(cat "$af_tmp/py.out" "$af_tmp/py.err" | tail -n 1). Install 'mistral-common[opencv]>=1.13.1', see guide/INSTALL.md"
+  if [[ "$af_offline" == 1 ]]; then
+    af_check SKIP http "offline, the server's packages and the tokenizer are not tried"
+    return 0
+  fi
+  allow="$(af_py "$af_dir/lib/af_config.py" peek --name NC_ALLOW_FALLBACK_TOKENIZER --cli "$af_tmp/cli" --env "$af_tmp/env" --local "$af_tmp/local")"
+  PYTHONPATH="$af_root/server" timeout "$limit" "$af_python" "$af_dir/lib/af_tokenizer.py" "$AF_MODEL_DIR" "$allow" > "$af_tmp/py.out" 2> "$af_tmp/py.err" || rc=$?
+  line="$(sed -n 's/^af_tokenizer //p' "$af_tmp/py.out" | tail -n 1)"
+  if [[ -n "$line" ]]; then
+    af_check "${line%% *}" http "${line#* }"
+  elif [[ "$rc" == 124 ]]; then
+    af_check WARN http "the check of the tokenizer was not done after $limit s, so nothing is known about it. The HTTP server refuses to start if it does not load"
   else
-    af_check PASS http "$af_python has the server's packages and reads the model's tokenizer"
+    af_check FAIL http "$af_python ended with code $rc in the check of the server's packages: $(tail -n 1 "$af_tmp/py.err"). See guide/INSTALL.md"
   fi
 }
 
