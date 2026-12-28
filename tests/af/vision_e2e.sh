@@ -9,7 +9,7 @@ mkdir -p "$ROOT/$B/runs/vision"
 printf 'MemTotal:       125513472 kB\nMemFree:        115343360 kB\nMemAvailable:   115343360 kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n' > "$ROOT/$B/meminfo.vision"
 box() {   # slot, count, command...
     local s=$1 n=$2; shift 2
-    "$SLOT" "$s" "$n" podman run --rm --entrypoint "" --shm-size 256m --oom-score-adj 500 -v "$ROOT:/src" -v arcflash-m5-ccache:/ccache -v "${E2E_VOLUME:-arcflash-e2e}:/e2e" \
+    "$SLOT" "$s" "$n" podman run --rm --entrypoint "" --memory ${EMU_MEM:-4g} --memory-swap ${EMU_MEM:-4g} --shm-size 256m --oom-score-adj 500 -v "$ROOT:/src" -v arcflash-m5-ccache:/ccache -v "${E2E_VOLUME:-arcflash-e2e}:/e2e" \
         -v "$ROOT/$B/meminfo.vision:/proc/meminfo:ro" -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=6G -w /src "${E2E_IMAGE:-localhost/arcflash-m5-dev:py}" "$@"
 }
 [[ -z $BUILD ]] || box build 3 /src/tools/tinymodel/run_e2e.sh --inside build "$B"
