@@ -295,7 +295,7 @@ control value at its own moment.
 | `NO GAIN` | nothing that can be told from the machine | leave it off |
 | `HURTS` | slower by the same rule | leave it off |
 | `MIXED` | some cases faster, others slower | decide by what is served |
-| `OPEN` | the controls differ by more than 2%, or it was not measured | run again with `--blocks 2`, after looking at temperature |
+| `OPEN` | the controls differ by more than 2%, it was not measured, or its tokens or quality were not checked well enough. The reason is in the table | run again with `--blocks 2` after looking at temperature, or with the missing suite |
 | `FAILED` | other tokens where none may change, a lost code, a worse score, or two crashes | off, and fix it |
 | `SAME`, `MOVED` | only for arms that must not change anything | `MOVED` needs an explanation |
 | `NEEDED`, `NO EFFECT`, `DROP` | only in `ablation`, about the part that was off | keep, simplify, remove |
@@ -304,8 +304,9 @@ In the tables:
 
 - `controls differ` is the noise. A change is worth reading only if it is more than twice as large.
 - `NOT SHOWN`: cases that this knob cannot touch moved just as much, so it was the machine.
-- `exact`: tokens of greedy replies. Knobs of class `SAME_BITS` have to give all of them. `Not judged` means that the control did not repeat
-  itself, which is normal with several clients.
+- `exact`: tokens of greedy replies. Knobs of class `SAME_BITS` have to give all of them. `Not compared` counts the replies where the control does not repeat
+  itself, which is normal with several clients. If that is more than half, the knob is `OPEN`: nothing was different, but too little was compared. Upstream's
+  prefill can differ in the last bit from run to run where weights have 5 bits, so then `score` decides.
 - `score`: nats per token of a fixed text, positive is worse. The limit for knobs that may change rounding is 0.002, a first guess to be corrected after
   the first runs. `score/16384@3` is the same while other clients decode.
 - `agree`: how many tokens of greedy replies are also the first choice of the prefill path, for the arm and in brackets for the control. It finds a decode path

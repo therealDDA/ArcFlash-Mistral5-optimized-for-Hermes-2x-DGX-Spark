@@ -6,7 +6,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   drift     relative change of all speeds per real second, from t0 on   effects    {"AF_X": {"prefill": 0.05, "decode": 0.02, "decode8": 0.1}}
   needs     {"AF_X": "AF_Y"}: X has no effect without Y                 refuse     ["AF_X"] answers every request with an error
   tokens    {"AF_X": 17} other tokens from number 17 on, 0.01: every 100th token is another one
-  wobble    tokens differ between runs when several requests are active
+  wobble    tokens differ between runs when several requests are active, "always": in every run
   blind     ["AF_X"] loses one of the hidden codes                      nll        {"AF_X": 0.01} added to every likelihood
   crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20}        hang       the same, but it only stops answering
   sticky    clear_prefixes forgets nothing                              foreign    prompt tokens of somebody else per request
@@ -184,7 +184,7 @@ class Engine:
         if i < len(r["say"]):
             return r["say"][i]
         salt = "".join(k for k, at in SIM.get("tokens", {}).items() if self.on(k) and (i >= at if at >= 1 else i % round(1 / at) == 1))
-        if SIM.get("wobble") and len(self.lanes) > 1:
+        if SIM.get("wobble") == "always" or SIM.get("wobble") and len(self.lanes) > 1:
             salt += str(time.time_ns())
         return self.word(r["key"], i, salt)
 

@@ -598,7 +598,7 @@ def cmd_check(knobs: str, say=print) -> int:
         say(f"ok    {name}: {len(m.arms)} arms, about {estimate(m, m.arms)['minutes'] / 60:.1f} h (estimate)" + (f", not in this engine: {', '.join(missing)}" if missing else ""))
         for x in m.arms:
             if not m.covers and m.profile != "upstream" and (left := x.untested()):
-                say(f"FAIL  {name}: {x.name} can change tokens ({', '.join(x.changes)}) and does not run {', '.join(left)}")
+                say(f"FAIL  {name}: {x.name} {'must not' if x.same_bits else 'can'} change tokens and does not run {', '.join(left)}")
                 bad += 1
         if m.covers:
             left, extra = mx.uncovered(m, reg)

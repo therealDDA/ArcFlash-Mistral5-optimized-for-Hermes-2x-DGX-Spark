@@ -60,7 +60,7 @@ class Arm:
     def untested(self) -> list:
         """Suites that a knob of its class needs and this arm does not run."""
         have = {c.suite for c in suites.expand(self.specs)}
-        need = [s for k, v in suites.QUALITY.items() if any(k in c for c in self.changes) for s in v]
+        need = [s for k, v in suites.QUALITY.items() if any(k in c for c in self.changes) for s in v] + ["exact"] * self.same_bits
         return [s for s in dict.fromkeys(need) if s not in have]
 
     @property

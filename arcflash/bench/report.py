@@ -212,14 +212,18 @@ class Result:
         if loss:
             return "HURTS", ", ".join(loss)
         if win and (left := self.run["arms"][arm].get("untested")):
-            return "OPEN", f"{', '.join(win)}. It can change tokens and its quality was not tested here: {', '.join(left)}"
+            return "OPEN", f"{', '.join(win)}. " + ("Its tokens were not compared here: exact" if self.run["arms"][arm]["same_bits"] else
+                                                    f"It can change tokens and its quality was not tested here: {', '.join(left)}")
+        x = self.exact(arm)
+        few = bool(self.run["arms"][arm]["same_bits"] and x and x["stable"] < len(x["unstable"]))
+        text = f"only {x['stable']} of {x['stable'] + len(x['unstable'])} replies could be compared, because the control does not repeat itself" if few else ""
         if win:
-            return "KEEP", ", ".join(win)
+            return ("OPEN", f"{', '.join(win)}, but {text}") if few else ("KEEP", ", ".join(win))
         if noisy:
             return "OPEN", "the controls differ too much, add a block: " + ", ".join(noisy)
         if not self.run["arms"][arm]["touches"]:
             moved = say("moved, not touched")
-            return ("MOVED", "no speed should differ: " + ", ".join(moved)) if moved else ("SAME", "no speed differs")
+            return ("MOVED", "no speed should differ: " + ", ".join(moved)) if moved else ("OPEN", "no speed differs, but " + text) if few else ("SAME", "no speed differs")
         moved = say("NOT SHOWN")
         return "NO GAIN", "cases it cannot change moved as much: " + ", ".join(moved) if moved else "nothing above 1% and twice the difference between the controls"
 
@@ -257,11 +261,11 @@ def table(res: Result, every=False) -> str:
                 rows.append([c, m, fmt(a), fmt(b), f"{e.percent:+.1f}%", f"{e.spread_percent:.1f}%", ver.get((c, m), "")])
             out.append(grid(rows))
         if x:
-            t = f"  exact: {x['equal']} of {x['stable']} cases have the control's tokens"
+            t = f"  exact: {x['equal']} of {x['stable']} compared cases have the control's tokens"
             if x["different"]:
                 t += ", first difference " + ", ".join(f"{c} at token {k}" for c, k in x["different"])
             if x["unstable"]:
-                t += f". Not judged, the control itself varies: {', '.join(x['unstable'])}"
+                t += f". Not compared: {len(x['unstable'])}, there the control itself varies: {', '.join(x['unstable'])}"
             out.append(t)
         out += [f"  {c}: {f} of {of} codes, control {k}" for c, f, k, of in nd]
         out += [f"  {s['case']}: {s['mean']:+.6f} nats per token over {s['tokens']} tokens (control {s['control']:.4f}, its own noise {s['noise']:.6f}), largest {s['worst']:.3f}, "
@@ -295,7 +299,7 @@ def sheet(results: list) -> str:
         for arm, d in res.run["arms"].items():
             eff, ver, x = res.effects(arm), res.verdicts(arm), res.exact(arm)
             speed = [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {eff[(c, m)][2].percent:+.1f}%" for (c, m), v in ver.items() if v in ("WIN", "LOSS")]
-            good = [f"tokens {x['equal']} of {x['stable']} equal"] if x else []
+            good = [f"tokens {x['equal']} of {x['stable']} equal" + (f" ({len(x['unstable'])} not comparable)" if x["unstable"] else "")] if x else []
             good += [f"{s['case']} {s['mean']:+.5f}" for s in res.score(arm)] + [f"{c} {a:.1f}% ({b:.1f}%)" for c, a, b, _ in res.agree(arm)]
             good += [f"{c} {f}/{of}" for c, f, _, of in res.needles(arm)] + [f"{s} NOT TESTED" for s in d.get("untested", [])]
             kinds = [k for k in d.get("classes", []) if k != "SAME_BITS"] or (["SAME_BITS"] if d["same_bits"] else ["launch setting that can change tokens"])

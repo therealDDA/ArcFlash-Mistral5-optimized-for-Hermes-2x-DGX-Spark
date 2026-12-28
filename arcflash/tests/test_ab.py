@@ -214,7 +214,7 @@ class Matrices(unittest.TestCase):
     def test_quality_that_a_class_needs(self):
         m = self.load(suites=["prefill 100", "score 100"], arms={"wide": {"env": {"AF_WIDE": 1}}, "lanes": {"env": {"AF_LANES": 1}}, "fast": {"env": {"AF_FAST": 1}},
                                                                  "off": {"env": {"AF_LANES": 0, "AF_FAST": 2}}, "max": {"env": {"AF_PROFILE": "max"}}})
-        self.assertEqual([a.untested() for a in m.arms[:4]], [["needle"], ["agree"], [], []])
+        self.assertEqual([a.untested() for a in m.arms[:4]], [["needle"], ["agree"], ["exact"], []])
         self.assertEqual([a.classes for a in m.arms[:4]], [["PREFILL_NUM"], ["DECODE_NUM"], ["SAME_BITS"], ["DECODE_NUM", "SAME_BITS"]])
         self.assertEqual(m.arms[1].changes, ["AF_LANES=1 (DECODE_NUM)"])
 
@@ -398,7 +398,7 @@ class Runs(unittest.TestCase):
         self.sim(nll={"AF_WIDE": 0.0005})
         res = self.go(arms=arms)
         self.assertEqual(res.decision("wide")[0], "KEEP", self.text)
-        self.assertIn("0 of 4 cases have the control's tokens, first difference exact/100 at token 40", self.text)
+        self.assertIn("0 of 4 compared cases have the control's tokens, first difference exact/100 at token 40", self.text)
         self.assertAlmostEqual(res.score("wide")[0]["mean"], 0.0005, places=6)
         for sim, want in (({"nll": {"AF_WIDE": 0.01}}, r"\+0.01000 nats per token less likely"), ({"blind": ["AF_WIDE"]}, "found 3 of 4 codes, the control 4")):
             shutil.rmtree(self.out)
@@ -448,7 +448,7 @@ class Runs(unittest.TestCase):
     def test_runtime_arm_on_top_of_one_that_needs_a_start(self):
         """Switching alone would measure the second knob without the first."""
         self.sim(effects={"AF_NOTHING": {"prefill": 0.05}, "AF_FAST": {"prefill": 0.05}}, needs={"AF_NOTHING": "AF_BOOT"})
-        res = self.go("--suites", "prefill 4096", arms={**self.ARMS, **self.BOOT, "on": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"], "after": ["boot"]},
+        res = self.go("--suites", "prefill 4096", "exact 100", arms={**self.ARMS, **self.BOOT, "on": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"], "after": ["boot"]},
                                                         "both": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"], "after": ["fast"]}})
         self.assertEqual({a: res.decision(a)[0] for a in res.run["arms"]}, {"fast": "KEEP", "nothing": "NO GAIN", "boot": "NO GAIN", "on": "KEEP", "both": "NO GAIN"}, self.text)
         self.assertEqual([b[1] for b in FakePair.boots], [{}, {"AF_BOOT": "1"}, {}, {"AF_BOOT": "1"}, {"AF_BOOT": "1"}, {}])
@@ -462,7 +462,16 @@ class Runs(unittest.TestCase):
         res = self.go("--suites", "prefill 4096", "exact 100 eight")
         self.assertEqual(res.exact("fast")["unstable"], ["exact/eight"])
         self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
-        self.assertIn("Not judged, the control itself varies: exact/eight", self.text)
+        self.assertIn("Not compared: 1, there the control itself varies: exact/eight", self.text)
+
+    def test_too_few_comparable_replies(self):
+        """Nothing was different, but nearly nothing was compared, so SAME_BITS is not shown."""
+        self.sim(wobble="always")
+        res = self.go("--suites", "prefill 4096", "exact 100 2048 eight")
+        self.assertEqual(res.exact("fast")["stable"], 0, self.text)
+        self.assertEqual(res.decision("fast")[0], "OPEN", self.text)
+        self.assertRegex(res.decision("fast")[1], r"prefill/4096 \+\d.*only 0 of 4 replies could be compared")
+        self.assertIn("(4 not comparable)", report.sheet([res]))
 
     def test_one_crash_is_repeated_two_end_the_arm(self):
         self.sim(crash={"knob": "AF_FAST", "times": 1, "tokens": 300})
@@ -485,11 +494,11 @@ class Runs(unittest.TestCase):
 
     def test_crash_and_hang_of_the_control(self):
         self.sim(crash={"knob": "base", "times": 1, "tokens": 200})
-        res = self.go("--suites", "prefill 4096", "decode c1")
+        res = self.go("--suites", "prefill 4096", "decode c1", "exact 100")
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
         shutil.rmtree(self.out)
         self.sim(hang={"knob": "AF_NOTHING", "times": 1, "tokens": 700})
-        res = self.go("--suites", "prefill 4096", "decode c1")
+        res = self.go("--suites", "prefill 4096", "decode c1", "exact 100")
         self.assertIn("EngineStuck: no complete reply after 15 s", [r for r in res.visits.values() if "failed" in r][0]["failed"])
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
 
@@ -506,7 +515,8 @@ class Runs(unittest.TestCase):
         for want in ("held back (software thermal)", "2 compute processes", "ran at 2100 MHz, in the control at 2400"):
             self.assertIn(want, text)
         self.assertEqual(len(self.order(res)), 7 + 3)
-        self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
+        self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "OPEN", "nothing": "NO GAIN"}, self.text)
+        self.assertIn("Its tokens were not compared here: exact", res.decision("fast")[1])
         self.assertNotIn("NOTE", self.text)
 
     def test_somebody_else_uses_the_engine(self):
@@ -551,7 +561,7 @@ class Runs(unittest.TestCase):
         self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
 
     def test_budget(self):
-        res = self.go("--suites", "prefill 4096", "--budget", "0.0001")
+        res = self.go("--suites", "prefill 4096", "exact 100", "--budget", "0.0001")
         self.assertIn("is used up", self.text)
         self.assertEqual(res.decision("fast"), ("OPEN", "not measured yet"))
         res = self.go("--resume", self.out)
