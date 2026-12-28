@@ -653,6 +653,18 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
 class EngineError(RuntimeError):
     """The engine refused a request with an error event, such as an image it could not read (src/main.cpp)."""
 
+    # [AF:HTTP_ERRORS] the first word of the engine's message -> HTTP status, OpenAI type, Anthropic type
+    KINDS = {
+        "context_length_exceeded": (400, "invalid_request_error", "invalid_request_error"),
+        "context_exceeds_pool": (400, "invalid_request_error", "invalid_request_error"),
+        "kv_pool_exhausted": (503, "server_error", "overloaded_error"),
+        "shutting_down": (503, "server_error", "overloaded_error"),
+    }
+
+    def kind(self) -> tuple[int, str, str]:
+        return self.KINDS.get(str(self).split(":", 1)[0], (500, "server_error", "api_error"))
+    # [/AF]
+
 
 def _generate(
     client: EngineClient,
@@ -1428,7 +1440,7 @@ def make_handler(
                 )
             except EngineError as exc:
                 if not sse_open:
-                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                    self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})  # [AF:HTTP_ERRORS] [/AF]
                 else:
                     try:
                         self.wfile.write(_sse_error(str(exc)))
@@ -1963,7 +1975,7 @@ def make_handler(
                 )
             except EngineError as exc:
                 if not sse_open:
-                    self._send_anthropic_error(500, "api_error", str(exc))
+                    self._send_anthropic_error(exc.kind()[0], exc.kind()[2], str(exc))  # [AF:HTTP_ERRORS] [/AF]
                 else:
                     try:
                         self.wfile.write(f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'api_error', 'message': str(exc)}})}\n\n".encode("utf-8"))

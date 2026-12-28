@@ -13452,7 +13452,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         int first = 0;
                         std::vector<int> idx;
                         sess.af_win.placed(vis_cursor.embed_offset, first, idx);
-                        if (!idx.empty()) NC_CUDA_CHECK(cudaMemcpyAsync(sess.d_img_embed_idx_full + first, idx.data(), idx.size() * sizeof(int), cudaMemcpyHostToDevice, main_stream_));
+                        if (!idx.empty()) af_upload(sess.d_img_embed_idx_full + first, idx.data(), idx.size() * sizeof(int));
                         if (sess.af_win.needs(sess.prefill_pos)) {
                             vis_cursor.img_list_pos++;
                             vis_cursor.embed_offset = af_window_row(sess);

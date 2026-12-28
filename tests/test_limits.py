@@ -189,6 +189,21 @@ class LimitsHttpTest(unittest.TestCase):
         self.assertEqual(json.loads(payload)["error"]["type"], "invalid_request_error")
         self.assertEqual(engine.requests, [])
 
+    # [AF:HTTP_ERRORS]
+    def test_errors_of_the_engine_have_their_own_status(self):
+        cases = {"context_length_exceeded: the prompt is too long": (400, "invalid_request_error"),
+                 "kv_pool_exhausted: no KV pages left for this prompt": (503, "server_error"),
+                 "shutting_down: the engine is stopping": (503, "server_error"),
+                 "image 0 could not be read": (500, "server_error")}
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                engine = ScriptedEngine(think_len=3)
+                engine.stream_tokens = lambda req, keepalive_s=0.0, text=text: iter([{"error": text}])
+                status, payload = self.post(engine)
+                err = json.loads(payload)["error"]
+                self.assertEqual((status, err["type"], err["message"]), (*want, text))
+    # [/AF]
+
     def test_thinking_budget_and_reasoning_tokens_in_usage(self):
         for source in ({"thinking_budget": 4}, {"env": {"NC_THINKING_BUDGET": "4"}}):
             with self.subTest(source=source):
