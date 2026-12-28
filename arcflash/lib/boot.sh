@@ -521,7 +521,9 @@ af_stop_pair() {
   fi
   ( trap '' INT TERM HUP; af_guard_stop )
   rm -f "$run/engine.sock"
-  if [[ "$bad" == 0 ]]; then rm -f "$af_pair_file"; fi
+  if [[ "$bad" == 0 ]]; then
+    rm -f "$af_pair_file" "${ARCFLASH_DEV:-/dev}/shm/$(af_ring_name "$run/engine.sock")"      # 81 MiB that an engine ended by a signal leaves
+  fi
   trap - INT TERM HUP
   eval "$held"
   return "$bad"

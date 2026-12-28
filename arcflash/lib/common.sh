@@ -70,6 +70,13 @@ af_py() { python3 -I "$@"; }
 
 af_quote() { local s; printf -v s '%q ' "$@"; printf '%s' "${s% }"; }
 
+# af_ring_name SOCKET   name of the engine's picture buffer in /dev/shm, as nc_shm_ring_name_from_sock() of src/shm_ring.c makes it (FNV-1a)
+af_ring_name() {
+  local LC_ALL=C i c h=$((0xcbf29ce484222325))
+  for (( i = 0; i < ${#1}; i++ )); do printf -v c '%d' "'${1:i:1}"; h=$(( (h ^ (c & 255)) * 1099511628211 )); done
+  printf 'nc_imgring_%08x' $((h & 0xffffffff))
+}
+
 af_now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 af_systemd_user() {

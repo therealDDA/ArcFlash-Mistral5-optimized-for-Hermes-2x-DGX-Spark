@@ -63,7 +63,16 @@ class Launcher(unittest.TestCase):
                 self.assertTrue(os.path.exists(f"/proc/{f.read().strip()}"), f"guard of rank {r}")
         self.ok(lab.run("arcflash/status.sh"))
         self.assertIn("preset turbo", lab.out)
+        # the picture buffer of an engine that a signal ended: ours goes, the one of another socket stays
+        shm = f"{lab.state}/node0/dev/shm"
+        os.makedirs(shm, exist_ok=True)
+        h = 14695981039346656037
+        for b in f"{lab.run_dir}/engine.sock".encode():
+            h = (h ^ b) * 1099511628211 % 2**64
+        for n in (f"nc_imgring_{h % 2**32:08x}", "nc_imgring_0badcafe"):
+            open(f"{shm}/{n}", "w").close()
         self.ok(lab.stop())
+        self.assertEqual(os.listdir(shm), ["nc_imgring_0badcafe"])
         self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
         self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/pair.txt"))
         self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/memguard.pid"))
