@@ -117,6 +117,8 @@ The other model is described by the `AF_OTHER_` lines in `arcflash/local.sh`: th
 containers, images and files. The example file has values for a DeepSeek recipe. Confirm each one on the machine, [CLUSTER_DAY.md](CLUSTER_DAY.md) has the
 commands. `AF_PORT` has to be the port of the other model.
 
+- **Swap only to an engine and a preset that have passed `./start-arcflash.sh` on these machines before.** The checks cannot see a combination of settings that
+  the engine refuses after it has loaded the weights. The swap would then stop the running model, fail, and bring it back.
 - **Before the running model is touched**, both nodes are checked: every weight file complete and on the internal NVMe disk, engine and images present, settings,
   memory plan, ssh, `sudo`. The check also covers what the way back needs. Weights are never copied, moved or deleted.
 - **Requests in flight** get 60 seconds (`--drain SECONDS`). If some are left then, the swap stops there. `--force` cuts them off. Before the stop, no
