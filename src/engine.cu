@@ -12097,6 +12097,18 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         ~AfEvents() { for (auto e : ev) if (e) cudaEventDestroy(e); }
     } af_wide_ev;
     // [/AF]
+    // [AF:CANCEL_PROBE] Nothing else waits between the chunks of an idle prefill. Without a limit the whole prompt is queued before
+    // its client can leave, and before the next request is looked at. One chunk runs while the next one is queued.
+    AfEvents af_pace_ev;
+    uint64_t af_pace_n = 0;
+    auto af_pace = [&]() {
+        if (!af(AF_CANCEL_PROBE)) return;
+        cudaEvent_t& mine = af_pace_ev.ev[af_pace_n++ & 1];
+        if (!mine) NC_CUDA_CHECK(cudaEventCreateWithFlags(&mine, cudaEventDisableTiming | cudaEventBlockingSync));
+        NC_CUDA_CHECK(cudaEventRecord(mine, main_stream_));
+        if (cudaEvent_t before = af_pace_ev.ev[af_pace_n & 1]) NC_CUDA_CHECK(cudaEventSynchronize(before));
+    };
+    // [/AF]
 
     int vision_slab_owner_slot = -1;
     int vision_idx_owner_slot  = -1;
@@ -13826,6 +13838,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                               chunk_img_idx, sess.d_all_img_embeds, pf_slot);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, cur_len, next_chunk_is_last);
+                af_pace(); // [AF:CANCEL_PROBE] [/AF]
             } else {
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, 0, false);
             }

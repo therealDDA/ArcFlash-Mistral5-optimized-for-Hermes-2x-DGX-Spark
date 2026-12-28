@@ -147,7 +147,8 @@ struct Link {
         cv.wait(l, pred);
         --need[1 - rank];
     }
-} lk;
+};
+Link& lk = *new Link;  // never destroyed, the pump threads wait in it until the process ends
 
 void pump(int rank) {
     cudaSetDevice(rank);
@@ -272,6 +273,7 @@ struct View {  // everything a queued operation needs, captured when it is enque
     const uint32_t* pt = nullptr;
     size_t conv_ring = 0, conv_layer = 0, ssm_layer = 0, rep_layer = 0, rep_row = 0, rep_bank = 0, kv_layer = 0, idx_layer = 0;
     int committed = 0, read_bank = 0, pending = 0;
+    int cur = 0;  // trunk rows before this one belong to the text, later ones may be left from a rejected draft
 
     uint64_t& conv_at(int ring, int g) const { return *reinterpret_cast<uint64_t*>(conv + (ring % SequenceState::GDP_RING_SLOTS) * conv_ring + g * conv_layer); }
     uint64_t& ssm_at(int g) const { return *reinterpret_cast<uint64_t*>(ssm + g * ssm_layer); }
@@ -311,6 +313,7 @@ View view_of(NemoChonkEngine& e, int slot, int row0, int rows, int start, bool s
     v.committed = st.gdp_committed_buf;
     v.read_bank = st.gdp_replay_read_bank;
     v.pending = st.gdp_pending_tau;
+    v.cur = st.cur_pos;
     return v;
 }
 
@@ -375,6 +378,7 @@ Row mtp_row(const View& v, int m, const Row& prev, int tok, bool draft) {
     if (draft && m > 1) {
         for (int i = 0; i < 4; ++i) {
             const int q = read_pos(o.x, i, m - 1);
+            if (q + 1 >= v.cur) continue;
             const KvRow *k = v.kv_at(kSmqa, q), *next = v.idx_at(q + 1);
             if (!k || !next) continue;
             if (next->pos == q + 1 && (k->pos != q || k->tag != next->tag)) ++toy.mtp_bad;
@@ -494,7 +498,9 @@ void NemoChonkEngine::forward_mtp_lanes(const int* d_tok, const __nv_bfloat16* d
     if (tp_.rank() == 0) send_lanes(*this, TpOp::FORWARD_MTP_LANES, lanes, n, rows, 0);
     tp_.broadcast_i32(const_cast<int*>(d_tok), rows, main_stream_);
     tp_.broadcast_bf16(const_cast<__nv_bfloat16*>(d_prev), static_cast<size_t>(rows) * DIM, main_stream_);
-    const auto vs = views_of(*this, lanes, n, false);
+    auto vs = views_of(*this, lanes, n, false);
+    // Rank 1 counts rejected rows until the next commit. Drafts start at most four rows behind the text.
+    if (tp_.rank() != 0) for (View& v : vs) v.cur = std::min(v.cur, v.start - 3);
     on_stream(main_stream_, [=] {
         for (const View& v : vs)
             for (int t = 0; t < v.rows; ++t)
@@ -633,7 +639,9 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(int slot, int pos, int mtp_pos,
         h.payload_bytes = sizeof(w);
         tp_.send_cmd(h, &w);
     }
-    fused(*this, {{view_of(*this, slot, 0, 0, pos, true), mtp_pos, c.k_min, c.k_max}}, &init, 6);
+    FusedLane one{view_of(*this, slot, 0, 0, pos, true), mtp_pos, c.k_min, c.k_max};
+    one.v.cur = pos;
+    fused(*this, {one}, &init, 6);
     return true;
 }
 bool NemoChonkEngine::run_fused_multi_spec_flash_graph(int B, const int32_t sids[8], const int32_t pos[8], const int32_t init[8], bool long_ctx,
@@ -650,6 +658,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(int B, const int32_t sids
     }
     std::vector<FusedLane> ls;
     for (int b = 0; b < B; ++b) ls.push_back({view_of(*this, sids[b], 0, 0, pos[b], true), c.mtp_base_pos[b], c.k_min[b], c.k_max[b]});
+    for (auto& l : ls) l.v.cur = l.v.start;
     fused(*this, ls, init, c.r_cap);
     return true;
 }
@@ -741,7 +750,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt_in) {
     c.dim = DIM;
     c.vocab_size = TOY_VOCAB;
     c.n_blocks = toy_blocks();
-    c.dense_hidden_dim = c.moe_expert_hidden_dim = c.moe_shared_hidden_dim = 32;
+    c.dense_hidden_dim = 4096;  // the scratch buffers that alias gdp_qkv_gate need the room
+    c.moe_expert_hidden_dim = c.moe_shared_hidden_dim = 32;
     c.moe_latent_dim = 16;
     c.attn_n_heads = 2;
     c.dsa_n_heads = 1;

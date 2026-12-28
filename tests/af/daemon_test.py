@@ -90,7 +90,7 @@ def last(s):
 def check(name, off_env, fn):
     global bad
     for env, want in ((off_env, False), ({}, True)):
-        d = Daemon(TOY_SLOW_US=os.environ.get("SLOW", "0"), **env) if fn is not cancel else Daemon(TOY_SLOW_US="12000", **env)
+        d = Daemon(TOY_SLOW_US=os.environ.get("SLOW", "0"), **env) if fn is not cancel else Daemon(TOY_SLOW_US="40000", **env)
         try:
             ok, text = fn(d)
         finally:
@@ -126,13 +126,13 @@ def cancel(d):
     prompt = words(4, 15000)
     t0 = time.time()
     s = d.ask(prompt)
-    time.sleep(1.2)
+    time.sleep(1.5)  # in the second of four chunks of 1.3 s
     s.close()
     while d.health()["active_sessions"] and time.time() - t0 < 30:
         time.sleep(0.02)
     busy = time.time() - t0
     end = last(d.ask(prompt, timeout=60))
-    return busy < 2.2 and end.get("cached_tokens", 0) >= 4096, f"slot busy for {busy:.1f} s, retry found {end.get('cached_tokens')} tokens"
+    return busy < 4.2 and end.get("cached_tokens", 0) >= 4096, f"slot busy for {busy:.1f} s, retry found {end.get('cached_tokens')} tokens"
 
 
 def impossible(d):

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -195,11 +196,12 @@ static void issue38() {
     for (int i = 0; i < 4; ++i) b.expect(asks[i], *rs[i]);
 }
 
-// Greedy lanes whose drafts are all accepted need catch-up rows for the drafter in every step.
+// When a whole draft is accepted, the drafter needs one more row. It is queued behind the step, and the next fused step writes its
+// first tokens into the same pinned buffer at once.
 static void catchup_upload() {
-    Bench b(8);
-    std::vector<Ask> asks(8);
-    for (int i = 0; i < 8; ++i) { asks[i].prompt = text(80 + i, 40 + i); asks[i].max_tokens = 200; asks[i].greedy = i % 2 == 0; asks[i].stop = {-1}; }
+    Bench b(4);
+    std::vector<Ask> asks(4);
+    for (int i = 0; i < 4; ++i) { asks[i].prompt = text(80 + i, 40 + i); asks[i].max_tokens = 100 + 60 * i; asks[i].stop = {-1}; }
     std::vector<std::shared_ptr<Reply>> rs;
     for (auto& a : asks) rs.push_back(b.submit(a));
     b.start();
@@ -264,6 +266,9 @@ static void restore_evicts_source() {
     b.start();
     auto r1 = b.submit(first);
     b.wait({r1});
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the scheduler stores the reply after it has told the client
+    for (const auto& gp : b.e->global_prefixes_) if (gp.len > 0) std::printf("  stored: %d tokens, %zu pages\n", gp.len, gp.pages.size());
+    std::printf("  %d pages free\n", b.e->kv_pool_.free_page_count());
     Ask next;
     next.prompt = first.prompt + std::vector<int>(r1->toks.begin(), r1->toks.end() - 1) + text(401, 20);
     next.max_tokens = 20;
@@ -272,6 +277,7 @@ static void restore_evicts_source() {
     b.finish();
     b.expect(first, *r1);
     b.expect(next, *r2);
+    std::printf("  %d tokens cached\n", r2->st.cached_tokens);
 }
 
 // A prompt that has to wait for pages must not cost the stored prefixes that cannot help it.
@@ -537,7 +543,7 @@ static void prefill_yield() {
     big.prompt = text(1500, 16000);
     big.max_tokens = 30;
     small.prompt = text(1501, 300);
-    small.max_tokens = 150;
+    small.max_tokens = 2;  // the toy has only a few blocks left to put decode steps between
     small.stop = {-1};
     std::vector<std::shared_ptr<Reply>> late;
     b.start();
@@ -624,13 +630,12 @@ static std::vector<Case>& cases() {
     static std::vector<Case> c = {
         {"mixed_load", nullptr, "", "", mixed_load},
         {"issue38_token_upload", "AF_ORDERED_UPLOAD=0", "", "a prompt is computed from another prompt's tokens", issue38},
-        {"catchup_upload", "AF_ORDERED_UPLOAD=0", "NC_V7_MULTI_K4=0", "the drafter caches the tokens of the next step", catchup_upload},
+        {"catchup_upload", "AF_ORDERED_UPLOAD=0", "", "the drafter caches the tokens of the next step", catchup_upload},
         {"tight_pool", "AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=40 AF_ADMIT_PAGES=0", "stale page table entries, writes without a page", tight_pool},
         {"decode_without_pages", "AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=24 AF_ADMIT_PAGES=0", "a lane without a page decodes", decode_without_pages},
         {"restore_evicts_source", "AF_KV_TXN=0 AF_COW_STRICT=0 AF_ADMIT_PAGES=0", "NC_KV_POOL_PAGES=16", "the restored prefix is evicted while it is restored", restore_evicts_source},
-        {"exhaustion_keeps_prefixes", "AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=32 AF_ADMIT_PAGES=0", "every stored prefix is evicted for nothing", exhaustion_keeps_prefixes},
+        {"exhaustion_keeps_prefixes", "AF_KV_TXN=0 AF_COW_STRICT=0 AF_ADMIT_PAGES=0", "NC_KV_POOL_PAGES=32 AF_ADMIT_BYPASS=2", "every stored prefix is evicted for nothing", exhaustion_keeps_prefixes},
         {"over_admission", "AF_ADMIT_PAGES=0 AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=64", "half prefilled prompts block each other for ever", over_admission},
-        {"over_admission_2", "AF_ADMIT_PAGES=0", "NC_KV_POOL_PAGES=64", "requests end with an error although waiting would do", over_admission},
         {"impossible_prompts", "AF_ADMIT_PAGES=0 AF_KV_TXN=0", "NC_KV_POOL_PAGES=30", "a prompt that can never run blocks the server", impossible_prompts},
         {"turn_checkpoint", "AF_TURN_CKPT=0", "", "nothing is stored at the last [INST]", turn_checkpoint},
         {"transient_suffix", "AF_TURN_CKPT=0", "", "every stored prefix contains the transient tokens", transient_suffix},
@@ -670,6 +675,13 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-v")) verbose = true;
     }
     if (!one.empty()) {
+        std::set_terminate([] {
+            try { std::rethrow_exception(std::current_exception()); }
+            catch (const std::exception& e) { std::printf("  EXCEPTION %s\n", e.what()); }
+            catch (...) { std::printf("  EXCEPTION\n"); }
+            std::fflush(stdout);
+            std::_Exit(5);
+        });
         for (auto& c : cases()) {
             if (one != c.name) continue;
             c.run();

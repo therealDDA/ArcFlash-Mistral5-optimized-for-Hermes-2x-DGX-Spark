@@ -23,8 +23,8 @@ LINK = $(CXX) -o $@ $(filter %.o,$^) -L$(B) -lgpuemu -Wl,-rpath,'$$ORIGIN' -Wl,-
 
 all: $(B)/sched_harness $(B)/sched_daemon
 run: all
-	$(B)/sched_harness
-	python3 tests/af/daemon_test.py $(B)/sched_daemon
+	EMU_HOME=$(CURDIR)/$(EMU) $(B)/sched_harness
+	EMU_HOME=$(CURDIR)/$(EMU) python3 tests/af/daemon_test.py $(B)/sched_daemon
 
 $(B)/sched_harness: $(COMMON) $(B)/sched_harness.o $(B)/libgpuemu.so
 	$(LINK)
@@ -35,7 +35,7 @@ $(B)/main.o: src/main.cpp | $(B)
 $(B)/shm_ring.o: src/shm_ring.c | $(B)
 	$(CC) -O1 -g1 -Iinclude -c $< -o $@
 $(B)/engine.o: src/engine.cu | $(B)
-	$(CCACHE) nvcc -std=c++17 -gencode arch=compute_121a,code=compute_121a --use_fast_math $(INC) -MMD -MP -Xcompiler "$(KEEP) -Wall -Wno-unused-parameter -pthread" -c $< -o $@
+	$(CCACHE) nvcc -std=c++17 -gencode arch=compute_121a,code=compute_121a --no-compress --use_fast_math $(INC) -MMD -MP -Xcompiler "$(KEEP) -Wall -Wno-unused-parameter -pthread" -c $< -o $@
 $(B)/engine_weak.o: $(B)/engine.o
 	objcopy -w $(WEAK) $< $@
 $(B)/af_%.o: src/af/%.cu | $(B)
