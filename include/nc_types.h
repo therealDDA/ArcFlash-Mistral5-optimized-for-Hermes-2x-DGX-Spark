@@ -22,6 +22,8 @@
 
 namespace nc {
 
+class AfUploadRing; // [AF:ORDERED_UPLOAD] include/af_upload_ring.h [/AF]
+
 // Exact FP8 Sparse MQA KV Cache row layout (matching Mistral5 sparse_mqa_fp8_cache.py):
 //   bytes [0..255]   : K quantized to FP8 E4M3 (256 elements)
 //   bytes [256..511] : V quantized to FP8 E4M3 (256 elements)
@@ -267,9 +269,10 @@ struct ImageSpanKey {
     int end_pos       = 0; // exclusive token position of last image_token_id + 1
     int num_tokens    = 0;
     uint64_t hash     = 0;
+    uint64_t hash2    = 0; // [AF:IMG_SHA] second half of the digest, 0 with the upstream hash [/AF]
     bool operator==(const ImageSpanKey& o) const {
         return start_pos == o.start_pos && end_pos == o.end_pos &&
-               num_tokens == o.num_tokens && hash == o.hash;
+               num_tokens == o.num_tokens && hash == o.hash && hash2 == o.hash2;
     }
 };
 
@@ -286,6 +289,10 @@ struct PrefixCheckpoint {
     __nv_bfloat16* gdp_conv_state   = nullptr; // [32, CONV_DIM, 3] (3.09 MiB)
     float* gdp_ssm_state            = nullptr; // [32, 24, 64, 128] (24.00 MiB)
     __nv_bfloat16* last_hidden      = nullptr; // [3072] BF16 (6 KiB)
+    // [AF:KV_TXN]
+    int     af_pins                 = 0; // > 0: in use by a copy, must not be evicted
+    uint8_t af_kind                 = 0; // PrefixKind, for the eviction order
+    // [/AF]
 };
 
 // Round 7 Frontier 1: Dynamic Bundled 9-Layer Paged FP8 KV + Planar IndexPage Pool
@@ -302,6 +309,11 @@ struct KvPagePool {
     int       max_slots      = 0;
     int       table_stride   = 0; // (max_seq_len + 255) / 256 (e.g. 4096 for 1M ctx)
     size_t    total_bytes    = 0;
+    // [AF:SESS]
+    AfUploadRing* af_ring    = nullptr;                    // ordered table uploads, owned by the engine
+    int page_tokens() const { return KV_PAGE_TOKENS; }     // sequence tokens per entry of slot_pages (the KV split has its own
+    int max_slot_pages() const { return table_stride; }    // versions of these two)
+    // [/AF]
 
     std::vector<uint32_t> refcount;
     std::vector<uint32_t> free_list;

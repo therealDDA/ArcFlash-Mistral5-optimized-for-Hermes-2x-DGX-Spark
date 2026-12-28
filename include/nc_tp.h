@@ -40,6 +40,7 @@ enum class TpOp : uint32_t {
     RUN_FUSED_MULTI_SPEC_FLASH = 22,
     VISION_ENCODE          = 23,
     AF_MTP_CATCHUP         = 40, // [AF:AF_MTP_CATCHUP_NOBCAST]
+    AF_WIDE_SWAP           = 66, // [AF:PREFILL_YIELD] a = first row, b = rows, c = 1 to bring them back [/AF]
     SHUTDOWN               = 99
 };
 

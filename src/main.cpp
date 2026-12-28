@@ -1,4 +1,6 @@
 // Modified for ArcFlash (2026), see NOTICE.
+#include "af_knobs.h"
+#include "af_line_reader.h"
 #include "nc_config.h"
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
@@ -9,15 +11,18 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/epoll.h>
@@ -218,6 +223,18 @@ public:
         wake();
         return c;
     }
+
+    // [AF:GRACEFUL_STOP] waits until every finished reply has left
+    void af_flush(int ms) {
+        for (int i = 0; i < ms / 10; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(map_mu_);
+                if (conns_.empty()) return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    // [/AF]
 
     bool enqueue(const std::shared_ptr<Conn>& c, const char* data, size_t len, bool is_eof) {
         if (!c || c->dead.load(std::memory_order_acquire)) return false;
@@ -432,6 +449,59 @@ private:
     std::vector<int> dirty_fds_;
 };
 
+// [AF:ADMIT] last line of a request that ended without a full reply. The engine's messages need no escaping.
+std::string af_error_line(const nc::GenerationStats& stats) { return "{\"error\":\"" + stats.error + "\"}\n"; }
+// [/AF]
+
+// [AF:GRACEFUL_STOP]
+int g_af_stop_fd = -1;
+extern "C" void af_on_stop_signal(int) {
+    const int saved = errno;
+    const uint64_t one = 1;
+    ssize_t r = write(g_af_stop_fd, &one, sizeof(one));
+    (void)r;
+    errno = saved;
+}
+// Waits for SIGTERM or SIGINT on a thread of its own, because a handler may do little more than write to the eventfd.
+class AfStopWatch {
+public:
+    explicit AfStopWatch(std::function<void()> on_stop) {
+        if (!af(AF_GRACEFUL_STOP) || (g_af_stop_fd = eventfd(0, EFD_CLOEXEC)) < 0) return;
+        thread_ = std::thread([this, on_stop] {
+            uint64_t v = 0;
+            while (read(g_af_stop_fd, &v, sizeof(v)) < 0 && errno == EINTR) {}
+            if (done_) return;
+            on_stop();
+            // Rank 0 waits for ever in a collective when rank 1 has ended first
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(af(AF_STOP_SEC));
+            while (!done_) {
+                if (af(AF_STOP_SEC) > 0 && std::chrono::steady_clock::now() > end) {
+                    std::fprintf(stderr, "[daemon] Not stopped after %d s, ending the process\n", static_cast<int>(af(AF_STOP_SEC)));
+                    std::_Exit(128 + SIGTERM);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+        struct sigaction sa {};
+        sa.sa_handler = af_on_stop_signal;
+        sa.sa_flags = SA_RESTART | static_cast<int>(SA_RESETHAND);  // a second signal ends the process at once
+        sigaction(SIGTERM, &sa, nullptr);
+        sigaction(SIGINT, &sa, nullptr);
+    }
+    ~AfStopWatch() {
+        if (!thread_.joinable()) return;
+        std::signal(SIGTERM, SIG_DFL);
+        std::signal(SIGINT, SIG_DFL);
+        done_ = true;
+        af_on_stop_signal(0);
+        thread_.join();
+    }
+private:
+    std::atomic<bool> done_{false};
+    std::thread thread_;
+};
+// [/AF]
+
 void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock_path) {
     std::signal(SIGPIPE, SIG_IGN);
     unlink(sock_path.c_str());
@@ -475,6 +545,15 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     std::printf("[daemon] IPC writer mode: %s\n", use_async ? "nonblocking epoll async" : "legacy blocking");
     std::fflush(stdout);
 
+    // [AF:GRACEFUL_STOP]
+    std::atomic<int> af_readers{0};  // detached reader threads that still use this frame
+    AfStopWatch af_stop_watch([&] {
+        std::printf("[daemon] Stopping: ending sessions and storing their prefixes\n");
+        engine.af_request_stop(stop_flag);
+        ::shutdown(srv, SHUT_RDWR);  // accept() returns
+    });
+    // [/AF]
+
     // Dedicated acceptor thread: handles /health immediately and dispatches generation requests
     // concurrently into the continuous-batching scheduler (zero head-of-line blocking!).
     std::thread accept_thread([&]() {
@@ -483,10 +562,18 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
             if (cli < 0) continue;
 
             // Spawn lightweight reader thread so large prompt uploads never block accept() or /health!
+            ++af_readers; // [AF:GRACEFUL_STOP] [/AF]
             std::thread([&, cli]() {
+                // [AF:GRACEFUL_STOP]
+                struct Leave { std::atomic<int>& n; ~Leave() { --n; } } af_leave{af_readers};
+                // [/AF]
                 std::string req;
                 char buf[8192];
-                while (true) {
+                // [AF:LINE_READER]
+                const bool af_reader = af(AF_LINE_READER) != 0;
+                if (af_reader) nc::read_request_line([cli](char* p, size_t n) { return read(cli, p, n); }, req);
+                // [/AF]
+                while (!af_reader) { // [AF:LINE_READER] true upstream [/AF]
                     ssize_t n = read(cli, buf, sizeof(buf));
                     if (n <= 0) break;
                     req.append(buf, static_cast<size_t>(n));
@@ -577,7 +664,15 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         int n = std::snprintf(tmp, sizeof(tmp), "{\"token\":%d}\n", tok);
                         return async_writer.enqueue(conn, tmp, static_cast<size_t>(n), false);
                     };
+                    creq.cancelled = [conn] { return conn->dead.load(std::memory_order_acquire); }; // [AF:CANCEL_PROBE] [/AF]
                     creq.on_done = [&async_writer, conn, forced](const nc::GenerationStats& stats) {
+                        // [AF:ADMIT]
+                        if (!stats.error.empty()) {
+                            const std::string e = af_error_line(stats);
+                            async_writer.enqueue(conn, e.data(), e.size(), true);
+                            return;
+                        }
+                        // [/AF]
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")
@@ -603,7 +698,17 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         std::string msg = "{\"token\":" + std::to_string(tok) + "}\n";
                         return send_all(cli, msg);
                     };
+                    // [AF:CANCEL_PROBE]
+                    creq.cancelled = [cli] { pollfd p{cli, 0, 0}; return poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)) != 0; };
+                    // [/AF]
                     creq.on_done = [cli, forced](const nc::GenerationStats& stats) {
+                        // [AF:ADMIT]
+                        if (!stats.error.empty()) {
+                            send_all(cli, af_error_line(stats));
+                            close(cli);
+                            return;
+                        }
+                        // [/AF]
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")
@@ -634,6 +739,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     // Main thread owns the GPU continuous-batching scheduler loop!
     engine.run_concurrent_scheduler(stop_flag);
     accept_thread.join();
+    // [AF:GRACEFUL_STOP] a reader stuck on a silent client must not keep the process alive
+    for (int i = 0; i < 100 && af_readers > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    async_writer.af_flush(2000);
+    // [/AF]
     close(srv);
     if (shm_ring) nc_shm_ring_destroy(shm_ring);
 }
