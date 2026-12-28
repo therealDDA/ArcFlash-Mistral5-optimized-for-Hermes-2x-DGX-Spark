@@ -137,6 +137,17 @@ commands. `AF_PORT` has to be the port of the other model.
 
 A request with another model name gets a 404 that names the loaded model. `AF_MODEL_CHECK=0` turns this off, and the preset `upstream` never has it.
 
+## 9. Session files
+
+Off by default. With `AF_SESSION_DISK=1` the engine writes finished prefixes to `AF_SESSION_HOST_DIR` (default `~/.cache/arcflash-m5/sessions`) on both nodes and reads
+them back after a restart instead of computing the prompt again.
+
+- **The files hold the text of the conversations, not encrypted.** Only the user that runs the engine can read them (folders 0700, files 0600).
+- They take up to `AF_SESSION_DISK_GIB` (64) per node and leave `AF_SESSION_DISK_FLOOR_GIB` (8) free. The oldest go first.
+- `clear_prefixes` empties the memory, not these files. To delete them, stop the engine and empty the folder on both nodes.
+- For a benchmark of cold prompts set `AF_SESSION_DISK=0`, or a prompt may come from the disk.
+- After a failed write nothing is written for 30 seconds, and an idle engine goes on only with the next request.
+
 ## Remove
 
 `./stop-arcflash.sh --all` removes the containers, the NFS helper and its volume. What stays: `~/.cache/arcflash-m5` on both nodes (engines
