@@ -37,16 +37,22 @@ void check(const std::string& name, bool ok, const std::string& detail = "") {
     ++(ok ? g_pass : g_fail);
 }
 
+// cudaMemset and small cudaMemcpy calls may return before the GPU has done them, and they run on the default stream, which nothing
+// orders against the non-blocking streams of the launches. Wait for them, or a launch can meet its own clear.
+void settle() { NC_CUDA_CHECK(cudaStreamSynchronize(nullptr)); }
+
 template <class T> T* dev_zero(size_t n) {
     void* p = nullptr;
     NC_CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
     NC_CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+    settle();
     return static_cast<T*>(p);
 }
 template <class T> T* dev(const std::vector<T>& v) {
     void* p = nullptr;
     NC_CUDA_CHECK(cudaMalloc(&p, v.size() * sizeof(T)));
     NC_CUDA_CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+    settle();
     return static_cast<T*>(p);
 }
 template <class T> std::vector<T> host(const T* p, size_t n) {
@@ -165,6 +171,7 @@ struct Moe {
         NC_CUDA_CHECK(cudaMemset(inter, 0x5A, static_cast<size_t>(S) * H));
         NC_CUDA_CHECK(cudaMemset(og, 0x5A, static_cast<size_t>(S) * slot_b));
         NC_CUDA_CHECK(cudaMemset(out, 0x5A, static_cast<size_t>(T) * L * 2));
+        settle();
     }
     void launch(const Experts& e, float clamp, bool defer) {
         bool deferred = false;
@@ -564,7 +571,9 @@ void suite_mix() {
             const float a = __bfloat162float(got[j]), b = __bfloat162float(want[j]);
             bad += steps[i].T > 16 ? std::memcmp(&got[j], &want[j], 2) != 0 : !(std::fabs(a - b) <= 0.008f * std::fabs(b) + 2e-6f * top);
         }
-        check("mix step " + std::to_string(i) + " T" + std::to_string(steps[i].T) + " " + steps[i].k.name, bad == 0 && top > 0.0f, std::to_string(bad) + " differ");
+        std::string what = std::to_string(bad) + " differ";
+        if (bad != 0) what += ms[i]->run(e, kOff, 6.0f, false).latent == ref[i].latent ? ", the reference repeats" : ", the reference does not repeat";
+        check("mix step " + std::to_string(i) + " T" + std::to_string(steps[i].T) + " " + steps[i].k.name, bad == 0 && top > 0.0f, what);
     }
     set_knobs(kOff);
 }

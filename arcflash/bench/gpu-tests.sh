@@ -181,6 +181,6 @@ for line in "${plan[@]}"; do
   say "$(printf '%-4s %-36s %5d s  %3d checks passed, %d failed  %s' "$verdict" "$s" "$dt" "$(grep -c '\[PASS\]' "$log")" "$(grep -c '\[FAIL\]' "$log")" "$note")"
   if [ "$verdict" != PASS ]; then grep -E '\[FAIL\]|ERROR|[Ee]rror|WRONG' "$log" | cut -c1-240 | head -5 | sed 's/^/       /' | tee -a "$out/summary.txt"; fi
 done
-part af && say "SKIP multi_graph rdma_fault seq_collectives seq_trunk test_kv_split, trunk train and dsa: they need two ranks"
+part af && say "SKIP multi_graph rdma_fault seq_collectives seq_trunk test_kv_split test_kv_split_decode, trunk train and dsa: they need two ranks"
 say "$pass passed, $fail failed, $late over the time limit, $left not started, $(($(date +%s) - t_all)) s.${bad:+ Look at:$bad}"
 [ $((fail + late + left)) -eq 0 ]
