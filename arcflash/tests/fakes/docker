@@ -35,8 +35,12 @@ def load(name):
             c = json.load(f)
     except OSError:
         return None
-    if c["State"]["Running"] and c.get("Pid") and not alive(c["Pid"]):      # the fake engine crashed
-        c["State"].update(Running=False, Status="exited", ExitCode=139)
+    if c["State"]["Running"] and c.get("Pid") and not alive(c["Pid"]):      # the fake engine crashed, or it lost the other rank
+        code = 139
+        if os.path.exists(os.path.join(STATE, "exit_code")):
+            with open(os.path.join(STATE, "exit_code")) as f:
+                code = int(f.read())
+        c["State"].update(Running=False, Status="exited", ExitCode=code)
     return c
 
 
@@ -69,7 +73,7 @@ def render(fmt, obj):
         if q := re.fullmatch(r"json (\S+)", e):
             return json.dumps(look(q[1]), separators=(",", ":"))
         v = look(e)
-        return {True: "true", False: "false", None: ""}.get(v, str(v)) if not isinstance(v, (dict, list)) else str(v)
+        return "" if v is None else str(v).lower() if isinstance(v, bool) else str(v)
 
     if m := re.fullmatch(r"\{\{range (\S+)\}\}\{\{println \.\}\}\{\{end\}\}", fmt):
         return "\n".join(look(m[1]) or [])
@@ -212,7 +216,16 @@ def main():
             fail("no such running container")
         if a == "stop" and os.path.exists(os.path.join(DIR, "slow_stop")):
             time.sleep(float(open(os.path.join(DIR, "slow_stop")).read()))
-        end(c, 137 if a == "kill" else 143)
+        if a == "stop" and not c["State"]["Running"]:
+            return
+        # A clean stop ends with 0. DIR/stop_end: another code, and what the engine says about it
+        code, said = 137 if a == "kill" else 0, ""
+        if a == "stop" and os.path.exists(os.path.join(DIR, "stop_end")):
+            with open(os.path.join(DIR, "stop_end")) as f:
+                code, _, said = f.read().partition(" ")
+        with open(path(argv[-1])[:-5] + ".log", "a") as f:
+            f.write(said)
+        end(c, int(code))
     elif a == "rm":
         c = load(argv[-1])
         if c is None:

@@ -31,6 +31,19 @@ The systemd unit does not retry after 2, 3 and 4.
 
 `status` ends with 0 when a model serves and with 1 when none does. `INTERRUPTED` means that the swap itself was ended, for example by a power loss.
 
+## Exit codes of the engine
+
+One rank cannot serve without the other. Whatever ended one of them, both are started again: `./start-arcflash.sh` does that, and so does systemd.
+`arcflash/status.sh` shows how each rank ended, the last lines of the watchdog say which one was first, and `arcflash/state/last-stop.txt` keeps the last stop.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | a stop that was asked for, everything was written | |
+| 75 | this rank lost the other one and ended by itself (`AF_PEER_WATCH`) | the reason is in the log of the **other** rank. If both ended with 75, neither failed: look at the link with `./start-arcflash.sh --check` |
+| 134, 139 | the engine crashed | read its last lines in the capture |
+| 137 | it was killed | lack of memory (`arcflash/state/memguard.txt`, `dmesg`), `docker kill`, or a stop that took longer than `AF_STOP_WAIT` |
+| 143 | the stop signal ended it before it was done, because rank 1 was gone or the stop took longer than `AF_STOP_SEC` | nothing is damaged. Prefixes that were not written to disk yet are computed again |
+
 ## Common failures
 
 | Message | Cause |

@@ -565,7 +565,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         self.assertIsNone(w.poll())
         p = f"{lab.state}/node1/containers/arcflash-m5.json"
         c = json.load(open(p))
-        c["State"].update(Running=False, Status="exited", ExitCode=0)      # a rank that lost its partner exits with 0
+        c["State"].update(Running=False, Status="exited", ExitCode=0)      # not asked for, so it is a failure in spite of the code
         write(p, json.dumps(c))
         out, _ = w.communicate(timeout=60)
         self.assertEqual(w.returncode, 1, out)
@@ -574,6 +574,62 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         cap = [d for d in os.listdir(f"{lab.repo}/arcflash/archive") if d.startswith("hang-")]
         self.assertTrue(cap)
         self.assertIn("rank 1:", open(f"{lab.repo}/arcflash/archive/{cap[0]}/summary.txt").read())
+
+    def ends(self, r, code):
+        """Rank r ends by itself with this code."""
+        p = f"{self.lab.state}/node{r}/containers/arcflash-m5.json"
+        with open(p) as f:
+            c = json.load(f)
+        if c.get("Pid"):
+            os.kill(c["Pid"], 9)
+        c["State"].update(Running=False, Status="exited", ExitCode=code)
+        write(p + ".new", json.dumps(c))
+        os.replace(p + ".new", p)
+
+    def test_a_rank_that_lost_the_other_one(self):
+        """Exit code 75 (AF_EXIT_PEER_LOST): both ranks are started again, and the messages say which one failed first."""
+        lab = self.lab
+        for codes, words in (((75, 139), ["rank 0 ended with code 75 (it lost the other rank, start both again)", "rank 1 ended with code 139 (it crashed)",
+                                         "rank 1 failed first"]),
+                             ((75, 75), ["each rank lost the other one, so look at the link"])):
+            self.ok(lab.start("--no-smoke"))
+            w = self.watch()
+            time.sleep(2)
+            self.assertIsNone(w.poll())
+            self.ends(1, codes[1])
+            self.ends(0, codes[0])
+            out, _ = w.communicate(timeout=60)
+            self.assertEqual(w.returncode, 1, out)          # systemd starts both again
+            for x in words:
+                self.assertIn(x, out)
+            self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
+
+        self.ok(lab.start("--no-smoke"))
+        self.ends(0, 75)
+        self.ok(lab.run("arcflash/status.sh"), 1)
+        self.assertIn("rank 0    exited with code 75 (it lost the other rank, start both again), engine", lab.out)
+        self.assertIn("rank 1    running, engine", lab.out)
+        self.assertIn("./start-arcflash.sh starts both again", lab.out)
+        self.ok(lab.start("--no-smoke"))
+        self.assertTrue(all(lab.containers(r)["arcflash-m5"]["State"]["Running"] for r in (0, 1)))
+        self.ok(lab.run("arcflash/status.sh"))
+        self.assertNotIn("starts both again", lab.out)
+
+    def test_how_the_last_stop_went(self):
+        lab = self.lab
+        last = f"{lab.repo}/arcflash/state/last-stop.txt"
+        self.ok(lab.start("--no-smoke"))
+        self.ok(lab.stop("--now"))
+        self.assertNotIn("ended with code", lab.out)
+        with open(last) as f:
+            self.assertRegex(f.read(), r"^stop \S+\nrank0 ended 0 after \d+ s\nrank1 ended 0 after \d+ s\nboth \d+ s\n$")
+        self.ok(lab.start("--no-smoke"))
+        lab.flag("node1/stop_end", "143 [daemon] Not stopped after 25 s, ending the process\n[session] stopping before 3 prefixes were written\n")
+        self.ok(lab.stop("--now"))
+        self.assertRegex(lab.out, r"rank 1 ended with code 143 \(the stop signal ended it before it was done\), \d+ s")
+        with open(last) as f:
+            said = f.read()
+        self.assertRegex(said, r"rank1 ended 143 after \d+ s\nrank1 \[daemon\] Not stopped after 25 s, ending the process\nrank1 \[session\] stopping before 3 pre")
 
     def test_watchdog_survives_a_docker_daemon_that_restarts(self):
         import signal
@@ -598,7 +654,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         subprocess.run([f"{lab.fakes}/docker", "stop", "arcflash-m5"], env=lab.env(), check=True)
         out, _ = w.communicate(timeout=60)
         self.assertEqual(w.returncode, 1, out)
-        self.assertIn("rank 0 ended with code 143", out)
+        self.assertIn("rank 0 ended with code 0", out)
 
     @staticmethod
     def waits(pid, r):

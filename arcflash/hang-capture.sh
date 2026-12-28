@@ -91,7 +91,8 @@ tail -n 200 "$run/http.txt" > "$out/http.txt" 2>/dev/null
   for r in 0 1; do
     f="$out/rank$r.txt"
     [[ -s "$f" ]] || { echo "rank $r: nothing collected"; continue; }
-    echo "rank $r: $(sed -n 's/^state=\({.*}\) labels=.*/\1/p' "$f" | grep -o '"Status":"[a-z]*"\|"ExitCode":[0-9]*' | paste -sd ' ' -)"
+    s="$(sed -n 's/^state=\({.*}\) labels=.*/\1/p' "$f" | grep -o '"Status":"[a-z]*"\|"ExitCode":[0-9]*' | paste -sd ' ' -)"
+    echo "rank $r: $s$(af_exit_note "${s##*:}")"
     echo "rank $r busiest thread: $(awk '/^@@ threads/ {p = 1; next} /^@@/ {p = 0} p && NF {print; exit}' "$f")"
     echo "rank $r last engine line: $(grep -v '^\[af-ring\]' "$f" | tail -n 1 | cut -c1-200)"
   done

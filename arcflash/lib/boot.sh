@@ -473,10 +473,22 @@ af_http_pids() {
   done
 }
 
+# Takes the output of af_drop_container apart: `got` keeps the result, the rest goes to last-stop.txt, and an end that was not clean is named.
+af_stop_words() {
+  local r="$1" all="$got" line code
+  got="${all##*$'\n'}"
+  while IFS= read -r line; do
+    [[ -n "$line" && "$line" != "$got" ]] || continue
+    echo "rank$r $line" >> "$told"
+    code="$(sed -n 's/^ended \([0-9]*\) after.*/\1/p' <<< "$line")"
+    [[ -z "$code" || "$code" == 0 ]] || log "rank $r ended with code $code$(af_exit_note "$code"), ${line#*after }"
+  done <<< "$all"
+}
+
 # Stops the pair in the record, or a labelled leftover of the current settings. Only this worker and this container name are used.
 # af_as_pair af_stop_pair now|drain
 af_stop_pair() {
-  local name="$AF_CONTAINER" run="$AF_RUN_DIR" bad=0 got pid AF_SSH_TIMEOUT="$AF_SSH_TIMEOUT" held
+  local name="$AF_CONTAINER" run="$AF_RUN_DIR" bad=0 got pid AF_SSH_TIMEOUT="$AF_SSH_TIMEOUT" held t0 told="$af_state/last-stop.txt"
   (( AF_SSH_TIMEOUT >= AF_STOP_WAIT + 60 )) || AF_SSH_TIMEOUT=$((AF_STOP_WAIT + 60))        # docker stop alone may take AF_STOP_WAIT
   : > "$af_stop_mark"
   # Half a stop leaves one rank behind, and an engine that was told to drain takes no requests any more. So Ctrl-C ends the waiting, not the
@@ -494,9 +506,14 @@ af_stop_pair() {
   for _ in {1..50}; do [[ -n "$(af_http_pids "$run")" ]] || break; sleep 0.2; done
   for pid in $(af_http_pids "$run"); do kill -9 "$pid" 2>/dev/null; done
   rm -f "$run/http.pid"
+  t0=$SECONDS
+  echo "stop $(af_now_iso)" > "$told"
   got="$(trap '' INT TERM HUP; af_call 0 af_drop_container "$name" "$AF_STOP_WAIT")"
+  af_stop_words 0
   [[ "$got" == removed || "$got" == absent ]] || { warn "rank 0 container $name: ${got:-Docker does not answer}"; bad=1; }
-  got="$(trap '' INT TERM HUP; af_call 1 af_drop_container "$name" "$AF_STOP_WAIT" 2>"$af_tmp/stop.err")"
+  got="$(trap '' INT TERM HUP; af_call 1 af_drop_container "$name" "$AF_STOP_WAIT" $((SECONDS - t0)) 2>"$af_tmp/stop.err")"
+  af_stop_words 1
+  echo "both $((SECONDS - t0)) s" >> "$told"
   if [[ "$got" != removed && "$got" != absent ]]; then
     warn "rank 1 on ${AF_WORKER:-?} was not stopped: ${got:-$(tail -n 1 "$af_tmp/stop.err")}"
     warn "a surviving rank 1 holds more than 100 GiB there. Check with: docker ps --filter name=$name"
@@ -570,7 +587,7 @@ af_wait_ready() {
     esac
     for r in 0 1; do
       s="$(af_on "$r" docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$AF_CONTAINER" 2>/dev/null)"
-      [[ "$s" == running* || ( -z "$s" && "$r" == 1 ) ]] || af_abort 6 "rank $r ended during the start (${s:-container is gone})"
+      [[ "$s" == running* || ( -z "$s" && "$r" == 1 ) ]] || af_abort 6 "rank $r ended during the start (${s:-container is gone})$(af_exit_note "$(cut -d' ' -f2 <<< "$s")")"
     done
     (( rc != 0 )) || break
     if (( SECONDS >= end )); then

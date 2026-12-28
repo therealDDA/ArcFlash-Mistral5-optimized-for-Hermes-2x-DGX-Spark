@@ -8,7 +8,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   tokens    {"AF_X": 17} other tokens from number 17 on, 0.01: every 100th token is another one. "AF_X+AF_Y": only with both on
   wobble    tokens differ between runs when several requests are active, "always": in every run
   blind     ["AF_X"] loses one of the hidden codes                      nll        {"AF_X": 0.01} added to every likelihood
-  crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20}        hang       the same, but it only stops answering
+  crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20, "code": 75}        hang       the same, but it only stops answering
   cold      {"tokens": 30000, "by": -0.2}: slower until the engine has read this many prompt tokens
   sticky    clear_prefixes forgets nothing                              foreign    prompt tokens of somebody else per request
   mixed     ["AF_X", "-AF_Y"]: with X on or with Y off, every third request that is admitted while others wait gets the prompt of the next one
@@ -274,7 +274,9 @@ class Engine:
             self.send(r["conn"], d)
         if (x := self.fault("crash")) and self.generated >= x.get("tokens", 1):
             self.happened("crash")
-            os._exit(139)
+            with open(os.path.join(STATE, "exit_code"), "w") as f:
+                f.write(str(x.get("code", 139)))
+            os._exit(1)
         if (x := self.fault("hang")) and self.generated >= x.get("tokens", 1):
             self.happened("hang")
             time.sleep(3600)
