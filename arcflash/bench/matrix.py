@@ -10,6 +10,11 @@
           "touches": ["decode/c8"],         cases it can change. The others show how much the machine drifted
           "about": "...", "suites": [...],  suites replace those of the matrix for this arm and its controls
           "after": ["m32"]}},               on top of the settings of these arms, the control has them too
+ "groups": {"g": {"base": {"AF_KV_SPLIT": 2}, "suites": [...], "together": true}},      what the arms with "group": "g" have in common.
+                                            base: settings that they and their control have on top of the matrix
+ "strict": true,                            compares every number bit by bit instead of measuring speed, see strict.json. Arms of a group with
+                                            "together" share one start, and are only taken apart if that start gives other bits
+ "leaves_out": {"AF_X AF_Y_*": "why"},      strict only: SAME_BITS knobs without an arm. All others need one
  "companions": ["AF_Y"],                    ablation only: knobs that mean nothing without another one
  "covers": "max"}                           ablation only: every engine knob of this preset has to be in an arm or a companion
 
@@ -19,6 +24,7 @@ every visit. "allow_memory_change": true accepts arms with other optional shadow
 from __future__ import annotations
 
 import difflib
+import fnmatch
 import json
 import os
 import sys
@@ -32,8 +38,11 @@ import af_config  # noqa: E402
 import suites  # noqa: E402
 
 BASE = "base"
-KEYS = {"name", "about", "profile", "env", "suites", "arms", "companions", "covers", "allow_memory_change", "blocks"}
-ARM_KEYS = {"env", "touches", "about", "suites", "after"}
+KEYS = {"name", "about", "profile", "env", "suites", "arms", "companions", "covers", "allow_memory_change", "blocks", "groups", "strict", "leaves_out"}
+ARM_KEYS = {"env", "touches", "about", "suites", "after", "group"}
+GROUP_KEYS = {"base", "suites", "together"}
+STRICT_SUITES = ("exact", "score", "crosstalk")
+STRICT = "AF_STRICT_SUMS"       # the debug switch behind a strict matrix
 # Launch settings that can change a token. The other ones only change speed or memory.
 NUMERIC_SETTINGS = {"AF_PROFILE", "AF_CHUNK", "AF_MTP", "AF_GDP_QUANT", "AF_TRUNK_QUANT", "AF_LM_HEAD_QUANT", "AF_MODEL_DIR", "AF_PCA_SIDECAR"}
 
@@ -56,17 +65,20 @@ class Arm:
     changes: list = field(default_factory=list)     # knobs this arm turns on that can change tokens, "AF_X=1 (DECODE_NUM)"
     classes: list = field(default_factory=list)     # numerics classes of all knobs it sets
     start: dict = field(default_factory=dict)       # the part of base_env that needs a start of the engine
+    together: str = ""              # strict: arms with the same word share a start
+    strict: bool = False
 
     def untested(self) -> list:
         """Suites that a knob of its class needs and this arm does not run."""
         have = {c.suite for c in suites.expand(self.specs)}
         need = [s for k, v in suites.QUALITY.items() if any(k in c for c in self.changes) for s in v] + ["exact"] * self.same_bits
+        need += [s for k, v in suites.QUALITY_OF.items() if any(c.startswith(k + "=") for c in self.changes) for s in v]
         return [s for s in dict.fromkeys(need) if s not in have]
 
     @property
     def group(self) -> tuple:
-        """Arms of one group share their controls."""
-        return (not self.runtime, tuple(sorted(self.base_env.items())), tuple(self.specs))
+        """Arms of one group share their controls. Only speed differs between a start and a switch, so a strict matrix does not separate them."""
+        return (not self.runtime and not self.strict, tuple(sorted(self.base_env.items())), tuple(self.specs))
 
 
 @dataclass
@@ -81,6 +93,8 @@ class Matrix:
     companions: list = field(default_factory=list)
     covers: str = ""
     missing: list = field(default_factory=list)     # knobs of env that this engine does not have
+    strict: bool = False
+    leaves_out: dict = field(default_factory=dict)
 
 
 def find(name: str) -> str:
@@ -151,19 +165,27 @@ def load(name: str, registry: dict) -> Matrix:
         raise MatrixError(f"{path}: unknown field {sorted(bad)[0]}")
     label = os.path.basename(path)
     m = Matrix(d.get("name") or label[:-5], d.get("about", ""), d.get("profile", ""), text_env(d.get("env", {}), label), [], int(d.get("blocks", 1)),
-               bool(d.get("allow_memory_change")), list(d.get("companions", [])), d.get("covers", ""))
+               bool(d.get("allow_memory_change")), list(d.get("companions", [])), d.get("covers", ""), strict=bool(d.get("strict")), leaves_out=dict(d.get("leaves_out", {})))
     if not m.profile or m.profile not in af_config.preset_names(os.path.join(ARCFLASH, "presets")):
         raise MatrixError(f"{label}: profile {m.profile!r} does not exist")
     m.missing = check_env(m.env, registry, label)
     raw = d.get("arms") or {}
     if not raw or BASE in raw:
         raise MatrixError(f"{label}: needs arms, and none of them may be called {BASE}")
+    groups = d.get("groups", {})
+    for n, g in groups.items():
+        if bad := set(g) - GROUP_KEYS:
+            raise MatrixError(f"{label}, group {n}: unknown field {sorted(bad)[0]}")
     own: dict[str, dict] = {}
     for n, a in raw.items():
         where = f"{label}, arm {n}"
         if bad := set(a) - ARM_KEYS:
             raise MatrixError(f"{where}: unknown field {sorted(bad)[0]}")
-        arm = Arm(n, text_env(a.get("env", {}), where), list(a.get("touches", ["*"])), a.get("about", ""), list(a.get("suites") or d.get("suites") or []))
+        if a.get("group", "") not in ("", *groups):
+            raise MatrixError(f"{where}: no group {a['group']!r}")
+        g = groups.get(a.get("group"), {})
+        arm = Arm(n, text_env(a.get("env", {}), where), list(a.get("touches", ["*"])), a.get("about", ""), list(a.get("suites") or g.get("suites") or d.get("suites") or []),
+                  text_env(g.get("base", {}), where), together=a["group"] if g.get("together") else "", strict=m.strict)
         for prior in a.get("after", []):
             if prior not in own:
                 raise MatrixError(f"{where}: comes after {prior}, which is not an earlier arm")
@@ -178,15 +200,37 @@ def load(name: str, registry: dict) -> Matrix:
             raise MatrixError(f"{where}: {e}") from None
         if not cases:
             raise MatrixError(f"{where}: no suites")
-        known = [c.name for s in suites.SPEED for c in suites.expand([s])] + [c.name for c in cases]
+        known = [c.name for s in suites.SPEED for c in suites.expand([s])] + [x for c in cases for x in (c.name, *c.parts)]
         for t in arm.touches:
             if t != "memory" and not any(suites.matches(c, [t]) for c in known):
                 near = difflib.get_close_matches(t, known, 1)
                 raise MatrixError(f"{where}: touches {t!r}, no case is called so{', did you mean ' + near[0] if near else ''}")
         classify(arm, registry)
+        if m.strict:
+            check_strict(arm, cases, [x for x in m.arms if x.together and x.together == arm.together], where)
         m.arms.append(arm)
     check_suites(m, label)
     return m
+
+
+def check_strict(arm: Arm, cases: list, others: list, where: str):
+    if not arm.same_bits and not arm.missing:
+        raise MatrixError(f"{where}: can change tokens, so there is nothing to prove")
+    if bad := [c.suite for c in cases if c.suite not in STRICT_SUITES]:
+        raise MatrixError(f"{where}: {bad[0]} has no numbers to compare bit by bit, only {', '.join(STRICT_SUITES)} have")
+    if arm.runtime and arm.together:
+        raise MatrixError(f"{where}: is switched without a restart, so it has nothing to share")
+    for x in others:
+        if bad := [k for k, v in arm.env.items() if x.env.get(k, v) != v]:
+            raise MatrixError(f"{where}: shares a start with {x.name}, which sets {bad[0]} to {x.env[bad[0]]}")
+
+
+def unproven(m: Matrix, registry: dict) -> tuple[list, list]:
+    """For a strict matrix: (SAME_BITS knobs without an arm and without a reason, reasons that fit no knob or one that has an arm)"""
+    have = {n for a in m.arms for n in a.env}
+    same = {n for n, k in registry.items() if k.numerics == "SAME_BITS" or not k.is_int}
+    out = {p: [n for n in same if fnmatch.fnmatchcase(n, p)] for reason in m.leaves_out for p in reason.split()}
+    return sorted(same - have - {n for v in out.values() for n in v}), sorted(p for p, v in out.items() if not v or set(v) & have)
 
 
 def uncovered(m: Matrix, registry: dict) -> tuple[list, list]:

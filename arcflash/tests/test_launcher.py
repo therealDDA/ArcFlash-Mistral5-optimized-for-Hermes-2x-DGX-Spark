@@ -9,7 +9,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lab import WORKER, Lab, make_dist, write  # noqa: E402
+from lab import KNOBS, WORKER, Lab, make_dist, write  # noqa: E402
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "runs in the dev container")
@@ -109,6 +109,55 @@ class Launcher(unittest.TestCase):
         self.ok(lab.stop(), 5)
         self.assertIn("arcflash-m5", lab.containers(0))
 
+    def test_stop_when_docker_does_not_answer(self):
+        """No answer from Docker is not the same as no container: the engine may still hold the memory of that node."""
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        for r in (1, 0):
+            lab.flag(f"node{r}/docker_down")
+            self.ok(lab.stop("--now"), 5)
+            self.assertIn("Docker does not answer", lab.out)
+            self.assertTrue(os.path.exists(f"{lab.repo}/arcflash/state/pair.txt"), "the record stays for the next try")
+            os.unlink(f"{lab.state}/node{r}/docker_down")
+        self.ok(lab.stop("--now"))
+        self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
+
+    def test_stop_waits_as_long_as_docker_may_take(self):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        lab.flag("node1/slow_stop", "7")
+        self.ok(lab.stop("--now", env={"AF_SSH_TIMEOUT": "5", "AF_STOP_WAIT": "8"}))
+        self.assertEqual(lab.containers(1), {})
+
+    def test_stop_with_a_broken_local_sh(self):
+        lab = self.lab
+        local = f"{lab.repo}/arcflash/local.sh"
+        good = open(local).read()
+        for text, want in (("if then\n", "Going on without it"), (good + "AF_STOP_WAIT=soon\nAF_SSH_TIMEOUT=\nAF_SLOTS=99\n", "stopped"), (good + "exit 1\n", "Going on without it")):
+            write(local, good)
+            self.ok(lab.start("--no-smoke"))
+            write(local, text)
+            self.ok(lab.run("arcflash/status.sh"))
+            self.ok(lab.start("--check"), 2)
+            self.assertTrue(lab.containers(0)["arcflash-m5"]["State"]["Running"], "a start refuses such a file and touches nothing")
+            self.ok(lab.stop("--now"))
+            self.assertIn(want, lab.out)
+            self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
+
+    def test_stop_finds_the_http_server_without_its_pid_file(self):
+        import subprocess
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        with open(f"{lab.state}/http") as f:
+            pid = json.load(f)["pid"]
+        # The server of another pair, and a process that has the number in our file by now
+        other = subprocess.Popen(["bash", "-c", "exec -a 'python3 http_server.py --socket /elsewhere/engine.sock' sleep 60"])
+        self.addCleanup(other.kill)
+        write(f"{self.lab.run_dir}/http.pid", f"{other.pid}\n")
+        self.ok(lab.stop())
+        self.assertFalse(os.path.exists(f"/proc/{pid}/cmdline") and b"http_server" in open(f"/proc/{pid}/cmdline", "rb").read(), "our server still runs")
+        self.assertIsNone(other.poll(), "a foreign process was stopped")
+
     # --- checks that must keep a running pair alive -------------------------------------------------------------------
     def assert_old_pair_untouched(self, code, *args):
         lab = self.lab
@@ -131,6 +180,37 @@ class Launcher(unittest.TestCase):
             return lab.start("--no-smoke")
         self.assert_old_pair_untouched(2, go)
         self.assertRegex(lab.out, r"FAIL +rails +rail 1: enP2p1s0f0np0 on rank 1 is down")
+
+    def test_folder_that_cannot_be_made_keeps_old_pair(self):
+        lab = self.lab
+        shutil.rmtree(lab.engine)
+        lab.engine = make_dist(f"{lab.repo}/arcflash/dist", knobs=KNOBS + 'AF_KNOB(AF_SESSION_DISK, BOOT, SAME_BITS, 0, 0, 0, 1, "files")\n')
+        write(f"{lab.dir}/file", "no folder")
+        on = ("--no-smoke", "AF_SESSION_DISK=1")
+        self.assert_old_pair_untouched(2, lambda: lab.start(*on, f"AF_SESSION_HOST_DIR={lab.dir}/file/sessions"))
+        self.assertIn("cannot make AF_SESSION_HOST_DIR", lab.out)
+        self.ok(lab.start(*on, f"AF_RUN_DIR={lab.dir}/file/run"), 2)
+        self.assertIn("cannot write to AF_RUN_DIR", lab.out)
+        write(f"{lab.state}/node1/home/.cache/arcflash-m5/sessions", "a file on rank 1")
+        self.ok(lab.start(*on), 2)
+        self.assertIn("cannot make the session folder on rank 1", lab.out)
+        self.assertEqual(lab.runs(), [])
+        os.unlink(f"{lab.state}/node1/home/.cache/arcflash-m5/sessions")
+        self.ok(lab.start(*on))
+        self.assertTrue(all(any(a.endswith(":/sessions") for a in argv) for _, argv in lab.runs()))
+
+    def test_no_memory_plan_keeps_old_pair(self):
+        lab = self.lab
+        tool = f"{lab.repo}/arcflash/lib/af_mem.py"
+        good = open(tool).read()
+
+        def go():
+            write(tool, "raise SystemExit('broken')\n")
+            return lab.start("--no-smoke")
+        self.assert_old_pair_untouched(2, go)
+        self.assertIn("made no memory plan", lab.out)
+        write(tool, good)
+        self.ok(lab.start("--check"))
 
     def test_worker_down_keeps_old_pair(self):
         lab = self.lab
@@ -281,10 +361,107 @@ class Launcher(unittest.TestCase):
         self.ok(lab.start("AF_SMOKE=stop"), 8)
         self.assertEqual(lab.containers(0), {})
 
+    def test_smoke_answers_are_kept_per_class(self):
+        """Settings that can change tokens have their own reference, the others share one."""
+        lab, refs = self.lab, f"{self.lab.repo}/arcflash/state/smoke-answers.json"
+        for args, n in ((["sprint"], 1), (["sprint", "AF_AR_TRAIN=1"], 1), (["sprint", "AF_MOE_M128=2"], 2), (["sprint", "AF_MOE_M128=3"], 3), (["sprint", "AF_CHUNK=8192"], 4)):
+            self.ok(lab.start(*args))
+            with open(refs) as f:
+                got = json.load(f)
+            self.assertEqual(len(got), n, (args, got))
+            self.assertTrue(all(re.fullmatch(r"sprint-[0-9a-f]{8}", k) for k in got), got)
+            self.assertNotRegex(lab.out, r"WARN +text")
+        write(refs, "[1, 2")
+        self.ok(lab.start("sprint"))
+        self.assertIn("stored as the reference", lab.out)
+
     def test_missing_server_packages(self):
         self.lab.flag("no_packages")
         self.ok(self.lab.start("--check"), 1)
         self.assertIn("No module named 'mistral_common'", self.lab.out)
+
+    def begin(self, *args, **kw):
+        """A start in the background, in its own session as under a terminal"""
+        import subprocess
+        p = subprocess.Popen(["bash", f"{self.lab.repo}/start-arcflash.sh", *args], env=self.lab.env(), cwd=self.lab.dir, stdin=subprocess.DEVNULL,
+                             stderr=subprocess.STDOUT, start_new_session=True, **{"stdout": subprocess.DEVNULL, **kw})
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        end = time.time() + 180
+        while len(self.lab.runs()) < 2:
+            self.assertLess(time.time(), end)
+            time.sleep(0.1)
+        time.sleep(1)
+        return p
+
+    def test_interrupted_start_leaves_nothing(self):
+        """Ctrl-C, a lost terminal, and Ctrl-C with "| tee", where the reader of our output is gone at that moment. Each of them twice."""
+        import signal
+        import subprocess
+        lab = self.lab
+        lab.flag("fault", "stuck")
+        for r in (0, 1):
+            lab.flag(f"node{r}/slow_stop", "2")
+        for sig, tee in ((signal.SIGINT, False), (signal.SIGHUP, False), (signal.SIGINT, True)):
+            lab.forget()
+            p = self.begin("--no-smoke", "AF_BOOT_TIMEOUT=80", **({"stdout": subprocess.PIPE} if tee else {}))
+            if tee:
+                p.stdout.close()
+            os.killpg(p.pid, sig)                       # like a terminal, to the children too
+            time.sleep(1.5)
+            self.assertIsNone(p.poll())
+            os.killpg(p.pid, sig)                       # impatient, while the first rank is being stopped
+            self.assertEqual(p.wait(240), 130, (sig, tee))
+            self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}), (sig, tee))
+            self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/memguard.pid"))
+
+    def test_interrupted_stop_is_a_whole_stop(self):
+        """Ctrl-C or a lost terminal while an engine drains ends the waiting. It may refuse new requests by then, so the pair cannot simply be left alone."""
+        import signal
+        import subprocess
+        lab = self.lab
+
+        def go(script, *args):
+            p = subprocess.Popen(["bash", f"{lab.repo}/{script}", *args], env=lab.env(AF_DRAIN_SEC="300"), cwd=lab.dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, start_new_session=True, text=True)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            return p
+
+        def until(p, text):
+            seen = ""
+            for line in p.stdout:
+                seen += line
+                if text in line:
+                    return
+            self.fail(seen)
+
+        def stopping(r):
+            end = time.time() + 180
+            while not [1 for n, a in lab.calls() if n == r and a[:2] == ["docker", "stop"]]:
+                self.assertLess(time.time(), end)
+                time.sleep(0.05)
+
+        for r in (0, 1):
+            lab.flag(f"node{r}/slow_stop", "2")
+        busy = json.dumps({"status": "ok", "active_sessions": 1})
+        self.ok(lab.start("--no-smoke"))
+        for sig, script, args, code, want in ((signal.SIGINT, "stop-arcflash.sh", (), 0, "stopped"),
+                                              (signal.SIGHUP, "start-arcflash.sh", ("--no-smoke",), 130, "The old pair is down and nothing was started")):
+            lab.flag("health.json", busy)
+            lab.forget()
+            p = go(script, *args)
+            until(p, "active session(s)")
+            os.killpg(p.pid, sig)
+            for r in (0, 1):                                    # and again while each of the ranks is being stopped
+                stopping(r)
+                os.killpg(p.pid, sig)
+            out, _ = p.communicate(timeout=240)
+            self.assertEqual(p.returncode, code, out)
+            self.assertIn("the stop goes on", out)
+            self.assertIn(want, out)
+            self.assertNotIn("Traceback", out)
+            self.assertEqual((lab.containers(0), lab.containers(1), lab.runs()), ({}, {}, []), out)
+            os.unlink(f"{lab.state}/health.json")
+            self.ok(lab.start("--no-smoke"))
 
     # --- remote protection --------------------------------------------------------------------------------------------
     def test_no_ssh_from_a_machine_that_is_no_spark(self):
@@ -388,15 +565,105 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         self.assertIsNone(w.poll())
         p = f"{lab.state}/node1/containers/arcflash-m5.json"
         c = json.load(open(p))
-        c["State"].update(Running=False, Status="exited", ExitCode=0)      # a rank that lost its partner exits with 0
+        c["State"].update(Running=False, Status="exited", ExitCode=0)      # not asked for, so it is a failure in spite of the code
         write(p, json.dumps(c))
-        out, _ = w.communicate(timeout=60)
+        out, _ = w.communicate(timeout=240)
         self.assertEqual(w.returncode, 1, out)
         self.assertIn("rank 1 ended with code 0", out)
         self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
         cap = [d for d in os.listdir(f"{lab.repo}/arcflash/archive") if d.startswith("hang-")]
         self.assertTrue(cap)
         self.assertIn("rank 1:", open(f"{lab.repo}/arcflash/archive/{cap[0]}/summary.txt").read())
+
+    def ends(self, r, code):
+        """Rank r ends by itself with this code."""
+        p = f"{self.lab.state}/node{r}/containers/arcflash-m5.json"
+        with open(p) as f:
+            c = json.load(f)
+        if c.get("Pid"):
+            os.kill(c["Pid"], 9)
+        c["State"].update(Running=False, Status="exited", ExitCode=code)
+        write(p + ".new", json.dumps(c))
+        os.replace(p + ".new", p)
+
+    def test_a_rank_that_lost_the_other_one(self):
+        """Exit code 75 (AF_EXIT_PEER_LOST): both ranks are started again, and the messages say which one failed first."""
+        lab = self.lab
+        for codes, words in (((75, 139), ["rank 0 ended with code 75 (it lost the other rank, start both again)", "rank 1 ended with code 139 (it crashed)",
+                                         "rank 1 failed first"]),
+                             ((75, 75), ["each rank lost the other one, so look at the link"])):
+            self.ok(lab.start("--no-smoke"))
+            w = self.watch()
+            time.sleep(2)
+            self.assertIsNone(w.poll())
+            self.ends(1, codes[1])
+            self.ends(0, codes[0])
+            out, _ = w.communicate(timeout=60)
+            self.assertEqual(w.returncode, 1, out)          # systemd starts both again
+            for x in words:
+                self.assertIn(x, out)
+            self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
+
+        self.ok(lab.start("--no-smoke"))
+        self.ends(0, 75)
+        self.ok(lab.run("arcflash/status.sh"), 1)
+        self.assertIn("rank 0    exited with code 75 (it lost the other rank, start both again), engine", lab.out)
+        self.assertIn("rank 1    running, engine", lab.out)
+        self.assertIn("./start-arcflash.sh starts both again", lab.out)
+        self.ok(lab.start("--no-smoke"))
+        self.assertTrue(all(lab.containers(r)["arcflash-m5"]["State"]["Running"] for r in (0, 1)))
+        self.ok(lab.run("arcflash/status.sh"))
+        self.assertNotIn("starts both again", lab.out)
+
+    def test_how_the_last_stop_went(self):
+        lab = self.lab
+        last = f"{lab.repo}/arcflash/state/last-stop.txt"
+        self.ok(lab.start("--no-smoke"))
+        self.ok(lab.stop("--now"))
+        self.assertNotIn("ended with code", lab.out)
+        with open(last) as f:
+            self.assertRegex(f.read(), r"^stop \S+\nrank0 ended 0 after \d+ s\nrank1 ended 0 after \d+ s\nboth \d+ s\n$")
+        self.ok(lab.start("--no-smoke"))
+        lab.flag("node1/stop_end", "143 [daemon] Not stopped after 25 s, ending the process\n[session] stopping before 3 prefixes were written\n")
+        self.ok(lab.stop("--now"))
+        self.assertRegex(lab.out, r"rank 1 ended with code 143 \(the stop signal ended it before it was done\), \d+ s")
+        with open(last) as f:
+            said = f.read()
+        self.assertRegex(said, r"rank1 ended 143 after \d+ s\nrank1 \[daemon\] Not stopped after 25 s, ending the process\nrank1 \[session\] stopping before 3 pre")
+
+    def test_watchdog_survives_a_docker_daemon_that_restarts(self):
+        import signal
+        import subprocess
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        w = self.watch()
+        for r in (0, 1):
+            find = lambda: [p for p in filter(str.isdigit, os.listdir("/proc")) if self.waits(p, r)]
+            end = time.time() + 180
+            while not find():
+                self.assertLess(time.time(), end)
+                time.sleep(0.1)
+            lab.flag(f"node{r}/docker_down")
+            for p in find():
+                os.kill(int(p), signal.SIGKILL)
+            time.sleep(1.5)
+            os.unlink(f"{lab.state}/node{r}/docker_down")
+            time.sleep(1)
+            self.assertIsNone(w.poll(), f"rank {r}: the pair was stopped because Docker did not answer for a moment")
+            self.assertTrue(lab.containers(0)["arcflash-m5"]["State"]["Running"])
+        subprocess.run([f"{lab.fakes}/docker", "stop", "arcflash-m5"], env=lab.env(), check=True)
+        out, _ = w.communicate(timeout=240)
+        self.assertEqual(w.returncode, 1, out)
+        self.assertIn("rank 0 ended with code 0", out)
+
+    @staticmethod
+    def waits(pid, r):
+        """Whether this is the fake `docker wait` of a node"""
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f, open(f"/proc/{pid}/environ", "rb") as g:
+                return b"/docker\0wait\0" in f.read() and f"FAKE_NODE={r}\0".encode() in g.read() + b"\0"
+        except OSError:
+            return False
 
     def test_hang_capture_compares_the_command_rings(self):
         lab = self.lab
@@ -420,7 +687,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         time.sleep(3)
         self.assertIsNone(w.poll(), "4 s without progress is not a stall")
         lab.flag("health.json", json.dumps({"active_sessions": 1, "af_idle_ms": 11000}))
-        out, _ = w.communicate(timeout=60)
+        out, _ = w.communicate(timeout=240)
         self.assertEqual(w.returncode, 1, out)
         self.assertIn("no progress for 11 s", out)
         os.unlink(f"{lab.state}/health.json")
@@ -428,9 +695,59 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         w = self.watch()
         time.sleep(2)
         self.ok(lab.stop("--now"))
-        out, _ = w.communicate(timeout=60)
+        out, _ = w.communicate(timeout=240)
         self.assertEqual(w.returncode, 0, out)
         self.assertIn("the stop was requested", out)
+
+    def test_supervisor(self):
+        """arcflash/systemd/supervise.sh as systemd runs it, and the drill of the cluster day: rank 1 is killed."""
+        import signal
+        import subprocess
+        lab = self.lab
+
+        def begin(*args):
+            p = subprocess.Popen(["bash", f"{lab.repo}/arcflash/systemd/supervise.sh", *args], env=lab.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            return p
+
+        def until(p, text):
+            seen = ""
+            for line in p.stdout:
+                seen += line
+                if text in line:
+                    return
+            self.fail(seen)
+
+        p = begin("--no-smoke")
+        until(p, "watching arcflash-m5")
+        self.assertEqual(lab.run("arcflash/systemd/supervise.sh", "AF_SLOTS=99"), 2, lab.out)       # not tried again by systemd
+        self.assertTrue(lab.containers(0)["arcflash-m5"]["State"]["Running"])
+        self.assertIsNone(p.poll())
+        subprocess.run([f"{lab.fakes}/ssh", "tester@worker.invalid", "docker kill arcflash-m5"], env=lab.env(), check=True, stdout=subprocess.DEVNULL)
+        out, _ = p.communicate(timeout=240)
+        self.assertEqual(p.returncode, 1, out)                                                      # tried again
+        self.assertIn("rank 1 ended with code", out)
+        self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
+        self.assertTrue([d for d in os.listdir(f"{lab.repo}/arcflash/archive") if d.startswith("hang-")])
+
+        p = begin("--no-smoke")
+        until(p, "watching arcflash-m5")
+        self.ok(lab.stop("--now"))
+        out, _ = p.communicate(timeout=240)
+        self.assertEqual(p.returncode, 0, out)                                                      # stays down
+
+        lab.flag("fault", "stuck")
+        lab.forget()
+        p = begin("--no-smoke", "AF_BOOT_TIMEOUT=80")
+        end = time.time() + 180
+        while len(lab.runs()) < 2:
+            self.assertLess(time.time(), end)
+            time.sleep(0.1)
+        time.sleep(1)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=240)
+        self.assertEqual(p.returncode, 130, out)
+        self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
 
     def test_switch(self):
         lab = self.lab

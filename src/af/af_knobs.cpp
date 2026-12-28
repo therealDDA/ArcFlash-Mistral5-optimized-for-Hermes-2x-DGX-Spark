@@ -206,7 +206,11 @@ std::string af_dump(bool only_changed) {
 
 uint64_t af_digest() {
     uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : af_dump(false)) { h ^= c; h *= 1099511628211ull; }
+    std::string text = af_dump(false);
+    // The tap file belongs to rank 0 alone, and the ranks compare their digests after a change at run time (kPerRank in af_pair.cpp too)
+    const std::string tap = "AF_E2E_TAP=" + af_str(AF_E2E_TAP) + "\n";
+    text.erase(text.rfind(tap), tap.size());
+    for (unsigned char c : text) { h ^= c; h *= 1099511628211ull; }
     return h;
 }
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import struct
@@ -83,7 +84,7 @@ class Smoke:
                 fn()
             except urllib.error.HTTPError as e:
                 self.say("FAIL", name, f"HTTP {e.code}: {e.read(300).decode(errors='replace')}")
-            except (OSError, ValueError, KeyError) as e:
+            except (OSError, ValueError, LookupError, TypeError, AttributeError, http.client.HTTPException) as e:
                 self.say("FAIL", name, f"{type(e).__name__}: {e}")
 
     def text(self, refs: str, klass: str):
@@ -92,9 +93,11 @@ class Smoke:
             return self.say("FAIL", "text", "empty answer")
         sha = hashlib.sha256(got.encode()).hexdigest()
         old = {}
-        if refs and os.path.isfile(refs):
+        try:
             with open(refs, encoding="utf-8") as f:
-                old = json.load(f)
+                old = {k: v for k, v in json.load(f).items() if isinstance(v, dict) and "sha256" in v}
+        except (OSError, ValueError, AttributeError):       # none yet, or damaged: says nothing about the engine
+            pass
         if klass in old and old[klass]["sha256"] != sha:
             return self.say("WARN", "text", f"differs from the stored answer of this engine class: {got!r}")
         if klass not in old and refs:

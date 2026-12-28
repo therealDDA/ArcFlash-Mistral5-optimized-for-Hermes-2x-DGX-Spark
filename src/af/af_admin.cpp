@@ -309,12 +309,13 @@ std::string af_score_reply(const AfScoreSink& s, int cached, double ms, bool wit
                               std::to_string(cached) + " prompt tokens came from a stored prefix");
     }
     char b[160];
-    std::snprintf(b, sizeof(b), "{\"ok\":true,\"scored\":%zu,\"mean_nll\":%.9g,\"prefill_ms\":%.3f,\"nll\":[", s.nll.size(),
+    std::snprintf(b, sizeof(b), "{\"ok\":true,\"digits\":9,\"scored\":%zu,\"mean_nll\":%.9g,\"prefill_ms\":%.3f,\"nll\":[", s.nll.size(),
                   s.nll.empty() ? 0.0 : sum / static_cast<double>(s.nll.size()), ms);
     std::string out = b;
-    out.reserve(out.size() + s.nll.size() * (with_top ? 18 : 11) + 32);
+    out.reserve(out.size() + s.nll.size() * (with_top ? 21 : 14) + 32);
+    // Nine digits give every float back exactly, so that two replies can be compared bit by bit.
     for (size_t i = 0; i < s.nll.size(); ++i) {
-        const int n = std::snprintf(b, sizeof(b), "%s%.6g", i ? "," : "", static_cast<double>(s.nll[i]));
+        const int n = std::snprintf(b, sizeof(b), "%s%.9g", i ? "," : "", static_cast<double>(s.nll[i]));
         out.append(b, static_cast<size_t>(n));
     }
     out += "]";

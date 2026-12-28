@@ -169,6 +169,11 @@ static void test_replies() {
     s.top = {4, 5, 6};
     std::string r = af_score_reply(s, 0, 12.5, false);
     CHECK(has(r, "\"ok\":true") && has(r, "\"scored\":3") && has(r, "\"mean_nll\":1.16666667") && has(r, "\"nll\":[1,2,0.5]") && !has(r, "top") && r.back() == '\n');
+    const float next = std::nextafter(2.0f, 3.0f);
+    AfScoreSink close = s;
+    close.nll[1] = next;
+    const std::string q = af_score_reply(close, 0, 12.5, false);
+    CHECK(q != r && has(q, "\"digits\":9") && std::strtof(q.c_str() + q.find("\"nll\":[1,") + 9, nullptr) == next);
     r = af_score_reply(s, 0, 12.5, true);
     CHECK(has(r, "\"top\":[4,5,6]"));
     s.nll[1] = std::numeric_limits<float>::quiet_NaN();
