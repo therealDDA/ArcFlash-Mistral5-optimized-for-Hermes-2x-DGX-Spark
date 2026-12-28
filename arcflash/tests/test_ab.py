@@ -818,6 +818,33 @@ class Runs(Bench):
         self.assertEqual(self.order(res, "check").count("fast"), 1, "checks are not repeated")
         self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
 
+    def test_resumed_after_the_default_cases_changed(self):
+        """A run that goes on keeps the cases of its first start, or its blocks could not be compared. A folder that does not name them is an older one"""
+        self.swap(suites, "PREFIX", 4096)
+        real, begun = ab.Runner.block, []
+
+        def block(r, arm, b):
+            if b and not begun:
+                begun.append(b)
+                raise KeyboardInterrupt
+            return real(r, arm, b)
+        self.swap(ab.Runner, "block", block)
+        other = {"defaults": {**suites.DEFAULTS, "decode": "c2", "fanout": "2 3"}, "sets": suites.SETS}
+        for names, cases in ((other, ["decode/c2", "fanout/2", "fanout/3"]),
+                             (None, ["decode/c1"] * 3 + ["decode/c4"] * 2 + ["decode/c8"] * 2 + ["fanout/1", "fanout/2", "fanout/4", "fanout/8"])):
+            del begun[:]
+            suites.stand_for(names or suites.OLDER)
+            self.go(suites=["decode", "fanout", "exact 100"], arms={"fast": {"env": {"AF_FAST": 1}, "touches": ["fanout/*"]}}, blocks=2, expect=130)
+            run = ab.read_json(f"{self.out}/run.json")
+            self.assertEqual(run.pop("names"), suites.NAMES)
+            ab.write_json(f"{self.out}/run.json", {**run, **({"names": names} if names else {})})
+            res = self.go("--resume", self.out)
+            speed = [[x["case"] for x in r["runs"]] for r in res.visits.values() if r["kind"] == "speed"]
+            self.assertEqual((len(speed), [x for x in speed if x != cases]), (8, []))
+            self.assertEqual((res.decision("fast")[0], res.skipped("fast")), ("KEEP", {}), self.text)
+            self.assertEqual((suites.DEFAULTS, suites.SETS), (suites.NAMES["defaults"], suites.NAMES["sets"]), "only this run had them")
+            shutil.rmtree(self.out)
+
     def test_budget(self):
         res = self.go("--suites", "prefill 4096", "exact 100", "--budget", "0.0001")
         self.assertIn("is used up", self.text)

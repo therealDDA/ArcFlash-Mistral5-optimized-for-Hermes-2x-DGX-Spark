@@ -81,6 +81,9 @@ SETS = {     # names for several suites
     "checks": ["exact 100 2048 2049 16385 32801 repeat turns", "needle 32768"],
     "full": ["prefill", "decode", "mixed", "late", "burst", "fanout", "sessions", "exact", "needle", "score", "agree", "crosstalk", "paused"],
 }
+NAMES = {"defaults": dict(DEFAULTS), "sets": dict(SETS)}      # what the names stand for in a new run, kept in its run.json
+# The same for a folder that does not say it: it was begun before there was burst and before decode had kinds
+OLDER = {"defaults": {**DEFAULTS, "decode": "c1x3 c4x2 c8x2", "fanout": "1 2 4 8"}, "sets": {**SETS, "full": [s for s in SETS["full"] if s != "burst"]}}
 # The numbers a verdict is made from: name of the metric and which direction is better
 MAIN = {"prefill": [("tok_s", "higher")], "decode": [("tok_s", "higher"), ("whole_tok_s", "higher")], "mixed": [("stream_tok_s", "higher"), ("prefill_tok_s", "higher")],
         "late": [("short_ttft_ms", "lower"), ("prefill_tok_s", "higher")], "burst": [("last_ttft_ms", "lower"), ("pause_ms", "lower")], "fanout": [("last_ttft_ms", "lower")],
@@ -635,6 +638,12 @@ def paused(n: int, _reps=1) -> Case:
 
 
 # ---- parsing ----------------------------------------------------------------------------------------------------------------------------
+def stand_for(names: dict):
+    """Sets what a suite without cases and the names of SETS stand for. A run that goes on needs the cases it was begun with, whatever is the default by now."""
+    DEFAULTS.update(names["defaults"])
+    SETS.update(names["sets"])
+
+
 def expand(specs: list) -> list[Case]:
     """["prefill 32768x2", "decode", "quick"] -> cases. A suite named twice takes the cases of the first entry only once each."""
     flat: list[str] = []

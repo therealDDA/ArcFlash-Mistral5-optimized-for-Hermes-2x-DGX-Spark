@@ -882,6 +882,8 @@ def main(argv=None, pair_class=Pair) -> int:
     except Give as e:
         print(f"ab.py: {e}", file=sys.stderr)
         return 1
+    finally:
+        suites.stand_for(suites.NAMES)      # --resume can have changed it
 
 
 def one_preset(a, pair_class) -> tuple:
@@ -976,6 +978,7 @@ def plan_or_run(a, ap, pair_class) -> int:
             raise mx.MatrixError(f"--resume goes on with the options of the first start, only --budget can be new, not {new[0].replace('_', '-')}")
         for k, v in saved["args"].items():
             setattr(a, k, v)
+        suites.stand_for(saved.get("names") or suites.OLDER)      # the cases of the first start, whatever is the default by now
         if not any(kv.startswith("AF_ENGINE=") for kv in a.set or []):      # a newer build must not end the run
             a.set = [*(a.set or []), f"AF_ENGINE={saved['engine']}"]
         out = os.path.abspath(a.resume)
@@ -1025,7 +1028,7 @@ def plan_or_run(a, ap, pair_class) -> int:
         shutil.copyfile(mx.find(a.what[0]), os.path.join(out, "matrix.json"))
         keep = ("arms", "suites", "blocks", "set", "restarts", "skip_missing", "cool")
         write_json(os.path.join(out, "run.json"), {"schema": 1, "matrix": m.name, "about": m.about, "profile": m.profile, "env": m.env, "ablation": bool(m.covers), "engine": engine, "started": now_iso(),
-                   "args": {k: getattr(a, k) for k in keep}, "blocks": m.blocks,
+                   "args": {k: getattr(a, k) for k in keep}, "names": suites.NAMES, "blocks": m.blocks,
                    "arms": {x.name: {"env": x.env, "base_env": x.base_env, "touches": x.touches, "about": x.about, "same_bits": x.same_bits, "runtime": x.runtime,
                                     "changes": x.changes, "classes": x.classes, "untested": [] if m.covers else x.untested(), "group": group_key(x),
                                     "missing": x.missing} for x in (m.arms if m.strict else arms)},
