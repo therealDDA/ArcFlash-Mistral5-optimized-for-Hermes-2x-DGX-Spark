@@ -1981,15 +1981,17 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
         // 2. Partition T_long into causal-balanced contiguous <=512-row segments (1/TP DSA compute/rank).
         const bool use_u16 = (start_pos + T <= 65535);
-        // [AF:DSA_AG_PACK] [AF:DSA_AG_STREAM] positions of 65535 and more: send them as 16 + b bits (512-row rounds, which pack
-        // implies), and gather every round behind the scoring of the next one instead of all rounds after the last one
+        // [AF:DSA_AG_PACK] [AF:DSA_AG_STREAM] positions of 65535 and more: send them as 16 + b bits (pack, which implies
+        // stream), and gather every round behind the scoring of the next one instead of all rounds after the last one. The rounds keep
+        // the 256 rows of the 32-bit format: the scorer lists the positions in an order that depends on the rows per call, and the
+        // attention sums in that order.
         const bool af_pack   = !use_u16 && tp_.world() == 2 && af(AF_DSA_AG_PACK) != 0 && af_dsa_high_bits(int64_t(start_pos) + T) >= 0;
         const bool af_stream = !use_u16 && tp_.world() == 2 && (af_pack || af(AF_DSA_AG_STREAM) != 0);
         // [/AF]
         std::vector<int> seg_offs, seg_lens;
         std::vector<DsaSpRound> sp_rounds;
         if (tp_.world() == 2) {
-            build_dsa_sp_plan_tp2(T_long, tp_.rank(), use_u16 || af_pack, seg_offs, seg_lens, sp_rounds); // [AF:DSA_AG_PACK]
+            build_dsa_sp_plan_tp2(T_long, tp_.rank(), use_u16, seg_offs, seg_lens, sp_rounds);
         } else {
             build_dsa_sp_plan(T_long, tp_.rank(), use_u16, seg_offs, seg_lens, sp_rounds);
         }
