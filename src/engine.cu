@@ -5719,9 +5719,11 @@ void NemoChonkEngine::forward_trunk_range(
                 const bool lazy_wide_dense =
                     env_tp2_wide_lazy && is_fitq2_tp2_p2b && fuse_wide_dense && use_a8_dense_gdp;
 
-                NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, stripe0_ready_ev_, 0));
                 // [AF:AR_TRAIN]
                 const bool af_train_a = af_plan_a.n >= 2 && fuse_wide_dense && split_rows > 16 && rem_rows > 16;
+                if (!af_train_a) // [/AF]
+                NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, stripe0_ready_ev_, 0));
+                // [AF:AR_TRAIN]
                 for (int s = 0; af_train_a && s < af_plan_a.n; ++s) {
                     const int    r0  = af_plan_a.row_begin(s);
                     const size_t o_d = static_cast<size_t>(r0) * cfg.dim;
