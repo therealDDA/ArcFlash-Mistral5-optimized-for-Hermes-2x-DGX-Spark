@@ -216,7 +216,7 @@ class Presets(unittest.TestCase):
             p = plan(cli={"AF_NEUTRAL": "1", "AF_PROFILE": name})
             self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"], dict(C.rank_env(p, 0, LINKS))["NC_KV_POOL_PAGES"]), ([], "1638400", "6400"), name)
         self.assertTrue(any("instead of 4194304 from the preset" in n for n in plan(cli={"AF_NEUTRAL": "1"})["notes"]))
-        p = plan(cli={"AF_NEUTRAL": "1", "AF_KV_SPLIT": "2"})
+        p = plan(cli={"AF_NEUTRAL": "1", "AF_KV_SPLIT": "2", "AF_KV_SPLIT_DECODE": "0"})
         self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"]), ([], "4194304"))
         self.assertTrue(plan(cli={"AF_NEUTRAL": "1"}, local={"AF_POOL_TOKENS": "4194304"})["errors"], "the user's own value is not replaced")
 
