@@ -176,10 +176,10 @@ class Presets(unittest.TestCase):
         self.assertEqual(gib, {"upstream": 0, "sprint": 0.28, "turbo": 3.95, "agents": 4.17})
 
     def test_day_one_presets_add_no_speed_knob(self):
-        """Only capacity and fixes may differ from upstream until a knob has a hardware result."""
+        """Only capacity and fixes may differ from upstream until a knob has a hardware result. The two AF_TURN_ knobs undo a cost of the fix AF_TURN_CKPT."""
         for name in ("sprint", "turbo", "agents", "quality"):
             knobs = {n for n in C.load_preset(PRESETS, name).values if n.startswith("AF_") and n not in C.LAUNCH}
-            self.assertLessEqual(knobs, {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE"}, name)
+            self.assertLessEqual(knobs, {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE", "AF_TURN_CKPT_MIN", "AF_TURN_TAIL"}, name)
 
     def test_max_is_labelled(self):
         p = plan(cli={"AF_PROFILE": "max"})
@@ -197,7 +197,7 @@ class Presets(unittest.TestCase):
         old = C.parse_registry('AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "x")')
         p = plan(reg=old)
         self.assertEqual(p["errors"], ["preset turbo needs AF_KV_SPLIT, which this engine does not have"])
-        self.assertEqual(p["skipped"], [])
+        self.assertEqual(p["skipped"], ["AF_TURN_CKPT_MIN", "AF_TURN_TAIL"])
         p = plan(reg=old, cli={"AF_PROFILE": "sprint"})
         self.assertEqual((p["errors"], p["skipped"]), ([], ["AF_KV_SPLIT"]))
         self.assertEqual(plan(reg={}, cli={"AF_PROFILE": "upstream"})["errors"], [])

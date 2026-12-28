@@ -1,0 +1,16 @@
+{
+ "name": "starts2",
+ "about": "how fast several short prompts get their first token, with the engine's own knobs. The control is turbo without the two of them that it has",
+ "profile": "turbo",
+ "env": {"AF_TURN_CKPT_MIN": 1, "AF_TURN_TAIL": 0},
+ "suites": ["decode c4x2 c8x2", "mixed 65536x1", "crosstalk 8 queued", "exact 100 2049 turns", "score 2048@3", "needle 32768"],
+ "arms": {
+  "hold": {"env": {"AF_PF_BURST_HOLD_MS": 4000}, "touches": ["decode/c4", "decode/c8", "mixed/*"], "about": "a burst on an idle engine is read before the first reply goes on, 4 s at most"},
+  "share": {"env": {"AF_PF_SHORT_SHARE": 80}, "touches": ["decode/c4", "decode/c8", "mixed/*"], "about": "up to 80 % of the time for prefill while a short prompt waits, in slices of up to 125 ms"},
+  "share-250": {"env": {"AF_PF_SHORT_MS": 250}, "touches": ["decode/c4", "decode/c8", "mixed/*"], "about": "slices of up to 250 ms", "after": ["share"]},
+  "ckpt-min": {"env": {"AF_TURN_CKPT_MIN": 257}, "touches": ["decode/c4", "decode/c8"], "about": "direct answers up to 256 tokens are packed as upstream does. Prompts of decode are not marked as direct answers, those of crosstalk are"},
+  "tail": {"env": {"AF_TURN_TAIL": 1}, "touches": ["decode/c4", "decode/c8"], "about": "the rest of a cut prompt keeps its turn. Prompts of decode are hardly ever cut, those of crosstalk are"},
+  "order": {"env": {"AF_PREFILL_ORDER": 1}, "touches": ["decode/c4", "decode/c8", "mixed/*"], "about": "shortest remaining prompt first"},
+  "all": {"env": {"AF_PF_BURST_HOLD_MS": 4000, "AF_PF_SHORT_SHARE": 80, "AF_TURN_CKPT_MIN": 257, "AF_TURN_TAIL": 1, "AF_PREFILL_ORDER": 1}, "touches": ["decode/c4", "decode/c8", "mixed/*"], "about": "the five together, as max has them"}
+ }
+}
