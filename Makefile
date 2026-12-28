@@ -116,6 +116,13 @@ $(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ)
 $(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
+# ArcFlash GPU tests: `make TARGET=spark build/gpu_NAME` builds tests/af/NAME.cu, which has its own main(), with all engine objects
+$(BUILD_DIR)/gpu_%.o: tests/af/%.cu | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(BUILD_DIR)/gpu_%: $(BUILD_DIR)/gpu_%.o $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ)
+	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
+
 $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
