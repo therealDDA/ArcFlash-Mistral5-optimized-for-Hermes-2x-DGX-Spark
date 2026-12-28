@@ -255,10 +255,17 @@ __global__ void sigmoid_bias_topk_kernel(
                     bi = s_best_idx[w];
                 }
             }
-            if (bi < 0 || bi >= num_experts) {
-                s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0;
+            // [AF:NAN_GUARD] No valid score is left, either because the row is NaN or because fewer than top_k scores are finite: a key
+            // that was taken is -FLT_MAX and would win again. The filler has weight 0 and names each expert once, because the grouping
+            // kernels of the experts count on ids that differ within a row.
+            if (bi < 0 || bi >= num_experts || !(bv > -FLT_MAX)) {
+                int id = (num_experts > 0) ? (k % num_experts) : 0;
+                for (int j = 0; j < k && k < num_experts; ++j) {
+                    if (s_ids[j] == id) { id = (id + 1) % num_experts; j = -1; }
+                }
+                s_ids[k] = id;
                 s_wts[k] = 0.0f;
-            } else {
+            } else { // [/AF]
                 s_ids[k] = bi;
                 s_wts[k] = isfinite(s_scores[bi]) ? s_scores[bi] : 0.0f;
                 s_keys[bi] = -FLT_MAX; // Mask out for next iteration
