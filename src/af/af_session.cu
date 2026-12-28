@@ -73,6 +73,19 @@ int NemoChonkEngine::af_prefix_target() const {
     return pick_prefix_victim(af_pool_view(), af_prefix_views(), EvictFor::ENTRY, af(AF_EVICT_POLICY) != 0);
 }
 
+// A row of the text was damaged. The recurrent state keeps NaN for good while later rows can look healthy again, so nobody knows since
+// when it was there. A prefix that stayed would fail every request that starts from it.
+int NemoChonkEngine::af_forget_sequence(const std::vector<int>& toks, const std::vector<ImageSpanKey>& spans) {
+    int n = 0;
+    for (auto& e : global_prefixes_) {
+        if (e.len <= 0 || e.tokens.size() > toks.size() || e.image_spans.size() > spans.size() ||
+            !std::equal(e.image_spans.begin(), e.image_spans.end(), spans.begin()) || !std::equal(e.tokens.begin(), e.tokens.end(), toks.begin())) continue;
+        clear_global_prefix_entry(e);
+        ++n;
+    }
+    return n;
+}
+
 bool NemoChonkEngine::af_tail_shared(int slot, int pos) const {
     const auto& sp = kv_pool_.slot_pages[slot];
     const int lp = (pos - 1) / kv_pool_.page_tokens();

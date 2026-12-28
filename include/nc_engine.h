@@ -571,8 +571,12 @@ private:
     bool af_admit_front(int active_sessions, int owed_pages, std::vector<ConcurrentRequest>& ended);
     void af_match_prefix(ConcurrentRequest& req) const;  // engine.cu
     void af_wide_swap(int row0, int rows, bool back);    // rows of wide_streams to or from cursor_wide_streams, on both ranks
+    int  af_forget_sequence(const std::vector<int>& toks, const std::vector<ImageSpanKey>& spans);  // clears every stored prefix of this text
     void af_end_queue(const char* why, std::vector<ConcurrentRequest>& ended);  // caller holds queue_mu_
     static AdmitLimits af_admit_limits(const KvPagePool& pool, int max_seq_len);
+    // [/AF]
+    // [AF:NAN_GUARD] src/af/af_row_guard.cu: sets bad[row] for rows of `hidden` that no token can be read from. Rank 1 does nothing.
+    void af_row_guard(const __nv_bfloat16* hidden, int rows, int32_t* bad);
     // [/AF]
     // [AF:SESSION_DISK] src/af/af_session_disk.cu. Everything returns at once with session files off.
     void af_disk_start();                                                              // both ranks, last step of init()
@@ -856,6 +860,8 @@ private:
         DraftRowStats* h_pin_draft_stats      = nullptr; // pinned [max_slots * 3]
         PvOracleStats* h_pin_pv_oracle        = nullptr; // pinned [max_slots]
         int32_t* h_pin_moe_uniq_sum           = nullptr; // pinned [1]
+        int32_t* h_pin_row_bad                = nullptr; // pinned [max_logits_rows], RowFault of the rows a decode step verified [AF:NAN_GUARD]
+        int32_t* h_pin_first_bad              = nullptr; // pinned [MAX_LANES], the same for the rows of first tokens [/AF]
         GdpRingLaneBatch* h_pin_gdp_lane_batch = nullptr; // pinned [1]
         SmqaLaneBatch*    h_pin_smqa_lane_batch= nullptr; // pinned [4]
         DsaSharedPlan*    h_pin_dsa_shared_plan= nullptr; // pinned [4] Round 10 P1-C
