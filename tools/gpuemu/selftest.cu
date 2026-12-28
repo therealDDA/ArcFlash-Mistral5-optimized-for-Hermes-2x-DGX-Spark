@@ -172,6 +172,17 @@ __global__ void ldm_kernel(const uint16_t* M, uint32_t* o) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "r"(p)); asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(y[0]), "=r"(y[1]), "=r"(y[2]), "=r"(y[3]) : "r"(p));
     for (int k = 0; k < 4; k++) { o[l * 8 + k] = x[k]; o[l * 8 + 4 + k] = y[k]; }
 }
+// 9.7.16.5.15, figure 108: two 16x16 matrices of bytes, .trans. Lane l holds rows 4*(l%4)..+3 of columns l/4 (first register) and l/4 + 8 (second)
+__global__ void ldm16_kernel(const uint8_t* M, uint32_t* o) {
+    __shared__ __align__(16) uint8_t s[2][16][16]; for (int i = threadIdx.x; i < 512; i += 32) (&s[0][0][0])[i] = M[i]; __syncwarp();
+    int l = threadIdx.x; uint32_t p = (uint32_t)__cvta_generic_to_shared(&s[l >> 4][l & 15][0]), x[4];
+    asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];" : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "r"(p)); for (int k = 0; k < 4; k++) o[l * 4 + k] = x[k];
+}
+__global__ void mma_tf_kernel(const float* a, const float* b, float* c) {     // m16n8k8 tf32, a[16][8], b[8][8] with k first
+    int l = threadIdx.x, g = l >> 2, j = l & 3; float d[4], x[4] = {a[g * 8 + j], a[(g + 8) * 8 + j], a[g * 8 + j + 4], a[(g + 8) * 8 + j + 4]}, y[2] = {b[j * 8 + g], b[(j + 4) * 8 + g]}, z = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};" : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]) : "f"(x[0]), "f"(x[1]), "f"(x[2]), "f"(x[3]), "f"(y[0]), "f"(y[1]), "f"(z));
+    c[g * 8 + 2 * j] = d[0]; c[g * 8 + 2 * j + 1] = d[1]; c[(g + 8) * 8 + 2 * j] = d[2]; c[(g + 8) * 8 + 2 * j + 1] = d[3];
+}
 static void t_mma() {
     std::mt19937 g(5); std::vector<int8_t> A(512), B(256); for (auto& v : A) v = (int8_t)g(); for (auto& v : B) v = (int8_t)g(); auto* C = dmal<int32_t>(128); mma_s8_kernel<<<1, 32>>>(up(A), up(B), C); auto r = down(C, 128); int bad = 0;
     for (int m = 0; m < 16; m++) for (int n = 0; n < 8; n++) { int s = 0; for (int k = 0; k < 32; k++) s += A[m * 32 + k] * B[k * 8 + n]; bad += s != r[m * 8 + n]; } check("mma m16n8k32 s8", bad == 0, bad);
@@ -185,6 +196,10 @@ static void t_mma() {
       for (int m = 0; m < 16; m++) for (int n = 0; n < 8; n++) { double s = 0; for (int k = 0; k < 32; k++) s += f(a[m * 32 + k]) * f(b[k * 8 + n]); w = std::max(w, std::fabs(s - z[m * 8 + n])); } check("mma m16n8k32 e4m3", w < 2e-6, w); }
     { std::vector<uint16_t> m(256); for (int i = 0; i < 256; i++) m[i] = (uint16_t)i; auto* o = dmal<uint32_t>(256); ldm_kernel<<<1, 32>>>(up(m), o); auto z = down(o, 256); int bd = 0;
       for (int l = 0; l < 32; l++) for (int k = 0; k < 4; k++) { int i = l >> 2, j = (l & 3) * 2; auto e = [&](int a, int b) { return (uint32_t)(k * 64 + a * 8 + b); }; bd += z[l * 8 + k] != (e(i, j) | e(i, j + 1) << 16); bd += z[l * 8 + 4 + k] != (e(j, i) | e(j + 1, i) << 16); } check("ldmatrix x4 b16, plain and transposed", bd == 0, bd); }
+    { std::vector<uint8_t> m(512); for (auto& v : m) v = (uint8_t)g(); auto* o = dmal<uint32_t>(128); ldm16_kernel<<<1, 32>>>(up(m), o); auto z = down(o, 128); int bd = 0;
+      for (int l = 0; l < 32; l++) for (int q = 0; q < 2; q++) for (int h = 0; h < 2; h++) for (int k = 0; k < 4; k++) bd += (uint8_t)(z[l * 4 + q * 2 + h] >> 8 * k) != m[q * 256 + ((l & 3) * 4 + k) * 16 + (l >> 2) + 8 * h]; check("ldmatrix m16n16 x2 b8, transposed", bd == 0, bd); }
+    { std::vector<float> a(128), b(64); for (auto* v : {&a, &b}) for (auto& x : *v) x = (float)((int)(g() % 2047) - 1023) / 256.0f; auto* c = dmal<float>(128); mma_tf_kernel<<<1, 32>>>(up(a), up(b), c); auto z = down(c, 128); double w = 0;
+      for (int m = 0; m < 16; m++) for (int n = 0; n < 8; n++) { double s = 0; for (int k = 0; k < 8; k++) s += (double)a[m * 8 + k] * b[k * 8 + n]; w = std::max(w, std::fabs(s - z[m * 8 + n])); } check("mma m16n8k8 tf32", w < 1e-5, w); }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -312,7 +327,7 @@ static void t_lock() {
     for (int l = 0; l < 32; l++) { s[l] = l * 11; a[l] = 0; }
     for (int i = 0; i < n; i++) { for (int l = 0; l < 32; l++) for (int j = 0; j <= ((l + i) & 3); j++) a[l] = a[l] * 3 + s[(l + j + i) & 31]; for (int l = 0; l < 32; l++) s[l] = a[l] + i; }
     lk_quiet<<<1, 32>>>(o, n); check("different number of shared loads per lane between __syncwarp()", same());
-    const char* m = getenv("EMU_LOCKSTEP"); if (m && *m && strcmp(m, "full")) return;
+    const char *m = getenv("EMU_LOCKSTEP"), *race = getenv("EMU_RACE"); if ((m && *m && strcmp(m, "full")) || (race && atoi(race))) return;     // the others are races in strict PTX, see cases()
     for (int l = 0; l < 32; l++) { s[l] = l * l; a[l] = 1; }
     for (int i = 0; i < n; i++) { for (int l = 0; l < 32; l++) { t[l] = s[(l + 1) & 31]; if ((t[l] ^ l) & 1) a[l] = a[l] * 31 + t[l]; else a[l] ^= t[l]; } for (int l = 0; l < 32; l++) s[l] = t[l] * 3 + i; }
     lk_loop<<<1, 32>>>(o, n); check("lockstep: neighbour read, then overwritten, in a loop", same());
@@ -349,6 +364,10 @@ __global__ void flag_kernel(uint32_t* p, int fence, int acq) {      // CTA 0 wri
     else { if (t == 0) { unsigned long long v; do { if (acq) asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(f) : "memory"); else asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(f) : "memory"); } while (v != 1ull); } __syncthreads(); p[64 + t] = p[t]; }
 }
 __global__ void bug_spin(volatile uint32_t* f) { while (*f == 0) {} }
+__global__ void bug_diverge2(uint32_t* o) {        // the translator relies on this being an error: lanes that wait at different barriers would be in different regions
+    __shared__ uint32_t s[32]; int t = threadIdx.x; s[t] = t; __syncwarp();
+    if (o[t] & 1) { s[t] = 100 + t; __syncthreads(); o[t] = s[(t + 1) & 31]; } else { __syncthreads(); o[t] = s[(t + 1) & 31] * 3 + 1; }
+}
 __global__ void bug_deadlock(uint32_t* o) { if (threadIdx.x < 16) __syncthreads(); else __syncwarp(~0u); o[threadIdx.x] = 1; }
 __global__ void ok_fill(uint32_t* o, uint32_t v) { o[blockIdx.x * blockDim.x + threadIdx.x] = v; }
 __global__ void ok_copy(const uint32_t* a, uint32_t* o) { int i = blockIdx.x * blockDim.x + threadIdx.x; o[i] = a[i]; }
@@ -375,8 +394,9 @@ static std::vector<Case> cases() {
         {"uninitialised device read", "EMU_TRACK_INIT=1", "uninitialised device memory", [=] { ok_copy<<<1, 32>>>(dmal<uint32_t>(64), buf()); return 97; }},
         {"cp.async without a wait", "", "before cp.async.wait", [=] { bug_cp_nowait<<<1, 32>>>(buf(), buf()); return 0; }},
         {"warp divergence at .sync", "", "warp divergence", [=] { bug_diverge<<<1, 32>>>(buf()); return 0; }},
-        {"shared word overwritten while another warp may still read it", "EMU_RACE=2", "that was read by warp", [=] { bug_war<<<1, 64>>>(buf()); return 97; }},
+        {"shared word overwritten while another warp may still read it", "EMU_RACE=2", "shared memory race", [=] { bug_war<<<1, 64>>>(buf()); return 97; }},
         {"shared race without a barrier", "EMU_RACE=1", "shared memory race", [=] { bug_race<<<1, 64>>>(buf()); return 97; }},
+        {"kernel that relies on converged lanes", "EMU_RACE=2", "shared memory race", [=] { lk_loop<<<1, 32>>>(buf(), 4); return 97; }},
         {"cp.async into a buffer another warp may still read", "EMU_RACE=2", "shared memory race", [=] { bug_cp_war<<<1, 64>>>(buf(), buf()); return 97; }},
         {"shared race on single bytes", "EMU_RACE=2", "shared memory race", [=] { bug_race_byte<<<1, 64>>>((uint8_t*)buf()); return 97; }},
         {"block reads what another block writes", "EMU_RACE=2", "global memory race", [=] { bug_grace_read<<<8, 32>>>(buf()); return 97; }},
@@ -387,11 +407,14 @@ static std::vector<Case> cases() {
         {"flag raised without a fence", "EMU_RACE=2", "no fence or .release covers", [=] { flag_kernel<<<2, 32>>>(buf(), 0, 1); return 97; }},
         {"flag polled without an acquire", "EMU_RACE=2", "polled without .acquire", [=] { flag_kernel<<<2, 32>>>(buf(), 1, 0); return 97; }},
         {"flag with fence and acquire", "EMU_RACE=2", "clean", [=] { flag_kernel<<<2, 32>>>(buf(), 1, 1); CK(cudaDeviceSynchronize()); std::printf("clean\n"); std::fflush(stdout); return 97; }},
+        {"two barriers in the two branches of one warp", "", "warp divergence at a barrier", [=] { bug_diverge2<<<1, 32>>>(up([] { std::vector<uint32_t> v(32); for (int i = 0; i < 32; i++) v[i] = i; return v; }())); return 0; }},
         {"half a warp at a barrier, half at a syncwarp", "", "deadlock", [=] { bug_deadlock<<<1, 32>>>(buf()); return 0; }},
         {"endless poll", "EMU_HANG_SEC=2", "no progress", [=] { bug_spin<<<1, 32>>>(buf()); return 0; }},
         {"memcpy past the end", "", "out of bounds", [=] { std::vector<uint32_t> h(300); (void)cudaMemcpy(buf(), h.data(), 1200, cudaMemcpyHostToDevice); return 0; }},
         {"dynamic shared memory without opt-in", "", "MaxDynamicSharedMemorySize", [=] { ok_dyn<<<1, 32, 100000>>>(buf()); return cudaGetLastError() == cudaSuccess ? 0 : 97; }},
         {"cudaMalloc during capture", "", "not permitted when stream is capturing", [=] { cudaStream_t s; CK(cudaStreamCreate(&s)); CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal)); void* p; return cudaMalloc(&p, 64) == cudaSuccess ? 0 : 97; }},
+        {"captured stream waits for an event from outside", "", "outside the capture", [=] { cudaStream_t s; cudaEvent_t e; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)); CK(cudaEventCreate(&e)); CK(cudaEventRecord(e, nullptr)); CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+             if (cudaStreamWaitEvent(s, e, 0) != cudaErrorStreamCaptureIsolation) std::printf("accepted\n"); return 97; }},
         {"missing event wait, lazy streams", "EMU_STREAMS=lazy", "stale", [=] {
              cudaStream_t a, b; CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking)); auto *x = buf(), *y = buf(); CK(cudaDeviceSynchronize()); ok_fill<<<8, 32, 0, a>>>(x, 7); ok_copy<<<8, 32, 0, b>>>(x, y); CK(cudaStreamSynchronize(b));
              uint32_t v; CK(cudaMemcpyAsync(&v, y, 4, cudaMemcpyDeviceToHost, b)); CK(cudaStreamSynchronize(b)); if (v != 7) { std::fprintf(stderr, "stale\n"); return 97; } return 0; }},
@@ -415,7 +438,7 @@ static std::vector<Case> cases() {
 static int run_case(const char* self, size_t i, const Case& c) {
     int fd[2]; if (pipe(fd)) return 1; pid_t p = fork();
     if (!p) {
-        dup2(fd[1], 1); dup2(fd[1], 2); close(fd[0]); close(fd[1]); unsetenv("EMU_THREAD_ORDER"); unsetenv("EMU_CTA_ORDER"); std::string v; for (const char* e = c.env; ; e++) { if (*e && *e != ' ') { v += *e; continue; } size_t q = v.find('='); if (q != std::string::npos) setenv(v.substr(0, q).c_str(), v.c_str() + q + 1, 1); v.clear(); if (!*e) break; }
+        dup2(fd[1], 1); dup2(fd[1], 2); close(fd[0]); close(fd[1]); std::string v; for (const char* e = c.env; ; e++) { if (*e && *e != ' ') { v += *e; continue; } size_t q = v.find('='); if (q != std::string::npos) setenv(v.substr(0, q).c_str(), v.c_str() + q + 1, 1); v.clear(); if (!*e) break; }
         std::string n = "--case=" + std::to_string(i); execl(self, self, n.c_str(), (char*)nullptr); _exit(9);
     }
     close(fd[1]); std::string out; char b[4096]; ssize_t k; while ((k = read(fd[0], b, sizeof b)) > 0) out.append(b, k); close(fd[0]); int st; waitpid(p, &st, 0); int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
