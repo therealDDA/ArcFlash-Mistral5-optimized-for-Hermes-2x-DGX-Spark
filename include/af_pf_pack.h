@@ -62,9 +62,12 @@ struct AfPfPlan {
         for (int i = 0; i < n; ++i) if (lane[i].slot_id == slot) return i;
         return -1;
     }
+    bool fits(AfPackLimits lim, int slot, int pos, int count) const {
+        return n < AF_PACK_LANES && lim.rows > 0 && lim.fits(slot, pos, count) && find(slot) < 0 &&
+               count <= std::min(lim.rows, AF_PACK_ROWS) - rows;
+    }
     bool append(AfPackLimits lim, int slot, int pos, int count) {
-        if (n >= AF_PACK_LANES || lim.rows <= 0 || !lim.fits(slot, pos, count) || find(slot) >= 0 ||
-            count > std::min(lim.rows, AF_PACK_ROWS) - rows) return false;
+        if (!fits(lim, slot, pos, count)) return false;
         lane[n++] = Lane{slot, rows, count, pos};
         rows += count;
         return true;
@@ -116,21 +119,26 @@ struct AfPfPlan {
 };
 
 // One admission-order prefix of the already held burst. Don't touch another slot's page table until the
-// complete group fits. Reserve the same end + 2 as the single request and one possible COW for publication.
+// complete group fits. Publication can copy a page even when a cut lands exactly at a page boundary.
 template<class Lane>
 struct AfHeldPack {
     AfPfPlan<Lane> plan;
     AfPackPiece piece[AF_PACK_LANES]{};
+    double credit_ms[AF_PACK_LANES]{};
     int pages = 0;
     double ms = 0;
+    template<class Enough>
     bool add(AfPackLimits lim, int slot, int pos, int prompt, AfPackPiece cut, int page_tokens, int owned,
-             int free_pages, double cost, double remaining) {
+             Enough enough, double cost, double remaining) {
         if (page_tokens <= 0 || prompt > lim.end || prompt > AF_PACK_SHORT || prompt <= pos || pos < 0 ||
             owned < 0 || !(cost >= 0 && ms + cost <= remaining) || cut.rows < 1 || cut.rows > prompt - pos) return false;
         const int want = 1 + (prompt + 1) / page_tokens;
-        const int extra = std::max(0, want - owned) + ((pos + cut.rows) % page_tokens != 0);
-        if (free_pages < pages + extra || !plan.append(lim, slot, pos, cut.rows)) return false;
+        const int extra = std::max(0, want - owned) + 1;
+        if (!plan.fits(lim, slot, pos, cut.rows) || !enough(pages + extra)) return false;
+        plan.append(lim, slot, pos, cut.rows);
         piece[plan.n - 1] = cut;
+        // Admission reserves the rest of this lane. Credit just the fraction that actually ran.
+        credit_ms[plan.n - 1] = cost * cut.rows / (prompt - pos);
         pages += extra;
         ms += cost;
         return true;

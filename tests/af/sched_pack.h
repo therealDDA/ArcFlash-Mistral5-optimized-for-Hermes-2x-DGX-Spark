@@ -24,8 +24,9 @@ static void pack_damage() {
         CHECK(!retry->st.cached_tokens, "victim %d retained %d rows", i, retry->st.cached_tokens);
     }
     b.finish();
-    CHECK(b.e->af_packed_passes_ == 1 && b.e->af_packed_lanes_ == 7);
-    CHECK(b.e->af_packed_faults_ == 3, "%ld damaged packed lanes", b.e->af_packed_faults_);
+    CHECK(b.e->af_packed_passes_.load() == 1 && b.e->af_packed_lanes_.load() == 7);
+    CHECK(b.e->af_packed_faults_.load() == 3, "%ld damaged packed lanes", b.e->af_packed_faults_.load());
+    CHECK(b.e->af_health_fields().find("\"af_packed_passes\":1,\"af_packed_lanes\":7,\"af_packed_faults\":3") != std::string::npos);
 }
 
 // Reconstruct the session key from the registry without the appended knob.
@@ -56,8 +57,12 @@ template<int cap> static void pack_limit() {
     b.finish();
     for (int i = 0; i < 8; ++i) b.expect(asks[i], *rs[i]);
     const int passes = cap == 8192 ? 2 : cap == 4096 ? 3 : cap == 4095 ? 1 : 0;
-    CHECK(b.e->af_packed_passes_ == passes, "cap %d: %ld passes", cap, b.e->af_packed_passes_);
-    CHECK(b.e->af_packed_lanes_ == (passes > 1 ? 6 : 2 * passes), "cap %d: %ld lanes", cap, b.e->af_packed_lanes_);
+    CHECK(b.e->af_packed_passes_.load() == passes, "cap %d: %ld passes", cap, b.e->af_packed_passes_.load());
+    CHECK(b.e->af_packed_lanes_.load() == (passes > 1 ? 6 : 2 * passes), "cap %d: %ld lanes", cap, b.e->af_packed_lanes_.load());
+    if (cap == 0) {
+        const auto h = b.e->af_health_fields();
+        CHECK(!h.empty() && h.find("af_packed_") == std::string::npos);
+    }
 }
 
 // Cross the page and stable cuts at different rows of the same pass. A checkpoint is reused from an
@@ -83,8 +88,8 @@ static void pack_turns() {
     b.expect(other, *r);
     b.finish();
     CHECK(r->st.cached_tokens == static_cast<int>(other.prompt.size()) - 2, "restored %d", r->st.cached_tokens);
-    CHECK(b.e->af_packed_passes_ == 3 && b.e->af_packed_lanes_ == 21, "%ld passes %ld lanes",
-          b.e->af_packed_passes_, b.e->af_packed_lanes_);
+    CHECK(b.e->af_packed_passes_.load() == 3 && b.e->af_packed_lanes_.load() == 21, "%ld passes %ld lanes",
+          b.e->af_packed_passes_.load(), b.e->af_packed_lanes_.load());
 }
 
 // Start the burst with independent extensions of the same partial page, including a single-row extension.
@@ -113,7 +118,7 @@ static void pack_restore() {
         b.expect(asks[i], *rs[i - 1]);
         if (i > 1) CHECK(rs[i - 1]->st.cached_tokens == 311, "extension %d hit %d", i, rs[i - 1]->st.cached_tokens);
     }
-    CHECK(b.e->af_packed_passes_ && b.e->af_packed_lanes_ == 6, "%ld lanes", b.e->af_packed_lanes_);
+    CHECK(b.e->af_packed_passes_.load() && b.e->af_packed_lanes_.load() == 6, "%ld lanes", b.e->af_packed_lanes_.load());
 }
 
 // Reproduce the request counts, lengths, direct-answer cut and reply length of bench/suites.py::crosstalk.
@@ -135,8 +140,8 @@ template<int clients> static void pack_crosstalk() {
     }
     b.finish();
     std::printf("  %d clients, %d checked replies, %ld passes, %ld packed lanes\n",
-                clients, 3 * clients, b.e->af_packed_passes_, b.e->af_packed_lanes_);
-    CHECK(b.e->af_packed_passes_ > 0 && b.e->af_packed_lanes_ >= 2 && !b.e->af_packed_faults_);
+                clients, 3 * clients, b.e->af_packed_passes_.load(), b.e->af_packed_lanes_.load());
+    CHECK(b.e->af_packed_passes_.load() > 0 && b.e->af_packed_lanes_.load() >= 2 && !b.e->af_packed_faults_.load());
 }
 
 // A client goes away in the middle of a held chunk. Save its own exact turn, not another lane's last row.
@@ -160,7 +165,7 @@ static void pack_cancel() {
     toy_on_block = nullptr;
     b.expect(a, *retry);
     CHECK(retry->st.cached_tokens == 408, "restored %d", retry->st.cached_tokens);
-    CHECK(b.e->af_packed_passes_ == 1 && b.e->af_packed_lanes_ == 7);
+    CHECK(b.e->af_packed_passes_.load() == 1 && b.e->af_packed_lanes_.load() == 7);
 }
 
 // The existing 200 ms hold admits three 983-token prompts after the first. Grouping must not multiply that allowance.
@@ -175,7 +180,53 @@ static void pack_budget() {
         b.expect(asks[i], *rs[i]);
         CHECK((rs[i]->s_first == 0) == (i <= 3), "request %d started after %ld steps", i, rs[i]->s_first);
     }
-    CHECK(b.e->af_packed_passes_ == 1 && b.e->af_packed_lanes_ == 3 && b.e->af_held_rounds_ == 1);
+    CHECK(b.e->af_packed_passes_.load() == 1 && b.e->af_packed_lanes_.load() == 3 && b.e->af_held_rounds_ == 1);
+}
+
+// At 500 ms there is room for seven 981-row pieces and seven small tails, but not seven more whole
+// prompts. The cap also forces the rest of the first group and the start of the next one to share a pass.
+static void pack_credit() {
+    Bench b(8, 16384, 8192);
+    auto asks = shorts(3660, 8, 20, 983);
+    for (auto& a : asks) a.suffix = 2;
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    print_starts("packed cuts", rs);
+    for (int i = 0; i < 8; ++i) {
+        b.expect(asks[i], *rs[i]);
+        CHECK(rs[i]->s_first == 0, "client %d started after %ld steps", i, rs[i]->s_first);
+    }
+    const auto h = b.e->af_health_fields();
+    CHECK(h.find("\"af_packed_passes\":3,\"af_packed_lanes\":14,\"af_packed_faults\":0") != std::string::npos, "%s", h.c_str());
+    CHECK(b.e->af_held_rounds_ == 3);
+}
+
+// A cold stored prefix owns ten of the 24 pages. Four live prompts need 16, so a pass with the last
+// three can only run if planning counts reclaimable pages and the normal allocator actually evicts.
+static void pack_reclaim() {
+    Bench b(4, 16384, 8192);
+    const auto seed = shorts(3670, 1, 1, 2531).front();
+    auto asks = shorts(3671, 4, 12, 983);
+    int free = -1;
+    asks[0].hook = [&] { free = b.e->kv_pool_.free_page_count(); };
+    std::atomic<bool> sent{false};
+    toy_on_block = [&](int, int, int rows, int) {
+        if (rows == 983) while (!sent) std::this_thread::yield();
+    };
+    const auto first = b.submit(seed);
+    b.start();
+    b.wait({first});
+    b.expect(seed, *first);
+    const auto rs = submit_all(b, asks);
+    sent = true;
+    b.wait(rs);
+    b.finish();
+    toy_on_block = nullptr;
+    for (int i = 0; i < 4; ++i) b.expect(asks[i], *rs[i]);
+    CHECK(free >= 0 && free < 12, "%d free for the three held prompts", free);
+    CHECK(b.e->af_packed_passes_.load() == 1 && b.e->af_packed_lanes_.load() == 3, "%ld lanes", b.e->af_packed_lanes_.load());
 }
 
 // Fewer pages than all requests need simultaneously. Slots are reused while writing. All reference counts
@@ -189,7 +240,7 @@ static void pack_pressure() {
     b.wait(rs);
     b.finish();
     for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
-    CHECK(b.e->af_packed_passes_ > 0 && !b.e->af_packed_faults_);
+    CHECK(b.e->af_packed_passes_.load() > 0 && !b.e->af_packed_faults_.load());
 }
 
 // max's hold, share, order and checkpoints, with upstream's small batch left on.
@@ -211,11 +262,11 @@ template<int clients, int cap, int kind> static void pack_bench() {
         // The harness counts upstream's small speculative prefill as a step.
         CHECK(rs[i]->s_first == (kind == 3 ? 1 : 0), "client %d started after %ld steps", i, rs[i]->s_first);
     }
-    CHECK(!b.e->af_packed_faults_);
+    CHECK(!b.e->af_packed_faults_.load());
     const int passes = kind == 3 ? 0 : (kind ? 2 : 1) * (cap == 4096 && clients == 8 && kind != 2 ? 2 : 1);
     const int lanes = kind == 3 ? 0 : (clients - 1) * (kind ? 2 : 1);
-    CHECK(b.e->af_packed_passes_ == passes && b.e->af_packed_lanes_ == lanes,
-          "expected %d passes and %d lanes, got %ld and %ld", passes, lanes, b.e->af_packed_passes_, b.e->af_packed_lanes_);
+    CHECK(b.e->af_packed_passes_.load() == passes && b.e->af_packed_lanes_.load() == lanes,
+          "expected %d passes and %d lanes, got %ld and %ld", passes, lanes, b.e->af_packed_passes_.load(), b.e->af_packed_lanes_.load());
 }
 
 // The first token callback of a held request adds another request. It belongs to a later epoch.
@@ -232,5 +283,5 @@ static void pack_late() {
         b.expect(asks[i], *rs[i]);
         CHECK((rs[i]->s_first == 0) == (i < 5), "late membership at %d", i);
     }
-    CHECK(b.e->af_packed_passes_ == 1 && b.e->af_packed_lanes_ == 4);
+    CHECK(b.e->af_packed_passes_.load() == 1 && b.e->af_packed_lanes_.load() == 4);
 }
