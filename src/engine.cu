@@ -9,6 +9,7 @@
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
 #include "af_multi_decide.cuh"
+#include "af_strict_sums.cuh"
 #include "af_multi_decide.h"
 #include "af_pf_quantum.h"
 #include "af_tap.h"
@@ -328,6 +329,7 @@ void SequenceState::free_all() {
 // ============================================================================
 
 NemoChonkEngine::~NemoChonkEngine() {
+    af_strict_report(tp_.rank()); // [AF:AF_STRICT_SUMS] [/AF]
     if (tp_.active() && tp_.is_master()) {
         PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH] the workers hang up as soon as they have read this
         TpCmdHeader hdr{};
@@ -12661,6 +12663,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             sess.req.on_done(sess.stats);
         }
         active[s].reset();
+        af_strict_report(0); // [AF:AF_STRICT_SUMS] [/AF]
         int cnt = 0;
         for (int i = 0; i < num_slots; ++i) if (active[i]) cnt++;
         active_sessions_.store(cnt, std::memory_order_relaxed);
@@ -13519,6 +13522,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (cnt_decoding > 0) {
                     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                     double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vq0).count();
+                    q_ms = af_strict_ms(q_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
                     adm_credit_ms -= q_ms;
                 }
                 ran_adm_quantum = true;
@@ -13781,6 +13785,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (cnt_decoding > 0) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                 double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pq0).count();
+                q_ms = af_strict_ms(q_ms, use_pf_cur_v2 ? v2_pred_ms : step_blocks * pf_cursor.ema_block_ms); // [AF:AF_STRICT_SUMS] as predicted [/AF]
                 adm_credit_ms -= q_ms;
                 if (use_pf_cur_v2) {
                     double* cls_r_upd = slice_is_small ? pf_cls_r_small : pf_cls_r;
@@ -14015,7 +14020,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 auto t1 = std::chrono::steady_clock::now();
                 if (cnt_decoding > 0) {
-                    adm_credit_ms -= std::chrono::duration<double, std::milli>(t1 - t_pk0).count();
+                    adm_credit_ms -= af_strict_ms(std::chrono::duration<double, std::milli>(t1 - t_pk0).count(), 40.0); // [AF:AF_STRICT_SUMS] [/AF]
                 }
                 for (int l = 0; l < B_pf; ++l) {
                     int s = packed_slots[l];
@@ -14047,7 +14052,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 af_worked = true;
                 if (cnt_decoding > 0) {
                     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                    adm_credit_ms -= std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    adm_credit_ms -= af_strict_ms(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), 40.0); // [AF:AF_STRICT_SUMS]
                 }
             }
         }
@@ -14074,7 +14079,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 for (int s = 0; s < num_slots; ++s) {
                     if (!active[s] || active[s]->prefill_done || active[s]->vision_pending) continue;
                     const int rem = static_cast<int>(active[s]->req.prompt_ids.size()) - active[s]->prefill_pos;
-                    all.push_back({s, rem, std::chrono::duration<double>(now - active[s]->t_prefill_start).count()});
+                    all.push_back({s, rem, af_strict_ms(std::chrono::duration<double>(now - active[s]->t_prefill_start).count(), 0.0)}); // [AF:AF_STRICT_SUMS]
                     const int pages = !paged_kv_enabled_ ? 0
                         : pages_for_tokens(static_cast<int64_t>(active[s]->prefill_pos) + std::min(rem, KV_PAGE_TOKENS) + 2, kv_pool_.page_tokens())
                           - static_cast<int>(kv_pool_.slot_pages[s].size());
@@ -14365,6 +14370,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                 double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pq0).count();
+                q_ms = af_strict_ms(q_ms, use_pf_cur_v2 ? v2_pred_ms : step_blocks * init_blk_ms); // [AF:AF_STRICT_SUMS] as predicted [/AF]
                 adm_credit_ms -= q_ms;
                 if (use_pf_cur_v2) {
                     double* cls_r_upd = start_small_cursor ? pf_cls_r_small : pf_cls_r;
@@ -16449,6 +16455,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         auto t_prof_end = std::chrono::steady_clock::now();
         {
             double dec_ms = std::chrono::duration<double, std::milli>(t_prof_end - t_prof_0).count();
+            dec_ms = af_strict_ms(dec_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
             af_dec_ema_ms = af_pf_step_ema(af_dec_ema_ms, dec_ms); // [AF:AF_PF_CURSOR_TP2]
             if (env_adm_credit_pct >= 100) {
                 adm_credit_ms = std::max(adm_credit_ms, 1.0);
