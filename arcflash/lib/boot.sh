@@ -39,6 +39,7 @@ af_stop_mark="$af_state/stop-requested"   # tells the watchdog that the end of t
 af_calib_file="$af_state/memory-plan.json"
 af_sidecars=nc_pca256_cov.bin,nc_pca256.bin   # draft head files upstream's launchers look for, best first
 af_live=0                                 # 1 once containers of this start exist
+af_interrupted=0                          # 1 after Ctrl-C during a stop
 af_mode=start                             # start | dry | check
 
 declare -A n0=() n1=()                    # probe results of the nodes
@@ -475,9 +476,13 @@ af_http_pids() {
 # Stops the pair in the record, or a labelled leftover of the current settings. Only this worker and this container name are used.
 # af_as_pair af_stop_pair now|drain
 af_stop_pair() {
-  local name="$AF_CONTAINER" run="$AF_RUN_DIR" bad=0 got pid AF_SSH_TIMEOUT="$AF_SSH_TIMEOUT"
+  local name="$AF_CONTAINER" run="$AF_RUN_DIR" bad=0 got pid AF_SSH_TIMEOUT="$AF_SSH_TIMEOUT" held
   (( AF_SSH_TIMEOUT >= AF_STOP_WAIT + 60 )) || AF_SSH_TIMEOUT=$((AF_STOP_WAIT + 60))        # docker stop alone may take AF_STOP_WAIT
   : > "$af_stop_mark"
+  # Half a stop leaves one rank behind, and an engine that was told to drain takes no requests any more. So Ctrl-C ends the waiting, not the
+  # stop, and the commands that stop a rank do not see it.
+  held="$(trap -p INT TERM HUP)"
+  trap 'af_interrupted=1; warn "the stop goes on"' INT TERM HUP
   if [[ "$1" == drain && -S "$run/engine.sock" ]]; then
     af_py "$af_dir/lib/af_sock.py" drain "$run/engine.sock" --max "$AF_DRAIN_SEC" || log "stopping with requests still active"
   fi
@@ -489,17 +494,19 @@ af_stop_pair() {
   for _ in {1..50}; do [[ -n "$(af_http_pids "$run")" ]] || break; sleep 0.2; done
   for pid in $(af_http_pids "$run"); do kill -9 "$pid" 2>/dev/null; done
   rm -f "$run/http.pid"
-  got="$(af_call 0 af_drop_container "$name" "$AF_STOP_WAIT")"
+  got="$(trap '' INT TERM HUP; af_call 0 af_drop_container "$name" "$AF_STOP_WAIT")"
   [[ "$got" == removed || "$got" == absent ]] || { warn "rank 0 container $name: ${got:-Docker does not answer}"; bad=1; }
-  got="$(af_call 1 af_drop_container "$name" "$AF_STOP_WAIT" 2>"$af_tmp/stop.err")"
+  got="$(trap '' INT TERM HUP; af_call 1 af_drop_container "$name" "$AF_STOP_WAIT" 2>"$af_tmp/stop.err")"
   if [[ "$got" != removed && "$got" != absent ]]; then
     warn "rank 1 on ${AF_WORKER:-?} was not stopped: ${got:-$(tail -n 1 "$af_tmp/stop.err")}"
     warn "a surviving rank 1 holds more than 100 GiB there. Check with: docker ps --filter name=$name"
     bad=1
   fi
-  af_guard_stop
+  ( trap '' INT TERM HUP; af_guard_stop )
   rm -f "$run/engine.sock"
   if [[ "$bad" == 0 ]]; then rm -f "$af_pair_file"; fi
+  trap - INT TERM HUP
+  eval "$held"
   return "$bad"
 }
 
@@ -738,6 +745,7 @@ af_cmd_start() {
   if [[ -f "$af_pair_file" || -n "${n0[ours]:-}${n1[ours]:-}" ]]; then
     log "stopping the old pair, its logs are in $(af_as_pair af_save_logs run)"
     af_as_pair af_stop_pair drain || die_with 5 "the old pair did not stop completely"
+    [[ "$af_interrupted" != 1 ]] || die_with 130 "interrupted. The old pair is down and nothing was started"
   fi
   if ! af_wait_memory; then
     [[ "$AF_MEM_CHECK" != 1 ]] || die_with 5 "not enough free memory. Nothing was started"

@@ -15,6 +15,7 @@ Start with `arcflash/status.sh`, then `arcflash/fleet-doctor.py`. Both only read
 | 6 | the engine did not start | the reason and the last log lines are printed. Both logs are in `arcflash/state` |
 | 7 | the HTTP server did not start | its log is in `arcflash/state`, often a missing Python package |
 | 8 | the pair is up but the smoke test failed | try a request by hand before you trust it |
+| 130 | Ctrl-C, a lost terminal or a stop by systemd | what this start had begun was stopped on both nodes, and nothing serves if the old pair was down already |
 
 The systemd unit does not retry after 2, 3 and 4.
 

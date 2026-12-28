@@ -414,6 +414,54 @@ class Launcher(unittest.TestCase):
             self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}), (sig, tee))
             self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/memguard.pid"))
 
+    def test_interrupted_stop_is_a_whole_stop(self):
+        """Ctrl-C while an engine drains ends the waiting. It may refuse new requests by then, so the pair cannot simply be left alone."""
+        import signal
+        import subprocess
+        lab = self.lab
+
+        def go(script, *args):
+            p = subprocess.Popen(["bash", f"{lab.repo}/{script}", *args], env=lab.env(AF_DRAIN_SEC="300"), cwd=lab.dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, start_new_session=True, text=True)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            return p
+
+        def until(p, text):
+            seen = ""
+            for line in p.stdout:
+                seen += line
+                if text in line:
+                    return
+            self.fail(seen)
+
+        def stopping(r):
+            end = time.time() + 30
+            while not [1 for n, a in lab.calls() if n == r and a[:2] == ["docker", "stop"]]:
+                self.assertLess(time.time(), end)
+                time.sleep(0.05)
+
+        for r in (0, 1):
+            lab.flag(f"node{r}/slow_stop", "2")
+        busy = json.dumps({"status": "ok", "active_sessions": 1})
+        self.ok(lab.start("--no-smoke"))
+        for script, args, code, want in (("stop-arcflash.sh", (), 0, "stopped"), ("start-arcflash.sh", ("--no-smoke",), 130, "The old pair is down and nothing was started")):
+            lab.flag("health.json", busy)
+            lab.forget()
+            p = go(script, *args)
+            until(p, "active session(s)")
+            os.killpg(p.pid, signal.SIGINT)
+            for r in (0, 1):                                    # and again while each of the ranks is being stopped
+                stopping(r)
+                os.killpg(p.pid, signal.SIGINT)
+            out, _ = p.communicate(timeout=60)
+            self.assertEqual(p.returncode, code, out)
+            self.assertIn("the stop goes on", out)
+            self.assertIn(want, out)
+            self.assertNotIn("Traceback", out)
+            self.assertEqual((lab.containers(0), lab.containers(1), lab.runs()), ({}, {}, []), out)
+            os.unlink(f"{lab.state}/health.json")
+            self.ok(lab.start("--no-smoke"))
+
     # --- remote protection --------------------------------------------------------------------------------------------
     def test_no_ssh_from_a_machine_that_is_no_spark(self):
         lab = self.lab
