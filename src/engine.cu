@@ -1266,6 +1266,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         // [AF:AF_FITQ_WS_LAZY] the two streams that run FITQ2 kernels get their sets before the shadows are sized and before any graph capture
         if (af(AF_FITQ_WS_LAZY) != 0) for (cudaStream_t s : {main_stream_, moe_stream_}) bind_fitq_workspace(s);
         // [/AF]
+        if (af_strict()) for (cudaStream_t s : {main_stream_, moe_stream_}) af_strict_prepare(s, weights_.cfg.moe_latent_dim); // [AF:AF_STRICT_SUMS] [/AF]
     }
 
     auto register_and_pack_lt = [&](LinearWeight& W, int fam_bit) -> size_t {

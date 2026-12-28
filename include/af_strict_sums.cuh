@@ -14,6 +14,8 @@
 namespace nc {
 
 bool af_strict();   // the switch, read when a launch is made (or captured)
+// Allocates what the launchers below need on this stream. Not possible while a graph is being captured, so the engine calls it at the start.
+void af_strict_prepare(cudaStream_t stream, int latent_dim);
 
 // a8_sum[m] = sum over the 128 wide blocks b = 0, 1, ... of a8_scale[m][b] * (sum of the INT8 values of the block), which is what the
 // feed forward kernels add up in arrival order. This is their own result for one possible order.
@@ -24,6 +26,7 @@ void af_strict_row_sums(const uint32_t* a8_q, const float* a8_scale, float* a8_s
 struct AfStrictSlots {
     int32_t* id  = nullptr;   // [AF_STRICT_MAX_SLOTS]
     float*   out = nullptr;   // [AF_STRICT_MAX_SLOTS, L], zero
+    int      L   = 0;
 };
 constexpr int AF_STRICT_MAX_SLOTS = 320;                                       // 32 rows, 10 experts each
 AfStrictSlots af_strict_slots(int total_slots, int L, cudaStream_t stream);    // launches the kernel that clears `out`

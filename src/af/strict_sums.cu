@@ -14,7 +14,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
-#include <utility>
+#include <string>
 
 namespace nc {
 
@@ -323,8 +323,7 @@ __global__ void af_strict_topk_rescan_kernel(AfStrictCands c, const uint8_t* __r
 // ---------------------------------------------------------------------------------------------------------------------
 std::mutex g_mu;
 
-// Page locked host memory: it can be allocated while a graph is being captured, starts at zero without a stream operation, and the
-// host reads it without one.
+// Page locked host memory: it starts at zero without a stream operation, and the host reads it without one.
 uint32_t* stats_mem() {
     static uint32_t* p = nullptr;
     std::lock_guard<std::mutex> lk(g_mu);
@@ -335,6 +334,21 @@ uint32_t* stats_mem() {
     return p;
 }
 
+// One set per stream, because work on two streams runs side by side. Never freed: captured graphs keep the addresses.
+AfStrictSlots slot_mem(cudaStream_t stream, int L) {
+    static std::map<cudaStream_t, AfStrictSlots> all;
+    std::lock_guard<std::mutex> lk(g_mu);
+    AfStrictSlots& e = all[stream];
+    if (e.L < L) {
+        AfStrictSlots n;
+        NC_CUDA_CHECK(cudaMalloc(&n.id, AF_STRICT_MAX_SLOTS * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&n.out, static_cast<size_t>(AF_STRICT_MAX_SLOTS) * L * sizeof(float)));
+        n.L = L;
+        e = n;
+    }
+    return e;
+}
+
 void check_topk(int topk) {
     if (topk > MAX_TOPK) throw std::runtime_error("AF_STRICT_SUMS: DSA lists of more than 2048 positions are not supported");
 }
@@ -342,6 +356,11 @@ void check_topk(int topk) {
 } // namespace
 
 bool af_strict() { return af(AF_STRICT_SUMS) != 0; }
+
+void af_strict_prepare(cudaStream_t stream, int latent_dim) {
+    stats_mem();
+    slot_mem(stream, latent_dim);
+}
 
 void af_strict_row_sums(const uint32_t* a8_q, const float* a8_scale, float* a8_sum, int M, int N, cudaStream_t stream) {
     if (M <= 0) return;
@@ -351,17 +370,7 @@ void af_strict_row_sums(const uint32_t* a8_q, const float* a8_scale, float* a8_s
 
 AfStrictSlots af_strict_slots(int total_slots, int L, cudaStream_t stream) {
     if (total_slots > AF_STRICT_MAX_SLOTS) throw std::runtime_error("AF_STRICT_SUMS: more than 32 rows in a decode batch of experts");
-    static std::map<std::pair<cudaStream_t, int>, AfStrictSlots> all;   // never freed: captured graphs keep the addresses
-    AfStrictSlots s;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        AfStrictSlots& e = all[{stream, L}];
-        if (e.out == nullptr) {
-            NC_CUDA_CHECK(cudaMalloc(&e.id, AF_STRICT_MAX_SLOTS * sizeof(int32_t)));
-            NC_CUDA_CHECK(cudaMalloc(&e.out, static_cast<size_t>(AF_STRICT_MAX_SLOTS) * L * sizeof(float)));
-        }
-        s = e;
-    }
+    const AfStrictSlots s = slot_mem(stream, L);
     af_strict_slots_kernel<<<total_slots, 256, 0, stream>>>(s.id, s.out, L);
     return s;
 }
