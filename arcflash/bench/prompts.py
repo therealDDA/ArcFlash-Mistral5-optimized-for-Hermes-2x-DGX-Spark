@@ -218,8 +218,13 @@ def main() -> int:
     else:
         sys.path.insert(0, os.path.join(ROOT, "server"))
         from tekken_tokenizer import TekkenTokenizer
-        with contextlib.redirect_stdout(sys.stderr):        # it reports which tokenizer it found
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):              # it reports which tokenizer it found
             tok = TekkenTokenizer(a.model_dir)
+        said = " ".join(said.getvalue().split())
+        if tok._mc_tok is None:         # it goes on with a replacement that gives other ids, and every number would be about another text
+            sys.exit(f"the official tokenizer did not load from {a.model_dir or 'an empty --model-dir'} ({said}), the benchmark needs mistral-common 1.13.1 or newer")
+        print(said, file=sys.stderr)
     data = json.load(sys.stdin)
     json.dump({k: build(tok, w) for k, w in data.items()} if a.cmd == "build" else [tok.decode_ids(x) for x in data], sys.stdout)
     return 0

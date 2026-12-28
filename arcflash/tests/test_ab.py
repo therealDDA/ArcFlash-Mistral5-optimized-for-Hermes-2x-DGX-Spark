@@ -219,6 +219,20 @@ class Suites(unittest.TestCase):
         for w, d in zip(where, prompts.DEPTHS):
             self.assertAlmostEqual(w, d, delta=0.03)
 
+    def test_no_prompts_from_a_replacement_tokenizer(self):
+        """The server's tokenizer goes on without its package, with other token ids. The benchmark must not."""
+        top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, top)
+        for name, text in (("PIL/__init__", ""), ("PIL/Image", "class Image: pass"), ("mistral_common/__init__", "raise ImportError('Unknown version: v15')")):
+            os.makedirs(os.path.dirname(os.path.join(top, name)), exist_ok=True)
+            write(os.path.join(top, name + ".py"), text)
+        want = json.dumps({"a": {"kind": "text", "tokens": 100, "seed": "a"}})
+        for cmd, data in (("build", want), ("decode", "[[5, 6]]")):
+            p = subprocess.run([sys.executable, os.path.join(REPO, "arcflash/bench/prompts.py"), cmd, "--model-dir", top], input=data, capture_output=True, text=True,
+                               env={**os.environ, "PYTHONPATH": top, "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+            self.assertRegex(p.stderr.splitlines()[-1], r"^the official tokenizer did not load from \S+ \(.*Unknown version: v15.*\), the benchmark needs mistral-common 1.13.1")
+
 
 # ----------------------------------------------------------------------------------------------------------------------
 class Matrices(unittest.TestCase):
