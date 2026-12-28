@@ -1,4 +1,5 @@
 // Modified for ArcFlash (2026), see NOTICE.
+#include "af_rdma_order.h"
 #include "af_seq_part.h"
 #include "nc_rdma.h"
 #include "nc_types.h"
@@ -5253,6 +5254,7 @@ void launch_rdma_allreduce_bf16(
     cudaStream_t stream)
 {
     if (count == 0) return;
+    RdmaUse use(ch, "allreduce_bf16", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t max_elems = static_cast<size_t>(ch.cap) / sizeof(__nv_bfloat16);
     size_t off = 0;
     while (off < count) {
@@ -5281,6 +5283,7 @@ void launch_rdma_allreduce_bf16_rs_ag(
     const cudaEvent_t* train_evs,
     int n_train)
 {
+    RdmaUse use(ch, "allreduce_bf16_rs_ag", stream); // [AF:RDMA_ORDER] [/AF]
     // [AF:AR_TRAIN] The destructor records whatever the pair loop did not reach, so no return path leaves a waiter behind.
     struct Train {
         const size_t* after; const cudaEvent_t* ev; int n; cudaStream_t stream; int next = 0;
@@ -5466,6 +5469,7 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     __nv_bfloat16* out1_owned,
     int train_pairs, cudaEvent_t* train_evs, int n_train)
 {
+    RdmaUse use(ch, "allreduce_bf16_rs_ag_wide", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
         if (split_event != nullptr) cudaEventRecord(split_event, stream);
         for (int i = 0; train_evs != nullptr && i < n_train; ++i) cudaEventRecord(train_evs[i], stream);   // [AF:SEQ_PART]
@@ -5645,6 +5649,7 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     cudaEvent_t split_event,
     int train_pairs, cudaEvent_t* train_evs, int n_train)
 {
+    RdmaUse use(ch, "allreduce_bf16_rs_ag_wide_a8", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
         if (split_event != nullptr) cudaEventRecord(split_event, stream);
         for (int i = 0; train_evs != nullptr && i < n_train; ++i) cudaEventRecord(train_evs[i], stream);   // [AF:SEQ_PART]
@@ -5809,6 +5814,7 @@ void launch_rdma_allgather_decay_beta(
     cudaStream_t stream)
 {
     if (T <= 0 || db_local <= 0) return;
+    RdmaUse use(ch, "allgather_decay_beta", stream); // [AF:RDMA_ORDER] [/AF]
     const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
     const int n_full_macros  = sp.n_full;
     const int q_tail         = sp.q_tail;
@@ -5864,6 +5870,7 @@ void launch_rdma_reducescatter_bf16_rows(
     cudaStream_t stream)
 {
     if (T <= 0 || L <= 0) return;
+    RdmaUse use(ch, "reducescatter_bf16_rows", stream); // [AF:RDMA_ORDER] [/AF]
     const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
     const int n_full_macros  = sp.n_full;
     const int q_tail         = sp.q_tail;
@@ -5933,6 +5940,7 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     __nv_bfloat16* out2_owned)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "reducescatter_bf16_wide_owned", stream); // [AF:RDMA_ORDER] [/AF]
     const bool do_read1     = (read1_logit != nullptr && norm1_weight != nullptr && out1_owned != nullptr);
     const bool do_read2     = (read2_logit != nullptr && norm2_weight != nullptr && out2_owned != nullptr);
     const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
@@ -6027,6 +6035,7 @@ void launch_rdma_smqa_kv_idx_allgather(
     cudaStream_t stream)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "smqa_kv_idx_allgather", stream); // [AF:RDMA_ORDER] [/AF]
     const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
     const int n_full_macros  = sp.n_full;
     const int q_tail         = sp.q_tail;
@@ -6089,6 +6098,7 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
     cudaStream_t stream)
 {
     if (q_slice_rows <= 0 || T_eff <= 0) return;
+    RdmaUse use(ch, "smqa_kv_idx_allgather_contiguous", stream); // [AF:RDMA_ORDER] [/AF]
     const int n_full_macros = 0;
 
     int max_chunk_rows = static_cast<int>(static_cast<size_t>(ch.cap) / SMQA_KVIDX_PACK_BYTES);
@@ -6253,6 +6263,7 @@ void launch_rdma_gdp_owner_wo_a8_rs(
     cudaStream_t stream)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "gdp_owner_wo_a8_rs", stream); // [AF:RDMA_ORDER] [/AF]
     const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
     const int n_full_macros  = sp.n_full;
     const int q_tail         = sp.q_tail;
@@ -6305,6 +6316,7 @@ void launch_rdma_wide_local_ag_a8(
     cudaEvent_t last_pack_event,
     const __nv_bfloat16* in_owned_b)
 {
+    RdmaUse use(ch, "wide_local_ag_a8", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
         if (split_event != nullptr) cudaEventRecord(split_event, stream);
         if (last_pack_event != nullptr) cudaEventRecord(last_pack_event, stream);
@@ -6417,6 +6429,7 @@ void launch_rdma_wide_local_ag_bf16(
     cudaEvent_t split_event,
     const __nv_bfloat16* in_owned_b)
 {
+    RdmaUse use(ch, "wide_local_ag_bf16", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
         if (split_event != nullptr) cudaEventRecord(split_event, stream);
         return;
@@ -6509,6 +6522,7 @@ void launch_rdma_shortcut_allgather(
     cudaStream_t stream)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "shortcut_allgather", stream); // [AF:RDMA_ORDER] [/AF]
     const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
     const int n_full_macros  = sp.n_full;
     const int q_tail         = sp.q_tail;
@@ -6597,6 +6611,7 @@ void launch_rdma_dsa_topk_allgather(
     cudaStream_t stream)
 {
     if (n_rounds <= 0 || rounds == nullptr || topk <= 0) return;
+    RdmaUse use(ch, "dsa_topk_allgather", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t elem_sz   = use_u16 ? sizeof(uint16_t) : sizeof(int32_t);
     const size_t row_bytes = static_cast<size_t>(topk) * elem_sz;
 
@@ -6718,6 +6733,7 @@ void launch_rdma_allreduce_f32(
     cudaStream_t stream)
 {
     if (count == 0) return;
+    RdmaUse use(ch, "allreduce_f32", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t max_elems = static_cast<size_t>(ch.cap) / sizeof(float);
     size_t off = 0;
     while (off < count) {
@@ -6739,6 +6755,7 @@ void launch_rdma_gather_rows_f32_to_root(
     cudaStream_t stream)
 {
     if (T <= 0 || cols_local <= 0) return;
+    RdmaUse use(ch, "gather_rows_f32_to_root", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t row_bytes = static_cast<size_t>(cols_local) * sizeof(float);
     if (row_bytes > static_cast<size_t>(ch.cap)) {
         std::fprintf(stderr, "[rdma] Fatal: gather_rows_f32 row_bytes (%zu) > slot cap (%u)\n", row_bytes, ch.cap);
@@ -6766,6 +6783,7 @@ void launch_rdma_coalesced_allreduce_bf16(
     cudaStream_t stream)
 {
     if (count_a == 0 && count_b == 0) return;
+    RdmaUse use(ch, "coalesced_allreduce_bf16", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t total_bytes = (count_a + count_b) * sizeof(__nv_bfloat16);
     if ((count_a & 7) != 0 || (count_b & 7) != 0 || total_bytes > static_cast<size_t>(ch.cap)) {
         launch_rdma_allreduce_bf16(ch, a_io, a_io, count_a, stream);
@@ -6785,6 +6803,7 @@ void launch_rdma_broadcast_bytes(
     cudaStream_t stream)
 {
     if (nbytes == 0) return;
+    RdmaUse use(ch, "broadcast_bytes", stream); // [AF:RDMA_ORDER] [/AF]
     uint8_t* p = static_cast<uint8_t*>(buf);
     const size_t max_chunk = static_cast<size_t>(ch.cap);
     size_t off = 0;
@@ -6809,6 +6828,7 @@ void launch_rdma_sharded_argmax_f32(
     cudaStream_t stream)
 {
     if (T <= 0 || cols_local <= 0) return;
+    RdmaUse use(ch, "sharded_argmax_f32", stream); // [AF:RDMA_ORDER] [/AF]
     const int global_col_offset = ch.rank * cols_local;
     dim3 g(32, T);
     rdma_local_argmax_tile_kernel<<<g, 256, 0, stream>>>(
@@ -6827,6 +6847,7 @@ void launch_rdma_dist_global_max_f32(
     cudaStream_t stream)
 {
     if (T <= 0 || cols_local <= 0) return;
+    RdmaUse use(ch, "dist_global_max_f32", stream); // [AF:RDMA_ORDER] [/AF]
     const int global_col_offset = ch.rank * cols_local;
     dim3 g(32, T);
     rdma_local_argmax_tile_kernel<<<g, 256, 0, stream>>>(
@@ -6847,6 +6868,7 @@ void launch_rdma_dist_draft_allgather(
     cudaStream_t stream)
 {
     if (B_d <= 0) return;
+    RdmaUse use(ch, "dist_draft_allgather", stream); // [AF:RDMA_ORDER] [/AF]
     rdma_dist_draft_allgather_kernel<<<1, 256, 0, stream>>>(
         ch, local_pairs, local_cnts, row_prop_slots,
         B_d, max_local_k, sparse_max_k, arena_ids, arena_probs, arena_counts);
@@ -6869,6 +6891,7 @@ void launch_rdma_dist_verify_gather(
     int max_pairs)
 {
     if (R <= 0) return;
+    RdmaUse use(ch, "dist_verify_gather", stream); // [AF:RDMA_ORDER] [/AF]
     rdma_dist_verify_gather_kernel<<<1, 256, 0, stream>>>(
         ch, local_summaries, local_pairs, local_pair_cnt, single_owner_per_row,
         R, tile_stride, sparse_max_k,
@@ -6902,6 +6925,7 @@ void launch_rdma_fused_allreduce_wide_residual(
     const RdmaFitqA8Out* fitq_a8_out)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "fused_allreduce_wide_residual", stream); // [AF:RDMA_ORDER] [/AF]
     const bool has_extra = (extra_update != nullptr);
     const bool has_moe   = (moe_latent_io != nullptr && L > 0);
     const bool do_a8     = (fitq_a8_out != nullptr && fitq_a8_out->a8_q != nullptr);
@@ -7012,6 +7036,7 @@ void launch_rdma_post_moe_proj(
     cudaStream_t stream)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "post_moe_proj", stream, RdmaOrder::POST); // [AF:RDMA_ORDER] [/AF]
     const size_t nbytes = static_cast<size_t>(T) * (static_cast<size_t>(L_local) * sizeof(__nv_bfloat16) +
                                                     static_cast<size_t>(E_local) * sizeof(float));
     if ((L_local & 7) != 0 || (E_local & 3) != 0 || nbytes > static_cast<size_t>(ch.cap)) {
@@ -7031,6 +7056,7 @@ void launch_rdma_wait_unpack_moe_proj(
     bool use_flat)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "wait_unpack_moe_proj", stream, RdmaOrder::RECEIVE); // [AF:RDMA_ORDER] [/AF]
     if (use_flat && ch.world <= 4) {
         rdma_wait_unpack_moe_proj_flat_kernel<<<1, 512, 0, stream>>>(ch, latent_full, router_full, T, L_local, E_local);
     } else {
@@ -7051,6 +7077,7 @@ void launch_rdma_ar_ag_add2_rmsnorm(
     uint32_t pf_bytes)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "ar_ag_add2_rmsnorm", stream); // [AF:RDMA_ORDER] [/AF]
     const int D_local = D / ch.world;
     const size_t total_bytes = static_cast<size_t>(T) * static_cast<size_t>(D + D_local) * sizeof(__nv_bfloat16);
     if ((D % (ch.world * 8)) != 0 || total_bytes > static_cast<size_t>(ch.cap)) {
@@ -7075,6 +7102,7 @@ void launch_rdma_ag_rmsnorm(
     uint32_t pf_bytes)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "ag_rmsnorm", stream); // [AF:RDMA_ORDER] [/AF]
     const int D_local = D / ch.world;
     const size_t nbytes = static_cast<size_t>(T) * static_cast<size_t>(D_local) * sizeof(__nv_bfloat16);
     if ((D % (ch.world * 8)) != 0 || nbytes > static_cast<size_t>(ch.cap)) {
@@ -7099,6 +7127,7 @@ void launch_rdma_ar_rmsnorm(
     uint32_t pf_bytes)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "ar_rmsnorm", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t nbytes = static_cast<size_t>(T) * static_cast<size_t>(D) * sizeof(__nv_bfloat16);
     if ((D & 7) != 0 || D > 6144 || nbytes > static_cast<size_t>(ch.cap)) {
         std::fprintf(stderr, "[rdma] Fatal: ar_rmsnorm invalid (T=%d D=%d bytes=%zu cap=%u)\n",

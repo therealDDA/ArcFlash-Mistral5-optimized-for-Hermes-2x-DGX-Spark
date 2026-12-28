@@ -55,6 +55,7 @@ AF_KNOB(AF_NODE_PRIO_TP2, GRAPH, SAME_BITS, 0, 0, 0, 1, "TP=2: low graph node pr
 AF_KNOB(AF_GRAPH_CANON, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: one set of trunk graphs for every lane count of the multi lane graph")
 AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: capture the multi lane graphs while the engine is idle")
 // --- rdma ---
+AF_KNOB(AF_RDMA_ORDER, BOOT, FIX, 0, 1, 0, 2, "order collectives of different streams on the RDMA channel, which carries one at a time; 2 = also stop with both names when a second one opens; 0 = upstream (AF_KV_SPLIT turns 1 on)")
 AF_KNOB(AF_PEER_WATCH, BOOT, FIX, 0, 1, 0, 1, "end this rank in bounded time (exit code 75) when the other rank dies, hangs up or its link fails; 0 = spin forever as upstream")
 AF_KNOB(AF_PEER_EXIT_MS, BOOT, FIX, 0, 3000, 0, 60000, "longest time between a detected peer failure and the end of this process; 0 = leave as soon as the GPU is released, no deadline")
 AF_KNOB(AF_RDMA_SILENT_MS, BOOT, FIX, 0, 30000, 0, 3600000, "a collective waits and the RDMA proxy of the peer answers no probe for this long: peer lost; 0 = never")

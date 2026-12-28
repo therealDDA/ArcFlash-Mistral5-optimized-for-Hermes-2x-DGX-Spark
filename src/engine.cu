@@ -7294,7 +7294,7 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
                 std::fflush(stdout);
             }
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+        af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -7511,7 +7511,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                 std::fflush(stdout);
             }
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+        af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -7754,7 +7754,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                 std::fflush(stdout);
             }
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+        af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
 
     for (int l = 0; l < B; ++l) {
@@ -8497,7 +8497,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         }
     }
 
-    NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+    af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     if (dump_mtp_h && s_dump_fp != nullptr && s_dump_rows < env_dump_mtp_h_max) s_dump_armed = true;
     if (split_trunk) {
         NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
@@ -8505,7 +8505,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
         const auto& tvec = fused_spec_trunk_graphs_.at(fkey);
         const int br = std::max(0, std::min(static_cast<int>(tvec.size()) - 1, scratch_.h_pin_chosen_k[0] - 1));
-        NC_CUDA_CHECK(cudaGraphLaunch(tvec[br], main_stream_));
+        af_launch_graph(tvec[br]); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -9491,7 +9491,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         return true;
     }
     // [/AF]
-    NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+    af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     if (split_trunk) {
         NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
                                       static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
@@ -9511,7 +9511,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                 std::fflush(stdout);
             }
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(tvec[br], main_stream_));
+        af_launch_graph(tvec[br]); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -9779,7 +9779,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                 NC_CUDA_CHECK(cudaGraphDestroy(graph));
                 it = trunk_graphs_.emplace(gkey, exec).first;
             }
-            NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+            af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
         }
 
         for (int l = 0; l < num_lanes; ++l) {
@@ -9886,7 +9886,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                     std::fflush(stdout);
                 }
             }
-            NC_CUDA_CHECK(cudaGraphLaunch(it->second, main_stream_));
+            af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
         }
 
         for (int l = 0; l < num_lanes; ++l) {
@@ -10612,7 +10612,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
             NC_CUDA_CHECK(cudaGraphDestroy(graph));
             cit = mtp_cache_only_graphs_.emplace(ckey, exec).first;
         }
-        NC_CUDA_CHECK(cudaGraphLaunch(cit->second, main_stream_));
+        af_launch_graph(cit->second); // [AF:RDMA_ORDER] [/AF]
         return;
     }
 
@@ -15571,7 +15571,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         NC_CUDA_CHECK(cudaGraphDestroy(graph));
                         mit = mtp_draft_graphs_.emplace(mkey, exec).first;
                     }
-                    NC_CUDA_CHECK(cudaGraphLaunch(mit->second, main_stream_));
+                    af_launch_graph(mit->second); // [AF:RDMA_ORDER] [/AF]
                 } else {
                     bool all_greedy_d = true;
                     for (int ai = 0; ai < B_d; ++ai) {
@@ -15852,7 +15852,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 NC_CUDA_CHECK(cudaGraphDestroy(graph));
                 eit = ext_trunk_graphs_.emplace(ekey, exec).first;
             }
-            NC_CUDA_CHECK(cudaGraphLaunch(eit->second, main_stream_));
+            af_launch_graph(eit->second); // [AF:RDMA_ORDER] [/AF]
             for (int l = 0; l < B; ++l) {
                 auto& st = slots_[verify_lanes[l].slot_id];
                 st.cur_pos += verify_lanes[l].rows;

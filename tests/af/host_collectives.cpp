@@ -3,6 +3,7 @@
 // seconds. Each function is one operation of a stream of the fake CUDA runtime (tools/gpuemu) and follows the protocol of the
 // real kernels word by word: doorbell, arrival flags compared with !=, acknowledgements, and rs_tx_done before a bank is
 // reused. The arithmetic is simple and is no reference for the kernels.
+#include "af_rdma_order.h"
 #include "nc_rdma.h"
 
 #include <algorithm>
@@ -181,6 +182,10 @@ void launch_rdma_sharded_argmax_f32(const Ch& ch, const float* in, int T, int co
         if (ch.rank == 0) for (int t = 0; t < T; ++t) out[t] = top[t].id;
     });
 }
+// One stream launches everything here, so the channel needs no owner
+void rdma_order_adopt(const Ch&) {}
+void rdma_order_drop(const Ch&) {}
+
 void launch_rdma_post_moe_proj(const Ch& ch, const __nv_bfloat16* lat, const float* rtr, int T, int L, int E, cudaStream_t st) {
     on_stream(st, [=] {                                  // posts, and leaves waiting and finishing to the next one
         const uint64_t s = next(ch);

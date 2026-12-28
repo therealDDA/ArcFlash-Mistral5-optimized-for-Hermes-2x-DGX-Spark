@@ -109,6 +109,13 @@ void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat1
         weights_, tp_.rdma_dev(), SeqTrunkStreams{main_stream_, moe_stream_, rdma_stream_}, lt_handle_, T, wide_buf, out_final_hidden,
         [&](int bi, const __nv_bfloat16* normed, int rows, __nv_bfloat16* out, bool precomputed) {
             const auto& blk = weights_.blocks[bi];
+            // [AF:AF_KV_SPLIT_PRELAUNCH] The history of the next block, gathered on the RDMA stream while this mixer runs. A block without
+            // FFN has no experts, so nothing else needs the scratch pages or the channel now.
+            const DecoderBlockWeights* nb = bi + 1 < static_cast<int>(weights_.blocks.size()) ? &weights_.blocks[bi + 1] : nullptr;
+            if (blk.spec.ffn == FfnType::NONE && nb != nullptr && nb->spec.mixer == MixerType::SPARSE_MQA) {
+                kvs_prelaunch(nb->spec.smqa_idx, slot_idx, st.cur_pos, rows);
+            }
+            // [/AF]
             if (blk.spec.mixer == MixerType::GDP) {
                 run_gdp_layer(blk.gdp, blk.spec.gdp_idx, normed, rows, /*record_spec_snapshots=*/false, out, slot_idx,
                               /*defer_allreduce=*/true, precomputed);

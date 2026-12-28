@@ -560,6 +560,7 @@ private:
     // [AF:ORDERED_UPLOAD] host to device copy in main_stream_ order. upstream_async picks the upstream call for knob value 0.
     void af_upload(void* d_dst, const void* h_src, size_t bytes, bool upstream_async = true);
     // [/AF]
+    void af_launch_graph(cudaGraphExec_t graph); // [AF:RDMA_ORDER] on main_stream_; its collectives take their turn on the channel [/AF]
 
     DeviceProfile device_;
     TpCommunicator tp_;

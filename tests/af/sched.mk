@@ -22,14 +22,18 @@ COMMON := $(B)/engine_weak.o $(B)/toy_engine.o $(AF)
 RT := $(patsubst $(EMU)/%.cpp,$(B)/%.o,$(filter-out %/emu_nccl.cpp,$(wildcard $(EMU)/emu_*.cpp)))
 LINK = $(CXX) -o $@ $(filter %.o,$^) -L$(B) -lgpuemu -Wl,-rpath,'$$ORIGIN' -Wl,--unresolved-symbols=ignore-all -pthread -lrt -ldl
 
-all: $(B)/sched_harness $(B)/sched_daemon
+all: $(B)/sched_harness $(B)/sched_daemon $(B)/rdma_order
 run: all
+	EMU_HOME=$(CURDIR)/$(EMU) EMU_STREAMS=async $(B)/rdma_order
 	EMU_HOME=$(CURDIR)/$(EMU) $(B)/sched_harness
 	EMU_HOME=$(CURDIR)/$(EMU) python3 tests/af/daemon_test.py $(B)/sched_daemon
 
 $(B)/sched_harness: $(COMMON) $(B)/sched_harness.o $(B)/libgpuemu.so
 	$(LINK)
 $(B)/sched_daemon: $(COMMON) $(B)/main.o $(B)/shm_ring.o $(B)/libgpuemu.so
+	$(LINK)
+# the owner of the RDMA channel, without the engine
+$(B)/rdma_order: $(B)/rdma_order.o $(B)/af_rdma_order.o $(B)/af_af_rdma_order.o $(B)/af_af_knobs.o $(B)/af_af_sha256.o $(B)/libgpuemu.so
 	$(LINK)
 $(B)/main.o: src/main.cpp | $(B)
 	$(CCACHE) $(CXX) $(CXXFLAGS) -c $< -o $@
