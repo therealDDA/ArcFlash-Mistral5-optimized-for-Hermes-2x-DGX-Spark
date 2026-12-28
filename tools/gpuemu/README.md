@@ -120,7 +120,11 @@ A test can name buffers and streams for the report. Both functions exist only in
 ```
 extern "C" __attribute__((weak)) void gpuemu_name(void* p, size_t bytes, const char* name);
 extern "C" __attribute__((weak)) void gpuemu_name_stream(cudaStream_t s, const char* name);
+extern "C" __attribute__((weak)) void gpuemu_mark(const char* text);              // a line in the trace that starts a new part
 ```
+
+`tools/gpuemu/order_diff.py TRACE` compares the parts of one trace: which operations a switch added, removed or moved. A part whose schedule
+equals the first one is reported, because a switch that changes nothing was probably not active in the test.
 
 Not tracked: accesses by the CPU and the NIC, and the order of nodes inside one CUDA graph (a graph launch is one operation). RDMA kernels
 of one channel share its sequence counter, so two collectives that are open at the same time on different streams are reported too. It works

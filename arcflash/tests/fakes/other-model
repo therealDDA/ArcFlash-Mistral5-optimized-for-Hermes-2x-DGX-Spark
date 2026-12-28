@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -IS
+"""The other model of the swap tests: other-model start | stop, containers on both nodes and a server on FAKE_STATE/other_port.
+
+Files in FAKE_STATE change it: other_norun (the start fails), other_busy (requests in flight, or "benchmark"), other_vision (its state in health), other_watchdog (seconds after a stop until something
+starts it again, unless the file hold exists), worker_dies (rank 1 is gone after the stop, for so many seconds, 0 = for good)."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STATE = os.environ["FAKE_STATE"]
+HERE = os.path.dirname(os.path.realpath(__file__))
+flag = lambda n: os.path.join(STATE, n)
+
+
+def read(n, default=""):
+    try:
+        with open(flag(n)) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(n, text):
+    with open(flag(n), "w") as f:
+        f.write(str(text))
+
+
+def memory(gib):
+    for r in (0, 1):
+        write(f"node{r}/meminfo", f"MemTotal: {int(121.6 * 1048576)} kB\nMemFree: 1000 kB\nMemAvailable: {gib * 1048576} kB\n")
+
+
+def docker(node, *a):
+    return subprocess.run([os.path.join(HERE, "docker"), *a], env={**os.environ, "FAKE_NODE": str(node)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+
+def later(what, seconds):
+    subprocess.Popen([os.path.realpath(__file__), what, str(seconds)], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, d):
+        b = json.dumps(d).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        n = read("other_busy", "0")
+        if n == "benchmark":                # requests of one second with pauses of two
+            n = int(time.time() % 3 < 1)
+        self.reply({"data": [{"id": "Other-Model-1"}]} if self.path == "/v1/models" else {"status": "ok", "vision": read("other_vision", "ok"), "live": {"connections": int(n), "waiting": 0}})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.reply({"choices": [{"message": {"content": "", "reasoning_content": "The user wants OK."}}]})
+
+
+def start():
+    with open(flag("other_starts"), "a") as f:
+        f.write(".")
+    if os.path.exists(flag("other_norun")):
+        sys.exit("other-model: cannot start")
+    if os.path.exists(flag("ssh_down")):
+        sys.exit("other-model: rank 1 does not answer")
+    for r in (1, 0):
+        docker(r, "rm", "-f", "other-tf")
+        if docker(r, "run", "-d", "--name", "other-tf", "--gpus", "all", "other:1", "serve"):
+            sys.exit("other-model: container")
+    write("node0/ports", read("other_port") + "\n")
+    memory(8)
+    later("serve", 0)
+
+
+def stop():
+    if pid := read("other_pid"):
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass
+        os.unlink(flag("other_pid"))
+    for r in (0, 1):
+        docker(r, "rm", "-f", "other-tf")
+    write("node0/ports", "")
+    memory(119)
+    if os.path.exists(flag("worker_dies")):
+        write("ssh_down", "")
+        if int(read("worker_dies")):
+            later("worker-back", read("worker_dies"))
+        os.unlink(flag("worker_dies"))
+    if os.path.exists(flag("other_watchdog")):
+        later("watchdog", read("other_watchdog"))
+
+
+what = sys.argv[1]
+if what == "start":
+    start()
+elif what == "stop":
+    stop()
+elif what == "worker-back":
+    time.sleep(float(sys.argv[2]))
+    os.unlink(flag("ssh_down"))
+elif what == "watchdog":
+    time.sleep(float(sys.argv[2]))
+    if not os.path.exists(flag("hold")):
+        os.unlink(flag("other_watchdog"))
+        start()
+elif what == "serve":
+    srv = ThreadingHTTPServer(("127.0.0.1", int(read("other_port"))), H)
+    write("other_pid", os.getpid())
+    srv.timeout = 1
+    end = time.time() + 180
+    while time.time() < end and os.path.isdir(STATE) and not os.path.exists(flag("closing")):
+        srv.handle_request()

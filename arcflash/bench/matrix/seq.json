@@ -1,0 +1,14 @@
+{
+ "name": "seq",
+ "about": "each rank keeps the residual of its own rows in prefill",
+ "profile": "sprint",
+ "suites": ["prefill 16384x2 32768x2 131072x1", "decode c1x1", "exact 100 2049 16385 32801 turns", "needle 32768 131072", "score"],
+ "arms": {
+  "seq": {"env": {"AF_TP2_SEQ_TRUNK": 1}, "touches": ["prefill/*"], "about": "the change itself"},
+  "seq-stripe8": {"env": {"AF_TP2_SEQ_STRIPE_PAIRS": 8}, "touches": ["prefill/*"], "about": "longer stripes", "after": ["seq"]},
+  "seq-stripe2": {"env": {"AF_TP2_SEQ_STRIPE_PAIRS": 2}, "touches": ["prefill/*"], "about": "shorter stripes", "after": ["seq"]},
+  "seq-unit1": {"env": {"AF_TP2_SEQ_UNIT_STRIPES": 1}, "touches": ["prefill/*"], "about": "one stripe per FFN pass", "after": ["seq"]},
+  "seq-unit4": {"env": {"AF_TP2_SEQ_UNIT_STRIPES": 4}, "touches": ["prefill/*"], "about": "four stripes per FFN pass", "after": ["seq"]},
+  "seq-early": {"env": {"AF_MOE_EARLY": 1, "AF_GDP_PIPE2": 1}, "touches": ["prefill/*"], "about": "with the overlap knobs of the trunk matrix", "after": ["seq"]}
+ }
+}

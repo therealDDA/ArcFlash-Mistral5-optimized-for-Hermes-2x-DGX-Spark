@@ -116,6 +116,6 @@ std::shared_ptr<OrderOp> order_submit(int dev, int sid, int& vid, const std::str
 void order_host_wait(const std::shared_ptr<OrderOp>&);
 void order_done(const std::shared_ptr<OrderOp>&);
 void order_never_recorded(const char* what);
-void order_name_mem(const void* p, size_t n, const char* name); void order_name_stream(int& vid, const char* name);
+void order_name_mem(const void* p, size_t n, const char* name); void order_name_stream(int& vid, const char* name); void order_mark(const char* text);
 void order_summary();
 }  // namespace emu

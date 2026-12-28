@@ -1,0 +1,17 @@
+{
+ "name": "trunk",
+ "about": "overlap inside a prefill chunk",
+ "profile": "sprint",
+ "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x2", "exact 2049 16385 32801 repeat 2048"],
+ "arms": {
+  "train4": {"env": {"AF_AR_TRAIN": 4}, "touches": ["prefill/*"], "about": "stripes of 4 all-reduce pairs"},
+  "train2": {"env": {"AF_AR_TRAIN": 2}, "touches": ["prefill/*"], "about": "stripes of 2"},
+  "train8": {"env": {"AF_AR_TRAIN": 8}, "touches": ["prefill/*"], "about": "stripes of 8"},
+  "early": {"env": {"AF_MOE_EARLY": 1}, "touches": ["prefill/*"], "about": "experts next to the mixer"},
+  "pipe2": {"env": {"AF_GDP_PIPE2": 1}, "touches": ["prefill/*"], "about": "GDP prep next to the scan"},
+  "ag-stream": {"env": {"AF_DSA_AG_STREAM": 1}, "touches": ["prefill/131*", "prefill/262144"], "about": "DSA rows gathered behind the next round, past 64K", "suites": ["prefill 131072x2 262144x1 32768x1", "exact 32801"]},
+  "ag-pack": {"env": {"AF_DSA_AG_PACK": 1}, "touches": ["prefill/131*", "prefill/262144"], "about": "packed positions", "suites": ["prefill 131072x2 262144x1 32768x1", "exact 32801"]},
+  "together": {"env": {"AF_AR_TRAIN": 4, "AF_MOE_EARLY": 1, "AF_GDP_PIPE2": 1, "AF_DSA_AG_STREAM": 1, "AF_DSA_AG_PACK": 1}, "touches": ["prefill/*"], "about": "everything that keeps the bits"},
+  "balanced": {"env": {"AF_BALANCED_CHUNKS": 1}, "touches": ["prefill/131105"], "about": "equal chunks instead of a last one of 33 tokens", "suites": ["prefill 131105x2 131072x1", "needle 32768 131072", "score"]}
+ }
+}

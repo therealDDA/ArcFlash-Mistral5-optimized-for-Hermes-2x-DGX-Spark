@@ -1,0 +1,13 @@
+# Boot log of one rank, assembled from the format strings in src/ (not a capture from hardware). "0:" and "1:" lines appear on that rank only.
+[weights] Loading NemoChonk-Flash-422B FITQ2 checkpoint
+[rdma] Rank @RANK@/2 Direct ConnectX-7 Full-Mesh RDMA ACTIVE (2 rails: rocep1s0f0+roceP2p1s0f0, GID=3, td=1, dual>=64KiB, slab=48.0 MiB HOST_NUMA) | 11 KiB AR = 16.1 us, 44 KiB AR = 15.6 us, 128 KiB AR = 21.0 us, 46 MiB RS+AG = 21.4 GB/s
+1:[engine] Vision encoder resident on rank 1 (remote offload active; saves ~3.15 GiB on rank 0).
+[state] Paged FP8 KV+Idx Pool (13L): @PAGES@ physical pages (@TOKENS@ tokens, 13.09 GiB) | @SLOTS@ concurrent slots (max_seq_len=1048576, 71.9 MiB GDP/slot) | 16 global prefix LRU entries (451.7 MiB)
+[fitq2] TP=2 scratch alias pool active (B=16384, moe_inter_pool=560.0 MiB, raw=560.0 MiB)
+[prefill] Bet 1A BF16 shadow residency (mode=auto, avail=9.10 GiB): admitted 5 matrices (0.17 GiB, bitwise-exact).
+[fitq2] Bet #2 0-ULP uint8 PCA rerank shadow enabled (704.0 MiB, avail_before=8.90 GiB).
+[fitq2] Bet #3 Option-C K128 shadow residency (avail=8.20 GiB): admitted 47 matrices (1.17 GiB, 0-ULP).
+[engine] Model Profile: NemoChonk-Flash-422B (TP=2, rank=@RANK@) | Flash patches: rdma_mesh=1
+0:[engine] Ready! Total resident GPU memory: 108.46 GiB (@SLOTS@ concurrent slots, mode_tag=0x1)
+1:[engine] Ready! Total resident GPU memory: 111.29 GiB (@SLOTS@ concurrent slots, mode_tag=0x1)
+0:[daemon] Listening on Unix socket: /run/engine.sock

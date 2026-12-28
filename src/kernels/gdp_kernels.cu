@@ -1,4 +1,6 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_kernels.cuh"
+#include "af_knobs.h" // [AF]
 
 #include <cmath>
 #include <cstdlib>
@@ -2751,6 +2753,34 @@ struct GdpWyWorkspaceV4 {
 };
 static GdpWyWorkspaceV4 g_wy_v4;
 
+// [AF:GDP_PIPE2] Second stream for the WY prep kernels, so that prep of macro m+1 runs next to the scan of macro m. The slab
+// holds two banks: prep m writes bank m & 1, which scan m-2 has finished reading.
+struct AfGdpPipe {
+    cudaStream_t stream  = nullptr;
+    cudaEvent_t  go      = nullptr;     // inputs and slab are ready
+    cudaEvent_t  prep[2] = {}, scan[2] = {};
+
+    void open(cudaStream_t main) {
+        if (!stream) {
+            int prio = 0;
+            NC_CUDA_CHECK(cudaStreamGetPriority(main, &prio));
+            NC_CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, prio));
+            for (cudaEvent_t* e : {&go, &prep[0], &prep[1], &scan[0], &scan[1]})
+                NC_CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+        }
+        NC_CUDA_CHECK(cudaEventRecord(go, main));
+        NC_CUDA_CHECK(cudaStreamWaitEvent(stream, go, 0));
+    }
+    void before_prep(int m) { if (m >= 2) NC_CUDA_CHECK(cudaStreamWaitEvent(stream, scan[m & 1], 0)); }
+    void before_scan(int m, cudaStream_t main) {
+        NC_CUDA_CHECK(cudaEventRecord(prep[m & 1], stream));
+        NC_CUDA_CHECK(cudaStreamWaitEvent(main, prep[m & 1], 0));
+    }
+    void after_scan(int m, cudaStream_t main) { NC_CUDA_CHECK(cudaEventRecord(scan[m & 1], main)); }
+};
+static AfGdpPipe g_af_gdp_pipe;
+// [/AF]
+
 } // namespace
 
 static bool g_gdp_wy_persist_default = false;
@@ -2866,6 +2896,10 @@ void launch_gdp_fused_conv_wy(
         }
     }
 
+    // [AF:GDP_PIPE2]
+    const bool af_pipe2 = af(AF_GDP_PIPE2) != 0 && n_heads == 20 && !use_persist_l2 && T >= 4 * T_MACRO_MAX &&
+                          2 * act_bytes <= g_wy_v4.slab_bytes;
+    // [/AF]
     for (int t_off = 0; t_off < T; t_off += T_MACRO_MAX) {
         int t_macro = (T - t_off < T_MACRO_MAX) ? (T - t_off) : T_MACRO_MAX;
         int n_chunks = (t_macro + B - 1) / B;
@@ -2901,6 +2935,24 @@ void launch_gdp_fused_conv_wy(
                 const char* e = std::getenv("NC_GDP_WY_PREP_V2");
                 return e ? (std::atoi(e) != 0) : true;
             }();
+            // [AF:GDP_PIPE2] same kernels and arguments as below, prep on its own stream and every other macro in the second bank
+            if (af_pipe2 && env_prep_v2) {
+                AfGdpPipe& pipe  = g_af_gdp_pipe;
+                const int m      = t_off / T_MACRO_MAX;
+                const size_t sel = (m & 1) ? act_bytes / sizeof(float) : 0;
+                if (m == 0) pipe.open(stream);
+                pipe.before_prep(m);
+                (use_prep_v2_opt ? gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<20>
+                                 : gdp_wy_prep_chunk16_fused_conv_v2_kernel<20>)<<<dim3(n_chunks, 20), 256, 0, pipe.stream>>>(
+                    qkv_in, in_row_stride, conv_w, conv_state, t_off, db_sub, A_log, dt_bias,
+                    p_W + sel, p_K + sel, p_U + sel, p_Q + sel, p_M + sel, p_g + sel, t_macro, n_chunks, decay_lower_bound);
+                pipe.before_scan(m, stream);
+                gdp_wy_scan_chunk16_8w_kernel<1, 20><<<dim3(20, 4), 256, 0, stream>>>(
+                    p_W + sel, p_K + sel, p_U + sel, p_Q + sel, p_M + sel, p_g + sel, ssm_state, out_sub, t_macro, n_chunks);
+                pipe.after_scan(m, stream);
+                continue;
+            }
+            // [/AF]
             if (env_prep_v2) {
                 if (use_prep_v2_opt) {
                     gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(

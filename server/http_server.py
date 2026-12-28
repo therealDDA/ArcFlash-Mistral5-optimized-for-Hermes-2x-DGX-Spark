@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """OpenAI-compatible multimodal HTTP/SSE frontend for nemochonk_engine (LAN-accessible)."""
+# Modified for ArcFlash (2026), see NOTICE.
 
 from __future__ import annotations
 
@@ -652,6 +653,18 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
 class EngineError(RuntimeError):
     """The engine refused a request with an error event, such as an image it could not read (src/main.cpp)."""
 
+    # [AF:HTTP_ERRORS] the first word of the engine's message -> HTTP status, OpenAI type, Anthropic type
+    KINDS = {
+        "context_length_exceeded": (400, "invalid_request_error", "invalid_request_error"),
+        "context_exceeds_pool": (400, "invalid_request_error", "invalid_request_error"),
+        "kv_pool_exhausted": (503, "server_error", "overloaded_error"),
+        "shutting_down": (503, "server_error", "overloaded_error"),
+    }
+
+    def kind(self) -> tuple[int, str, str]:
+        return self.KINDS.get(str(self).split(":", 1)[0], (500, "server_error", "api_error"))
+    # [/AF]
+
 
 def _generate(
     client: EngineClient,
@@ -729,6 +742,7 @@ def make_handler(
     model_name: str,
     shm_ring: ShmImageRingClient | None = None,
     max_output_tokens: int | None = None,
+    strict_model: bool = False,
 ):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -873,6 +887,18 @@ def make_handler(
             if not isinstance(body, dict):
                 self._send_json(400, {"error": "JSON body must be an object"})
                 return
+
+            # [AF:MODEL_CHECK] two models can take turns on this port, so a request for the other one must not be answered by this one
+            asked = body.get("model")
+            if strict_model and asked not in (None, "", model_name):
+                message = f"The model {str(asked)[:200]!r} is not loaded. This server has {model_name!r}."
+                if path == "/v1/messages":
+                    self._send_anthropic_error(404, "not_found_error", message)
+                else:
+                    self._send_json(404, {"error": {"message": message, "type": "invalid_request_error", "param": "model",
+                                                    "code": "model_not_found"}})
+                return
+            # [/AF]
 
             if path == "/v1/chat/completions":
                 self._handle_chat(body)
@@ -1414,7 +1440,7 @@ def make_handler(
                 )
             except EngineError as exc:
                 if not sse_open:
-                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                    self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})  # [AF:HTTP_ERRORS] [/AF]
                 else:
                     try:
                         self.wfile.write(_sse_error(str(exc)))
@@ -1949,7 +1975,7 @@ def make_handler(
                 )
             except EngineError as exc:
                 if not sse_open:
-                    self._send_anthropic_error(500, "api_error", str(exc))
+                    self._send_anthropic_error(exc.kind()[0], exc.kind()[2], str(exc))  # [AF:HTTP_ERRORS] [/AF]
                 else:
                     try:
                         self.wfile.write(f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'api_error', 'message': str(exc)}})}\n\n".encode("utf-8"))
@@ -2082,6 +2108,8 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
     ]
     if args.max_output_tokens is not None:
         base_cmd.extend(["--max-output-tokens", str(args.max_output_tokens)])
+    if args.strict_model:                                                                     # [AF:MODEL_CHECK]
+        base_cmd.append("--strict-model")                                                     # [/AF]
     procs: list[subprocess.Popen] = []
     stopping = False
 
@@ -2160,6 +2188,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8888)
     ap.add_argument("--workers", type=int, default=int(os.environ.get("HTTP_WORKERS", "4")))
+    ap.add_argument("--strict-model", action="store_true",                                    # [AF:MODEL_CHECK]
+                    help="Refuse requests that name another model than --model-name")         # [/AF]
     ap.add_argument("--reuse-port", action="store_true", help="Enable SO_REUSEPORT (used by multiprocess workers)")
     return ap.parse_args(argv)
 
@@ -2177,7 +2207,8 @@ def main() -> None:
     wid = os.environ.get("NC_HTTP_WORKER_ID", "0")
     server = ReusePortThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(client, tok, args.model_name, shm_ring, max_output_tokens=args.max_output_tokens),
+        make_handler(client, tok, args.model_name, shm_ring, max_output_tokens=args.max_output_tokens,
+                     strict_model=args.strict_model),                                         # [AF:MODEL_CHECK] [/AF]
         reuse_port=args.reuse_port,
     )
     print(

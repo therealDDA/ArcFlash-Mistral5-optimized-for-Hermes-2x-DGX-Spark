@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -IS
+import sys
+import urllib.request
+try:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(sys.argv[-1], timeout=2) as r:
+        sys.stdout.write(r.read().decode())
+except OSError as e:
+    sys.exit(f"curl: {e}")

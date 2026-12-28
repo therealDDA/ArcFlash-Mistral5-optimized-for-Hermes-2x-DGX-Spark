@@ -1,0 +1,470 @@
+"""start-arcflash.sh and stop-arcflash.sh against a fake pair. The scripts under test are the real ones, only the tools on PATH are fake."""
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lab import WORKER, Lab, make_dist, write  # noqa: E402
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "runs in the dev container")
+class Launcher(unittest.TestCase):
+    def setUp(self):
+        self.lab = Lab()
+        self.addCleanup(self.lab.close)
+
+    def ok(self, rc, want=0):
+        self.assertEqual(rc, want, self.lab.out)
+
+    def shown(self):
+        """The commands a dry run prints, as argument lists."""
+        out = {}
+        for key, head in (("r1", "[rank 1 on"), ("r0", "[rank 0 on"), ("http", "[http on")):
+            i = self.lab.out.index(head)
+            out[key] = shlex.split(self.lab.out[i:].splitlines()[1])
+        return out
+
+    # --- start, dry run, stop -----------------------------------------------------------------------------------------
+    def test_start_then_stop(self):
+        lab = self.lab
+        self.ok(lab.start("--dry-run"))
+        self.assertEqual(lab.runs(), [], "a dry run must not start anything")
+        self.assertEqual(os.listdir(f"{lab.state}/node1/home"), [], "a dry run must not write on the worker")
+        self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/pair.txt"))
+        planner = os.path.exists(f"{lab.repo}/tools/memplan.py")
+        self.assertIn("source: " + ("memplan" if planner else "built-in estimate"), lab.out)
+        want = self.shown()
+        self.assertIn("--strict-model", want["http"])
+        self.ok(lab.start())
+        self.assertIn("up: turbo, 4194304 tokens, 8 slots", lab.out)
+        self.assertIn("knobs that can change tokens: AF_KV_SPLIT=2 (DECODE_NUM)\n", lab.out)
+        runs = lab.runs()
+        self.assertEqual([n for n, _ in runs], [1, 0], "rank 1 starts first")
+        self.assertEqual(runs[0][1], want["r1"], "the live command of rank 1 differs from the dry run")
+        self.assertEqual(runs[1][1], want["r0"], "the live command of rank 0 differs from the dry run")
+        with open(f"{lab.state}/http") as f:
+            http = json.load(f)
+        self.assertEqual([f"{lab.fakes}/python-http"] + http["argv"], want["http"])
+        self.assertTrue(http["lib"], "the server must find libnc_shm.so of the engine that runs")
+        with open(f"{lab.repo}/arcflash/state/boot.json") as f:
+            boot = json.load(f)
+        self.assertEqual((boot["smoke"], boot["facts"]["state"], boot["rank0"]), ("passed", "ready", want["r0"]))
+        # rank 1 got the engine and the image
+        eid = os.path.basename(lab.engine)
+        self.assertTrue(os.path.exists(f"{lab.state}/node1/home/.cache/arcflash-m5/engines/{eid}/nemochonk_engine"))
+        # both guards run
+        for r, p in ((0, f"{lab.repo}/arcflash/state/memguard.pid"), (1, f"{lab.state}/node1/home/.cache/arcflash-m5/memguard.pid")):
+            with open(p) as f:
+                self.assertTrue(os.path.exists(f"/proc/{f.read().strip()}"), f"guard of rank {r}")
+        self.ok(lab.run("arcflash/status.sh"))
+        self.assertIn("preset turbo", lab.out)
+        self.ok(lab.stop())
+        self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
+        self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/pair.txt"))
+        self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/memguard.pid"))
+        self.assertFalse(os.path.exists(f"{lab.state}/node1/home/.cache/arcflash-m5/memguard.pid"))
+        self.assertEqual(set(open(f"{lab.state}/targets").read().split()), {WORKER}, "only the worker of this pair may be contacted")
+
+    def test_second_start_replaces_the_pair_and_ships_nothing(self):
+        lab = self.lab
+        self.ok(lab.start("sprint"))
+        self.assertIn("knobs that can change tokens: none is on\n", lab.out)
+        lab.forget()
+        self.ok(lab.start("sprint", "AF_SLOTS=4"))
+        self.assertIn("rank 1 has the same build", lab.out)
+        self.assertFalse([a for _, a in lab.calls() if a[:2] in (["docker", "save"], ["docker", "load"])])
+        self.assertTrue([d for d in os.listdir(f"{lab.repo}/arcflash/archive") if d.startswith("run-")])
+        self.assertEqual(lab.runs()[1][1][lab.runs()[1][1].index("--slots") + 1], "4")
+
+    def test_stop_uses_the_recorded_worker(self):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        lab.forget()
+        text = open(f"{lab.repo}/arcflash/local.sh").read().replace(WORKER, "other@elsewhere.invalid")
+        write(f"{lab.repo}/arcflash/local.sh", text)
+        self.ok(lab.stop("--now"))
+        self.assertEqual(set(open(f"{lab.state}/targets").read().split()), {WORKER})
+        self.assertEqual(lab.containers(1), {})
+
+    def test_stop_with_dead_worker_is_reported(self):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        lab.flag("ssh_down")
+        self.ok(lab.stop("--now"), 5)
+        self.assertIn("more than 100 GiB", lab.out)
+        self.assertEqual(lab.containers(0), {}, "rank 0 is stopped anyway")
+        self.assertTrue(os.path.exists(f"{lab.repo}/arcflash/state/pair.txt"), "the record stays for the next try")
+        os.unlink(f"{lab.state}/ssh_down")
+        self.ok(lab.stop("--now"))
+        self.assertEqual(lab.containers(1), {})
+
+    def test_stop_leaves_foreign_container_with_our_name(self):
+        lab = self.lab
+        lab.container(0, "arcflash-m5", label=None)
+        self.ok(lab.stop(), 5)
+        self.assertIn("arcflash-m5", lab.containers(0))
+
+    # --- checks that must keep a running pair alive -------------------------------------------------------------------
+    def assert_old_pair_untouched(self, code, *args):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        lab.forget()
+        self.ok(lab.start("--no-smoke", *args[1:]) if args[0] is None else args[0](), code)
+        self.assertEqual(lab.runs(), [])
+        for r in (0, 1):
+            self.assertTrue(lab.containers(r)["arcflash-m5"]["State"]["Running"], f"rank {r} was stopped")
+
+    def test_bad_setting_keeps_old_pair(self):
+        self.assert_old_pair_untouched(2, None, "AF_SLOTS=99")
+        self.assertIn("AF_SLOTS=99 is outside [1, 32]", self.lab.out)
+
+    def test_missing_rail_keeps_old_pair(self):
+        lab = self.lab
+
+        def go():
+            write(f"{lab.state}/node1/sys/class/net/enP2p1s0f0np0/operstate", "down\n")
+            return lab.start("--no-smoke")
+        self.assert_old_pair_untouched(2, go)
+        self.assertRegex(lab.out, r"FAIL +rails +rail 1: enP2p1s0f0np0 on rank 1 is down")
+
+    def test_worker_down_keeps_old_pair(self):
+        lab = self.lab
+
+        def go():
+            lab.flag("ssh_down")
+            return lab.start("--no-smoke")
+        self.assert_old_pair_untouched(2, go)
+        self.assertIn("cannot check rank 1", lab.out)
+
+    def test_foreign_gpu_container(self):
+        lab = self.lab
+        lab.container(1, "other-engine")
+        self.ok(lab.start(), 4)
+        self.assertIn("foreign GPU container other-engine", lab.out)
+        self.assertTrue(lab.containers(1)["other-engine"]["State"]["Running"])
+        self.assertEqual(lab.runs(), [])
+        self.assertFalse([a for _, a in lab.calls() if a[:2] in (["docker", "stop"], ["docker", "rm"], ["docker", "kill"])])
+        lab.container(1, "other-engine", running=False)
+        lab.container(1, "web", gpu=False)
+        lab.container(1, "dashboard")
+        write(f"{lab.state}/node1/sys/fs/cgroup/docker/dashboard/memory.current", f"{200 << 20}\n")
+        self.ok(lab.start("--check"))
+        self.assertIn("container dashboard may use the GPU", lab.out)
+        write(f"{lab.state}/node1/sys/fs/cgroup/docker/dashboard/memory.current", f"{20 << 30}\n")
+        self.ok(lab.start("--check"), 1)
+        self.assertIn("foreign GPU container dashboard", lab.out)
+
+    def test_occupied_port(self):
+        write(f"{self.lab.state}/node0/ports", "29591\n")
+        self.ok(self.lab.start("--check"), 1)
+        self.assertIn("port 29591 on this machine is in use", self.lab.out)
+
+    def test_different_drivers_and_missing_docker(self):
+        lab = self.lab
+        write(f"{lab.state}/node1/driver", "590.1\n")
+        self.ok(lab.start("--check"), 1)
+        self.assertIn("rank 0 has 580.196.07, rank 1 has 590.1", lab.out)
+        lab.flag("node1/docker_down")
+        self.ok(lab.start("--check"), 1)
+        self.assertIn("Docker does not answer", lab.out)
+
+    def test_jumbo_frames(self):
+        self.lab.flag("no_jumbo")
+        self.ok(self.lab.start("--check"), 1)
+        self.assertIn("ping with 8972 bytes", self.lab.out)
+
+    def test_not_enough_memory(self):
+        lab = self.lab
+        lab.memory(1, 100)
+        self.ok(lab.start(), 2)
+        self.assertRegex(lab.out, r"FAIL +memory +rank 1 needs .* and has 100.0")
+        self.ok(lab.start("--check", "AF_MEM_CHECK=0"))
+        lab.memory(1, 116)
+        self.ok(lab.start("--check"))
+        self.assertRegex(lab.out, r"WARN +memory +rank 1 needs .* and has 116.0")
+
+    def test_damaged_engine_is_refused_here_and_repaired_there(self):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        eid = os.path.basename(lab.engine)
+        there = f"{lab.state}/node1/home/.cache/arcflash-m5/engines/{eid}/nemochonk_engine"
+        with open(there, "ab") as f:
+            f.write(b"x")
+        self.ok(lab.start("--no-smoke"))
+        self.assertEqual(open(there, "rb").read(), b"engine-1")
+        with open(f"{lab.engine}/nemochonk_engine", "ab") as f:
+            f.write(b"x")
+        self.ok(lab.start("--check"), 1)
+        self.assertIn("does not match its recorded sha256", lab.out)
+
+    def test_image_missing_or_different(self):
+        lab = self.lab
+        name = "arcflash-m5-runtime:" + lab.sha12(f"{lab.repo}/arcflash/docker/Dockerfile.runtime")
+        lab.image(name, 1, "sha256:" + "2" * 64, ("a", "b"))
+        self.ok(lab.start("--check"))
+        self.assertIn("is equal on both nodes", lab.out)          # other id, same layers
+        lab.image(name, 1, "sha256:" + "3" * 64, ("c",))
+        self.ok(lab.start("--check"))
+        self.assertIn("the start sends it", lab.out)
+        write(f"{lab.state}/node0/images.json", "{}")
+        self.ok(lab.start("--check"), 1)
+        self.assertIn("arcflash/build.sh --image", lab.out)
+
+    # --- weights ------------------------------------------------------------------------------------------------------
+    def test_weights_over_nfs_when_the_worker_has_none(self):
+        lab = self.lab
+        shutil.rmtree(lab.model[1])
+        self.ok(lab.start("--dry-run"))
+        self.assertIn("reads the weights from rank 0 over NFS (port 2053)", lab.out)
+        self.assertIn("arcflash-m5-model:/model:ro", self.shown()["r1"])
+        self.ok(lab.start("--dry-run", "AF_WORKER_WEIGHTS=local"), 1)
+        self.assertIn("is missing or differs from rank 0", lab.out)
+
+    def test_incomplete_checkpoint(self):
+        os.unlink(f"{self.lab.model[0]}/c-2.safetensors")
+        self.ok(self.lab.start("--check"), 1)
+        self.assertIn("1 of 2 shards missing", self.lab.out)
+
+    def test_verify_weights(self):
+        lab = self.lab
+        self.ok(lab.start("--check", "--verify-weights"))
+        self.assertIn("same sha256 on both nodes", lab.out)
+        write(f"{lab.model[1]}/c-1.safetensors", "v" * 100)       # same size, other content
+        self.ok(lab.start("--check", "--verify-weights"), 1)
+        self.assertIn("hashes differ: c-1.safetensors", lab.out)
+
+    def test_no_sidecar(self):
+        lab = self.lab
+        os.unlink(f"{lab.model[0]}/nc_pca256.bin")
+        self.ok(lab.start("--dry-run"))
+        self.assertNotIn("--pca-sidecar", self.shown()["r0"])
+        self.ok(lab.start("--dry-run", "AF_PCA_SIDECAR=mine.safetensors"), 1)
+
+    # --- failing boots ------------------------------------------------------------------------------------------------
+    def assert_failed_boot(self, fault, code, text, *args):
+        lab = self.lab
+        lab.flag("fault", fault)
+        self.ok(lab.start(*args), code)
+        self.assertIn(text, lab.out)
+        self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}), "nothing may be left behind")
+        self.assertTrue([d for d in os.listdir(f"{lab.repo}/arcflash/archive") if d.startswith("failed-")])
+        self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/memguard.pid"))
+
+    def test_nccl_fallback_is_fatal(self):
+        self.assert_failed_boot("nccl", 6, "RDMA is off")
+
+    def test_rank1_exits(self):
+        self.assert_failed_boot("exit1", 6, "rank 1 ended during the start")
+
+    def test_rank0_does_not_start(self):
+        self.assert_failed_boot("norun0", 6, "rank 0 did not start")
+
+    def test_boot_timeout_saves_a_capture(self):
+        self.assert_failed_boot("stuck", 6, "not ready after 30 s", "AF_BOOT_TIMEOUT=30")
+        self.assertTrue([d for d in os.listdir(f"{self.lab.repo}/arcflash/archive") if d.startswith("hang-")])
+
+    def test_http_failure(self):
+        self.lab.flag("http_dies")
+        self.assert_failed_boot("", 7, "cannot load the tokenizer")
+
+    def test_smoke_failure(self):
+        lab = self.lab
+        lab.flag("bad_answers")
+        self.ok(lab.start(), 8)
+        self.assertRegex(lab.out, r"FAIL +needle")
+        self.assertTrue(lab.containers(0)["arcflash-m5"]["State"]["Running"], "AF_SMOKE=warn keeps the pair up")
+        self.ok(lab.start("AF_SMOKE=stop"), 8)
+        self.assertEqual(lab.containers(0), {})
+
+    def test_missing_server_packages(self):
+        self.lab.flag("no_packages")
+        self.ok(self.lab.start("--check"), 1)
+        self.assertIn("No module named 'mistral_common'", self.lab.out)
+
+    # --- remote protection --------------------------------------------------------------------------------------------
+    def test_no_ssh_from_a_machine_that_is_no_spark(self):
+        lab = self.lab
+        write(f"{lab.state}/node0/sys/class/dmi/id/product_name", "Some Laptop\n")
+        os.makedirs(f"{lab.dir}/bin")
+        write(f"{lab.dir}/bin/nvidia-smi", "#!/bin/sh\nexit 9\n")
+        os.chmod(f"{lab.dir}/bin/nvidia-smi", 0o755)
+        for args in ([], ["--check"], ["--dry-run"]):
+            self.assertNotEqual(lab.start(*args), 0)
+            self.assertIn("not a DGX Spark", lab.out)
+        for script in ("arcflash/status.sh", "arcflash/hang-capture.sh", "arcflash/fleet-doctor.py"):
+            if script.endswith(".sh"):
+                lab.run(script)
+        lab.stop()
+        self.assertEqual([a for _, a in lab.calls() if a[0] == "ssh"], [], "ssh was called")
+        lab.start("--check", env={"AF_ALLOW_REMOTE": "1"})
+        self.assertTrue([a for _, a in lab.calls() if a[0] == "ssh"])
+
+    def test_offline_contacts_nothing(self):
+        lab = self.lab
+        write(f"{lab.dir}/links", "0 link a0 h0 192.0.2.1/24 3 9000 200000 up\n0 link a1 h1 198.51.100.1/24 3 9000 200000 up\n"
+              "1 link b1 g1 198.51.100.2/24 3 9000 200000 up\n1 link b0 g0 192.0.2.2/24 3 9000 200000 up\n")
+        self.ok(lab.start("--offline", f"AF_LINKS_FILE={lab.dir}/links"))
+        self.assertEqual(lab.calls(), [])
+        self.assertIn("NCCL_IB_HCA=g0,g1", self.shown()["r1"])
+        self.assertIn("NC_TP_MASTER=192.0.2.1", self.shown()["r1"])
+        self.ok(lab.start("--offline"))
+        self.assertIn("NCCL_IB_HCA=<RANK1_HCAS>", self.shown()["r1"])
+        self.assertEqual(lab.calls(), [])
+
+    def test_dry_run_with_unreachable_worker_uses_placeholders(self):
+        lab = self.lab
+        lab.flag("ssh_down")
+        self.ok(lab.start("--dry-run"), 1)
+        r1 = self.shown()["r1"]
+        self.assertIn("NCCL_IB_HCA=<RANK1_HCAS>", r1)
+        self.assertTrue([a for a in r1 if a.startswith("<WORKER_HOME>/.cache/arcflash-m5/engines/")])
+
+    # --- environment and secrets --------------------------------------------------------------------------------------
+    def test_environment_reaches_both_ranks_and_secrets_do_not(self):
+        lab = self.lab
+        text = open(f"{lab.repo}/arcflash/local.sh").read()
+        write(f"{lab.repo}/arcflash/local.sh", text + "API_KEY='sk-secret value'\nNC_TEST_NOTE='two words'\nNCCL_DEBUG=\n")
+        self.ok(lab.start("--dry-run", "AF_AR_TRAIN=1", "AF_MODEL_CHECK=0", env={"NC_SOME_TOKEN": "hidden"}))
+        self.assertNotIn("--strict-model", lab.out)
+        self.assertNotIn("sk-secret", lab.out)
+        self.assertNotIn("hidden", lab.out)
+        cmds = self.shown()
+        for r in ("r0", "r1"):
+            for want in ("NC_TEST_NOTE=two words", "NCCL_DEBUG=", "AF_AR_TRAIN=1", "AF_KV_SPLIT=2", "NC_KV_POOL_PAGES=16384"):
+                self.assertIn(want, cmds[r])
+        self.assertEqual(cmds["r0"][cmds["r0"].index("--label") + 3], cmds["r1"][cmds["r1"].index("--label") + 3], "digest label")
+        self.ok(lab.start())
+        self.assertNotIn("sk-secret", json.dumps(lab.calls()))
+        self.assertEqual(json.load(open(f"{lab.state}/http"))["key"], "sk-secret value")
+        for d, _, files in os.walk(f"{lab.repo}/arcflash/state"):
+            for n in files:
+                self.assertNotIn(b"sk-secret", open(os.path.join(d, n), "rb").read(), n)
+        self.assertFalse([d for d in os.listdir(lab.dir) if d.startswith("arcflash.")], "temporary folders are removed")
+
+    def test_http_under_systemd(self):
+        lab = self.lab
+        os.makedirs(f"{lab.dir}/bin")
+        write(f"{lab.dir}/bin/systemctl", "#!/bin/bash\n[[ \"$*\" == *is-system-running* ]] && echo running\n[[ \"$*\" == *'stop arcflash-m5-http'* ]] && "
+              "kill \"$(cat $FAKE_STATE/unit.pid)\"\nexit 0\n")
+        write(f"{lab.dir}/bin/systemd-run", """#!/bin/bash
+printf '%q ' "$@" >> "$FAKE_STATE/units"; echo >> "$FAKE_STATE/units"
+while [[ "$1" == --* ]]; do shift; done
+setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
+""")
+        for n in ("systemctl", "systemd-run"):
+            os.chmod(f"{lab.dir}/bin/{n}", 0o755)
+        self.ok(lab.start(env={"API_KEY": "sk-secret"}))
+        units = open(f"{lab.state}/units").read()
+        self.assertIn("--unit=arcflash-m5-http --setenv=API_KEY --property", units)
+        self.assertNotIn("sk-secret", units)
+        self.ok(lab.stop())
+
+    # --- lock, watchdog, switch ---------------------------------------------------------------------------------------
+    def test_lock(self):
+        import subprocess
+        lab = self.lab
+        os.makedirs(f"{lab.repo}/arcflash/state")
+        p = subprocess.Popen(["flock", f"{lab.repo}/arcflash/state/lifecycle.lock", "sleep", "20"])
+        time.sleep(0.5)
+        self.ok(lab.start(), 3)
+        self.ok(lab.stop(), 3)
+        p.kill()
+
+    def watch(self):
+        import subprocess
+        lab = self.lab
+        return subprocess.Popen(["bash", f"{lab.repo}/arcflash/lib/watch.sh"], env=lab.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def test_watchdog_stops_rank0_when_rank1_dies(self):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        w = self.watch()
+        time.sleep(2)
+        self.assertIsNone(w.poll())
+        p = f"{lab.state}/node1/containers/arcflash-m5.json"
+        c = json.load(open(p))
+        c["State"].update(Running=False, Status="exited", ExitCode=0)      # a rank that lost its partner exits with 0
+        write(p, json.dumps(c))
+        out, _ = w.communicate(timeout=60)
+        self.assertEqual(w.returncode, 1, out)
+        self.assertIn("rank 1 ended with code 0", out)
+        self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
+        cap = [d for d in os.listdir(f"{lab.repo}/arcflash/archive") if d.startswith("hang-")]
+        self.assertTrue(cap)
+        self.assertIn("rank 1:", open(f"{lab.repo}/arcflash/archive/{cap[0]}/summary.txt").read())
+
+    def test_hang_capture_compares_the_command_rings(self):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke"))
+        self.assertTrue(all("AF_OP_RING=1" in a for _, a in lab.runs()))
+        self.ok(lab.run("arcflash/hang-capture.sh", f"{lab.dir}/cap"))
+        self.assertIn("rank 1 is inside command 2 FORWARD_TRUNK_RANGE (a=2 b=16384 c=0) since 7.0 s", lab.out)
+        self.assertNotRegex(lab.out, r"last engine line: \[af-ring\]")
+        lab.flag("health.json", json.dumps({"status": "ok", "active_sessions": 0, "af_admin": 1, "ok": True, "idle": True}))
+        self.ok(lab.stop())
+        self.assertNotIn("still active", lab.out)
+        self.ok(lab.start("--no-smoke", "AF_OP_RING=0"))
+        self.ok(lab.run("arcflash/hang-capture.sh", f"{lab.dir}/cap2"))
+        self.assertNotIn("commands between the ranks", lab.out)
+
+    def test_watchdog_stall_and_requested_stop(self):
+        lab = self.lab
+        self.ok(lab.start("--no-smoke", "AF_STALL_SEC=10"))
+        w = self.watch()
+        lab.flag("health.json", json.dumps({"active_sessions": 1, "af_idle_ms": 4000}))
+        time.sleep(3)
+        self.assertIsNone(w.poll(), "4 s without progress is not a stall")
+        lab.flag("health.json", json.dumps({"active_sessions": 1, "af_idle_ms": 11000}))
+        out, _ = w.communicate(timeout=60)
+        self.assertEqual(w.returncode, 1, out)
+        self.assertIn("no progress for 11 s", out)
+        os.unlink(f"{lab.state}/health.json")
+        self.ok(lab.start("--no-smoke"))
+        w = self.watch()
+        time.sleep(2)
+        self.ok(lab.stop("--now"))
+        out, _ = w.communicate(timeout=60)
+        self.assertEqual(w.returncode, 0, out)
+        self.assertIn("the stop was requested", out)
+
+    def test_switch(self):
+        lab = self.lab
+        self.ok(lab.run("arcflash/switch.sh"))
+        self.assertRegex(lab.out, r"\* turbo")
+        local = f"{lab.repo}/arcflash/local.sh"
+        before = open(local).read()
+        self.ok(lab.run("arcflash/switch.sh", "sprint", "--no-restart"))
+        self.assertEqual(open(local).read(), before + "AF_PROFILE=sprint\n")
+        write(local, before + "AF_SLOTS=6\nAF_PROFILE=sprint # mine\n")
+        self.ok(lab.run("arcflash/switch.sh", "agents"))
+        self.assertIn("local.sh keeps AF_SLOTS=6 instead of 8 from preset agents", lab.out)
+        self.assertIn("up: agents", lab.out)
+        self.assertEqual(open(local).read(), before + "AF_SLOTS=6\nAF_PROFILE=agents\n")
+        lab.flag("no_jumbo")
+        lab.forget()
+        self.assertNotEqual(lab.run("arcflash/switch.sh", "sprint"), 0)
+        self.assertIn("AF_PROFILE=agents", open(local).read())
+        self.assertTrue(lab.containers(0)["arcflash-m5"]["State"]["Running"])
+        self.assertNotEqual(lab.run("arcflash/switch.sh", "nonsense"), 0)
+
+    def test_engine_choice(self):
+        lab = self.lab
+        old = make_dist(f"{lab.state}/node0/home/.cache/arcflash-m5/engines", b"engine-0", built="2026-01-01T00:00:00Z")
+        self.ok(lab.start("--dry-run"))
+        self.assertIn(os.path.basename(lab.engine), self.shown()["r0"][self.shown()["r0"].index("-v") + 3])
+        eid = os.path.basename(old)
+        self.ok(lab.start("--dry-run", f"AF_ENGINE={eid[:6]}"))
+        self.assertTrue([a for a in self.shown()["r0"] if a.startswith(old)])
+        self.ok(lab.start("--dry-run", "AF_ENGINE=zzz"), 1)
+        self.assertRegex(lab.out, r"FAIL +engine +.*AF_ENGINE=zzz: 0 builds match. Available: \w{12}, \w{12}")
+        self.ok(lab.start("AF_ENGINE=zzz"), 2)
+        self.assertEqual(lab.runs(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

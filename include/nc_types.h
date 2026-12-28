@@ -23,6 +23,8 @@
 
 namespace nc {
 
+class AfUploadRing; // [AF:ORDERED_UPLOAD] include/af_upload_ring.h [/AF]
+
 // Exact FP8 Sparse MQA KV Cache row layout (matching Mistral5 sparse_mqa_fp8_cache.py):
 //   bytes [0..255]   : K quantized to FP8 E4M3 (256 elements)
 //   bytes [256..511] : V quantized to FP8 E4M3 (256 elements)
@@ -268,9 +270,10 @@ struct ImageSpanKey {
     int end_pos       = 0; // exclusive token position of last image_token_id + 1
     int num_tokens    = 0;
     uint64_t hash     = 0;
+    uint64_t hash2    = 0; // [AF:IMG_SHA] second half of the digest, 0 with the upstream hash [/AF]
     bool operator==(const ImageSpanKey& o) const {
         return start_pos == o.start_pos && end_pos == o.end_pos &&
-               num_tokens == o.num_tokens && hash == o.hash;
+               num_tokens == o.num_tokens && hash == o.hash && hash2 == o.hash2;
     }
 };
 
@@ -287,6 +290,10 @@ struct PrefixCheckpoint {
     __nv_bfloat16* gdp_conv_state   = nullptr; // [32, CONV_DIM, 3] (3.09 MiB)
     float* gdp_ssm_state            = nullptr; // [32, 24, 64, 128] (24.00 MiB)
     __nv_bfloat16* last_hidden      = nullptr; // [3072] BF16 (6 KiB)
+    // [AF:KV_TXN]
+    int     af_pins                 = 0; // > 0: in use by a copy, must not be evicted
+    uint8_t af_kind                 = 0; // PrefixKind, for the eviction order
+    // [/AF]
 };
 
 // Round 7 Frontier 1: Dynamic Bundled 9-Layer Paged FP8 KV + Planar IndexPage Pool
@@ -303,6 +310,8 @@ struct KvPagePool {
     int       max_slots      = 0;
     int       table_stride   = 0; // (max_seq_len + 255) / 256 (e.g. 4096 for 1M ctx)
     size_t    total_bytes    = 0;
+    // [AF:SESS]
+    AfUploadRing* af_ring    = nullptr;                    // ordered table uploads, owned by the engine
     // [AF:AF_KV_SPLIT] With the split on, page_capacity counts 512 token bundles, every layer has one more page (the dump page, id
     // page_capacity) and scratch_pages follow the last layer. See af_kv_split.h.
     int       split_rank     = -1; // rank of this engine, -1 = every rank stores every row
@@ -457,6 +466,15 @@ struct FusedMultiSpecCfg {
     uint8_t*        kv_cache[8];
     uint8_t*        idx_cache[8];
     const uint32_t* page_table[8];
+    // [AF:AF_MULTI] All zero = upstream. Meaning of the bits: include/af_multi_decide.h.
+    int32_t af_flags;                // nc::afm::F_*
+    int32_t af_lanes;                // lane count captured in the trunk graph (AF_GRAPH_CANON), 0 = B
+    int32_t af_prewarm_rows;         // trunk row count to capture with F_PREWARM
+    float   af_cost_k1_ms;           // cost of the first draft row (AF_MULTI_K0)
+    int32_t af_kind[8];              // nc::afm::KIND_*
+    int32_t af_copy_k[8];            // draft length of copy lanes
+    int32_t af_copy_tok[8][4];       // draft tokens of copy lanes
+    // [/AF]
 };
 
 struct FusedMultiSpecState {

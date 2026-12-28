@@ -1,4 +1,6 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
+// Modified for ArcFlash (2026), see NOTICE.
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -294,6 +296,7 @@ void launch_linear_f32_out(
 // 2B. Native FITQ 2.0 Kernels (src/kernels/fitq_kernels.cu)
 // ============================================================================
 void warmup_fitq_workspace();
+void bind_fitq_workspace(cudaStream_t stream); // [AF:AF_FITQ_WS_LAZY] allocates the workspace set of a stream now [/AF]
 
 void launch_fitq_dequant_unrotate_rows(
     const LinearWeight& W,  // FITQ2 weight with rot_out == 1 (e.g. output.weight)
@@ -376,6 +379,21 @@ void launch_fitq_ffn_pair(
     cudaStream_t stream,
     void* optc_scratch = nullptr,
     size_t optc_scratch_bytes = 0);
+
+// [AF:SEQ_TRUNK] Prefill FFN pair on rows that already hold the A8 set of W1 (codes [M, K], scales [M, K / 128], sums [M]).
+void launch_fitq_ffn_pair_a8_prefill(
+    const uint32_t* aq,
+    const float* asc,
+    const float* asum,
+    const LinearWeight& W1,
+    const LinearWeight& W2,
+    __nv_bfloat16* Y,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream,
+    void* optc_scratch = nullptr,
+    size_t optc_scratch_bytes = 0);
+// [/AF]
 
 // Round 17: Expose stream workspace A8 buffers + pre-quantized FFN pair launcher for fused AR+Wide+RMSNorm->A8!
 void get_fitq_a8_buffers(
