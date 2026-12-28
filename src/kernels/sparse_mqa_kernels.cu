@@ -1,6 +1,7 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_kernels.cuh"
 #include "af_dsa_wide8.cuh"
+#include "af_kvs_decode.cuh"
 #include "af_knobs.h"
 
 #include <cmath>
@@ -7211,5 +7212,30 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
         qkv, d_batch, cache_layer_idx, topk_indices, out, topk, n_heads);
 }
 
+// [AF:AF_KV_SPLIT_DECODE] Parts of the decode path for src/af/af_kvs_decode.cu. Declared in af_kvs_decode.cuh
+DsaDecodeParts dsa_decode_parts() {
+    ensure_dsa_decode_arena();
+    static_assert(DEC_MAX_ROWS == KVS_QP_ROWS && DEC_ATTN_MAX_SPLITS == KVS_QP_MAX_SPLITS, "the partial softmax buffers have another shape");
+    return {g_dsa_dec.attn_o_part, g_dsa_dec.attn_m_part, g_dsa_dec.attn_l_part, g_dsa_dec.sm_count};
+}
+
+void launch_dsa_decode_score8(const uint8_t* q_fp8, const float* weights, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows,
+                              int cache_layer_idx, float* scores, int skip_len, cudaStream_t stream) {
+    dsa_indexer_score_lanes_dev_kernel<8><<<dim3(64, max_rows, num_lanes), 256, 0, stream>>>(
+        q_fp8, weights, d_batch, cache_layer_idx, scores, skip_len);
+}
+
+void launch_dsa_decode_select(const float* scores, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows, int32_t* topk_indices,
+                              int topk, cudaStream_t stream) {
+    const dim3 sgrid(DEC_STRIPES, max_rows, num_lanes), rgrid(max_rows, num_lanes);
+    dsa_decode_hist11_kernel<<<sgrid, 256, 0, stream>>>(scores, d_batch, g_dsa_dec.stripe_hist, topk);
+    dsa_decode_reduce_hist_kernel<<<rgrid, 256, 0, stream>>>(
+        d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total, g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk);
+    dsa_decode_collect_kernel<<<sgrid, 256, 0, stream>>>(
+        scores, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk);
+    dsa_decode_finish_boundary_kernel<<<rgrid, 256, 0, stream>>>(
+        scores, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total, g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
+}
+// [/AF]
 
 } // namespace nc

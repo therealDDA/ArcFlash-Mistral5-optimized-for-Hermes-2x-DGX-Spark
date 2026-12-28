@@ -26,10 +26,6 @@ constexpr int KVS_WORLD         = 2;
 constexpr int KVS_PAGE_TOKENS   = 256;                         // interleave, equal to KV_PAGE_TOKENS
 constexpr int KVS_BUNDLE_TOKENS = KVS_WORLD * KVS_PAGE_TOKENS;
 
-// Set by the work item that adds the query parallel decode path to the graph emitters (KVS-5 to KVS-7). Until then
-// AF_KV_SPLIT_DECODE=1 is refused at startup.
-constexpr bool KVS_QP_DECODE_READY = false;
-
 // ---- Coordinates. p = global position, j = local row on rank r. global(., r) is increasing, so p < V is j < n_local(V, r). ----
 KVS_HD int kvs_owner(int p) { return (p >> 8) & 1; }
 KVS_HD int kvs_local(int p) { return ((p >> 9) << 8) | (p & 255); }
@@ -85,6 +81,37 @@ KVS_HD uint32_t kvs_union_entry(const KvsView& v, uint32_t layer_first_page, uin
 // Entry of bank W for logical page lp, relative to the layer base like every page table of the engine
 KVS_HD uint32_t kvs_write_entry(uint32_t r_page, uint32_t dump, int lp, int rank) { return (lp & 1) == rank ? r_page : dump; }
 
+// ---- Query parallel decode (AF_KV_SPLIT_DECODE=1) ------------------------------------------------------------------------------
+// The history stays where it is. Every rank sends the queries of its own heads to the peer, attends with all heads over its own rows
+// and sends the partial softmax state of the peer's heads back. A row of global length V > KVS_TOPK first needs the exact global top
+// KVS_TOPK: every rank sends the score ordinals of its local top KVS_TOPK (0 = no entry), which contains its part of the global one.
+constexpr int KVS_TOPK     = 2048;
+constexpr int KVS_HEADS    = 16;     // query heads per rank
+constexpr int KVS_HEAD_DIM = 256;
+constexpr int KVS_QP_ROWS  = 32;     // query rows of one layer call, over all lanes
+
+// Rows whose score equals the KVS_TOPK-th largest one fill the places above it. The ranks hold e0 and e1 of them and `need` places are
+// left, need <= e0 + e1. Returns the share of rank 0, rank 1 takes the rest. Halves, unless one rank has fewer: a run of equal scores
+// (all zero, for example) then costs both ranks the same.
+KVS_HD uint32_t kvs_ties_of_rank0(uint32_t need, uint32_t e0, uint32_t e1) {
+    const uint32_t half = need - need / 2, least = need > e1 ? need - e1 : 0u;
+    const uint32_t t = half > least ? half : least;
+    return t < e0 ? t : e0;
+}
+
+// Message 1: [header][Q: rows * 8 KiB, BF16][ordinals: rows * 8 KiB, only when a row is longer than KVS_TOPK]
+// Message 2: [header][{m, l} of every head: rows * 128 B][unnormalized output: rows * 16 KiB, F32]
+// The sizes depend on values that both hosts know, so both ranks pick the same number of rails.
+constexpr size_t KVS_QP_HEADER = 64;
+constexpr size_t KVS_QP_Q_ROW  = static_cast<size_t>(KVS_HEADS) * KVS_HEAD_DIM * 2;
+constexpr size_t KVS_QP_O_ROW  = static_cast<size_t>(KVS_TOPK) * 4;
+constexpr size_t KVS_QP_ML_ROW = static_cast<size_t>(KVS_HEADS) * 8;
+constexpr size_t KVS_QP_V_ROW  = static_cast<size_t>(KVS_HEADS) * KVS_HEAD_DIM * 4;
+KVS_HD size_t kvs_qp_bytes_1(int rows, bool long_ctx) {
+    return KVS_QP_HEADER + static_cast<size_t>(rows) * (KVS_QP_Q_ROW + (long_ctx ? KVS_QP_O_ROW : 0));
+}
+KVS_HD size_t kvs_qp_bytes_2(int rows) { return KVS_QP_HEADER + static_cast<size_t>(rows) * (KVS_QP_ML_ROW + KVS_QP_V_ROW); }
+
 // ---- Where the peer's pages are kept while a layer needs them -------------------------------------------------------------------
 enum KvsScratch : int {
     KVS_SCRATCH_OWN   = 0,   // behind the last layer of the pool
@@ -132,7 +159,7 @@ struct KvsFacts {
 
 struct KvsWire {
     uint32_t  magic   = 0x3253564Bu;   // "KVS2"
-    uint32_t  version = 1;
+    uint32_t  version = 2;
     KvsConfig cfg;
 };
 

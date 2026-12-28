@@ -27,6 +27,25 @@ __device__ __forceinline__ uint4 kvs_ld_cv16(const void* p) {
     return v;
 }
 
+// Start of a kernel that reads the peer's message s: returns in every block once the message has arrived on all rails that carry it.
+// Block 0 watches the flags and tells the others through ch.ready. All blocks must fit on the GPU at the same time.
+__device__ __forceinline__ void kvs_wait_grid(const RdmaDevChannel& ch, uint64_t s, size_t nbytes) {
+    if (threadIdx.x == 0) {
+        if (blockIdx.x == 0) {
+            const int slot = kvs_slot(s), peer = ch.rank ^ 1;
+            while (kvs_ld_acq_sys(&ch.post[slot]->seq) != s) {}
+            while (kvs_ld_acq_sys(&ch.wait[slot][peer][0]->seq) != s) {}
+            if (ch.num_rails >= 2 && nbytes >= ch.dual_rail_bytes) while (kvs_ld_acq_sys(&ch.wait[slot][peer][1]->seq) != s) {}
+            if (gridDim.x > 1) asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(ch.ready), "l"(s) : "memory");
+        } else {
+            uint64_t v;
+            do { asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(ch.ready) : "memory"); } while (v != s);
+        }
+    }
+    __syncthreads();
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+}
+
 // End of a pack kernel: every block fences its writes to the staging slab, the last block rings the doorbell of message s.
 __device__ __forceinline__ void kvs_post_grid(const RdmaDevChannel& ch, uint64_t s, uint32_t nbytes, uint32_t op) {
     __syncthreads();

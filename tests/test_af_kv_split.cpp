@@ -121,13 +121,32 @@ static void refusals() {
     refused("less than MAX_SEQ_LEN", [](KvsConfig& c, KvsFacts&) { c.pool_pages = 2048; });
     refused("AF_KV_SPLIT_UNION_TOKENS", [](KvsConfig& c, KvsFacts&) { c.union_tokens = 524288; });
     refused("AF_KV_SPLIT_SCRATCH", [](KvsConfig& c, KvsFacts&) { c.scratch = -1; });
-    if (!KVS_QP_DECODE_READY) refused("AF_KV_SPLIT_DECODE=0", [](KvsConfig& c, KvsFacts&) { c.decode = 1; });
-    else refused("NC_DECODE_ATTN_SPLITK", [](KvsConfig& c, KvsFacts& f) { c.decode = 1; f.decode_split_k = false; });
+    refused("NC_DECODE_ATTN_SPLITK", [](KvsConfig& c, KvsFacts& f) { c.decode = 1; f.decode_split_k = false; });
     KvsConfig c = good_config();
     CHECK(c.bundles() == 8192 && c.scratch_pages() == 2048);
 }
 
+// Exact split of the top K between two ranks. Brute force: every split that keeps need rows and both lists within bounds, the one with
+// the smallest larger share wins, rank 0 takes the odd row.
+static void tie_split() {
+    long long bad = 0;
+    for (uint32_t e0 = 0; e0 <= 40; ++e0) for (uint32_t e1 = 0; e1 <= 40; ++e1) for (uint32_t need = 0; need <= e0 + e1; ++need) {
+        uint32_t best = 0, worst = ~0u;
+        for (uint32_t t = 0; t <= need; ++t) {
+            if (t > e0 || need - t > e1) continue;
+            const uint32_t larger = std::max(t, need - t);
+            if (larger < worst || (larger == worst && t > best)) { best = t; worst = larger; }
+        }
+        bad += kvs_ties_of_rank0(need, e0, e1) != best;
+    }
+    CHECK(bad == 0);
+    CHECK(kvs_ties_of_rank0(2048, 2048, 2048) == 1024 && kvs_ties_of_rank0(2047, 2048, 2048) == 1024);   // all scores equal
+    CHECK(kvs_ties_of_rank0(1, 5, 0) == 1 && kvs_ties_of_rank0(1, 0, 5) == 0);
+    CHECK(kvs_qp_bytes_1(1, false) == 64 + 8192 && kvs_qp_bytes_1(32, true) == 64 + 32 * 16384 && kvs_qp_bytes_2(32) == 64 + 32 * (128 + 16384));
+}
+
 int main() {
+    tie_split();
     coordinates();
     tables();
     agreement();
