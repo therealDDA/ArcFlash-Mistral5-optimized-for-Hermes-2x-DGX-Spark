@@ -5,9 +5,9 @@
 #   tools/tinymodel/run_e2e.sh run LABEL ['K=V K=V ...']             one server start, all scenarios, results in build/e2e/runs/LABEL
 #   tools/tinymodel/run_e2e.sh compare LABEL_A LABEL_B               tokens, hidden states, logits and checker reports of two runs
 #   tools/tinymodel/run_e2e.sh ab LABEL 'KNOBS_A' 'KNOBS_B'          runs LABEL.a and LABEL.b, then compares them
-#   tools/tinymodel/run_e2e.sh baseline                              upstream behaviour: repeat and three other schedules, all against run 1
+#   tools/tinymodel/run_e2e.sh baseline                              upstream behaviour in two other schedules, compared with the default one
 #
-#   -s LIST  scenarios (default: these seven): chat,sampled,prefix,streams,boundary,long,chunks, and on request copy,yield,mix8
+#   -s LIST  scenarios (default: these seven): chat,sampled,prefix,streams,boundary,long,chunks, and on request cold,copy,yield,mix8
 #   -m NAME  model preset: small (default), medium, wide           -M 'ARGS' more arguments for make_tiny.py (gives a separate model)
 #   -e 'ARGS' more arguments for e2e.py run, for example '--scale 0.5 --slots 2'
 #   -w N     emulator threads per rank (default 4)                 -g GIB   free memory the engine believes in (default 110)
@@ -37,9 +37,10 @@ if [[ "${1:-}" != --inside ]]; then
         compare) cmp "$2" "$3";;
         ab) rc=0; one "$2.a" "$3" || rc=$?; one "$2.b" "$4" || rc=$?; cmp "$2.a" "$2.b" || rc=$?; exit "$rc";;
         baseline)
-            rc=0; one base.1 'AF_NEUTRAL=1' || rc=$?
-            i=1; for k in '' 'EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand EMU_SEED=5' 'EMU_CTA_ORDER=rev EMU_THREAD_ORDER=rev EMU_STREAMS=rand EMU_SEED=9' 'EMU_STREAMS=async EMU_WIRE_US=200'; do
-                i=$((i + 1)); one "base.$i" "AF_NEUTRAL=1 $k" || rc=$?; cmp base.1 "base.$i" || rc=$?; done; exit "$rc";;
+            rc=0; all=${SCEN:-chat,sampled,prefix,streams boundary,long,chunks}     # two groups, each takes the slot for itself
+            for SCEN in $all; do g=base.${SCEN%%,*}; i=1; one "$g.1" 'AF_NEUTRAL=1' || rc=$?
+                for k in 'EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand EMU_STREAMS=rand EMU_SEED=5' 'EMU_CTA_ORDER=rev EMU_THREAD_ORDER=rev EMU_STREAMS=async EMU_WIRE_US=200'; do
+                    i=$((i + 1)); one "$g.$i" "AF_NEUTRAL=1 $k" || rc=$?; cmp "$g.1" "$g.$i" || rc=$?; done; done; exit "$rc";;
         *) sed -n '2,18p' "$0"; exit 2;;
     esac
     exit

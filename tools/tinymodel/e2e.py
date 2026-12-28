@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 D = 5632
 REC = struct.Struct("<IiiiiiQQ")                        # AfTapRecord in include/af_tap.h
 SCENARIOS = ["chat", "sampled", "prefix", "streams", "boundary", "long", "chunks"]     # run by default
-EXTRA = ["copy", "yield", "mix8"]
+EXTRA = ["cold", "copy", "yield", "mix8"]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -49,12 +49,16 @@ def scenario(name, p, scale):
     if name == "streams":                               # packed prefill, then a long prompt joining running streams
         return [[req(p.make(7, 30), n(16), 0.8, 14), req(p.make(8, 75), n(16), 0.8, 15), req(p.make(9, 20), n(16), 0.8, 16), req(p.make(10, 420), n(8), 0.8, 17)],
                 [req(p.make(11, 33), n(8)), req(p.make(12, 51), n(8), 0.7, 18)]]
-    if name == "boundary":                              # decode across the 2,048 token limit where DSA selection starts
-        return [[req(p.make(13, 2040), n(14), 0.8, 19)]]
-    if name == "long":                                  # DSA selection active in prefill and decode, two chunks
-        return [[req(p.make(14, 2300), n(8), 0.8, 20)]]
-    if name == "chunks":                                # three chunks, the last one entirely behind the DSA limit
-        return [[req(p.make(15, 4400), n(4))]]
+    # The next three extend one another, so that a later one finds the prefix of the earlier one in the cache. Alone they start cold.
+    base = lambda: p.make(13, 2040)
+    if name == "boundary":                              # cold, two chunks, then decode across the 2,048 token limit where DSA selection starts
+        return [[req(base(), n(14), 0.8, 19)]]
+    if name == "long":                                  # prefill across the limit, DSA selection active in decode
+        return [[req(base() + p.make(14, 81)[1:], n(8), 0.8, 20)]]
+    if name == "chunks":                                # two chunks entirely behind the limit
+        return [[req(base() + p.make(14, 81)[1:] + p.make(15, 1201)[1:], n(4))]]
+    if name == "cold":                                  # the same length without a cached prefix
+        return [[req(p.make(26, 3300), n(4))]]
     if name == "copy":                                  # repeated text, one lane at a time: drafts copied from the prompt
         a = p.make(16, 60)
         return [[req(a + a[1:] + a[1:30], n(20))], [req(a + a[1:] + a[1:40], n(20), 0.8, 21)]]
@@ -340,7 +344,7 @@ def main():
     r = sp.add_parser("run")
     r.add_argument("--bin", required=True); r.add_argument("--model", required=True); r.add_argument("--out", required=True)
     r.add_argument("--scenarios", default=",".join(SCENARIOS)); r.add_argument("--set", action="append", default=[], metavar="K=V")
-    r.add_argument("--max-seq-len", type=int, default=16384); r.add_argument("--max-batch", type=int, default=2048)
+    r.add_argument("--max-seq-len", type=int, default=16384); r.add_argument("--max-batch", type=int, default=1024)
     r.add_argument("--slots", type=int, default=4); r.add_argument("--mtp", type=int, default=3); r.add_argument("--no-pca", action="store_true")
     r.add_argument("--scale", type=float, default=1.0, help="factor on the number of generated tokens")
     r.add_argument("--gap", type=float, default=0.05, help="seconds between the requests of a wave")
