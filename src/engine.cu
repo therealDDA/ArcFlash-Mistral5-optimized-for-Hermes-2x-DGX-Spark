@@ -13661,7 +13661,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (is_fitq2_tp2_dec) {
                 // TP=2 has 256 local tiles (512 rows/tile) -> eff_K is 1024 (4/tile) or 2048 (8/tile).
                 // Always match eff_K so rdma_dist_draft_allgather stride matches pca_dist_pack_pairs!
-                return (b_cnt <= 2 && env_pca_k >= 4096 && env_fitq2_pca_kloc >= 2048) ? 2048 : 1024;
+                const int af_k = (b_cnt <= 2 && env_pca_k >= 4096 && env_fitq2_pca_kloc >= 2048) ? 2048 : 1024;
+                // [AF] The rule above with the tile count of the loaded head, as launch_pca_draft_dist_local() computes eff_K. 256 tiles give af_k
+                // itself. A smaller head (tests with a tiny model) got rows eff_K pairs apart and a gather that read them af_k pairs apart.
+                const auto& af_ph = weights_.pca_draft_head;
+                const int af_tiles = (af_ph.enabled && af_ph.tile_rows == 512) ? af_ph.vocab_local / 512 : 256;
+                return (af_tiles > 0) ? af_tiles * ((af_k >= af_tiles * 8) ? 8 : 4) : af_k;
+                // [/AF]
             }
             return (b_cnt <= 2 && env_pca_k >= 4096) ? 1024 : 512;
         };
