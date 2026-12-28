@@ -230,7 +230,8 @@ template <class T> EMU_INL T ldg_poll(Thr* t, u64 a, u32 pc, int acq) {
     u64 h = 0; memcpy(&h, &v, sizeof(T) < 8 ? sizeof(T) : 8);
 #ifdef EMU_RACE
     if (acq != 1 && t->c->coop) {
-        bool seen = emu_flag_other(t, a); for (int i = 0; i < 8; i++) seen |= t->poll_a[i] == a && t->poll_v[i] != h;    // somebody else raised it, or it changed while this thread was waiting
+        // Somebody else raised it, or it changed while this thread was waiting. A single .cv load is how the kernels fetch data the network card wrote: no flag.
+        bool seen = !acq && emu_flag_other(t, a); for (int i = 0; i < 8; i++) seen |= t->poll_a[i] == a && t->poll_v[i] != h;
         if (seen) t->unacquired = pc + 1, t->unacq_a = a;
     }
 #endif
