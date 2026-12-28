@@ -344,6 +344,19 @@ class Swap(unittest.TestCase):
         self.assertIn("the start command of oldmodel ended with code 1", out)
         self.assertEqual(self.boxes(), self.NEW)
 
+    def test_own_check_of_the_old_model(self):
+        self.old()
+        self.swap("mistral")
+        self.local(AF_OTHER_CHECK=f'echo "rank 1 has no stage ab"; test -e {self.lab.state}/fine')
+        out = self.swap("other")
+        self.assertIn("oldmodel answers, but AF_OTHER_CHECK failed: rank 1 has no stage ab. It is left running", out)
+        self.assertIn("WARN        oldmodel answers, but AF_OTHER_CHECK failed", self.swap("status"))
+        self.assertEqual(self.boxes(), self.OLD)
+        self.lab.flag("fine")
+        self.lab.flag("fault", "exit0")
+        self.restored("AF_OTHER_CHECK passed")
+        self.assertNotIn("WARN", self.swap("status"))
+
     def test_nothing_comes_back(self):
         self.old()
         self.lab.flag("fault", "exit0")
