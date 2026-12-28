@@ -412,6 +412,26 @@ static void next_write() {
     }
 }
 
+// Two prefixes with the same beginning are read at the same time, and the first read is given up. The second must not count on its pages.
+static void two_reads() {
+    for (int world = 1; world <= 2; ++world) {
+        Pair p(world);
+        p.start();
+        CHECK(p.d->wait_ready());
+        const auto a = prompt(1, 100), b = plus(a, 2, 60);
+        const int ea = p.d->compute(a);
+        CHECK(p.d->persist(ea) && p.d->settle());
+        CHECK(p.d->persist(p.d->compute(b, ea)) && p.d->settle());
+        for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
+        p.d->me->gpu.lane[TierGpu::READ].delay_us = 20000;
+        const int before = p.d->shared, first = p.d->restore(a), second = p.d->restore(b);
+        CHECK(first >= 0 && second >= 0 && p.d->shared == before, "%d pages are shared before they were read", p.d->shared - before);
+        p.d->abandon(first);
+        CHECK(p.d->settle() && p.d->n_restored == 1);
+        p.verify();
+    }
+}
+
 // Rank 1 copies late: the pages belong to the job until both ranks are through with them
 static void late_rank() {
     for (int slow = 0; slow < 2; ++slow) {
@@ -1180,6 +1200,7 @@ int main(int argc, char** argv) {
     part("one rank", [] { basic(1); });
     part("two ranks", [] { basic(2); });
     part("next write", next_write);
+    part("two reads", two_reads);
     part("late rank", late_rank);
     part("recomputed", recomputed);
     part("long session", [] { one_long_session(20, 600000); one_long_session(10, 300000); });  // the second one has room for one turn
