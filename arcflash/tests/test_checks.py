@@ -153,7 +153,7 @@ class Paused(test_ab.Bench):
 
 class Strict(test_ab.Bench):
     """The knobs of class SAME_BITS, bit by bit. AF_FAST and AF_NOTHING are switched, the four others need a start and share it."""
-    ARMS = {"fast": {"env": {"AF_FAST": 1}}, "nothing": {"env": {"AF_NOTHING": 1}, "touches": ["crosstalk/4"]},
+    ARMS = {"fast": {"env": {"AF_FAST": 1}}, "nothing": {"env": {"AF_NOTHING": 1}, "touches": ["crosstalk/alone"]},
             **{f"b{i}": {"env": {f"AF_B{i}": 1}, "group": "start"} for i in range(1, 5)}}
     SUITES = ["exact 100 2048 repeat turns", "score 3000", "crosstalk 4"]
     EXTRA = {"strict": True, "env": {"AF_STRICT_SUMS": 1}, "groups": {"start": {"together": True}}}
@@ -182,7 +182,8 @@ class Strict(test_ab.Bench):
         self.assertEqual(self.order(res), ["base", "base", "fast", "nothing", "b1+b2+b3+b4"], "off against off comes first, and the four share a start")
         self.assertEqual([b[1] for b in FakePair.boots], [{"AF_STRICT_SUMS": "1"}, {"AF_STRICT_SUMS": "1", **{f"AF_B{i}": "1" for i in range(1, 5)}}])
         self.assertEqual({r["kind"] for r in res.visits.values()}, {"strict"}, "no speed is measured")
-        self.assertIn("off against off: equal in 7 cases", self.text)
+        self.assertIn("off against off: equal in 6 cases. Requests that run together: 12 of 12 replies the same", self.text)
+        self.assertRegex(self.text, r"At half the speed it would be about 0\.\d h\nOne knob with other bits in a shared start costs up to 5 more starts to find it, about \d+ minutes")
         self.assertIn("in one start with b2, b3, b4", res.decision("b1")[1])
         self.assertIn("6 PROVEN, 0 DIFFERENT, 0 NOT COMPARED of 6 arms", self.text)
 
@@ -192,7 +193,9 @@ class Strict(test_ab.Bench):
         self.assertEqual(self.words(res), {**dict.fromkeys(self.ARMS, "PROVEN"), "fast": "DIFFERENT", "b3": "DIFFERENT"}, self.text)
         self.assertEqual(res.decision("fast")[1], "exact/100: other tokens from number 17 on")
         self.assertRegex(res.decision("b3")[1], r"^score/3000: the likelihood of token 1 is 1e-08 instead of 0.0, 2999 of 2999 differ$")
-        self.assertEqual(self.order(res), "base base fast base nothing b1+b2+b3+b4 b1+b2 b3+b4 b3 base b4".split(), "halves, then single knobs, and the control again before a knob is blamed")
+        self.assertEqual(self.order(res), "base base fast base nothing b1+b2+b3+b4 base b1+b2 b3 b4".split(),
+                         "the control again before a knob is blamed, then halves. The second one does not have to run together, because the first one was equal")
+        self.assertEqual(len(FakePair.boots), 6, "two of the plan and four to find b3, the plan says up to five")
 
     def test_off_against_off_differs(self):
         self.sim(restless=True)
@@ -202,13 +205,35 @@ class Strict(test_ab.Bench):
         self.assertRegex(self.text, r"off against off: DIFFERENT, score/3000: the likelihood of token 1 is \S+ instead of \S+, 2999 of 2999 differ")
         self.assertIn("stopped: off against off differs, so a difference says nothing about a knob", self.text)
 
-    def test_requests_that_run_together_may_vary(self):
-        """Their steps depend on when they arrive. A knob that acts only there is not proven by the other cases."""
-        self.sim(wobble=True)
+    def test_one_start_that_differs_from_the_next(self):
+        """The control gives other bits after a new start, with nothing wrong in any knob. No knob may be blamed, and no hours may be spent on taking the arms apart."""
+        self.sim(noise=0, by_start=1e-9)
         res = self.go()
-        self.assertEqual(self.words(res), {**dict.fromkeys(self.ARMS, "PROVEN"), "nothing": "NOT COMPARED"}, self.text)
-        self.assertIn("it acts in crosstalk/4, where the control does not repeat itself", res.decision("nothing")[1])
-        self.assertIn("requests that run together vary: crosstalk/4", self.text)
+        self.assertEqual(self.words(res), {"fast": "PROVEN", "nothing": "PROVEN", **{f"b{i}": "NOT COMPARED" for i in range(1, 5)}}, self.text)
+        self.assertEqual(self.order(res), ["base", "base", "fast", "nothing", "b1+b2+b3+b4", "base"])
+        self.assertRegex(res.decision("b1")[1], r"^the control gave other bits too when it ran again, score/3000: ")
+
+    def test_requests_that_run_together_prove_nothing(self):
+        """Their steps depend on when they arrive. Other tokens there are not the fault of a knob, and the same tokens are no proof."""
+        arms = {"fast": self.ARMS["fast"], "nothing": {"env": {"AF_NOTHING": 1}, "touches": ["crosstalk/4"]}}
+        for wobble, off, on in ((False, 12, 12), (True, 0, 0), ("AF_NOTHING", 12, 0)):
+            self.sim(wobble=wobble)
+            res = self.go(arms=arms, groups={})
+            self.assertEqual(self.words(res), {"fast": "PROVEN", "nothing": "NOT COMPARED"}, self.text)
+            self.assertIn("it acts only where requests run together, and there not even equal settings have to give equal bits. "
+                          f"{on} of 12 replies had the control's tokens, no prompts were mixed", res.decision("nothing")[1])
+            self.assertIn(f"Requests that run together: {off} of 12 replies the same", self.text)
+            self.assertEqual(self.order(res), ["base", "base", "fast", "nothing"])
+            shutil.rmtree(self.out)
+
+    def test_a_knob_with_which_pictures_are_refused(self):
+        self.sim(no_vision="AF_NOTHING")
+        arms = {"nothing": {"env": {"AF_NOTHING": 1}}}
+        res = self.go("--suites", "exact 100", "crosstalk 2 image", arms=arms, groups={})
+        self.assertEqual(res.decision("nothing"), ("DIFFERENT", "crosstalk/2+image: refused, but not with the knob off: this model has no vision tower"), self.text)
+        shutil.rmtree(self.out)
+        res = test_ab.Bench.go(self, "--suites", "crosstalk 2 image", arms=arms)
+        self.assertEqual(res.decision("nothing"), ("FAILED", "crosstalk/2+image: refused, but not by the control: this model has no vision tower"), self.text)
 
     def test_mixed_prompts_are_no_proof(self):
         self.sim(mixed=["AF_NOTHING"])
@@ -247,11 +272,11 @@ class Strict(test_ab.Bench):
     def test_paused_and_resumed(self):
         old, seen = ab.Runner.part, []
 
-        def part(r, arms):
+        def part(r, arms, *more, **known):
             seen.append([a.name for a in arms])
             if len(seen) == 4:
                 raise ab.Pause
-            return old(r, arms)
+            return old(r, arms, *more, **known)
         self.sim(tokens={"AF_B3": 5})
         self.swap(ab.Runner, "part", part)
         res = self.go()
@@ -261,7 +286,7 @@ class Strict(test_ab.Bench):
         n = len(res.visits)
         res = self.go("--resume", self.out)
         self.assertEqual(self.words(res), {**dict.fromkeys(self.ARMS, "PROVEN"), "b3": "DIFFERENT"}, self.text)
-        self.assertEqual(self.order(res)[n:], ["b1+b2", "b3+b4", "b3", "base", "b4"], "what was compared is not run again")
+        self.assertEqual(self.order(res)[n:], ["b1+b2", "b3", "b4"], "what was compared is not run again")
 
     def test_mistakes_in_a_strict_matrix(self):
         for arms, more, want in (({"a": {"env": {"AF_WIDE": 1}}}, {}, "can change tokens"), ({"a": {"env": {"AF_FAST": 1}, "group": "start"}}, {}, "nothing to share"),
@@ -394,6 +419,74 @@ class Sheet(test_ab.Bench):
         self.assertEqual(self.rows(a, b)["AF_FAST=1"]["advice"], "TURN ON", "an interrupted run does not hide the finished one")
         self.assertEqual(self.rows(b)["AF_FAST=1"]["advice"], "NOT MEASURED YET")
 
+    def strict(self, name, arms, *args, **more):
+        test_ab.write(f"{self.dir}/knobs.def", test_ab.KNOBS + 'AF_KNOB(AF_STRICT_SUMS, GRAPH, PREFILL_NUM, 0, 0, 0, 1, "sums in a fixed order")\n')
+        res = self.go(*args, arms=arms, suites=["exact 100"], strict=True, env={"AF_STRICT_SUMS": 1}, **more)
+        os.rename(self.out, f"{self.dir}/{name}")
+        return f"{self.dir}/{name}", res
+
+    def test_what_counts_as_proven(self):
+        """A result of the strict matrix is good for the knobs that were switched there, in the engine that ran."""
+        self.sim(effects={"AF_FAST": {"prefill": 0.05}, "AF_NOTHING": {"prefill": 0.05}}, tokens={"AF_NOTHING": 5})
+        arms = {n: {"env": {k: 1}, "touches": ["prefill/*"]} for n, k in (("fast", "AF_FAST"), ("nothing", "AF_NOTHING"))}
+        speed, _ = self.run_as("speed", arms=arms)
+        self.sim(tokens={"AF_NOTHING": 5})
+        arms = {n: {"env": d["env"]} for n, d in arms.items()}
+        first = lambda *more: {k: r["quality"][0] for k, r in self.rows(speed, *more).items()}
+        good, _ = self.strict("good", arms)
+        self.assertEqual(first(good), {"AF_FAST=1": ("ok", "PROVEN: the same numbers with it on and off"),
+                                       "AF_NOTHING=1": ("bad", "DIFFERENT bits: exact/100: other tokens from number 5 on")})
+        self.assertEqual(self.rows(speed, good)["AF_FAST=1"]["why"], "faster, proven to give the same numbers")
+
+        both, _ = self.strict("both", {"both": {"env": {"AF_FAST": 1, "AF_NOTHING": 1}}})
+        self.assertEqual(first(both)["AF_FAST=1"], ("open", "bits not compared: other bits together with AF_NOTHING=1, which of them does it is not known"), "not the fault of AF_FAST")
+        self.assertEqual(first(good, both)["AF_FAST=1"][0], "ok", "the run of the single knob says more")
+
+        base, _ = self.strict("base", {"x": {"env": {"AF_BOOT": 1}, "group": "g"}}, groups={"g": {"base": {"AF_FAST": 1}}})
+        self.assertNotIn("PROVEN", str(first(base)["AF_FAST=1"]), "the control had it on too, so nothing was compared")
+        self.assertEqual(self.rows(base)["AF_BOOT=1"]["quality"], [("ok", "PROVEN: the same numbers with it on and off")])
+
+        cut, _ = self.strict("cut", arms)
+        with open(f"{cut}/state.json") as f:
+            state = json.load(f)
+        test_ab.write(f"{cut}/state.json", json.dumps({**state, "strict": {**state["strict"], "visits": []}}))
+        self.assertEqual(first(good, cut)["AF_FAST=1"][0], "ok", "a newer run that was cut short hides nothing")
+        self.assertEqual(first(cut)["AF_FAST=1"], ("open", "bits not compared: not run yet"))
+
+        with open(f"{good}/run.json") as f:
+            run = json.load(f)
+        test_ab.write(f"{good}/run.json", json.dumps({**run, "engine": "engine-0"}))
+        self.assertEqual(first(good)["AF_FAST=1"], ("open", "bits not compared: PROVEN only in another build of the engine (engine-0)"))
+
+    def test_every_moment_of_a_run(self):
+        """The page and the report after every file that a run writes, as if it had been cut off there."""
+        self.sim(tokens={"AF_NOTHING": 5}, **{"yield": "AF_PREFILL_YIELD", "scale": 0})
+        kinds = {"speed": ({"suites": ["prefill 4096", "score 3000", "crosstalk 2 image", "paused 4096"]}, {"yield": {"env": {"AF_PREFILL_YIELD": 4}, "touches": ["prefill/*"]}}),
+                 "strict": ({"suites": ["exact 100", "score 3000"], "strict": True, "env": {"AF_STRICT_SUMS": 1}}, self.ARMS)}
+        write, seen = ab.write_json, []
+
+        def cut(path, d):
+            write(path, d)
+            top = f"{self.dir}/cut-{len(seen)}"
+            shutil.copytree(os.path.dirname(path), top)
+            seen.append(top)
+        self.swap(ab, "write_json", cut)
+        for name, (more, arms) in kinds.items():
+            test_ab.write(f"{self.dir}/knobs.def", test_ab.KNOBS + 'AF_KNOB(AF_STRICT_SUMS, GRAPH, PREFILL_NUM, 0, 0, 0, 1, "sums in a fixed order")\n')
+            n = len(seen)
+            self.go(arms=arms, **more)
+            shutil.rmtree(self.out)
+            words = set()
+            for top in seen[n:]:
+                got = self.rows(top)
+                if os.path.exists(f"{top}/run.json") and os.path.exists(f"{top}/state.json"):
+                    self.assertEqual(len(got), len(arms), top)
+                    words |= {r["advice"] for r in got.values()}
+                    self.ab("report", top)
+                self.ab("sheet", top, "--all", "--html", f"{self.dir}/page.html")
+            self.assertIn("NOT MEASURED YET", words)
+            self.assertGreater(len(words), 1, name)
+
     def test_folders_that_hold_nothing(self):
         os.mkdir(f"{self.dir}/empty")
         self.solo("sprint", "--suites", "exact 100")
@@ -425,7 +518,7 @@ class Sheet(test_ab.Bench):
         want = {"AF_MOE_M128=2": "TURN ON", "AF_TP2_SEQ_TRUNK=1": "YOUR DECISION", "AF_GDP_PIPE2=1": "DO NOT USE", "AF_BALANCED_CHUNKS=1": "DO NOT USE", "AF_MOE_EPI_FAST=1": "LEAVE OFF",
                 "AF_SESSION_DISK=1": "YOUR DECISION", "AF_DSA_WIDE8=1": "NOT MEASURED YET", "AF_SCRATCH_ARENA": "NOT MEASURED YET", "AF_MOE_EARLY=1": "NOT MEASURED YET"}
         self.assertEqual({k: got[k]["advice"] for k in want}, want)
-        self.assertEqual(got["AF_MOE_M128=2"]["quality"][0], ("ok", "every bit PROVEN equal"))
+        self.assertEqual(got["AF_MOE_M128=2"]["quality"][0], ("ok", "PROVEN: the same numbers with it on and off"))
         self.assertTrue(any("inside the full set" in x for x in got["AF_MOE_M128=2"]["speed"]))
         self.assertTrue(got["AF_PROFILE=max"]["whole"])
         self.assertTrue(all(r["what"] for r in got.values()), got)

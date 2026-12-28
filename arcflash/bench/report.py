@@ -51,6 +51,8 @@ def talk(r: dict) -> str:
         out.append(f"{len(r['other'])} of the right ones have other tokens than alone (not proven either way)")
     if r["unread"]:
         out.append(f"{r['unread']} not judged, wrong alone too")
+    if r.get("stored"):
+        out.append(f"{r['stored']} show nothing, their prompt was stored and not read again")
     if r["left"]:
         out.append(f"{r['left']} clients left halfway")
     return ", ".join(out)
@@ -160,11 +162,18 @@ class Result:
     def unclear(self, arm: str) -> str:
         """Why crosstalk or paused ran and shows nothing."""
         for run, _ in self.talks(arm):
-            if run["case"] == "crosstalk/alone" and 2 * run["right"] < run["asked"]:
-                return f"crosstalk shows nothing, only {run['right']} of {run['asked']} prompts get their own code word even when sent alone"
+            if run["case"].startswith("crosstalk/alone") and "skipped" not in run and 2 * run["right"] < run["asked"]:
+                return f"crosstalk shows nothing, only {run['right']} of {run['asked']} prompts{' with a picture' if run['case'].endswith('+image') else ''} get their own code word even when sent alone"
+            if 2 * (n := run.get("unread", 0) + run.get("stored", 0)) > run.get("asked", 0):
+                return f"{run['case']} shows nothing, {n} of {run['asked']} replies cannot be judged"
             if "during" in run and not all(run["during"]) and any("paused" in suites.QUALITY_OF.get(c.split("=")[0], ()) for c in self.run["arms"][arm]["changes"]):
                 return f"{run['case']} shows nothing, no short request was answered while the prompt was being read"
         return ""
+
+    @staticmethod
+    def pause_limit(control: list) -> float:
+        """Nats per token that pauses may cost in paused: twice what they cost the control, where that is more than the limit of score"""
+        return max([SCORE_LIMIT, *(2 * abs(r["shift"]) for r in control if "shift" in r)])
 
     def cured(self, arm: str) -> str:
         """The defect of the control that this arm does not have."""
@@ -176,6 +185,8 @@ class Result:
         for run, ref in self.talks(arm):
             if run.get("wrong"):
                 return mixed(run) + (". The control does it too" if any(r.get("wrong") for r in ref) else "")
+            if "skipped" in run and any("skipped" not in r for r in ref):
+                return f"{run['case']}: refused, but not by the control: {run['skipped']}"
         x = self.exact(arm)
         if same and x and x["different"]:
             case, at = x["different"][0]
@@ -190,16 +201,16 @@ class Result:
             if mine < control - limit:
                 return f"{case}: {mine:.2f}% of the reply is the first choice of the prefill path, the control has {control:.2f}%, allowed are {limit:.1f} points less"
         for run, ref in self.talks(arm):
-            if "shift" in run and abs(run["shift"]) > max([SCORE_LIMIT, *(2 * abs(r["shift"]) for r in ref)]):
-                return (f"{run['case']}: read with pauses the text got {run['shift']:+.5f} nats per token {'less' if run['shift'] > 0 else 'more'} likely than undisturbed, "
-                        f"allowed is {SCORE_LIMIT}")
+            if "shift" in run and abs(run["shift"]) > (limit := self.pause_limit(ref)):
+                return f"{run['case']}: read with pauses the text got {run['shift']:+.5f} nats per token {'less' if run['shift'] > 0 else 'more'} likely than undisturbed, allowed is {limit:.3g}"
         return ""
 
     # ---- strict: bit by bit ----
     @staticmethod
     def crowded(case: str) -> bool:
-        """Requests that run together. Which of them share a step depends on when they arrive, so not even equal settings have to give equal bits."""
-        return case == "exact/eight" or case.startswith("crosstalk/") and case != "crosstalk/alone"
+        """Requests that run together. Which of them share a step depends on when they arrive, so equal settings do not have to give equal bits. Other tokens
+        there say nothing about a knob, and the same tokens prove nothing."""
+        return case == "exact/eight" or "@" in case or case.startswith("crosstalk/") and not case.startswith("crosstalk/alone")
 
     def change(self, x: dict, y: dict) -> str:
         """The first number of a case that differs between two records, or nothing"""
@@ -214,17 +225,20 @@ class Result:
                 return f"{x['case']}{f', reply {i + 1}' if len(x['tokens']) > 1 else ''}: other tokens from number {stats.first_difference(p, q)} on"
         return ""
 
-    def against(self, group: str, visit: int, steady=False) -> dict:
-        """{"same": [cases], "changed": ["what"], "varies": [cases that the control does not repeat], "rounded": [scores with too few digits]}"""
-        first, second = (self.visits[i]["runs"] for i in self.state["strict"]["controls"][group][:2])
-        out: dict = {"same": [], "changed": [], "varies": [], "rounded": []}
-        for x, a, b in zip(self.visits[visit]["runs"], first, second):
+    def against(self, group: str, visit: int) -> dict:
+        """{"same": [cases], "changed": ["what"], "crowded": {case: (replies with the tokens of the control, replies)}, "rounded": [scores with too few digits]}"""
+        control = {r["case"]: r for r in self.visits[self.state["strict"]["controls"][group][0]]["runs"]}
+        out: dict = {"same": [], "changed": [], "crowded": {}, "rounded": []}
+        for x in self.visits[visit]["runs"]:
+            a = control[x["case"]]
             if x.get("wrong"):
                 out["changed"].append(mixed(x))
-            elif "skipped" in x or "skipped" in a or "skipped" in b or steady and self.crowded(x["case"]):
+            elif ("skipped" in x) != ("skipped" in a):
+                out["changed"].append(f"{x['case']}: " + (f"refused, but not with the knob off: {x['skipped']}" if "skipped" in x else f"runs, but not with the knob off: {a['skipped']}"))
+            elif "skipped" in x:
                 continue
-            elif self.crowded(x["case"]) and self.change(b, a):
-                out["varies"].append(x["case"])
+            elif self.crowded(x["case"]):
+                out["crowded"][x["case"]] = (sum(p == q for p, q in zip(x["tokens"], a["tokens"])), len(x["tokens"])) if "tokens" in x else (0, 0)
             elif why := self.change(x, a):
                 out["changed"].append(why)
             else:
@@ -234,7 +248,11 @@ class Result:
     def off_off(self, group: str) -> str:
         """Why the two controls of a group do not agree, or nothing"""
         ids = self.state["strict"]["controls"].get(group, [])
-        return next(iter(self.against(group, ids[0])["changed"] + self.against(group, ids[1], steady=True)["changed"]), "") if len(ids) > 1 else ""
+        return next(iter(self.against(group, ids[0])["changed"] + self.against(group, ids[1])["changed"]), "") if len(ids) > 1 else ""
+
+    def unsteady(self, v: dict) -> str:
+        """What the control gave differently when it ran again beside this visit, or nothing"""
+        return next(iter(self.against(v["group"], v["again"])["changed"]), "") if v.get("again") else ""
 
     def bits(self, v: dict) -> tuple[str, str]:
         """(same, changed or broken, the first difference) of one visit of a strict run"""
@@ -259,24 +277,29 @@ class Result:
         v = mine[0]
         more = [x for x in v["arms"] if x != arm]
         what, why = self.bits(v)
+        if what == "changed" and (other := next(filter(None, map(self.unsteady, mine)), "")):
+            return no, f"the control gave other bits too when it ran again, {other}"
         if what != "same" and more:
             return no, f"one start together with {', '.join(more)} was not taken apart yet: {why}"
         if what == "broken":
             return no, why
         if what == "changed":
-            if v.get("again") and (other := self.against(v["group"], v["again"], steady=True)["changed"]):
-                return no, f"the control gave other bits too when it ran again, {other[0]}"
             return "DIFFERENT", why
         small = lambda x: min((u for u in s["visits"] if x in u["arms"]), key=lambda u: len(u["arms"]))
         for u in mine[1:]:
             if self.bits(u)[0] != "same" and all(self.bits(small(x))[0] == "same" for x in u["arms"]):
                 return "DIFFERENT", f"only together with {', '.join(x for x in u['arms'] if x != arm)}: {self.bits(u)[1]}"
         got = self.against(v["group"], v["visit"])
-        if not any(suites.matches(c, d["touches"]) for c in got["same"]):
-            left = [c for c in got["varies"] + got["rounded"] if suites.matches(c, d["touches"])]
-            return no, (f"it acts in {', '.join(left)}, where the control does not repeat itself or the engine prints rounded numbers" if left else "no case ran in which it acts")
-        return "PROVEN", (f"{len(got['same'])} cases equal" + (f", in one start with {', '.join(more)}" if more else "") +
-                          (f". Not compared: {', '.join(got['varies'] + got['rounded'])}" if got["varies"] + got["rounded"] else ""))
+        acts = lambda cases: [c for c in cases if suites.matches(c, d["touches"])]
+        if not acts(got["same"]):
+            if left := acts(got["rounded"]):
+                return no, f"it acts in {', '.join(left)}, where the engine prints rounded numbers"
+            if left := acts(got["crowded"]):
+                k, n = (sum(got["crowded"][c][i] for c in left) for i in (0, 1))
+                return no, f"it acts only where requests run together, and there not even equal settings have to give equal bits. {k} of {n} replies had the control's tokens, no prompts were mixed"
+            return no, "no case ran in which it acts"
+        return "PROVEN", (f"{len(got['same'])} case{'s' * (len(got['same']) != 1)} equal" + (f", in one start with {', '.join(more)}" if more else "") +
+                          (f". Rounded numbers in {', '.join(got['rounded'])}" if got["rounded"] else ""))
 
     # ---- speed ----
     def blocks_of(self, arms) -> list:
@@ -415,15 +438,16 @@ def grid(rows: list) -> str:
 def strict_table(res: Result) -> str:
     run, s = res.run, res.state.get("strict") or {"controls": {}, "stop": ""}
     out = [f"{run['matrix']}  preset {run['profile']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}",
-           "No speed. PROVEN: every token id and every likelihood is the same number as with the knob off. This holds for the cases that ran.", ""]
+           "No speed. PROVEN: every likelihood that was read and every token id that was written is the same as with the knob off, for one request at a time.",
+           "This holds for the cases that ran. While writing only the token ids are compared: a last digit that changes no token is not seen there.", ""]
     pairs = [(k, res.off_off(k)) for k, ids in s["controls"].items() if len(ids) > 1]
     if not pairs:
         out.append("off against off: not run yet")
     for k, why in pairs:
-        first = res.against(k, s["controls"][k][0])
+        second = res.against(k, s["controls"][k][1])
         base = next((d["base_env"] for d in run["arms"].values() if d["group"] == k), {})
-        out.append(f"off against off{''.join(f' {n}={v}' for n, v in base.items())}: " + (f"DIFFERENT, {why}" if why else f"equal in {len(first['same'] + first['rounded'])} cases" + (
-            f", requests that run together vary: {', '.join(first['varies'])}" if first["varies"] else "")))
+        out.append(f"off against off{''.join(f' {n}={v}' for n, v in base.items())}: " + (f"DIFFERENT, {why}" if why else f"equal in {len(second['same'] + second['rounded'])} cases" + (
+            f". Requests that run together: {sum(k for k, _ in second['crowded'].values())} of {sum(n for _, n in second['crowded'].values())} replies the same" if second["crowded"] else "")))
     decided = {a: res.decision(a) for a in run["arms"]}
     out += ["", *(f"  {a:<{max(map(len, run['arms']))}}  {w:<12}  {' '.join(f'{k}={v}' for k, v in run['arms'][a]['env'].items())}\n"
                   f"  {'':<{max(map(len, run['arms']))}}  {'':<12}  {why}" for a, (w, why) in decided.items()), ""]

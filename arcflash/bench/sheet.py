@@ -1,7 +1,8 @@
 """The page for the owner's decision: one row per knob, in plain words. Takes any number of result folders, finished or not. Reads only.
 
 A row is a set of knobs that were switched together. When several values of it were measured, the best one makes the row and the others are named. Two runs of
-the same value: the newer one with a measurement counts. Runs of the matrices strict and ablation and of ab.py stop add their result to the rows of the others."""
+the same value: the newer one with a measurement counts. Runs of the matrices strict and ablation and of ab.py stop add their result to the rows of the others.
+A result of the strict matrix counts for the engine it ran on and for exactly the knobs that were switched there."""
 from __future__ import annotations
 
 import glob
@@ -108,8 +109,10 @@ def quality(res, arm: str) -> list:
     if burst:
         wrong = sum(len(r["wrong"]) for r in burst)
         out.append(("bad" if wrong else "ok", f"many requests at once: {sum(r['right'] for r in burst)} of {sum(r['asked'] for r in burst)} have their own code word" + (f", {wrong} WRONG" if wrong else "")))
-    out += [("ok" if abs(r["shift"]) <= report.SCORE_LIMIT else "bad", f"likelihood of a {size(int(r['case'].split('/')[1]))} prompt read with pauses " + (f"{r['shift']:+.5f}" if r["shift"] else "unchanged"))
-            for r, _ in res.talks(arm) if "shift" in r]
+    out += [("ok" if abs(r["shift"]) <= res.pause_limit(ref) else "bad", f"likelihood of a {size(int(r['case'].split('/')[1]))} prompt read with pauses " + (f"{r['shift']:+.5f}" if r["shift"] else "unchanged"))
+            for r, ref in res.talks(arm) if "shift" in r]
+    if why := res.unclear(arm):
+        out.append(("open", why))
     why = res.state["failed"].get(arm) or res.check_failure(arm)
     if why and not any(k == "bad" for k, _ in out):
         out.insert(0, ("bad", why))
@@ -138,6 +141,12 @@ def answers(d: dict) -> str:
     return "; ".join(f"{CLASS.get(k, k)} ({k})" for k in kinds)
 
 
+def bits(proof: tuple) -> tuple[str, str]:
+    """One entry of quality for a result of the strict matrix"""
+    word, why = proof
+    return {"PROVEN": "ok", "DIFFERENT": "bad"}.get(word, "open"), {"PROVEN": f"PROVEN: the same numbers with it on and off{why and ', ' + why}", "DIFFERENT": f"DIFFERENT bits: {why}"}.get(word, f"bits not compared: {why}")
+
+
 def advice(word: str, why: str, d: dict, proof, low: float | None, moved: list) -> tuple[str, str]:
     """The verdict of a run as something to do. moved: the changes of speed that count"""
     better, worse = "faster" if max(moved, default=0) > 0 else "more free memory", "slower" if min(moved, default=0) < 0 else "less free memory"
@@ -156,7 +165,7 @@ def advice(word: str, why: str, d: dict, proof, low: float | None, moved: list) 
     if word == "KEEP":
         if not d["same_bits"]:
             return "YOUR DECISION", f"{better}, and it passed its quality checks, but it can change answers"
-        return "TURN ON", f"{better}, " + ("every bit proven equal" if proof and proof[0] == "PROVEN" else "same tokens. Not proven bit by bit" + (f": {proof[1]}" if proof else ", ab.py run strict does that"))
+        return "TURN ON", f"{better}, " + ("proven to give the same numbers" if proof and proof[0] == "PROVEN" else "same tokens. Not proven bit by bit" + (f": {proof[1]}" if proof else ", ab.py run strict does that"))
     if word == "OPEN":
         return "MEASURE AGAIN", ("the machine was disturbed during the run" if why.startswith("disturbed") else f"{better}, but a quality check is missing" if d.get("untested") and moved else
                                  "the machine varied too much, --blocks 2 tells more" if "cannot tell" in why or "perhaps worse" in why else why)
@@ -180,6 +189,7 @@ class Folders:
                         self.stops.append((json.load(f), json.load(g), p))
                     continue
                 r = report.Result(p)
+                _ = r.run["started"], r.run["engine"]
                 if not r.run["arms"]:
                     self.notes.append(f"{p}: one visit without a comparison, no row")
                 else:
@@ -196,19 +206,28 @@ class Folders:
     def fake(self) -> bool:
         return any(v.get("device") == "FAKE" for r in self.every for v in r.visits.values()) or any(d.get("device") == "FAKE" for _, d, _ in self.stops)
 
-    def proof(self, env: dict) -> tuple | None:
-        """What a strict run says about these settings: (word, reason)"""
-        arms = [({**d["base_env"], **d["env"]}, r, a) for r in reversed(self.strict) for a, d in r.run["arms"].items()]
-        for e, r, a in arms:
-            if e == env:
-                return r.decision(a)
-        for e, r, a in arms:
-            if env.items() <= e.items():
+    def proof(self, own: dict, base: dict, engine: str) -> tuple | None:
+        """(word, reason) of the strict runs for `own` switched on top of `base` in this engine. A run that was cut short hides no earlier result."""
+        words, found = lambda env: " ".join(f"{k}={v}" for k, v in env.items()), []
+        for r in reversed(self.strict):
+            for a, d in r.run["arms"].items():
+                if not own.items() <= d["env"].items():             # what its control had on too is not judged by it
+                    continue
                 word, why = r.decision(a)
-                return word, f"together with {' '.join(f'{k}={v}' for k, v in e.items() if k not in env)}" + (f", {why}" if word != "PROVEN" else "")
-        if len(env) > 1 and all(self.proof({k: v}) and self.proof({k: v})[0] == "PROVEN" for k, v in env.items()):
-            return "PROVEN", "each knob on its own"
-        return None
+                more = {k: v for k, v in d["env"].items() if k not in own}
+                other = {k: v for k, v in {**d["base_env"], **base}.items() if (k in base) != (k in d["base_env"]) or d["base_env"][k] != base[k]}
+                if word == "PROVEN":
+                    why = ", ".join([f"together with {words(more)}"] * bool(more) + [f"on top of {words(d['base_env']) or 'nothing else'}"] * bool(other))
+                elif word == "DIFFERENT" and more:
+                    word, why = "NOT COMPARED", f"other bits together with {words(more)}, which of them does it is not known"
+                if r.run["engine"] != engine and word != "NOT COMPARED":
+                    word, why = "NOT COMPARED", f"{word} only in another build of the engine ({r.run['engine']})"
+                found.append((word == "NOT COMPARED", bool(more), bool(other), len(found), word, why))
+        if found and not (best := min(found))[0]:
+            return best[4:]
+        if len(own) > 1 and all((p := self.proof({k: v}, base, engine)) and p[0] == "PROVEN" for k, v in own.items()):
+            return "NOT COMPARED", "each knob on its own is PROVEN, together they did not run"
+        return min(found)[4:] if found else None
 
 
 ORDER = ("KEEP", "NEEDED", "MIXED", "PASSED", "OPEN", "NO GAIN", "NO EFFECT", "HURTS", "DROP", "FAILED")
@@ -237,13 +256,12 @@ def rows(f: Folders, matrices: list) -> list:
         got.sort(key=lambda x: (ORDER.index(w) if (w := x[0].decision(x[1])[0]) in ORDER else 4, -max(x[4], default=0)))
         r, a, d, lines, moved = got[0]
         word, why = r.decision(a)
-        proof = f.proof({**d["base_env"], **d["env"]}) or f.proof(d["env"]) if d["same_bits"] and not ablation else None
+        proof = f.proof(d["env"], d["base_env"], r.run["engine"]) if d["same_bits"] and not ablation else None
         mem, low = memory(r, a)
         tips = advice(word, why, d, proof, low, moved)
         good = quality(r, a)
         if proof:
-            good.insert(0, ({"PROVEN": "ok", "DIFFERENT": "bad"}.get(proof[0], "open"),
-                            {"PROVEN": "every bit PROVEN equal", "DIFFERENT": "DIFFERENT bits: "}.get(proof[0], "bits not compared: ") + ("" if proof[0] == "PROVEN" else proof[1])))
+            good.insert(0, bits(proof))
         others = [f"{words(x[2]['env'])} {WORDS.get(w := x[0].decision(x[1])[0], w)}" + (f" ({max(x[4], key=abs):+.1f}%)" if x[4] else "") for x in got[1:]]
         row = {"knob": ("without " + ", ".join(names) if ablation else words(d["env"])), "on": words(d["base_env"]), "others": others, "what": what(d), "answers": answers(d),
                "speed": lines or ["not measured, a check failed first" if word == "FAILED" else "not measured yet"], "quality": good or [("open", "not tested")], "memory": mem, "advice": tips[0], "why": tips[1], "gain": max(moved, default=0.0),
@@ -261,9 +279,8 @@ def rows(f: Folders, matrices: list) -> list:
             if set(d["env"]) <= seen:
                 continue
             seen |= set(d["env"])
-            word, why = r.decision(a)
-            out.append({"knob": words(d["env"]), "on": words(d["base_env"]), "others": [], "what": what(d), "answers": answers(d), "speed": ["not measured yet"],
-                        "quality": [({"PROVEN": "ok", "DIFFERENT": "bad"}.get(word, "open"), {"PROVEN": "every bit PROVEN equal", "DIFFERENT": f"DIFFERENT bits: {why}"}.get(word, f"bits not compared: {why}"))],
+            word, why = proof = f.proof(d["env"], d["base_env"], r.run["engine"])
+            out.append({"knob": words(d["env"]), "on": words(d["base_env"]), "others": [], "what": what(d), "answers": answers(d), "speed": ["not measured yet"], "quality": [bits(proof)],
                         "memory": "", "advice": "DO NOT USE" if word == "DIFFERENT" else "NOT MEASURED YET", "why": "it must not change any bit, but it does" if word == "DIFFERENT" else "",
                         "gain": 0.0, "whole": False, "names": set(d["env"]), "ablation": False})
     for run, d, _ in f.stops:

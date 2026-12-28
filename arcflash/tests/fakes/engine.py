@@ -6,7 +6,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   drift     relative change of all speeds per real second, from t0 on   effects    {"AF_X": {"prefill": 0.05, "decode": 0.02, "decode8": 0.1}}
   needs     {"AF_X": "AF_Y"}: X has no effect without Y                 refuse     ["AF_X"] answers every request with an error
   tokens    {"AF_X": 17} other tokens from number 17 on, 0.01: every 100th token is another one. "AF_X+AF_Y": only with both on
-  wobble    tokens differ between runs when several requests are active, "always": in every run
+  wobble    tokens differ between runs when several requests are active, "AF_X": only with X on, "always": in every run
   blind     ["AF_X"] loses one of the hidden codes                      nll        {"AF_X": 0.01} added to every likelihood
   crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20, "code": 75}        hang       the same, but it only stops answering
   cold      {"tokens": 30000, "by": -0.2}: slower until the engine has read this many prompt tokens
@@ -18,9 +18,9 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   yield     "AF_X" answers short requests between the chunks of a long prompt. Such a prompt gets {"paused": {"nll": 0.01, "tokens": 5}}: worse
             likelihoods, other tokens from number 5 on
   noise     1e-6: likelihoods that differ by this from run to run, while AF_STRICT_SUMS is off or, with "restless", always
-
+  by_start  1e-9: likelihoods that differ by this from one start to the next
   rounded   likelihoods without "digits", as older engines
-  deaf      code words are not repeated                                 no_vision  requests with pictures are refused
+  deaf      code words are not repeated                                 no_vision  true or "AF_X": requests with pictures are refused
   no_disk   true: no session files in spite of AF_SESSION_DISK=1
   disk      {"write": 0.05 real seconds for one file, "trust": true reads damaged files and answers from them, "leftovers": true keeps half written files,
              "stop": 143 ends with this code before everything is written, "silent": true reports no damage}
@@ -202,6 +202,7 @@ class Engine:
         self.pending, self.lanes, self.jobs = [], [], []
         self.coming = 0         # connections whose line has not been read yet
         self.store = set()
+        self.born = 1 + time.time_ns() // 1000 % 9973
         self.whole = {}         # the prompts read last, as a whole: key -> (what the reply begins with, their blocks). Theirs are all the blocks in store
         self.said = []          # (length, key) of the prompts answered last
         self.now = 0.0          # simulated seconds
@@ -265,10 +266,14 @@ class Engine:
             return d
         finally:
             with self.lock:
-                if d is not None and "prompt_ids" in d and not (d.get("images") and SIM.get("no_vision")):
+                if d is not None and "prompt_ids" in d and not self.refused(d):
                     d["request"] = self.queue(d, c)
                 self.coming -= 1
                 self.lock.notify_all()
+
+    def refused(self, d):
+        x = SIM.get("no_vision")
+        return d.get("images") and x and (x is True or self.on(x))
 
     def serve(self, c):
         with c:
@@ -279,7 +284,7 @@ class Engine:
                 self.send(c, self.command(d))
             elif "health" in d:
                 self.send(c, self.health())
-            elif d.get("images") and SIM.get("no_vision"):
+            elif self.refused(d):
                 self.send(c, {"error": "this model has no vision tower"})
             else:
                 self.finish(d["request"])
@@ -337,6 +342,7 @@ class Engine:
             add += SIM.get("paused", {}).get("nll", 0) if r.get("paused") else 0
             if x := SIM.get("noise") if SIM.get("restless") or not self.on("AF_STRICT_SUMS") else 0:
                 add += x * (1 + time.time_ns() % 97)
+            add += SIM.get("by_start", 0) * self.born
             nll = [round((i * 7919 % 1000) / 250 + add, 9) for i in range(len(d["ids"]) - 1)]
             return {"ok": True, **({} if SIM.get("rounded") else {"digits": 9}), "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": self.first_choices(d["ids"])}
         return no(f"unknown command {name}")
@@ -361,7 +367,8 @@ class Engine:
         salt = "".join(k for k, at in SIM.get("tokens", {}).items() if all(map(self.on, k.split("+"))) and (i >= at if at >= 1 else i % round(1 / at) == 1))
         if r.get("paused") and i >= SIM.get("paused", {}).get("tokens", 1 << 30):
             salt += "paused"
-        if SIM.get("wobble") == "always" or SIM.get("wobble") and len(self.lanes) > 1:
+        x = SIM.get("wobble")
+        if x == "always" or x and len(self.lanes) > 1 and (x is True or self.on(x)):
             salt += str(time.time_ns())
         return self.word(r["key"], i, salt)
 

@@ -587,10 +587,13 @@ class Runner:
                 self.say(f"  the engine was lost: {e}")
         return why
 
-    def part(self, arms: list):
-        """Arms that share a start. When it gives other bits, both halves run on their own, down to the single knob."""
+    def part(self, arms: list, asked=False, known=False) -> bool:
+        """Arms that share a start. When it gives other bits, both halves run on their own, down to the single knob. True if the bits are the same.
+        `asked`: the control ran again already and was the same. `known`: they do not have to run together, because it is clear that they differ."""
         names, visits = [a.name for a in arms], self.st["strict"]["visits"]
         v = next((v for v in visits if v["arms"] == names), None)
+        if v is None and known and len(arms) > 1:
+            return self.halves(arms, asked)
         if v is None:
             one = arms[0] if len(arms) == 1 else replace(arms[0], name="+".join(names), env={k: x for a in arms for k, x in a.env.items()})
             self.say(f"\n{one.name}: {' '.join(f'{k}={x}' for k, x in one.env.items())}")
@@ -601,15 +604,25 @@ class Runner:
         what, why = report.Result(self.out).bits(v)
         self.say(f"  {'equal, bit by bit' if what == 'same' else why}")
         if what == "same":
-            return
+            return True
+        if what == "changed" and not asked:
+            if "again" not in v:
+                self.say("  the control once more, before a knob is blamed")
+                rec = self.bits(arms[0], None)
+                v["again"] = None if isinstance(rec, str) else rec["id"]
+                self.save()
+            if other := report.Result(self.out).unsteady(v):
+                self.say(f"  the control gives other bits too, {other}")
+                return False                # one start differs from the next, so taking the arms apart would show nothing
+            asked = v["again"] is not None
         if len(arms) > 1:
-            for half in (arms[:len(arms) // 2], arms[len(arms) // 2:]):
-                self.part(half)
-        elif what == "changed" and "again" not in v:
-            self.say("  the control once more, before the knob is blamed")
-            rec = self.bits(arms[0], None)
-            v["again"] = None if isinstance(rec, str) else rec["id"]
-            self.save()
+            self.halves(arms, asked)
+        return False
+
+    def halves(self, arms: list, asked: bool) -> bool:
+        a, b = arms[:len(arms) // 2], arms[len(arms) // 2:]
+        self.part(b, asked, known=self.part(a, asked))
+        return False
 
     def run(self) -> str:
         """Returns "done" or "paused"."""
@@ -675,11 +688,17 @@ class Runner:
 # Plan
 # ----------------------------------------------------------------------------------------------------------------------
 def estimate_strict(arms: list) -> dict:
-    """Without taking a shared start apart, which needs up to two more starts for each halving."""
-    seconds, starts, visits, groups = 0.0, 0, 0, {}
+    """Without taking a shared start apart. "slow": the hours if the engine has half its speed with float sums in a fixed order. "worst": the most
+    starts that one knob with other bits costs, and the minutes of these."""
+    seconds, starts, visits, worst, groups = 0.0, 0, 0, (0, 0.0), {}
     for a in arms:
         groups.setdefault(a.group, []).append(a)
     switched = []
+
+    def search(n):
+        """Starts until the one of n arms is found in the worst place, see Runner.part"""
+        a, b = n // 2, n - n // 2
+        return 0 if n < 2 else 1 + max(search(a) + 1, search(b) or 1)
     for g in groups.values():
         shared = len({a.together or a.name for a in g if not a.runtime})
         begun = any(a.runtime for a in g) and g[0].start in switched
@@ -687,8 +706,12 @@ def estimate_strict(arms: list) -> dict:
         n = 2 + sum(a.runtime for a in g) + shared
         starts += shared + (not begun)
         visits += n
-        seconds += n * (sum(c.seconds for c in suites.expand(g[0].specs)) + STRICT_OVERHEAD)
-    return {"visits": visits, "starts": starts, "minutes": (seconds + starts * BOOT_SECONDS) / 60}
+        one = sum(c.seconds for c in suites.expand(g[0].specs)) + STRICT_OVERHEAD
+        seconds += n * one
+        for label in {a.together for a in g if a.together}:
+            more = 1 + search(sum(a.together == label for a in g))
+            worst = max(worst, (more, more * (one + BOOT_SECONDS) / 60))
+    return {"visits": visits, "starts": starts, "minutes": (seconds + starts * BOOT_SECONDS) / 60, "slow": (2 * seconds + starts * BOOT_SECONDS) / 60, "worst": worst}
 
 
 def estimate(m: mx.Matrix, arms: list) -> dict:
@@ -727,7 +750,10 @@ def show_plan(m: mx.Matrix, arms: list, skipped: list, engine: str) -> str:
         out.append(f"cases{'' if len(specs) == 1 else ' of ' + ', '.join(names)}: " + ", ".join(f"{c.name}{f' x{c.reps}' if c.reps > 1 else ''}" for c in suites.expand(list(s))))
     if m.strict:
         out += ["order: the control twice, then every arm once. Arms with the same start run together and are taken apart only if that start gives other bits",
-                f"{e['visits']} visits, {e['starts']} starts of the engine, about {e['minutes'] / 60:.1f} h (estimate from upstream's published speeds)"]
+                f"{e['visits']} visits, {e['starts']} starts of the engine, about {e['minutes'] / 60:.1f} h (estimate from upstream's published speeds)",
+                f"Nobody has measured how much slower the engine is with float sums in a fixed order. At half the speed it would be about {e['slow'] / 60:.1f} h"]
+        if e["worst"][0]:
+            out.append(f"One knob with other bits in a shared start costs up to {e['worst'][0]} more starts to find it, about {e['worst'][1]:.0f} minutes")
         return "\n".join(out)
     order = " ".join([BASE, *(x for a in arms[:3] for x in (a.name, a.name, BASE))]) + (" ..." if len(arms) > 3 else "")
     out += [f"order: {order}{f', {m.blocks} times' if m.blocks > 1 else ''}",
