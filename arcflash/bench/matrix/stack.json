@@ -1,0 +1,11 @@
+{
+ "name": "stack",
+ "about": "quality of the presets that turn on knobs which can change tokens",
+ "profile": "sprint",
+ "allow_memory_change": true,
+ "suites": ["quick", "exact", "needle 32768 131072", "score 65536 16384@3", "agree 1 8 2@65536"],
+ "arms": {
+  "turbo": {"env": {"AF_PROFILE": "turbo"}, "touches": ["*", "memory"], "about": "split pool"},
+  "max": {"env": {"AF_PROFILE": "max"}, "touches": ["*", "memory"], "about": "every recommended knob"}
+ }
+}

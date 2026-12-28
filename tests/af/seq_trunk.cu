@@ -4,6 +4,8 @@
 //   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes PAIRS_PER_STRIPE,STRIPES_PER_UNIT]
 //   EMU_WORKERS=1 tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- --w2-fq5 --quick --T 2303
 //   --quick: only A and the trunk, --sweep: more stripe and unit sizes
+//   --gather: the SMQA mixer starts with a collective on the main stream, as the history gather of AF_KV_SPLIT=2 does from the second
+//             chunk on, while the shortcut all-gather of its block may still be open on the RDMA stream. AF_RDMA_ORDER=0 shows the fault
 //
 // Model: six blocks that contain every transition of the hybrid pattern (GDP+dense, GDP without FFN, SMQA+MoE, GDP+MoE twice,
 // GDP+dense) with random FITQ2 weights, tensor-parallel shards as in the engine. The mixers are stand-ins that consume
@@ -27,7 +29,7 @@ using namespace nc;
 using namespace seqtest;
 
 static int g_rank = 0, g_ctl = -1;
-static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false;
+static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false, g_gather = false;
 
 static std::string swap_str(uint64_t mine, uint64_t& peer) {   // both sides write, then read: 8 bytes always fit
     if (write(g_ctl, &mine, 8) != 8 || read(g_ctl, &peer, 8) != 8) { std::printf("rank %d lost its peer\n", g_rank); std::exit(5); }
@@ -131,8 +133,14 @@ struct Scratch {
 
 // What each mixer saw, copied on its stream: projections (all rows), and the routing of the MoE blocks.
 struct Tap {
-    std::vector<Buf<bf16>> qkv, aux; std::vector<Buf<int32_t>> ids; Buf<bf16> wide, fin;
-    Tap(const ModelWeights& w, int B) : wide(size_t(B) * 3 * w.cfg.dim), fin(size_t(B) * w.cfg.dim) {
+    static constexpr size_t G = 200000;                                        // values of the gather
+    std::vector<Buf<bf16>> qkv, aux; std::vector<Buf<int32_t>> ids; Buf<bf16> wide, fin, g_in, g_out;
+    size_t gather_bad() const {
+        const auto v = g_out.get(); const auto a = rnd16(G, 900, 1.0f), b = rnd16(G, 901, 1.0f); size_t bad = 0;
+        for (size_t i = 0; i < G; ++i) bad += bits(v[i]) != bits(__float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i])));
+        return bad;
+    }
+    Tap(const ModelWeights& w, int B) : wide(size_t(B) * 3 * w.cfg.dim), fin(size_t(B) * w.cfg.dim), g_in(rnd16(G, 900u + g_rank, 1.0f)), g_out(G) {
         for (size_t i = 0; i < w.blocks.size(); ++i) { qkv.emplace_back(size_t(B) * 512); aux.emplace_back(size_t(B) * 32); ids.emplace_back(size_t(B) * 10); }
     }
 };
@@ -148,6 +156,7 @@ struct Rig {
             launch_linear(lt, sc.gate, b.gdp.wo, out, sc.dq, dqb, T, false, main);
             launch_linear(lt, sc.dec, m.mix_db[bi], out, nullptr, 0, T, true, main);
         } else {
+            if (g_gather && tap) launch_rdma_allreduce_bf16(ch, tap->g_in, tap->g_out, Tap::G, main);
             if (!pre) { launch_linear(lt, normed, b.smqa.wqkv, sc.gate, sc.dq, dqb, T, false, main); launch_linear(lt, normed, b.smqa.idx_wk_wproj, sc.kw, nullptr, 0, T, false, main); }
             if (tap) { CK(cudaMemcpyAsync(tap->qkv[bi], sc.gate, size_t(T) * sc.qkv * 2, cudaMemcpyDeviceToDevice, main)); CK(cudaMemcpyAsync(tap->aux[bi], sc.kw, size_t(T) * 32 * 2, cudaMemcpyDeviceToDevice, main)); }
             bf16* tmp = sc.inter.p;                                          // the SMQA scratch of the engine lies in moe_inter
@@ -278,6 +287,7 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                 check(g_rank, tag + " " + what + ": mixer projections, all rows", d.qkv.diff); check(g_rank, tag + " " + what + ": decay/beta and index keys", d.aux.diff);
                 check(g_rank, tag + " " + what + ": expert sets", d.route); check(g_rank, tag + " " + what + ": guard zones", sc.guards() + tap.wide.guard());
                 same_as_peer(tag + " " + what + ": final hidden", hash_of(s.fin));
+                if (g_gather) check(g_rank, tag + " " + what + ": the collective of the SMQA mixer", tap.gather_bad());
             };
             int pairs = 4, unit = 2; if (const char* s = std::getenv("SEQ_TEST_STRIPES")) if (std::sscanf(s, "%d,%d", &pairs, &unit) != 2) { std::printf("--stripes takes two numbers\n"); std::exit(2); }
             const Shot X = trunk(pairs, unit); exact(X, "stripes of " + std::to_string(512 * pairs) + ", units of " + std::to_string(unit));
@@ -304,7 +314,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--T") { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) Ts.push_back(std::atoi(t)); }
-        else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5; else if (a == "--quick") g_quick = true;
+        else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5; else if (a == "--quick") g_quick = true; else if (a == "--gather") g_gather = true;
     }
     if (Ts.empty()) Ts = {2048, 2049, 2303, 3333, 4096};
     std::string joined; for (int t : Ts) joined += (joined.empty() ? "" : ",") + std::to_string(t);
@@ -319,7 +329,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout); pid = fork();
         if (pid == 0) {
             setenv("SEQ_TEST_CHILD", (std::to_string(a[1]) + "," + std::to_string(b[1])).c_str(), 1); unsetenv("EMU_MANIFEST"); close(a[0]); close(b[0]);
-            std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick");
+            std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick"); if (g_gather) v.push_back("--gather");
             std::vector<char*> p; for (auto& s : v) p.push_back(s.data()); p.push_back(nullptr);
             execv("/proc/self/exe", p.data()); std::perror("execv"); _exit(1);
         }

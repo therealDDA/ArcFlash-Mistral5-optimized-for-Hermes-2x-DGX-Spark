@@ -165,6 +165,8 @@ void order_never_recorded(const char* what) { auto& s = S(); std::lock_guard<std
 void order_name_mem(const void* p, size_t n, const char* name) { auto& s = S(); std::lock_guard<std::mutex> l(s.mu); s.names[(u64)p] = {n, name}; }
 void order_name_stream(int& vid, const char* name) { auto& s = S(); std::lock_guard<std::mutex> l(s.mu); if (vid < 0) { vid = (int)s.last.size(); s.last.push_back(nullptr); s.host.resize(s.last.size()); } s.snames[vid] = name; }
 
+void order_mark(const char* text) { auto& s = S(); std::lock_guard<std::mutex> l(s.mu); if (s.trace) std::fprintf(s.trace, "{\"mark\":\"%s\",\"op\":%llu}\n", text, (unsigned long long)s.ops); }
+
 void order_summary() {
     auto& s = S(); std::lock_guard<std::mutex> l(s.mu); if (s.trace) std::fflush(s.trace);
     std::fprintf(stderr, "[gpuemu] order: %llu operations on %zu streams, %llu event waits, %llu unordered pairs\n", (unsigned long long)s.ops, s.last.size(), (unsigned long long)s.nwait, (unsigned long long)s.bad);

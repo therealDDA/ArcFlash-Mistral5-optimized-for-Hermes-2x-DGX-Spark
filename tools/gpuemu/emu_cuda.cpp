@@ -23,7 +23,7 @@
 using namespace emu;
 
 struct CUevent_st { std::shared_ptr<Op> op; CUgraph_st* cap = nullptr; std::vector<CUgraphNode_st*> cap_nodes; u32 flags = 0; bool from_capture = false; };
-struct Capture { CUgraph_st* g; CUstream_st* origin; std::map<CUstream_st*, std::vector<CUgraphNode_st*>> front; std::thread::id th; int mode; };
+struct Capture { CUgraph_st* g; CUstream_st* origin; std::map<CUstream_st*, std::vector<CUgraphNode_st*>> front; std::thread::id th; int mode; u64 id = 0; std::vector<cudaGraphEdgeData> edges; };
 struct CUstream_st { std::shared_ptr<Op> last; int dev = 0; bool nonblocking = false; int prio = 0; int id = 0; Capture* cap = nullptr; int vid = -1; };
 struct CUgraphNode_st {
     int type = cudaGraphNodeTypeEmpty; CUgraph_st* g = nullptr; std::vector<CUgraphNode_st*> deps;
@@ -67,7 +67,7 @@ CUstream_st* st(cudaStream_t s) {
 void finish(const std::shared_ptr<Op>& op);
 void exec_sync(const std::shared_ptr<Op>& op) {              // state is RUNNING
     op->t0 = now_ns();
-    if (op->grid) grid_run(op->grid); else if (op->fn) { foot_set_current(foot_of(op->ord)); op->fn(); foot_set_current(nullptr); }
+    if (op->grid) grid_run(op->grid); else if (op->fn) { foot_set_current(foot_of(op->ord)); op->fn(); op->fn = nullptr; foot_set_current(nullptr); }   // its code may be unloaded once the op is done (dlclose of NCCL)
     finish(op);
 }
 void start_async_locked(const std::shared_ptr<Op>& op);
@@ -375,6 +375,7 @@ cudaError_t cudaGetDevice(int* d) { rt(); *d = tl_dev; return cudaSuccess; }
 cudaError_t cudaSetDevice(int d) { rt(); if (d < 0 || d >= opt.devices) return fail(cudaErrorInvalidDevice, "device %d of %d (EMU_DEVICES)", d, opt.devices); tl_dev = d; return cudaSuccess; }
 void gpuemu_name(void* p, size_t n, const char* name) { rt(); if (opt.order) order_name_mem(p, n, name); }           // names in EMU_ORDER reports
 void gpuemu_name_stream(cudaStream_t s, const char* name) { rt(); if (opt.order) order_name_stream(st(s)->vid, name); }
+void gpuemu_mark(const char* text) { rt(); if (opt.order) order_mark(text); }
 void gpuemu_set_devices(int n) { rt(); if (n > opt.devices) opt.devices = std::min(n, 16); }
 cudaError_t cudaGetDeviceCount(int* n) { rt(); *n = opt.devices; return cudaSuccess; }
 cudaError_t cudaDeviceSynchronize(void) { rt(); if (capture_unsafe("cudaDeviceSynchronize")) return cudaErrorStreamCaptureUnsupported; wait_all(tl_dev); return cudaSuccess; }
@@ -505,7 +506,7 @@ cudaError_t cudaGraphCreate(cudaGraph_t* g, unsigned int) { rt(); *g = new CUgra
 cudaError_t cudaGraphDestroy(cudaGraph_t g) { free_graph(g); return cudaSuccess; }
 cudaError_t cudaStreamBeginCapture(cudaStream_t s_, cudaStreamCaptureMode mode) {
     rt(); CUstream_st* s = st(s_); if (!s_) return fail(cudaErrorInvalidValue, "capture on the NULL stream"); if (s->cap || tl_cap) return fail(cudaErrorIllegalState, "cudaStreamBeginCapture: already capturing");
-    s->cap = tl_cap = new Capture{new CUgraph_st(), s, {}, std::this_thread::get_id(), mode}; return cudaSuccess;
+    static std::atomic<u64> ids{0}; s->cap = tl_cap = new Capture{new CUgraph_st(), s, {}, std::this_thread::get_id(), mode, ++ids, {}}; return cudaSuccess;
 }
 cudaError_t cudaStreamEndCapture(cudaStream_t s, cudaGraph_t* g) {
     Capture* c = s ? s->cap : nullptr; if (!c || c->origin != s) return fail(cudaErrorIllegalState, "cudaStreamEndCapture");
@@ -513,6 +514,11 @@ cudaError_t cudaStreamEndCapture(cudaStream_t s, cudaGraph_t* g) {
     *g = c->g; delete c; tl_cap = nullptr; return cudaSuccess;
 }
 cudaError_t cudaStreamIsCapturing(cudaStream_t s_, cudaStreamCaptureStatus* v) { rt(); *v = st(s_)->cap ? cudaStreamCaptureStatusActive : cudaStreamCaptureStatusNone; return cudaSuccess; }
+cudaError_t cudaStreamGetCaptureInfo(cudaStream_t s_, cudaStreamCaptureStatus* v, unsigned long long* id, cudaGraph_t* g, const cudaGraphNode_t** d, const cudaGraphEdgeData** e, size_t* n) {
+    cudaStreamIsCapturing(s_, v); Capture* c = st(s_)->cap; if (id) *id = c ? c->id : 0; if (!c) { if (n) *n = 0; return cudaSuccess; }
+    auto& f = c->front[st(s_)]; std::sort(f.begin(), f.end()); f.erase(std::unique(f.begin(), f.end()), f.end());
+    c->edges.assign(f.size(), cudaGraphEdgeData{}); if (g) *g = c->g; if (d) *d = f.data(); if (e) *e = c->edges.data(); if (n) *n = f.size(); return cudaSuccess;
+}
 cudaError_t cudaGraphInstantiate(cudaGraphExec_t* e, cudaGraph_t g, unsigned long long) { rt(); *e = new CUgraphExec_st{clone_graph(g), nullptr, tl_dev}; return cudaSuccess; }
 cudaError_t cudaGraphExecDestroy(cudaGraphExec_t e) { wait_op(e->last); free_graph(e->g); delete e; return cudaSuccess; }
 cudaError_t cudaGraphLaunch(cudaGraphExec_t e, cudaStream_t s_) {
@@ -553,6 +559,10 @@ cudaError_t cudaGraphConditionalHandleCreate(cudaGraphConditionalHandle* h, cuda
     std::lock_guard<std::mutex> l(g_cond_mu); u64 id = g_next_handle++; auto* c = new CondVal(); c->def = def; c->v = def; c->assign = flags & cudaGraphCondAssignDefault; g_cond[id] = c; g->handles.push_back(id); *h = id; return cudaSuccess;
 }
 cudaError_t cudaGraphGetNodes(cudaGraph_t g, cudaGraphNode_t* v, size_t* n) { if (v) for (size_t i = 0; i < *n && i < g->nodes.size(); i++) v[i] = g->nodes[i]; *n = g->nodes.size(); return cudaSuccess; }
+cudaError_t cudaGraphNodeGetDependencies(cudaGraphNode_t x, cudaGraphNode_t* v, cudaGraphEdgeData* e, size_t* n) {
+    if (v) for (size_t i = 0; i < *n; i++) { v[i] = i < x->deps.size() ? x->deps[i] : nullptr; if (e) e[i] = {}; }
+    *n = v ? std::min(*n, x->deps.size()) : x->deps.size(); return cudaSuccess;
+}
 cudaError_t cudaGraphNodeGetType(cudaGraphNode_t n, cudaGraphNodeType* t) { *t = (cudaGraphNodeType)n->type; return cudaSuccess; }
 cudaError_t cudaGraphKernelNodeGetParams(cudaGraphNode_t n, cudaKernelNodeParams* p) {
     if (n->type != cudaGraphNodeTypeKernel) return fail(cudaErrorInvalidValue, "cudaGraphKernelNodeGetParams");

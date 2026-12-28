@@ -8,10 +8,18 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "af_page_plan.h"
+#include "af_sched_policy.h"
+#include "af_upload_ring.h"
+#include "af_kv_split.cuh"
+#include "af_trunk_plan.h" // [AF]
 #include "af_seq_trunk.h"   // [AF:SEQ_TRUNK] [/AF]
+#include "af_mem.h"           // [AF:MEM]
+#include "af_scratch_arena.h" // [/AF]
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -19,6 +27,10 @@
 #include "nc_tp.h"
 #include "nc_types.h"
 #include "nc_vision.h"
+// [AF:ADMIN]
+#include "af_admin.h"
+#include "af_pair.h"
+// [/AF]
 
 namespace nc {
 
@@ -35,6 +47,7 @@ struct GenerationStats {
     int copy_len_acc[4]      = {0, 0, 0, 0};
     double prefill_ms        = 0.0;
     double decode_ms         = 0.0;
+    std::string error;       // [AF:ADMIT] why a request ended without a full reply, empty if it did not [/AF]
     double prefill_tok_s() const {
         int uncached = prompt_tokens - cached_tokens;
         int eff = (uncached > 0) ? uncached : prompt_tokens;
@@ -58,6 +71,14 @@ struct EngineMetricsSnapshot {
     int kv_used_pages                = 0;
     int kv_total_pages               = 0;
     bool kv_paged                    = false;
+    // [AF:AF_KV_SPLIT]
+    int kv_page_tokens               = KV_PAGE_TOKENS; // sequence tokens per page of kv_used_pages and kv_total_pages
+    int kv_split                     = 0;
+    uint64_t kvs_gathers             = 0;              // history gathers since startup, one per SMQA layer call
+    uint64_t kvs_gathers_ahead       = 0;              // of those, started behind the GDP block before
+    uint64_t kvs_messages            = 0;
+    uint64_t kvs_bundles             = 0;
+    // [/AF]
     uint64_t prompt_tokens_total     = 0;
     uint64_t cached_tokens_total     = 0;
     uint64_t generation_tokens_total = 0;
@@ -75,7 +96,10 @@ struct SpecLane {
     int start_pos = 0; // slot starting position (cur_pos for trunk, mtp_pos for MTP)
 };
 
+struct AfParkedReply; // [AF:PARK] engine.cu [/AF]
+
 struct ConcurrentRequest {
+    std::shared_ptr<AfScoreSink> af_score;  // [AF:SCORE] set for a score request, filled in chunk by chunk [/AF]
     ToolHeader tool_header;
     ThinkBudget think_budget;
     std::vector<int> prompt_ids;
@@ -85,6 +109,17 @@ struct ConcurrentRequest {
     std::function<bool(int)> on_token;
     std::function<void(const GenerationStats&)> on_done;
     int cache_before_suffix = 0;  // Transient assistant prefix, still part of prompt_ids.
+    // [AF:SESS]
+    std::function<bool()> cancelled;  // AF_CANCEL_PROBE: true when the client has left. Called by the scheduler thread.
+    struct AfQueued {                 // filled in by the engine
+        uint64_t id = 0, match_epoch = UINT64_MAX;
+        int match_idx = -1, match_len = 0;
+        std::chrono::steady_clock::time_point since;
+        GenerationStats stats;        // of a request that ends in the queue
+        int generated = 0;            // AF_PARK: reply tokens sent before it had to give way
+        std::shared_ptr<AfParkedReply> parked;
+    } af_q;
+    // [/AF]
 };
 
 class NemoChonkEngine {
@@ -109,6 +144,10 @@ public:
     // Multi-slot continuous-batching server API (thread-safe enqueue + single-GPU-thread scheduler loop)
     void enqueue_request(ConcurrentRequest req);
     void run_concurrent_scheduler(std::atomic<bool>& stop_flag);
+    // [AF:GRACEFUL_STOP] both can be called from any thread
+    void af_request_stop(std::atomic<bool>& stop_flag);  // run_concurrent_scheduler() ends its sessions and returns
+    bool af_drain(double seconds);                       // refuse new requests, wait until none is running
+    // [/AF]
     // TP worker follower loop (ranks 1..tp_world-1)
     void run_tp_worker_loop();
     int tp_world() const { return tp_.world(); }
@@ -117,6 +156,12 @@ public:
     int max_slots() const { return static_cast<int>(slots_.size()); }
     int active_sessions() const { return active_sessions_.load(std::memory_order_relaxed); }
     EngineMetricsSnapshot metrics_snapshot() const;
+    // [AF:ADMIN] src/af/af_admin_engine.cu, callable from any thread
+    std::string af_admin(const std::string& line);  // one {"af":...} line, returns the reply line
+    std::string af_health_fields() const;           // JSON fields with a leading comma, or "" with AF_HEALTH=0
+    bool af_has_vision() const;
+    bool af_wait_idle(double seconds);              // true when no request is active or queued
+    // [/AF]
 
     // Expose low-level forward pass for testing / verification
     // Runs main 40-block trunk for tokens[0..T-1] on `slot_idx` starting at slots_[slot_idx].cur_pos.
@@ -206,12 +251,65 @@ public:
         int total_rows,
         bool allow_graph = true);
 
+    // [AF:AF_DECODE] src/af/af_decode.cu
+    int32_t af_multi_graph_flags() const;
+    bool af_prewarm_step();
+    void af_mtp_catchup(const SpecLane* lanes, int num_lanes, int total_rows, const int32_t* toks, const int32_t* src);
+    // [/AF]
+
     const DeviceProfile& device() const { return device_; }
     const ModelWeights& weights() const { return weights_; }
 
 private:
     void allocate_scratchpads();
     void free_scratchpads();
+    // [AF:AF_KV_SPLIT] defined in src/af/af_kv_split.cu
+    bool   kvs_configure(const RuntimeConfig& rt);                  // knobs, rank agreement, refusals. Before the pool is allocated
+    void   kvs_use_caller_scratch();                                // after kvs_configure(), before the pool: kvs_attach() will supply the scratch
+    size_t kvs_scratch_need() const;                                // bytes of a caller supplied gather scratch (0 with the split off)
+    bool   kvs_attach(void* scratch, size_t scratch_bytes);         // after the scratchpads. The arguments are unused for "own"
+    void   kvs_release();
+    void   kvs_gather(int layer, const KvsLanes& ln, const int* slots, cudaStream_t stream);
+    void   kvs_prelaunch(int layer, int slot, int start, int rows); // gather on rdma_stream_ behind the block before the layer
+    void   kvs_gather_on_rdma_stream(int layer, int slot, int start, int rows); // the same without looking at the knob, see af_kv_split.cuh
+    void   kvs_wait_open_collective();
+    KvsLayer kvs_layer(int layer, int slot, int start, int rows);   // history ready on main_stream_, returns what the kernels need
+    bool   kvs_lanes_fit(const SpecLane* lanes, int num_lanes) const;
+    void   kvs_lanes(int layer, const SpecLane* lanes, SmqaLaneBatch& idx_batch, SmqaLaneBatch& kv_batch);
+    void   kvs_unsupported(const char* path) const;                 // aborts when the split is on
+    // [/AF]
+    // [AF:MEM] scratch arena and its debug modes, src/af/mem_arena.cu
+    std::string af_arena_refusal() const;                   // why the arena table does not fit this configuration, or ""
+    bool        af_arena_wanted() const;                    // valid once the weights are loaded, before the arena exists
+    bool        af_arena_begin();                           // true: the buffers of af_arena.def go into the arena
+    void        af_arena_add(AfBuf b, size_t bytes);
+    void        af_arena_commit(const std::function<void*(size_t)>& alloc);
+    // May a RUNTIME switch that needs `feature` (AF_AR_EARLY, AF_AR_PAUSE) be used now? Always without the arena
+    bool        af_arena_allows(uint32_t feature) const { return !af_sa_on_ || (af_sa_.features() & feature) == feature; }
+    size_t      af_vision_work_bytes() const;               // work buffers of the largest image, 0 without a tower on this rank
+    // memory plan, src/af/mem_report.cu
+    void        af_mem_mark(const char* when);              // AF_MEM_REPORT: remembers MemAvailable
+    void        af_mem_begin(const RuntimeConfig& rt);
+    bool        af_mem_admit(const RuntimeConfig& rt, const ModelConfig& cfg, const std::vector<AfTensorSize>& tensors);
+    bool        af_mem_exchange(int64_t mine, int64_t& peer);
+    int         af_shadow_step(int i);
+    size_t      af_shadow_avail(size_t avail) const;        // memory the optional shadows may use, from MemAvailable
+    void        af_mem_note(const char* id, uint64_t bytes);  // memory that only its owner knows, for the report
+    void        af_mem_report(const char* when);
+    void        af_mem_request();
+    // vision tower, src/af/mem_vision.cu
+    void        af_vision_bind();
+    bool        af_vision_worker(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+    bool        af_vision_reply();
+    void        af_request_start();
+    AfPhase     af_mixer_phase(bool gdp, bool precomputed, bool before_attention, bool moe_block) const;
+    void        af_phase(AfPhase ph, int rows) { if (af_dbg_ != 0) af_phase_enter(ph, rows); }
+    void        af_phase_enter(AfPhase ph, int rows);
+    void        af_phase_attention(int rows);
+    // For run_seq_trunk: QE replaces EMB, then per block one call before it starts any work and one behind the launch of its mixer
+    void        af_phase_seq(int block, bool mixer_launched, int rows, bool hist_early = false);
+    std::string af_phase_counts() const;
+    // [/AF]
     void prepare_prefill_dense_weights();
 
     // Round 3 Bet 1B helper: dispatches cuBLASLt MXFP8 (with optional pre-quantized X_fp8/X_sf_lt)
@@ -293,7 +391,8 @@ private:
         const __nv_bfloat16* shortcut_normed,
         int T,
         cudaStream_t stream,
-        bool* out_deferred_og10 = nullptr);
+        bool* out_deferred_og10 = nullptr,
+        size_t wdq_off = 0); // [AF:MOE_EARLY] where routed_down is expanded in w_dequant
 
     void run_routed_moe_pre_ar_sharded_post(
         const MoeLayerWeights& moe,
@@ -430,6 +529,11 @@ private:
     void flush_gdp_pending(int slot_idx);
     void tp_sync_slot_table(int slot_idx, int from_page, cudaStream_t stream);
     void reset_slot_state(int slot_idx);
+    // [AF:ADMIN]
+    void af_run_admin();                                                                      // scheduler thread, no request active
+    bool af_worker_command(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);      // true when it was one of ours
+    void af_score_rows(ConcurrentRequest& req, int pos, int row0, int n);
+    // [/AF]
 
     // Round 7 Frontier 1: Dynamic Paged KV + Cross-Slot Global Prefix Pool helpers
     bool ensure_slot_kv_pages(int slot_idx, int needed_tokens, cudaStream_t stream);
@@ -439,8 +543,26 @@ private:
     void publish_global_prefix(int slot_idx, const std::vector<int>& toks,
                                const std::vector<ImageSpanKey>& img_spans,
                                const __nv_bfloat16* d_last_hidden, bool mtp_valid,
-                               bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream);
+                               bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream,
+                               PrefixKind af_kind = PrefixKind::PLAIN);
+    // [AF:SESS] src/af/af_session.cu
+    PoolView af_pool_view() const;
+    std::vector<PrefixView> af_prefix_views(bool find_superseded = true) const;
+    bool af_make_room(int want);                    // frees pages until `want` are free, or evicts nothing and returns false
+    bool af_evict_one();
+    int  af_prefix_target() const;                  // entry a new prefix goes to, -1 if all are pinned
+    bool af_tail_shared(int slot, int pos) const;   // is the page of row pos - 1 shared?
+    bool af_admit_front(int active_sessions, int owed_pages, std::vector<ConcurrentRequest>& ended);
+    void af_match_prefix(ConcurrentRequest& req) const;  // engine.cu
+    void af_wide_swap(int row0, int rows, bool back);    // rows of wide_streams to or from cursor_wide_streams, on both ranks
+    void af_end_queue(const char* why, std::vector<ConcurrentRequest>& ended);  // caller holds queue_mu_
+    static AdmitLimits af_admit_limits(const KvPagePool& pool, int max_seq_len);
+    // [/AF]
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
+    // [AF:ORDERED_UPLOAD] host to device copy in main_stream_ order. upstream_async picks the upstream call for knob value 0.
+    void af_upload(void* d_dst, const void* h_src, size_t bytes, bool upstream_async = true);
+    // [/AF]
+    void af_launch_graph(cudaGraphExec_t graph); // [AF:RDMA_ORDER] on main_stream_; its collectives take their turn on the channel [/AF]
 
     DeviceProfile device_;
     TpCommunicator tp_;
@@ -451,7 +573,12 @@ private:
     std::vector<SequenceState> slots_;
     bool paged_kv_enabled_ = false;
     KvPagePool kv_pool_;
+    AfUploadRing af_ring_; // [AF:ORDERED_UPLOAD] used by the thread that issues the GPU work [/AF]
+    KvsState kvs_; // [AF:AF_KV_SPLIT] [/AF]
     std::vector<PrefixCheckpoint> global_prefixes_;
+    uint64_t af_prefix_epoch_ = 0; // [AF:ADMIT] counts changes of global_prefixes_ [/AF]
+    uint64_t af_request_seq_  = 0; // [AF:ADMIT] guarded by queue_mu_ [/AF]
+    bool af_draining_ = false, af_closed_ = false; // [AF:GRACEFUL_STOP] guarded by queue_mu_ [/AF]
     bool mtp_cache_only_graph_enabled_ = true;
     bool tp4_trunk_graph_enabled_      = false;
     bool tp4_mtp_graph_enabled_        = false;
@@ -463,9 +590,13 @@ private:
     uint32_t rdma_l2pf_bytes_          = 0;
     int      pf_plan_ctas_             = 0;
     uint32_t pf_plan_kib_              = 4096;
+    bool     af_mtp_inputs_local_      = false; // [AF:AF_MTP_CATCHUP_NOBCAST] inputs are on every rank already
+    int32_t  af_prewarm_flags_         = -1;    // [AF:AF_GRAPH_PREWARM]
+    int      af_prewarm_next_          = 0;     // [AF:AF_GRAPH_PREWARM]
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;
+    AfAdminQueue af_admin_; // [AF:ADMIN] [/AF]
     std::deque<ConcurrentRequest> pending_queue_;
     std::atomic<int> active_sessions_{0};
     std::atomic<int> pending_requests_{0};
@@ -513,13 +644,20 @@ private:
     // Round 24 Bet 1: Dedicated decode Split-AR#1 events (safe across CUDA graphs & eager)
     cudaEvent_t dec_unpack_ev_        = nullptr;
     cudaEvent_t dec_mix_ar_ev_        = nullptr;
+    // [AF:AR_TRAIN] [AF:MOE_EARLY]
+    cudaEvent_t af_train_ev_[AF_TRAIN_MAX] = {};
+    cudaEvent_t af_moe_in_ev_         = nullptr;
+    // [/AF]
     cublasLtHandle_t lt_handle_    = nullptr;
 
     // Round 3 Prefill Dense controls (Track A shadow default ON; Track B MX8 default OFF!)
     int dense_prefill_mx8_mask_       = 0;
     int dense_prefill_fuse_mask_      = 0;
     uint32_t prefill_numeric_mode_tag_ = 0;
-    static constexpr uint32_t SEQ_MODE_TAG = 1u << 24;   // [AF:SEQ_TRUNK] set in prefill_numeric_mode_tag_ while the trunk is on
+    // [AF:KNOBS] Bits 21 to 31: the PREFILL_NUM knobs that are on. After init and after every knob change, on both ranks
+    static constexpr int AF_TAG_SHIFT = 32 - AF_PREFILL_TAG_BITS;
+    void af_update_mode_tag() { prefill_numeric_mode_tag_ = (prefill_numeric_mode_tag_ & ((1u << AF_TAG_SHIFT) - 1u)) | (af_prefill_num_bits() << AF_TAG_SHIFT); }
+    // [/AF]
     SeqTrunkWire seq_wire_;
     SeqTrunk     seq_trunk_;                             // [/AF]
 
@@ -690,11 +828,25 @@ private:
         int            vision_embed_cap    = 0;
         int*           vision_img_idx_buf  = nullptr; // [vision_img_idx_cap]
         int            vision_img_idx_cap  = 0;
+        uint8_t*       kvs_hist            = nullptr; // [AF:MEM] arena only: gather scratch of the split KV cache
+        uint8_t*       vision_work         = nullptr; // arena only: work buffers of the vision tower [/AF]
         std::vector<void*> allocs;
         std::vector<void*> host_allocs;
         size_t total_bytes           = 0;
     } scratch_;
     using Scratchpad = Scratch;
+
+    // [AF:MEM]
+    AfScratchArena af_sa_;
+    bool af_sa_on_    = false;                   // the arena holds the buffers of af_arena.def
+    int  af_dbg_      = 0;                       // debug modes, 0 = af_phase() does nothing
+    int  af_dbg_phase_ = -1;                     // phase entered last, -1 = unknown
+    uint64_t af_dbg_steps_[AF_PHASE_COUNT] = {};
+    AfMemItems af_mem_marks_, af_mem_shadows_, af_mem_notes_;
+    int      af_shadow_kinds_[3] = {0, 1, 2};
+    uint64_t af_shadow_cut_ = 0, af_shadow_mark_ = 0;
+    int      af_mem_requests_ = 0;
+    std::string af_vision_error_;               // why encode_vision_image() returned false [/AF]
 };
 
 } // namespace nc

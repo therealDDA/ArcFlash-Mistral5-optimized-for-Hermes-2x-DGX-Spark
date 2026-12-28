@@ -1,0 +1,67 @@
+# Copy this file to arcflash/local.sh on rank 0 and fill in the first two lines. Git ignores local.sh.
+# It is shell code that sets variables. arcflash/config.sh shows every value and where it came from.
+
+# Rank 1. ssh must work from here without a password: ssh user@host true
+AF_WORKER=user@spark-2
+
+# The checkpoint folder on this machine. Rank 1 uses the same path if it has the same files there, else it reads them over NFS.
+AF_MODEL_DIR="$HOME/models/NemoChonk-Flash-422B-FITQ2"
+
+# What to run: turbo (default), agents, sprint, quality, max or upstream. arcflash/switch.sh lists them.
+AF_PROFILE=turbo
+
+# --- everything below is optional -------------------------------------------------------------------------------------
+
+# HTTP address and port. Set API_KEY to require a key on every /v1/ request.
+#AF_HOST=0.0.0.0
+#AF_PORT=8888
+#API_KEY=choose-something-long
+
+# The checkpoint has another path on rank 1, or rank 1 must read over NFS (auto, local, nfs).
+#AF_WORKER_MODEL_DIR=/data/NemoChonk-Flash-422B-FITQ2
+#AF_WORKER_WEIGHTS=auto
+
+# Adapters are found by comparing the subnets of both nodes. Force the address of rank 0, or accept a single cable.
+#AF_MASTER_ADDR=192.0.2.1
+#AF_RAILS=1
+
+# Capacity, when a preset does not fit. One slot costs 0.07 GiB per rank, one prefix entry 0.03 GiB.
+#AF_SLOTS=8
+#AF_POOL_TOKENS=4194304
+#AF_PREFIX_ENTRIES=16
+
+# Clients have to ask for AF_MODEL_NAME. 0 answers a request for any model name, as upstream does.
+#AF_MODEL_CHECK=0
+
+# A python with numpy, pillow and mistral-common for the HTTP server. Default: .venv in this folder, then python3.
+#AF_PYTHON=$HOME/venv/bin/python
+
+# --- a second model on the same port ----------------------------------------------------------------------------------
+# arcflash/swap.sh NAME stops one model and starts the other, on this address and port. Clients only change the model name.
+# The values are an example for a DeepSeek recipe on TensorFold. Every one of them has to be CONFIRMED ON THE MACHINE, see the first block of
+# guide/CLUSTER_DAY.md. Commands run on this machine without a terminal, so sudo must not ask for a password.
+#AF_OTHER_NAME=deepseek
+#AF_OTHER_MODEL_ID=DeepSeek-V4.1-Flash-1214
+#AF_OTHER_HEALTH=http://127.0.0.1:8888/health
+#AF_OTHER_START='cd ~/ArcFlash-v150-final && PREPARE=0 ./start.sh'
+#AF_OTHER_STOP='cd ~/ArcFlash-v150-final && ./stop.sh'
+#AF_OTHER_CONTAINERS='dsv41-1017-exl3-tf dsv41-vision'
+#AF_OTHER_IMAGES=''                                # as docker ps shows them while it runs
+
+# Everything it needs to start: the start script and the folders with its weights, on this machine and on rank 1.
+#AF_OTHER_FILES="$HOME/ArcFlash-v150-final/start.sh:$HOME/.cache/dsv41-tensorfold"
+#AF_OTHER_WORKER_FILES="$HOME/.cache/dsv41-tensorfold"
+
+# If a unit, a timer or a watchdog starts it: how to pause that until the next boot (stop, never disable), and how to resume it. If the unit
+# itself runs the model, starting the unit is AF_OTHER_START and AF_OTHER_RELEASE stays empty.
+#AF_OTHER_HOLD='systemctl --user stop dsv41-tensorfold.service'
+#AF_OTHER_RELEASE=
+#AF_OTHER_TIMEOUT=1200
+
+# It answers, but does it run as it should? A command that ends with 0 then. This one looks for a line in the log of each rank.
+#AF_OTHER_CHECK='c="docker logs --since 1h dsv41-1017-exl3-tf 2>&1"; bash -c "$c" | grep CQSP-64 | grep -q "rank 0 stage ab" && ssh -n user@spark-2 "$c" | grep CQSP-64 | grep -q "rank 1 stage ab"'
+
+# "Do not stop it now": a command that ends with 0 while a benchmark runs on it, else with 1. It only sees programs on this machine.
+#AF_OTHER_BUSY='pgrep -fa "receiptbench|sparkmodelbench|llama-benchy"'
+# Seconds without any request before a model is stopped
+#AF_SWAP_QUIET=15

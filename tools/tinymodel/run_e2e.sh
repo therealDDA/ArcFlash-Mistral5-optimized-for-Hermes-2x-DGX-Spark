@@ -8,7 +8,7 @@
 #   tools/tinymodel/run_e2e.sh build ['EMU_RACE=1']                  build, and translate the kernels of earlier runs ("build" slot, no "emu" slot)
 #   tools/tinymodel/run_e2e.sh baseline                              upstream behaviour in two other schedules, compared with the default one
 #
-#   -s LIST  scenarios (default: these seven): chat,sampled,prefix,streams,boundary,long,chunks, and on request cold,cold2,copy,yield,mix8
+#   -s LIST  scenarios (default: these seven): chat,sampled,prefix,streams,boundary,long,chunks, and on request cold,cold2,wide,copy,yield,mix8
 #   -m NAME  model preset: small (default), medium, wide           -M 'ARGS' more arguments for make_tiny.py (gives a separate model)
 #   -e 'ARGS' more arguments for e2e.py run, for example '--scale 0.5 --slots 2'
 #   -w N     emulator threads per rank (default 4)                 -g GIB   free memory the engine believes in (default 110)

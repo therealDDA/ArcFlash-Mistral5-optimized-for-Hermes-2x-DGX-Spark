@@ -1,5 +1,7 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_kernels.cuh"
+#include "af_knobs.h"
+#include "af_moe.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <mutex>
+#include <stdexcept> // [AF] [/AF]
 
 namespace nc {
 
@@ -421,8 +424,10 @@ bool g_fitq_ws_ready = false;
 void ensure_fitq_workspaces_locked() {
     if (g_fitq_ws_ready) return;
     const size_t row_scale = static_cast<size_t>((std::max(4096, g_fitq_ws_max_rows) + 4095) / 4096);
+    const bool af_lazy = af(AF_FITQ_WS_LAZY) != 0; // [AF:AF_FITQ_WS_LAZY] only sets that a stream is bound to [/AF]
     for (int i = 0; i < FITQ_MAX_STREAMS; ++i) {
         auto& w = g_fitq_ws[i];
+        if (af_lazy && (!w.in_use || w.d_sk_arrive != nullptr)) continue; // [AF:AF_FITQ_WS_LAZY] [/AF]
         NC_CUDA_CHECK(cudaMalloc(&w.a8_q,          row_scale * (FITQ_A8_MAX_ELEMS / 4) * sizeof(uint32_t)));
         NC_CUDA_CHECK(cudaMalloc(&w.a8_scale,      row_scale * (FITQ_A8_MAX_ELEMS / 128) * sizeof(float)));
         NC_CUDA_CHECK(cudaMalloc(&w.a8_sum,        row_scale * 4096 * sizeof(float)));
@@ -441,7 +446,7 @@ void ensure_fitq_workspaces_locked() {
         NC_CUDA_CHECK(cudaMalloc(&w.d_sk_arrive,   512 * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMemset(w.d_sk_arrive, 0, 512 * sizeof(int32_t)));
     }
-    g_fitq_ws_ready = true;
+    g_fitq_ws_ready = !af_lazy; // [AF:AF_FITQ_WS_LAZY] true upstream [/AF]
 }
 
 FitqStreamWorkspace& get_fitq_ws(cudaStream_t stream) {
@@ -454,9 +459,18 @@ FitqStreamWorkspace& get_fitq_ws(cudaStream_t stream) {
         if (!g_fitq_ws[i].in_use) {
             g_fitq_ws[i].in_use = true;
             g_fitq_ws[i].bound_stream = stream;
+            // [AF:AF_FITQ_WS_LAZY] the engine binds its streams at startup, so this allocates only for a stream it does not know
+            if (!g_fitq_ws_ready) {
+                ensure_fitq_workspaces_locked();
+                std::printf("[fitq2] Workspace set %d allocated for a stream (%d rows).\n", i, g_fitq_ws_max_rows);
+            }
+            // [/AF]
             return g_fitq_ws[i];
         }
     }
+    // [AF:AF_FITQ_WS_LAZY] upstream shares set 0 with the stream that owns it, which corrupts both
+    if (!g_fitq_ws_ready) throw std::runtime_error("[fitq2] more streams than FITQ2 workspaces");
+    // [/AF]
     return g_fitq_ws[0];
 }
 
@@ -7959,6 +7973,20 @@ void dispatch_a8_imma_linear(
     const uint32_t* st = static_cast<const uint32_t*>(W.data);
     const int grid = W.N >> 4;
     const bool use_nw8 = (grid <= 96) && ((W.K >> 7) >= 8);
+    // [AF:AF_LMHEAD_M32] M > 16 only arrives here when af_lmhead_m32() is true
+    if constexpr (CODE == 3 && F32_OUT && !ACCUM_Y) {
+        if (M > 24) {
+            fitq_a8_imma_splitk_kernel<CODE, 4, 4, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            return;
+        }
+        if (M > 16) {
+            fitq_a8_imma_splitk_kernel<CODE, 4, 3, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            return;
+        }
+    }
+    // [/AF]
     if (M <= 8) {
         if (use_nw8) {
             fitq_a8_imma_splitk_kernel<CODE, 8, 1, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
@@ -8139,6 +8167,12 @@ void dispatch_fitq_prequant_prefill_bf16(
     #undef DISPATCH_PF
 }
 
+// [AF:AF_LMHEAD_M32] fq6 matrices without output rotation and with more than 96 N16 stripes: the target lm_head
+static bool af_lmhead_m32(const LinearWeight& W) {
+    return static_cast<int>(W.fitq_code) == 3 && W.fitq_rot_out <= 1 && (W.N >> 4) > 96 && af(AF_LMHEAD_M32) != 0;
+}
+// [/AF]
+
 template <bool F32_OUT>
 void launch_fitq_a8_decode_impl(
     const __nv_bfloat16* X,
@@ -8154,7 +8188,8 @@ void launch_fitq_a8_decode_impl(
     const size_t y_elem_bytes = F32_OUT ? sizeof(float) : sizeof(__nv_bfloat16);
 
     // Process up to 32 rows in a SINGLE weight pass (NM=1..4) for rot_out BF16 decode; 16 rows for F32/non-rot
-    const int row_step = (!F32_OUT && rot_out && (W.N >> 7) >= 1 && (W.N >> 7) <= 512) ? fitq_decode_max_m() : 16;
+    const int row_step = (!F32_OUT && rot_out && (W.N >> 7) >= 1 && (W.N >> 7) <= 512) ? fitq_decode_max_m()
+                       : ((F32_OUT && !accumulate_y && af_lmhead_m32(W)) ? 32 : 16); // [AF:AF_LMHEAD_M32] [/AF]
     for (int m0 = 0; m0 < M; m0 += row_step) {
         int mb = std::min(row_step, M - m0);
         const __nv_bfloat16* xm = X + static_cast<int64_t>(m0) * W.K;
@@ -8226,6 +8261,16 @@ void warmup_fitq_workspace() {
     ensure_optc_k128_smem_attr();
     ensure_optc_256x128_smem_attr();
 }
+
+// [AF:AF_FITQ_WS_LAZY]
+void bind_fitq_workspace(cudaStream_t stream) { (void)get_fitq_ws(stream); }
+int fitq_workspace_sets() {
+    std::lock_guard<std::mutex> lk(g_fitq_ws_mu);
+    int n = 0;
+    for (const auto& w : g_fitq_ws) n += w.d_sk_arrive != nullptr;
+    return n;
+}
+// [/AF]
 
 void launch_fitq_expand_optc_s8(
     const LinearWeight& W,
@@ -8441,6 +8486,8 @@ void launch_fitq_linear_f32_out(
     if (M <= 0 || W.N <= 0 || W.K <= 0) return;
     launch_fitq_a8_decode_impl<true>(X, W, Y_f32, M, false, stream);
 }
+
+const float* af_moe_inter_scale(cudaStream_t stream) { return get_fitq_ws(stream).d_inter_scale; } // [AF:AF_MOE_M128] tests [/AF]
 
 void get_fitq_a8_buffers(
     cudaStream_t stream,
@@ -9294,7 +9341,10 @@ void launch_moe_fitq2_latent(
             fitq_moe_hist_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, ws.d_exp_counts, total_slots);
             const bool m64 = g_fitq_moe_m64;
-            if (m64) {
+            // [AF:AF_MOE_M128] W1 and W2 share one chunk list, so both take 128 row tiles or neither does
+            const AfMoeM128Plan af128 = (m64 && use_og && g_fitq_moe_og10) ? af_moe_m128_plan(T, H, L) : AfMoeM128Plan{};
+            if (m64 && !af128) {
+            // [/AF]
                 fitq_moe_prefix_and_chunks_k128_kernel<6><<<1, 256, 0, stream>>>(
                     ws.d_exp_counts, ws.d_exp_offsets, ws.d_exp_cursor,
                     ws.d_chunks128, ws.d_num_chunks128, experts.num_experts);
@@ -9308,7 +9358,10 @@ void launch_moe_fitq2_latent(
                 topk_ids, topk_weights, ws.d_exp_cursor,
                 gather_idx_scratch, gather_wt_scratch, tok_to_slot, total_slots, TOP_K);
 
-            const int max_c128 = std::min(FITQ_MOE_MAX_CHUNKS, (total_slots >> (m64 ? 6 : 7)) + experts.num_experts);
+            // [AF:AF_MOE_M128] [AF:AF_MOE_CHUNK_BOUND] every chunk holds at least one slot, so total_slots is a bound as well
+            const int max_c_all = std::min(FITQ_MOE_MAX_CHUNKS, (total_slots >> ((m64 && !af128) ? 6 : 7)) + experts.num_experts);
+            const int max_c128  = (af(AF_MOE_CHUNK_BOUND) != 0) ? std::min(max_c_all, total_slots) : max_c_all;
+            // [/AF]
             static const bool env_m64_w1_ldsm = []() {
                 const char* e = std::getenv("NC_FITQ2_MOE_M64_W1_LDSM");
                 return e ? (std::atoi(e) != 0) : true;
@@ -9320,6 +9373,26 @@ void launch_moe_fitq2_latent(
             const bool use_m64_w1_ldsm = (g_fitq_moe_m64_w1_ldsm_ovr >= 0) ? (g_fitq_moe_m64_w1_ldsm_ovr != 0) : env_m64_w1_ldsm;
             const bool use_m64_w2_ldsm = (g_fitq_moe_m64_w2_ldsm_ovr >= 0) ? (g_fitq_moe_m64_w2_ldsm_ovr != 0) : env_m64_w2_ldsm;
             dim3 g_w1(H >> 7, max_c128);
+            // [AF:AF_MOE_M128] [AF:AF_MOE_EPI_FAST] [AF:AF_MOE_CHASE]
+            static_assert(sizeof(FitqChunkMeta) == sizeof(AfMoeChunk) && offsetof(FitqChunkMeta, pad) == offsetof(AfMoeChunk, pad));
+            const AfMoeArgs af_args{
+                ws.a8_q, ws.a8_scale, gather_idx_scratch, gather_wt_scratch,
+                reinterpret_cast<const AfMoeChunk*>(ws.d_chunks128), ws.d_num_chunks128,
+                experts.fitq_w1_streams, experts.fitq_w1_srow, experts.fitq_w1_sign_out, experts.fitq_w2_sign_in,
+                experts.fitq_w2_streams, experts.fitq_w2_srow, inter_i8, ws.d_inter_scale,
+                reinterpret_cast<uint8_t*>(o_grouped_scratch), H, L, clamp_scale, g_fitq_moe_m64_l2_mode, max_c128};
+            // d_chunks serves T <= 16 only, so it is free here
+            const AfMoeChase af_chase = af_moe_chase_plan(af128, total_slots, max_c128, ws.d_chunks, FITQ_MOE_MAX_CHUNKS * sizeof(FitqChunkMeta));
+            const bool af_epi = m64 && !af128 && use_m64_w1_ldsm && af(AF_MOE_EPI_FAST) != 0;
+            af_moe_note_path(T, af128, af_chase, af_epi, m64 && use_og && g_fitq_moe_og10);
+            if (af_chase) {
+                af_launch_moe_chase(af_args, af_chase, stream); // W1 and W2
+            } else if (af128) {
+                af_launch_moe_w1_m128(af_args, af128.w1, stream);
+            } else if (af_epi) {
+                af_launch_moe_w1_m64(af_args, stream);
+            } else
+            // [/AF]
             if (m64) {
                 static const bool env_w1_magic = []() {
                     const char* e = std::getenv("NC_FITQ2_MOE_W1_MAGIC");
@@ -9364,7 +9437,9 @@ void launch_moe_fitq2_latent(
             if (use_og) {
                 if (m64 && g_fitq_moe_og10 && ((L & 127) == 0)) {
                     uint8_t* og10_buf = reinterpret_cast<uint8_t*>(o_grouped_scratch);
-                    if (use_m64_w2_ldsm) {
+                    if (af128) { // [AF:AF_MOE_M128] [AF:AF_MOE_CHASE]
+                        if (!af_chase) af_launch_moe_w2_og10_m128(af_args, af128.w2, stream);
+                    } else if (use_m64_w2_ldsm) { // [/AF]
                         fitq_moe_w2_a8_imma_prefill_m64_og10_1x8_ldsm_kernel<<<g_w2, 256, FITQ_MOE_M64_LDSM_SMEM_BYTES, stream>>>(
                             inter_i8, ws.d_inter_scale, ws.d_chunks128, ws.d_num_chunks128,
                             gather_wt_scratch,

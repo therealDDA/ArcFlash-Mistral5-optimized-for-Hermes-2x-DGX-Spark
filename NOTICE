@@ -1,0 +1,36 @@
+ArcFlash-Mistral5-4M-2x-Spark
+Modifications Copyright 2026 Robert Wojciechowski (@wojo)
+Derived from NemoChonk-Engine (Copyright 2026 MiaAI-Lab)
+
+This project is licensed under the Apache License, Version 2.0 (see LICENSE). If you redistribute it or a
+modified version, keep this NOTICE and the files in licenses/, and state what you changed (Apache-2.0, section 4).
+
+NemoChonk-Engine
+  https://github.com/MiaAI-Lab/NemoChonk-Engine (commit 8300e537c9aa4bb173a377a2aa1d9ed9573b34b1)
+  Copyright 2026 MiaAI-Lab and contributors. Apache License, Version 2.0.
+  The engine, server, launchers and tests. Files changed by ArcFlash carry a "Modified for ArcFlash" line.
+  arcflash/docker/Dockerfile.runtime is derived from its docker/Dockerfile.tp4.
+
+DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (commit 1035d447827b390a0c5e188dbb744d1b74265940)
+  Copyright 2026 MiaAI-Lab. Apache License, Version 2.0. Its NOTICE is in licenses/NOTICE.DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.
+  arcflash/memguard.sh and arcflash/memavail.sh are adapted from its scripts of the same name (memguard.sh with a locale fix by
+  krunkosaurus, pull request 226). arcflash/fleet-doctor.py follows its scripts/fleet-doctor.py.
+  They came here through https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark, the DeepSeek edition of ArcFlash.
+
+pico-dgx-ds4
+  https://github.com/Picom-code/pico-dgx-ds4 (commit 6ffc606)
+  Copyright (c) 2026 Andy Shu. MIT License, see licenses/LICENSE.pico-dgx-ds4.
+  arcflash/hang-capture.sh is based on its scripts/hang-capture.sh, written by @njs-io.
+
+FITQ (Fewest-Instruction Trellis Quantization)
+  https://github.com/Morrowmake/fitq
+  Copyright 2026 Morrowmake. Apache License, Version 2.0. Its NOTICE is in licenses/NOTICE.fitq.
+  This product includes or is derived from FITQ trellis codebooks, quantization methods, or encoder/decoder software developed by
+  Morrowmake (https://github.com/Morrowmake/fitq). The engine decodes FITQ weights in src/kernels/fitq_kernels.cu, and ArcFlash
+  adds kernels for the same format.
+
+Not included here
+  The model weights (https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw, tested file set: revision 382e7a98)
+  are downloaded by the user under their own license, the Mistral 5 Ecosystem Open-Weight License. The container images
+  are built from NVIDIA's CUDA images under NVIDIA's license.

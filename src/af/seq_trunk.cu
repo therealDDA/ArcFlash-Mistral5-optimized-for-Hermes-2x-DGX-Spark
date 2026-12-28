@@ -141,7 +141,7 @@ void SeqTrunk::init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pai
 }
 
 void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTrunkStreams& st, cublasLtHandle_t lt, int T,
-                   __nv_bfloat16* wide, __nv_bfloat16* out_final, const Mixer& mixer, const AllReduce& allreduce)
+                   __nv_bfloat16* wide, __nv_bfloat16* out_final, const Mixer& mixer, const AllReduce& allreduce, const Mark& mark)
 {
     const auto& cfg = w.cfg;
     if (!ready_ || T <= 0 || T > b_.max_batch || ch.world != SEQ_TRUNK_WORLD) throw std::runtime_error("[seq_trunk] called without init, with a bad row count or world size");
@@ -231,12 +231,14 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         const bool smqa   = blk.spec.mixer != MixerType::GDP;
         bool deferred = false;
 
+        if (mark) mark(bi, false);
         if (is_moe) {
             wait(st.moe, short_all_);
             if (!smqa) deferred = launch_experts(blk.moe);
         }
         mixer(bi, b_.normed_a, T, b_.mixer_out, precomputed);
         record(mixed_, st.main);
+        if (mark) mark(bi, true);
         if (is_moe && smqa) {   // the scratch of the SMQA mixer lies inside moe_inter
             wait(st.moe, mixed_);
             deferred = launch_experts(blk.moe);

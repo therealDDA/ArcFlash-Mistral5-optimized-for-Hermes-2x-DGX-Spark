@@ -1,5 +1,9 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_vision.h"
 #include "nc_kernels.cuh"
+#include "af_knobs.h"         // [AF:MEM]
+#include "af_vision_plan.h"
+#include "af_vision_stream.h" // [/AF]
 
 #include <cmath>
 #include <cstdlib>
@@ -859,6 +863,69 @@ void launch_embed_wide_init_mm(
         token_ids, img_embed_idx, tok_embeddings, image_embeds, wide_streams, T, D, num_streams);
 }
 
+// [AF:MEM] AF_VISION_COMPACT and AF_VISION_ARENA_ALIAS: one block for all work buffers instead of g_vis_arena
+namespace {
+
+struct AfVisionBlock {
+    uint8_t* base    = nullptr;
+    uint64_t cap     = 0;
+    bool     shared  = false;  // inside the scratch arena
+    bool     compact = false;
+    bool     used    = false;
+} g_af_vis;
+
+AfVisionDims af_vision_dims(const VisionConfig& vc) {
+    AfVisionDims d;
+    d.hidden = vc.hidden_size; d.ff = vc.intermediate_size; d.patch = vc.patch_size; d.merge = vc.spatial_merge_size;
+    d.text = vc.text_hidden_size; d.split = vc.af_mlp_split;
+    return d;
+}
+
+bool af_vision_begin(const VisionWeights& vw, const ImageInput& img, VisionEncodeCursor& cur, cudaStream_t stream) {
+    g_af_vis.compact = af(AF_VISION_COMPACT) != 0;
+    g_af_vis.used    = g_af_vis.compact || g_af_vis.shared;
+    if (g_af_vis.used) {
+        if (img.rgb_chw.size() != 3 * static_cast<size_t>(img.height) * static_cast<size_t>(img.width)) {
+            cur.af_error = "image data does not match its size";
+            return false;
+        }
+        const uint64_t need = af_vision_layout(img.height, img.width, g_af_vis.compact, af_vision_dims(vw.cfg)).total;
+        if (need > g_af_vis.cap) {
+            if (g_af_vis.shared) {
+                cur.af_error = "image too large for the work buffers of the vision tower";
+                return false;
+            }
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (g_af_vis.base != nullptr) cudaFree(g_af_vis.base);
+            void* p = nullptr;
+            const bool ok = cudaMalloc(&p, need) == cudaSuccess;
+            g_af_vis.base = static_cast<uint8_t*>(p);
+            g_af_vis.cap  = ok ? need : 0;
+            if (!ok) {
+                g_af_vis.base = nullptr;
+                cur.af_error  = "no memory for the work buffers of the vision tower";
+                return false;
+            }
+        }
+    }
+    return !vw.af_stream || vw.af_stream->begin(cur.af_error);
+}
+
+} // namespace
+
+void af_vision_use_block(void* base, uint64_t bytes) {
+    if (g_af_vis.base != nullptr && !g_af_vis.shared) cudaFree(g_af_vis.base);
+    g_af_vis = {static_cast<uint8_t*>(base), base != nullptr ? bytes : 0, base != nullptr, false, false};
+}
+
+uint64_t vision_work_buffer_bytes() {
+    if (g_af_vis.used) return g_af_vis.shared ? 0 : g_af_vis.cap;
+    const VisionArena& a = g_vis_arena;
+    const uint64_t P = static_cast<uint64_t>(a.cap_patches), M = static_cast<uint64_t>(a.cap_merged);
+    return a.cap_rgb * 4 + P * 2 * (588 + 7 * 2048 + 3 * 6144) + M * 2 * (5 * 2048 + 5632);
+}
+// [/AF]
+
 bool step_pixtral_vision_encode(
     cublasLtHandle_t lt_handle,
     const VisionWeights& vw,
@@ -884,6 +951,12 @@ bool step_pixtral_vision_encode(
             cur.finished = true;
             return true;
         }
+        // [AF:MEM] false: the image cannot be encoded, cur.af_error says why
+        if (!af_vision_begin(vw, img, cur, stream)) {
+            cur.finished = true;
+            return true;
+        }
+        if (!g_af_vis.used) // [/AF]
         ensure_vision_arena(img.rgb_chw.size(), cur.N_p, cur.N_m, vc);
     }
 
@@ -891,7 +964,7 @@ bool step_pixtral_vision_encode(
     const int W_p = cur.W_p;
     const int N_p = cur.N_p;
     const int N_m = cur.N_m;
-    const bool split_mlp = (N_p > 6000); // Split SwiGLU MLP into 2 halves for large images (e.g. 1540px = 12,100 patches)
+    const bool split_mlp = (N_p > vc.af_mlp_split); // [AF:MEM] 6000 upstream [/AF] Split SwiGLU MLP into 2 halves for large images (e.g. 1540px = 12,100 patches)
     const int mid_p = split_mlp ? ((N_p / 2) & ~31) : N_p;
 
     float* d_rgb              = g_vis_arena.d_rgb;
@@ -906,6 +979,16 @@ bool step_pixtral_vision_encode(
     __nv_bfloat16* d_merged   = g_vis_arena.d_merged;
     __nv_bfloat16* d_proj2048 = g_vis_arena.d_proj2048;
     __nv_bfloat16* d_proj3072 = g_vis_arena.d_proj3072;
+    // [AF:AF_VISION_COMPACT] one block, places from af_vision_layout()
+    if (g_af_vis.used) {
+        const AfVisionLayout l = af_vision_layout(img.height, img.width, g_af_vis.compact, af_vision_dims(vc));
+        const auto at = [](uint64_t off) { return reinterpret_cast<__nv_bfloat16*>(g_af_vis.base + off); };
+        d_rgb = reinterpret_cast<float*>(g_af_vis.base + l.rgb);
+        d_patches = at(l.patches); d_x = at(l.x); d_norm = at(l.norm); d_qkv = at(l.qkv); d_attn_o = at(l.attn_o); d_r = at(l.r);
+        d_w13 = at(l.w13); d_ff = at(l.ff); d_merged = at(l.merged); d_proj2048 = at(l.proj2048); d_proj3072 = at(l.proj_text);
+    }
+    const int half_p = g_af_vis.used && g_af_vis.compact ? 0 : mid_p;  // place of the second MLP half
+    // [/AF]
 
     if (cur.sub_stage == 0) {
         // Stage 0: H2D + Patchify + patch_conv + ln_pre (~10 ms @ 1540px)
@@ -921,6 +1004,12 @@ bool step_pixtral_vision_encode(
 
     if (cur.sub_stage == 1) {
         // Stage 1: Self-Attention (attn_norm + wqkv + 2D RoPE + tiled FlashAttention) (~25 ms @ 1540px)
+        // [AF:AF_VISION_RESIDENCY]
+        if (vw.af_stream && !vw.af_stream->acquire(cur.layer_idx, stream, cur.af_error)) {
+            cur.finished = true;
+            return true;
+        }
+        // [/AF]
         const auto& layer = vw.layers[cur.layer_idx];
         launch_rmsnorm(d_x, layer.attn_norm, d_norm, N_p, D, vc.norm_eps, stream);
         launch_linear(lt_handle, d_norm, layer.wqkv, d_qkv, nullptr, 0, N_p, false, stream);
@@ -945,6 +1034,7 @@ bool step_pixtral_vision_encode(
         if (split_mlp && mid_p < N_p) {
             cur.sub_stage = 3;
         } else {
+            if (vw.af_stream) vw.af_stream->release(cur.layer_idx, stream); // [AF:AF_VISION_RESIDENCY] [/AF]
             cur.layer_idx++;
             cur.sub_stage = (cur.layer_idx < vc.num_layers) ? 1 : 4;
         }
@@ -956,12 +1046,13 @@ bool step_pixtral_vision_encode(
         const auto& layer = vw.layers[cur.layer_idx];
         const int rem_p = N_p - mid_p;
         const size_t off_d   = static_cast<size_t>(mid_p) * D;
-        const size_t off_w13 = static_cast<size_t>(mid_p) * (2 * FF);
-        const size_t off_ff  = static_cast<size_t>(mid_p) * FF;
+        const size_t off_w13 = static_cast<size_t>(half_p) * (2 * FF); // [AF:AF_VISION_COMPACT] mid_p upstream, also below [/AF]
+        const size_t off_ff  = static_cast<size_t>(half_p) * FF;
         launch_linear(lt_handle, d_norm + off_d, layer.w13, d_w13 + off_w13, nullptr, 0, rem_p, false, stream);
         launch_vision_swiglu(d_w13 + off_w13, d_ff + off_ff, rem_p, FF, stream);
         launch_linear(lt_handle, d_ff + off_ff, layer.w2, d_r + off_d, nullptr, 0, rem_p, false, stream);
         launch_vision_residual_add(d_x + off_d, d_r + off_d, static_cast<int64_t>(rem_p) * D, stream);
+        if (vw.af_stream) vw.af_stream->release(cur.layer_idx, stream); // [AF:AF_VISION_RESIDENCY] [/AF]
 
         cur.layer_idx++;
         cur.sub_stage = (cur.layer_idx < vc.num_layers) ? 1 : 4;
@@ -979,7 +1070,7 @@ bool step_pixtral_vision_encode(
     return true;
 }
 
-void run_pixtral_vision_encode(
+std::string run_pixtral_vision_encode( // [AF:MEM] void upstream [/AF]
     cublasLtHandle_t lt_handle,
     const VisionWeights& vw,
     const ImageInput& img,
@@ -988,6 +1079,7 @@ void run_pixtral_vision_encode(
 {
     VisionEncodeCursor cur{};
     while (!step_pixtral_vision_encode(lt_handle, vw, img, d_out_embeds, cur, stream)) {}
+    return cur.af_error; // [AF:MEM] [/AF]
 }
 
 } // namespace nc

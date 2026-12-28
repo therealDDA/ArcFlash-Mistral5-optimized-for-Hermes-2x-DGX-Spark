@@ -5,7 +5,9 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace nc {
@@ -93,6 +95,12 @@ public:
     const RdmaDevChannel& dev() const;
     size_t max_bytes() const { return RDMA_SLOT_CAP; }
 
+    // [AF:AF_PEER_WATCH] failure path (include/af_peer.h). Until arm() is called a failure only makes the self tests fail.
+    void arm(std::function<void(const std::string& why)> on_fail); // on_fail runs on the proxy thread, once
+    void release_gpu();   // the proxy stops sending and plays the missing peer, so that no kernel waits for ever
+    bool failed() const;
+    // [/AF]
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -122,7 +130,13 @@ void launch_rdma_allreduce_bf16_rs_ag(
     size_t split_after_pairs = 0,
     cudaEvent_t split_event = nullptr,
     size_t early_split_after_pairs = 0,   // Round 16: optional earlier split (< split_after_pairs)
-    cudaEvent_t early_split_event = nullptr);
+    cudaEvent_t early_split_event = nullptr,
+    // [AF:AR_TRAIN] train_evs[i] is recorded once train_after_pairs[i] pairs (ascending) are complete in `out`, at the latest
+    // when the call is done. Every event is recorded exactly once on every path.
+    const size_t* train_after_pairs = nullptr,
+    const cudaEvent_t* train_evs = nullptr,
+    int n_train = 0);
+    // [/AF]
 
 // Round 5 Bet 1 (P7A): Sequence-Parallel Fused RS-Reduce + Owner WideResidual + AG(out1_normed)
 //   - Each rank exclusively updates its owned interleaved 128-row quarters (plus variable-quarter tail)
@@ -752,6 +766,7 @@ void launch_rdma_dist_verify_gather(
     int32_t* out_tile_best_id,                // [R * tile_stride]
     float* out_single_lgt,                    // [R]
     float* out_target_lgt,                    // [max_props * sparse_max_k]
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int max_pairs = 16384);                   // [AF:AF_PAIR_CAP_FIX] size limit of local_pairs, equal on all ranks
 
 } // namespace nc

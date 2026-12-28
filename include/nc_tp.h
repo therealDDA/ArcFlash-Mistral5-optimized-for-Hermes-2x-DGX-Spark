@@ -1,9 +1,11 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #pragma once
 
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,8 @@ enum class TpOp : uint32_t {
     RUN_FUSED_SPEC_FLASH   = 21,
     RUN_FUSED_MULTI_SPEC_FLASH = 22,
     VISION_ENCODE          = 23,
+    AF_MTP_CATCHUP         = 40, // [AF:AF_MTP_CATCHUP_NOBCAST]
+    AF_WIDE_SWAP           = 66, // [AF:PREFILL_YIELD] a = first row, b = rows, c = 1 to bring them back [/AF]
     SHUTDOWN               = 99
 };
 
@@ -119,6 +123,8 @@ private:
     int master_fd_     = -1;          // Worker -> Rank 0 socket
     std::vector<int> worker_fds_;     // Rank 0 -> Workers [1..tp_world-1] sockets
     std::unique_ptr<RdmaMesh> rdma_mesh_;
+    bool start_peer_watch();          // [AF:AF_PEER_WATCH]
+    std::mutex mesh_mu_;              // [AF:AF_PEER_WATCH] guards the pointer rdma_mesh_ against the watch thread
 };
 
 } // namespace nc
