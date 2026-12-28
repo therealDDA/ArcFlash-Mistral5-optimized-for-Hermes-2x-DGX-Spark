@@ -62,6 +62,7 @@ void KvPagePool::free_all() {
     table_stride  = 0;
     total_bytes   = 0;
     refcount.clear();
+    page_uid.clear(); // [AF:SESSION_DISK] [/AF]
     free_list.clear();
     slot_pages.clear();
 }
@@ -71,6 +72,7 @@ uint32_t KvPagePool::alloc_page() {
     uint32_t phys = free_list.back();
     free_list.pop_back();
     refcount[phys] = 1u;
+    if (!page_uid.empty()) page_uid[phys] = ++uid_seq; // [AF:SESSION_DISK] [/AF]
     return phys;
 }
 
@@ -305,6 +307,7 @@ void SequenceState::free_all() {
 // ============================================================================
 
 NemoChonkEngine::~NemoChonkEngine() {
+    af_disk_.reset(); // [AF:SESSION_DISK] its threads use the streams, the pool and the listening socket [/AF]
     if (tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
         hdr.op = static_cast<uint32_t>(TpOp::SHUTDOWN);
@@ -1144,6 +1147,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     std::printf("[engine] Ready! Total resident GPU memory: %.2f GiB (%d concurrent slots, mode_tag=0x%x)\n",
                 total_gib, actual_slots, prefill_numeric_mode_tag_);
     std::fflush(stdout);
+    af_disk_start(); // [AF:SESSION_DISK] [/AF]
     return true;
 }
 
@@ -10306,6 +10310,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
 // ============================================================================
 
 void NemoChonkEngine::clear_global_prefix_entry(PrefixCheckpoint& e) {
+    if (af_disk_) af_disk_forget(e); // [AF:SESSION_DISK] [/AF]
     if (paged_kv_enabled_) {
         for (uint32_t phys : e.pages) {
             kv_pool_.dec_ref(phys);
@@ -10467,6 +10472,7 @@ void NemoChonkEngine::publish_global_prefix(
             e.mtp_valid == mtp_valid && e.image_spans == img_spans && e.tokens == toks) {
             e.lru_seq = lru_seq;
             e.af_kind = std::max(e.af_kind, static_cast<uint8_t>(af_kind)); // [AF:EVICT_POLICY] [/AF]
+            af_disk_published(static_cast<int>(&e - global_prefixes_.data())); // [AF:SESSION_DISK] [/AF]
             return;
         }
     }
@@ -10519,6 +10525,7 @@ void NemoChonkEngine::publish_global_prefix(
     if (will_continue_writing) {
         cow_slot_last_page_if_shared(slot_idx, len, stream);
     }
+    af_disk_published(target); // [AF:SESSION_DISK] [/AF]
 }
 
 void NemoChonkEngine::commit_gdp_spec_snapshot(int accepted_idx, int slot_idx, bool broadcast) {
@@ -11895,8 +11902,16 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.mtp_drafted_total       = mtp_drafted_total_.load(std::memory_order_relaxed);
     m.mtp_accepted_total      = mtp_accepted_total_.load(std::memory_order_relaxed);
     m.copy_draft_accepted     = copy_draft_accepted_total_.load(std::memory_order_relaxed);
+    m.af_session_disk         = af_disk_metrics(); // [AF:SESSION_DISK] [/AF]
     return m;
 }
+
+// [AF:SESSION_DISK]
+std::vector<ImageSpanKey> NemoChonkEngine::af_image_spans(const ConcurrentRequest& req) const {
+    if (req.images.empty() || !has_vision_) return {};
+    return compute_image_spans(req.prompt_ids, req.images, vision_cfg_);
+}
+// [/AF]
 
 // [AF:ADMIT] longest stored prefix of a queued request. Kept until global_prefixes_ changes.
 void NemoChonkEngine::af_match_prefix(ConcurrentRequest& req) const {
@@ -11905,8 +11920,7 @@ void NemoChonkEngine::af_match_prefix(ConcurrentRequest& req) const {
     q.match_epoch = af_prefix_epoch_;
     q.match_idx = -1;
     q.match_len = 0;
-    std::vector<ImageSpanKey> spans;
-    if (!req.images.empty() && has_vision_) spans = compute_image_spans(req.prompt_ids, req.images, vision_cfg_);
+    const std::vector<ImageSpanKey> spans = af_image_spans(req);
     for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
         const auto& e = global_prefixes_[i];
         if (e.len > q.match_len && !e.pages.empty() && checkpoint_matches(e, req.prompt_ids, spans, prefill_numeric_mode_tag_)) {
@@ -11929,6 +11943,7 @@ void NemoChonkEngine::enqueue_request(ConcurrentRequest req) {
     req.af_q.since = std::chrono::steady_clock::now();
     std::vector<ConcurrentRequest> af_refused;
     // [/AF]
+    af_disk_prepare(req); // [AF:SESSION_DISK] [/AF]
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
         req.af_q.id = ++af_request_seq_; // [AF:ADMIT] [/AF]
@@ -12317,7 +12332,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
             if (n_active == 0 && pending_queue_.empty()) {
                 queue_cv_.wait(lk, [&]() {
-                    return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty();
+                    return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty() || af_disk_woken(); // [AF:SESSION_DISK] [/AF]
                 });
                 if (stop_flag.load(std::memory_order_relaxed)) break;
 
@@ -12365,6 +12380,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
 
             if (af_draining_) af_end_queue("shutting_down: the engine is stopping", af_ended); // [AF:GRACEFUL_STOP] [/AF]
+            af_disk_round(n_active, af_owed_pages(), lru_clock); // [AF:SESSION_DISK] [/AF]
             while (!pending_queue_.empty()) {
                 // Check if any free slot exists
                 int any_free = -1;
@@ -12666,6 +12682,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         active_sessions_.store(cnt_active, std::memory_order_relaxed);
         update_kv_gauge();
+        if (cnt_active == 0) af_disk_wait(); // [AF:SESSION_DISK] [/AF]
         if (cnt_active == 0) continue;
 
         // 2. Step A: Round 9 W1B Resumable VisionCursor + PrefillCursor + Packed Short Prefill!
@@ -13018,7 +13035,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 // [/AF]
                 if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
                     (af_turn_here || // [AF:TURN_CKPT] [/AF]
-                    ((next_chunk_is_last || (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos)) &&
+                    ((next_chunk_is_last || af_disk_due(sess.prefill_pos, sess.af_published) || // [AF:SESSION_DISK] [/AF]
+                     (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos)) &&
                     (sess.prefill_pos % KV_PAGE_TOKENS == 0))))
                 {
                     bool straddles_img = false;
@@ -15785,6 +15803,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     for (auto& r : af_ended) if (r.on_done) r.on_done(r.af_q.stats);
     // [/AF]
     for (int s = 0; s < num_slots; ++s) finish_session(s);
+    af_disk_flush(lru_clock); // [AF:SESSION_DISK] [/AF]
 }
 
 void NemoChonkEngine::run_tp_worker_loop() {
@@ -15910,6 +15929,13 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 af_wide_swap(hdr.a, hdr.b, hdr.c != 0);
                 break;
             }
+            // [/AF]
+            // [AF:SESSION_DISK]
+            case TpOp::AF_TIER_PERSIST:
+            case TpOp::AF_TIER_RESTORE:
+            case TpOp::AF_TIER_CANCEL:
+                af_disk_command(hdr, payload);
+                break;
             // [/AF]
             case TpOp::FORWARD_TRUNK_RANGE: {
                 int s = hdr.a;

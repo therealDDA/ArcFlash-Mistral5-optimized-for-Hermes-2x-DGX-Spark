@@ -562,6 +562,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"mtp_drafted_total\":" << m.mtp_drafted_total
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
                        << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
+                       << (m.af_session_disk.empty() ? "" : ",") << m.af_session_disk // [AF:SESSION_DISK] [/AF]
                        << "}\n";
                     send_all(cli, os.str());
                     close(cli);

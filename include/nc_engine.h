@@ -69,6 +69,7 @@ struct EngineMetricsSnapshot {
     uint64_t mtp_drafted_total       = 0;
     uint64_t mtp_accepted_total      = 0;
     uint64_t copy_draft_accepted     = 0;
+    std::string af_session_disk;          // [AF:SESSION_DISK] a JSON member, empty with session files off [/AF]
 };
 
 struct SpecLane {
@@ -79,6 +80,11 @@ struct SpecLane {
 };
 
 struct AfParkedReply; // [AF:PARK] engine.cu [/AF]
+// [AF:SESSION_DISK] af_session_disk.h
+struct AfDiskAsk;
+struct AfSessionDisk;
+struct CkptRef;
+// [/AF]
 
 struct ConcurrentRequest {
     ToolHeader tool_header;
@@ -99,6 +105,7 @@ struct ConcurrentRequest {
         GenerationStats stats;        // of a request that ends in the queue
         int generated = 0;            // AF_PARK: reply tokens sent before it had to give way
         std::shared_ptr<AfParkedReply> parked;
+        std::shared_ptr<AfDiskAsk> disk;  // AF_SESSION_DISK, null if the request does not look there
     } af_q;
     // [/AF]
 };
@@ -457,7 +464,8 @@ private:
     // [AF:SESS] src/af/af_session.cu
     PoolView af_pool_view() const;
     std::vector<PrefixView> af_prefix_views(bool find_superseded = true) const;
-    bool af_make_room(int want);                    // frees pages until `want` are free, or evicts nothing and returns false
+    // Frees pages until `want` are free, or evicts nothing and returns false. `yield`: may take pages from the session tier.
+    bool af_make_room(int want, bool yield = true);
     bool af_evict_one();
     int  af_prefix_target() const;                  // entry a new prefix goes to, -1 if all are pinned
     bool af_tail_shared(int slot, int pos) const;   // is the page of row pos - 1 shared?
@@ -466,6 +474,30 @@ private:
     void af_wide_swap(int row0, int rows, bool back);    // rows of wide_streams to or from cursor_wide_streams, on both ranks
     void af_end_queue(const char* why, std::vector<ConcurrentRequest>& ended);  // caller holds queue_mu_
     static AdmitLimits af_admit_limits(const KvPagePool& pool, int max_seq_len);
+    // [/AF]
+    // [AF:SESSION_DISK] src/af/af_session_disk.cu. Everything returns at once with session files off.
+    void af_disk_start();                                                              // both ranks, last step of init()
+    void af_disk_command(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);  // rank 1
+    void af_disk_prepare(ConcurrentRequest& req) const;                                // any thread
+    std::vector<ImageSpanKey> af_image_spans(const ConcurrentRequest& req) const;      // engine.cu
+    // The rest belongs to the scheduler thread
+    void af_disk_published(int idx);
+    bool af_disk_due(int pos, int published) const;
+    void af_disk_forget(PrefixCheckpoint& e);
+    void af_disk_round(int active_sessions, int owed_pages, uint64_t& lru);
+    void af_disk_events(uint64_t& lru);
+    bool af_disk_begin_write(int idx);
+    bool af_disk_begin_read(ConcurrentRequest& r, const CkptRef& ref, int len, int active_sessions, int owed_pages, bool& never);
+    void af_disk_cancel(uint64_t job);
+    void af_disk_tell(TpOp op, uint64_t job, int entry, int len, const CkptRef& ref, const std::vector<uint32_t>& phys, const std::vector<uint8_t>& skip);
+    bool af_disk_yield();
+    bool af_disk_holds(const ConcurrentRequest& r) const;
+    int  af_disk_owed(uint64_t id) const;
+    bool af_disk_woken() const;
+    void af_disk_wait();
+    void af_disk_flush(uint64_t& lru);
+    bool af_disk_busy() const;                                                         // any thread
+    std::string af_disk_metrics() const;                                               // any thread
     // [/AF]
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
     // [AF:ORDERED_UPLOAD] host to device copy in main_stream_ order. upstream_async picks the upstream call for knob value 0.
@@ -483,6 +515,7 @@ private:
     KvPagePool kv_pool_;
     AfUploadRing af_ring_; // [AF:ORDERED_UPLOAD] used by the thread that issues the GPU work [/AF]
     std::vector<PrefixCheckpoint> global_prefixes_;
+    std::shared_ptr<AfSessionDisk> af_disk_; // [AF:SESSION_DISK] null with session files off [/AF]
     uint64_t af_prefix_epoch_ = 0; // [AF:ADMIT] counts changes of global_prefixes_ [/AF]
     uint64_t af_request_seq_  = 0; // [AF:ADMIT] guarded by queue_mu_ [/AF]
     bool af_draining_ = false, af_closed_ = false; // [AF:GRACEFUL_STOP] guarded by queue_mu_ [/AF]

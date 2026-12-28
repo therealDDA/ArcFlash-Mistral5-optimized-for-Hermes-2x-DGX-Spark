@@ -276,6 +276,8 @@ struct ImageSpanKey {
     }
 };
 
+enum class DiskCopy : uint8_t; // [AF:SESSION_DISK] af_session_disk.h [/AF]
+
 // Lightweight Mistral Hybrid Prefix Checkpoint (27.10 MiB for ALL 32 GDP layers + 6 KiB last_hidden!)
 // In Paged KV mode, also holds refcounted physical page IDs for ZERO-COPY cross-slot prefix sharing!
 struct PrefixCheckpoint {
@@ -293,6 +295,7 @@ struct PrefixCheckpoint {
     int     af_pins                 = 0; // > 0: in use by a copy, must not be evicted
     uint8_t af_kind                 = 0; // PrefixKind, for the eviction order
     // [/AF]
+    DiskCopy af_disk{};                  // [AF:SESSION_DISK] [/AF]
 };
 
 // Round 7 Frontier 1: Dynamic Bundled 9-Layer Paged FP8 KV + Planar IndexPage Pool
@@ -316,6 +319,10 @@ struct KvPagePool {
     // [/AF]
 
     std::vector<uint32_t> refcount;
+    // [AF:SESSION_DISK] a number for the contents of each page, new with every allocation. Empty with session files off.
+    std::vector<uint64_t> page_uid;
+    uint64_t uid_seq = 0;
+    // [/AF]
     std::vector<uint32_t> free_list;
     std::vector<std::vector<uint32_t>> slot_pages;
 
