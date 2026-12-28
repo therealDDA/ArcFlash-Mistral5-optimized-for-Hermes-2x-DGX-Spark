@@ -17,6 +17,8 @@
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <thread>
 #include <time.h>
@@ -550,6 +552,7 @@ u8* module_var(Module* m, const EmuGVar& v) {
     mark_init(p, v.size); return m->vars[v.name] = p;
 }
 
+static int env_i(const char* n, int d) { const char* e = getenv(n); return e && *e ? atoi(e) : d; }
 static void kernel_hash(Kernel* k) { if (k->hash.empty()) k->hash = hash_text(g_toolhash + normalize(k->unit)); }
 static bool exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
 static std::string jit_command(Kernel* k) {
@@ -559,6 +562,15 @@ static std::string jit_command(Kernel* k) {
            " && mv '" + b + tag + ".so' '" + b + ".so' && mv '" + b + tag + ".ptx' '" + b + ".ptx' && " + (getenv("EMU_KEEP_CPP") ? "mv '" + b + tag + ".cpp' '" + b + ".cpp'" : "rm -f '" + b + tag + ".cpp'");
 }
 static int run_cmd(const std::string& c) { if (opt.verbose > 1) std::fprintf(stderr, "[gpuemu] %s\n", c.c_str()); int r = std::system(c.c_str()); return WIFEXITED(r) ? WEXITSTATUS(r) : 255; }
+// Translates a kernel unless another process has done it. The ranks of one engine share the cache and need the same kernels
+// at the same time. Returns 0, the exit code, or -1 when the other process is still busy with it and wait is false.
+static int translate(Kernel* k, bool wait) {
+    std::string so = opt.cache + "/" + k->hash + ".so"; if (exists(so)) return 0;
+    int fd = open((opt.cache + "/" + k->hash + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (fd >= 0 && flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)) && !wait) { close(fd); return -1; }
+    int r = exists(so) ? 0 : run_cmd(jit_command(k)); if (fd >= 0) close(fd);
+    return r;
+}
 static void prewarm() {
     if (opt.manifest.empty()) return;
     std::ifstream f(opt.manifest); std::set<std::string> want; std::string s; while (std::getline(f, s)) want.insert(s);
@@ -567,16 +579,17 @@ static void prewarm() {
     if (todo.empty()) return;
     std::sort(todo.begin(), todo.end(), [](Kernel* a, Kernel* b) { return a->unit.size() > b->unit.size(); });
     u64 t0 = now_ns(); std::atomic<size_t> nx{0}; std::atomic<int> bad{0}; std::vector<std::thread> th;
-    for (int i = 0; i < std::max(1, opt.jit_jobs); i++) th.emplace_back([&] { for (size_t j; (j = nx++) < todo.size();) if (run_cmd(jit_command(todo[j]))) bad++; });
+    for (int i = 0; i < std::max(1, opt.jit_jobs); i++) th.emplace_back([&] { for (size_t j; (j = nx++) < 2 * todo.size();) if (translate(todo[j % todo.size()], j >= todo.size()) > 0) bad++; });
     for (auto& t : th) t.join();
     std::fprintf(stderr, "[gpuemu] translated %zu kernels in %.1f s%s\n", todo.size(), (now_ns() - t0) / 1e9, bad ? " (with failures, reported when they are launched)" : "");
 }
 void Kernel::load() {
     std::call_once(g_prewarm_once, prewarm);
+    if (env_i("EMU_TRANSLATE_ONLY", 0)) { std::fflush(stdout); std::fflush(stderr); std::_Exit(0); }
     std::lock_guard<std::mutex> l(mu); if (info) return;
     kernel_hash(this); std::string so = opt.cache + "/" + hash + ".so";
     if (!exists(so)) {
-        u64 t0 = now_ns(); int r = run_cmd(jit_command(this)); if (r) die("translation of %s failed (exit %d)", describe_kernel(this).c_str(), r);
+        u64 t0 = now_ns(); int r = translate(this, true); if (r) die("translation of %s failed (exit %d)", describe_kernel(this).c_str(), r);
         if (opt.verbose) std::fprintf(stderr, "[gpuemu] jit %s %.2f s\n", short_name.c_str(), (now_ns() - t0) / 1e9);
     }
     void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL); if (!h) die("dlopen: %s", dlerror());
@@ -615,7 +628,6 @@ static void summary() {
     }
     if (n_errors) { std::fprintf(stderr, "[gpuemu] %llu checker errors\n", (unsigned long long)n_errors.load()); std::fflush(stderr); std::_Exit(97); }
 }
-static int env_i(const char* n, int d) { const char* e = getenv(n); return e && *e ? atoi(e) : d; }
 static int env_pick(const char* n, std::initializer_list<const char*> v, int d) {
     const char* e = getenv(n); if (!e || !*e) return d; int i = 0; for (auto* x : v) { if (!strcmp(x, e)) return i; i++; } die("bad value %s=%s", n, e);
 }
