@@ -1,9 +1,9 @@
 // SeqTrunk::run (src/af/seq_trunk.cu) on two emulated ranks, each in its own process with three streams, against serial
 // full-row implementations of the same model.
 //
-//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick]
+//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes 4,2]
 //   EMU_WORKERS=1 tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- --w2-fq5 --quick --T 2303
-//   --quick: only A and the trunk, --sweep: more stripe and unit sizes
+//   --quick: only A and the trunk, --sweep: more stripe and unit sizes, --stripes P,U: P pairs per stripe and U stripes per unit
 //
 // Model: six blocks that contain every transition of the hybrid pattern (GDP+dense, GDP without FFN, SMQA+MoE, GDP+MoE twice,
 // GDP+dense) with random FITQ2 weights, tensor-parallel shards as in the engine. The mixers are stand-ins that consume
@@ -27,7 +27,7 @@ using namespace nc;
 using namespace seqtest;
 
 static int g_rank = 0, g_ctl = -1;
-static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false;
+static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false; static int g_pairs = 4, g_unit = 2;
 
 static std::string swap_str(uint64_t mine, uint64_t& peer) {   // both sides write, then read: 8 bytes always fit
     if (write(g_ctl, &mine, 8) != 8 || read(g_ctl, &peer, 8) != 8) { std::printf("rank %d lost its peer\n", g_rank); std::exit(5); }
@@ -118,7 +118,7 @@ struct Scratch {
         : B(B_), D(w.cfg.dim), L(w.cfg.moe_latent_dim), qkv(w.cfg.local_gdp_heads(2) * 64), db(w.cfg.local_gdp_dec_beta_dim(2)), E(w.cfg.moe_num_experts), H(w.cfg.local_moe_expert_hidden(2)),
           normed_a(size_t(B) * D), normed_b(size_t(B) * D), mixer_out(size_t(B) * D), shared_out(size_t(B) * D), gate(size_t(B) * qkv), dec(size_t(B) * db), norm_out(size_t(B) * qkv), kw(size_t(B) * 32),
           latent_in(size_t(B) * L), latent_o(size_t(B) * L), latent_n(size_t(B) * L), inter(size_t(B) * 10 * H / 2 + size_t(B) * D), xg(size_t(B) * 10 * 2), og(size_t(B) * 10 * L), dq(size_t(16) << 20), routed(size_t(B) * D), normed_ffn(size_t(B) * D),
-          logits(size_t(B) * E), wts(size_t(B) * 10), accum(size_t(B) * L), gwt(size_t(B) * 10), ids(size_t(B) * 10), gidx(size_t(B) * 10), final_off(size_t(1) << 20) {}
+          logits(size_t(B) * E), wts(size_t(B) * 10), accum(size_t(B) * L), gwt(size_t(B) * 10), ids(size_t(B) * 10), gidx(size_t(B) * 10), final_off(0) {}
     bf16* final_hidden() { return inter.p + final_off / 2; }                 // inside moe_inter, as in the engine
     SeqTrunkBufs bufs() const {
         SeqTrunkBufs b; b.max_batch = B; b.normed_a = normed_a; b.normed_b = normed_b; b.mixer_out = mixer_out; b.shared_out = shared_out; b.gdp_qkv_gate = gate; b.gdp_dec_beta = dec;
@@ -200,13 +200,14 @@ static Shot shoot(const Tap& t, int T, int D, const ModelWeights& w) {
     for (size_t i = 0; i < w.blocks.size(); ++i) { s.qkv.push_back(t.qkv[i].get(size_t(T) * 512)); s.aux.push_back(t.aux[i].get(size_t(T) * 32)); s.ids.push_back(t.ids[i].get(size_t(T) * 10)); }
     return s;
 }
-struct Diff { Err wide, fin, fin_same, qkv, aux; size_t route = 0, routes = 0; };   // fin_same: rows that went to the same experts in every block
+struct Diff { Err wide, fin, fin_same, qkv, aux; std::vector<Err> block; size_t route = 0, routes = 0; };   // fin_same: rows that went to the same experts in every block
 static Diff compare(const Shot& a, const Shot& b, int T, int D, const ModelWeights& w) {
     Diff d; const SeqPart sp(T, 2);
     for (int oi = 0; oi < sp.n_owned; ++oi) { const int t = sp.global_row(oi, g_rank); if (t >= T) continue; for (size_t i = size_t(t) * 3 * D; i < size_t(t + 1) * 3 * D; ++i) add_err(d.wide, a.wide[i], b.wide[i]); }
     std::vector<char> moved(T, 0);
     for (size_t k = 0; k < w.blocks.size(); ++k) {
-        for (size_t i = 0; i < a.qkv[k].size(); ++i) add_err(d.qkv, a.qkv[k][i], b.qkv[k][i]);
+        Err e; for (size_t i = 0; i < a.qkv[k].size(); ++i) { add_err(d.qkv, a.qkv[k][i], b.qkv[k][i]); add_err(e, a.qkv[k][i], b.qkv[k][i]); }
+        d.block.push_back(e);
         for (size_t i = 0; i < a.aux[k].size(); ++i) add_err(d.aux, a.aux[k][i], b.aux[k][i]);
         if (w.blocks[k].spec.ffn == FfnType::MOE) for (int t = 0; t < T; ++t) {
             std::vector<int32_t> x(a.ids[k].begin() + t * 10, a.ids[k].begin() + t * 10 + 10), y(b.ids[k].begin() + t * 10, b.ids[k].begin() + t * 10 + 10);
@@ -235,6 +236,7 @@ static void show(const std::string& what, const Diff& d) {
     auto e = [](const char* n, const Err& x) { char b[160]; std::snprintf(b, sizeof b, " %s: %.3f%% of values, rms %.2e of the signal, max %.3g;", n, 100 * x.frac(), x.rel_rms(), x.max_abs); return std::string(b); };
     std::printf("  %s\n   %s%s\n   %s%s\n   %s expert sets differ in %zu of %zu rows\n", what.c_str(), e("wide stream", d.wide).c_str(), e("final hidden", d.fin).c_str(), e("mixer projections", d.qkv).c_str(),
                 e("decay/beta and index keys", d.aux).c_str(), e("final hidden of rows with the same experts", d.fin_same).c_str(), d.route, d.routes);
+    std::printf("    mixer projection of each block, rms:"); for (const Err& x : d.block) std::printf(" %.2e", x.rel_rms()); std::printf("\n");
     std::fflush(stdout);
 }
 
@@ -277,7 +279,7 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                 check(g_rank, tag + " " + what + ": expert sets", d.route); check(g_rank, tag + " " + what + ": guard zones", sc.guards() + tap.wide.guard());
                 same_as_peer(tag + " " + what + ": final hidden", hash_of(s.fin));
             };
-            const Shot X = trunk(4, 2); exact(X, "stripes of 2048, units of 2");
+            const Shot X = trunk(g_pairs, g_unit); exact(X, "stripes of " + std::to_string(512 * g_pairs) + ", units of " + std::to_string(g_unit));
             if (sweep) for (auto p : {std::pair<int, int>{1, 1}, {1, 3}, {2, 1}, {3, 2}, {64, 1}}) exact(trunk(p.first, p.second), "stripes of " + std::to_string(512 * p.first) + ", units of " + std::to_string(p.second));
             if (g_quick) continue;
             show(tag + " trunk against upstream arithmetic (B)", compare(Bs, X, T, D, m.w));
@@ -302,6 +304,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--T") { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) Ts.push_back(std::atoi(t)); }
         else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5; else if (a == "--quick") g_quick = true;
+        else if (a == "--stripes") { if (std::sscanf(argv[++i], "%d,%d", &g_pairs, &g_unit) != 2) return 2; }
     }
     if (Ts.empty()) Ts = {2048, 2049, 2303, 3333, 4096};
     std::string joined; for (int t : Ts) joined += (joined.empty() ? "" : ",") + std::to_string(t);
@@ -315,7 +318,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout); pid = fork();
         if (pid == 0) {
             setenv("SEQ_TEST_CHILD", (std::to_string(a[1]) + "," + std::to_string(b[1])).c_str(), 1); unsetenv("EMU_MANIFEST"); close(a[0]); close(b[0]);
-            std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick");
+            std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B), "--stripes", std::to_string(g_pairs) + "," + std::to_string(g_unit)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick");
             std::vector<char*> p; for (auto& s : v) p.push_back(s.data()); p.push_back(nullptr);
             execv("/proc/self/exe", p.data()); std::perror("execv"); _exit(1);
         }
