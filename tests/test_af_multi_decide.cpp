@@ -196,10 +196,11 @@ static void test_invariants() {
         FusedMultiSpecCfg c = random_cfg(I(2, 8));
         const int32_t flags = (I(0, 1) ? afm::F_K0 : 0) | (I(0, 1) ? afm::F_CONF_CAP : 0);
         random_kinds(c, flags);
+        if (it & 1) c.r_cap = I(2 * c.B, 4 * c.B);      // NC_ setting below the default of 4 rows per lane
         Stats st[32]; random_stats(st, 32);
         int32_t k[8] = {};
         run_policy(c, st, k);
-        int R = 0, need = 0;
+        int R = 0, need = 0, least = 0;                 // least: rows that no cap can take away
         for (int b = 0; b < c.B; ++b) {
             R += k[b] + 1;
             const int kind = afm::kind_of(c, b);
@@ -211,9 +212,20 @@ static void test_invariants() {
                 ++lanes; zero += k[b] == 0;
             }
             need += k[b];
+            least += 1 + (kind == afm::KIND_COPY ? static_cast<int>(c.af_copy_k[b]) : kind == afm::KIND_PLAIN ? 0 : std::max(1, static_cast<int>(c.k_min[b])));
         }
-        CHECK(R <= c.r_cap && R <= 32 && R >= afm::first_trunk_rows(c.B, flags), "rows it=%d R=%d", it, R);
+        // A lane forced to depth 3 takes its last row after the depth 1 test has seen the cap (upstream does the same)
+        const bool forced3 = std::any_of(c.k_min, c.k_min + c.B, [](int32_t m) { return m >= 3; });
+        CHECK((forced3 || R <= std::max(static_cast<int>(c.r_cap), least)) && R <= 4 * c.B && R >= afm::first_trunk_rows(c.B, flags), "rows it=%d R=%d", it, R);
         CHECK(need <= 32 - c.B, "pairs it=%d", it);
+        // Greedy lanes write no draft statistics. What an earlier step left there must not matter.
+        {
+            Stats s2[32], other[32]; std::memcpy(s2, st, sizeof st); random_stats(other, 32);
+            for (int b = 0; b < c.B; ++b) if (afm::greedy_of(c, b)) std::copy_n(other + b * 4, 4, s2 + b * 4);
+            int32_t k2[8] = {};
+            run_policy(c, s2, k2);
+            CHECK(!std::memcmp(k, k2, sizeof k), "greedy it=%d", it);
+        }
         // Depth 0 must not react to the sampled token, whatever q it had
         if (flags & afm::F_K0) {
             Stats s2[32]; std::memcpy(s2, st, sizeof st);
