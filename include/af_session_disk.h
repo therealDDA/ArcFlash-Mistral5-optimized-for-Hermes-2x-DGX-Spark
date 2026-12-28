@@ -37,6 +37,7 @@ public:
     void fence(Lane lane, int buf) override;
     void wait(Lane lane, int buf) override;
     bool sound() const override;
+    size_t host_bytes() const { return host_bytes_; }
 
 private:
     struct Entry { uint8_t* part[3]; };  // convolution, recurrent state, last hidden row
@@ -47,6 +48,7 @@ private:
     cudaStream_t main_, lane_[2] = {};
     cudaEvent_t ready_[TIER_TICKETS] = {}, fence_[2][TIER_BUFFERS] = {}, tail_[2] = {};
     void* host_ = nullptr;
+    size_t host_bytes_ = 0;
 };
 
 // Disk state of a stored prefix, in PrefixCheckpoint::af_disk
@@ -54,12 +56,16 @@ enum class DiskCopy : uint8_t { NO, WANTED, WRITING, STORED, READING };
 
 // Of a queued request, in ConcurrentRequest::af_q.disk
 struct AfDiskAsk {
-    enum State : uint8_t { OPEN, WAIT, READING, DONE } state = OPEN;  // WAIT: something longer is on disk, but the read cannot start yet
+    // Something longer than in RAM is on disk, but the read cannot start yet: WAIT because of the disk, and others may pass meanwhile.
+    // PAGES because the pool is full. The request then keeps its place in line, as one without session files does.
+    enum State : uint8_t { OPEN, WAIT, PAGES, READING, DONE } state = OPEN;
     uint64_t tier_epoch = 0, ram_epoch = 0;  // of the last lookup without a result
     uint64_t job = 0;
     int pages = 0;                           // pool pages it will need besides those of its prefix
-    int tries = 0;
-    std::chrono::steady_clock::time_point since{};  // when it began to wait
+    int gain = 0;                            // PAGES: tokens that the read saves
+    int tries = 0, yields = 0;               // reads that found a damaged file, and reads that gave their pages back
+    std::chrono::steady_clock::time_point since{};       // WAIT, READING: when it began to wait for the disk
+    std::chrono::steady_clock::time_point cold_since{};  // PAGES: since when it could be computed instead
     std::vector<Key16>    keys;              // of the pages of its prompt
     std::vector<SessSpan> spans;
 };
@@ -75,8 +81,11 @@ struct AfSessionDisk {
     std::vector<Read>  reads;
     uint64_t numerics = 0;          // of the settings that the stored bytes were computed with
     bool keep_all = false, off = false, closing = false;
+    std::vector<uint64_t> yielded;  // reads that gave their pages back since the last round
     Clock::time_point start_by{};   // requests wait until then for a tier that is still starting
-    Clock::time_point quiet_until{};  // no new reads, because the pool has run out
+    Clock::time_point quiet_until{};  // no new reads, because one had to give its pages back
+    Clock::time_point read_end{};   // of the last read that came to its end, so the disk works
+    Clock::time_point read_gone{};  // when a read was last given up
     std::atomic<bool> woken{false}, busy{false};
     std::atomic<int>  pinned{0};
     std::atomic<int>  missed{0};    // prefixes that had to leave RAM before they were written

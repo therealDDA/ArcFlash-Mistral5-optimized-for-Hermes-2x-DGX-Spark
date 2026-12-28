@@ -58,6 +58,7 @@ struct Ask {
     std::vector<int> prediction;
     int suffix = 0;
     std::function<bool()> cancelled;
+    int token_us = 0;  // the scheduler takes this much longer for each token of the reply
 };
 
 struct Bench {
@@ -88,7 +89,7 @@ struct Bench {
         q.cancelled = a.cancelled;
         q.think_budget.init(a.think.budget, a.think.open, a.think.close, a.think.inside);
         for (const auto& im : a.images) { ImageInput i; i.height = im.height; i.width = im.width; i.rgb_chw = im.rgb; q.images.push_back(i); }
-        q.on_token = [r](int t) { if (r->toks.empty()) r->t_first = toy.work; r->toks.push_back(t); return true; };
+        q.on_token = [r, us = a.token_us](int t) { if (r->toks.empty()) r->t_first = toy.work; r->toks.push_back(t); if (us) usleep(us); return true; };
         q.on_done = [this, r](const GenerationStats& s) {
             std::lock_guard<std::mutex> l(m);
             r->st = s; r->t_done = toy.work; r->done = true;
@@ -796,9 +797,16 @@ static std::vector<Case>& cases() {
         {"disk_write_errors_1", nullptr, DISK "TOY_RANK=1", "", disk_write_errors},
         {"disk_rotation_4", "AF_SESSION_DISK=0", DISK "TOY_CLIENTS=4 NC_KV_POOL_PAGES=60 NC_PREFIX_GLOBAL_LRU=12", "a client that returns starts from zero", disk_rotation},
         {"disk_rotation_8", "AF_SESSION_DISK=0", DISK "TOY_CLIENTS=8 NC_KV_POOL_PAGES=256 NC_PREFIX_GLOBAL_LRU=12", "a client that returns starts from zero", disk_rotation},
+        {"disk_full_pool", nullptr, DISK "NC_KV_POOL_PAGES=64 AF_SESSION_RESTORE_MS=300", "", disk_full_pool},
+        {"disk_behind_cold", nullptr, DISK "NC_KV_POOL_PAGES=64 AF_SESSION_RESTORE_MS=300", "", disk_behind_cold},
+        {"disk_passed", nullptr, DISK "NC_KV_POOL_PAGES=32 AF_SESSION_RESTORE_MS=2000", "", disk_passed},
+        {"disk_evicted_unwritten", nullptr, DISK "AF_SESSION_MAX_WRITES=1", "", disk_evicted_unwritten},
+        {"-disk_first_eight", nullptr, DISK "NC_PREFIX_GLOBAL_LRU=24", "", disk_first_eight},
+        {"disk_eight_slots", nullptr, DISK "NC_KV_POOL_PAGES=64 AF_SESSION_RESTORE_MS=300 NC_PREFIX_GLOBAL_LRU=24", "", disk_eight_slots},
         {"disk_mixed_load", nullptr, DISK "AF_SESSION_KEEP=all AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=80 AF_PARK=1 AF_ADMIT_OUT=16", "", mixed_load},
         {"disk_soak_1", nullptr, DISK "AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=64 AF_PARK=1 AF_ADMIT_OUT=32 TOY_SEED=1", "", disk_soak},
         {"disk_soak_2", nullptr, DISK "AF_SESSION_KEEP=all AF_SESSION_DEDUP=2 AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=48 NC_PREFIX_GLOBAL_LRU=12 TOY_SEED=2", "", disk_soak},
+        {"disk_soak_3", nullptr, DISK "AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 AF_SESSION_RESTORE_MS=300 NC_KV_POOL_PAGES=80 NC_PREFIX_GLOBAL_LRU=16 AF_PARK=1 AF_ADMIT_OUT=16 AF_ADMIT_BYPASS=2 TOY_SLOTS=8 TOY_CLIENTS=14 TOY_SEED=3", "", disk_soak},
 #undef DISK
     };
     return c;

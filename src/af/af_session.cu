@@ -128,7 +128,8 @@ bool NemoChonkEngine::af_admit_front(int active_sessions, int owed_pages, std::v
         std::string why;
         const Admit verdict = admit_request({static_cast<int>(r.prompt_ids.size()), r.params.max_tokens - r.af_q.generated, r.af_q.match_len}, st, lim, &why);
         if (verdict == Admit::REJECT) { end(i, why); continue; }
-        if (verdict == Admit::YES) {
+        const bool in_line = af_disk_in_line(r, verdict == Admit::YES);  // [AF:SESSION_DISK] waits for the pages of its stored prefix [/AF]
+        if (verdict == Admit::YES && !in_line) {
             // One page now, for the copy of the matched prefix's last page
             PrefixCheckpoint* m = r.af_q.match_idx >= 0 ? &global_prefixes_[r.af_q.match_idx] : nullptr;
             if (m != nullptr) ++m->af_pins;
