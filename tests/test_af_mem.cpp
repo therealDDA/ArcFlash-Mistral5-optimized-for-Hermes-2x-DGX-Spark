@@ -50,6 +50,8 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.moe_early = get("early", 0) != 0;
     s.seq_trunk = get("seq", 0) != 0;
     s.prefill_yield = get("yield", 0) != 0;
+    s.pf_cursor = get("cursor", 0) != 0;
+    s.ffn_full = get("ffn_full", 0) != 0;
     s.ws_lazy = get("lazy", 0) != 0;
     s.vision = get("vision", 1) != 0;
     s.vision_rank = static_cast<int>(get("vision_rank", 1));
@@ -109,6 +111,39 @@ static void test_plan() {
     CHECK(af_mem_early(s, err).empty() || err.empty());
 }
 
+// The engine drops the arena and widens the FFN scratch when an AF_ASWITCH is off. The plan must do the same
+static void test_slow_prefill() {
+    RuntimeConfig rt;
+    rt.max_batch_tokens = 16384;
+    const uint64_t rows = 16384 - 1024, ffn = 16384 - 512;
+    const auto scratch = [&] {
+        std::string err;
+        uint64_t n = 0;
+        af_load_env();
+        for (const auto& i : af_mem_early(af_mem_setup(rt, flash()), err)) if (i.first == "scratch") n = i.second;
+        CHECK(err.empty());
+        return n;
+    };
+    unsetenv("AF_SCRATCH_ARENA");
+    const uint64_t plain = scratch();
+    CHECK(af_slow_prefill_switch().empty());
+    for (const char* n : {"NC_PREFILL_P2B_PIPE", "NC_PREFILL_RDMA_WIN2"}) {
+        setenv(n, "0", 1);
+        setenv("AF_SCRATCH_ARENA", "1", 1);
+        CHECK(af_slow_prefill_switch() == std::string(n) + "=0");
+        CHECK(scratch() == plain + rows * 11264 + ffn * 22528);  // 530,579,456 bytes
+        unsetenv(n);
+        CHECK(scratch() < plain && af_mem_setup(rt, flash()).arena == 1);
+        unsetenv("AF_SCRATCH_ARENA");
+    }
+    setenv("NC_DENSE_PREFILL_MX8", "16", 1); CHECK(af_slow_prefill_switch().empty());
+    setenv("NC_DENSE_PREFILL_MX8", "3", 1);  CHECK(af_mem_setup(rt, flash()).ffn_full);
+    unsetenv("NC_DENSE_PREFILL_MX8");
+    setenv("AF_PF_CURSOR_TP2", "1", 1);
+    CHECK(scratch() == plain + 2048 * (3 * 11264 + 4));          // Scratch::cursor_max_t is 4096
+    unsetenv("AF_PF_CURSOR_TP2");
+}
+
 static void test_tensors() {
     AfMemSetup s;
     s.cfg = flash();
@@ -120,6 +155,11 @@ static void test_tensors() {
     CHECK(af_mem_tensor_bytes(s, "vision_encoder.patch_conv.weight", 1000, 2048) == 1000);
     CHECK(af_mem_tensor_bytes(s, "layers.0.attention.wq.weight.streams", 1000, 320) == 500);
     CHECK(af_mem_tensor_bytes(s, "tok_embeddings.weight", 1000, 262144) == 1000);
+    for (const bool seq : {false, true}) {
+        s.seq_trunk = seq;
+        CHECK(af_mem_tensor_bytes(s, "layers.0.attention.w_decay.weight", 1000, 40) == (seq ? 1000 : 500));
+        CHECK(af_mem_tensor_bytes(s, "layers.0.attention.w_beta.weight", 1000, 120) == (seq ? 1000 : 500));
+    }
     CHECK(af_mem_tensor_bytes(s, "__fitq_pad_3", 1000, 128) == 0);
     s.mtp_steps = 0;
     CHECK(af_mem_tensor_bytes(s, "mtp_layers.0.gate.weight", 1000, 512) == 0);
@@ -160,6 +200,7 @@ int main(int argc, char** argv) {
     }
     test_vision_layout();
     test_plan();
+    test_slow_prefill();
     test_tensors();
     test_order();
     std::printf("af mem: %s\n", fails ? "FAILED" : "ok");

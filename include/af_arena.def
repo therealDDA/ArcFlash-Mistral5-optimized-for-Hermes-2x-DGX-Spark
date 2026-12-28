@@ -34,6 +34,23 @@
 #ifndef AF_APHASE
 #define AF_APHASE(name, feature, next, uses, help)
 #endif
+#ifndef AF_ASWITCH
+#define AF_ASWITCH(name)
+#endif
+
+// Upstream's switches of the pipelined prefill path, all on by default. With one of them at 0 this table does not describe the engine: no arena,
+// and AF_FFN_ROWS_FIX gives the FFN scratch all rows of a chunk. The memory plans read the same list. NC_DENSE_PREFILL_MX8 counts when it is set.
+AF_ASWITCH(NC_FITQ2_TP2_SCRATCH_OPT)
+AF_ASWITCH(NC_FITQ2_WIDE_FFN)
+AF_ASWITCH(NC_GDP_WY_FUSE_CONV)
+AF_ASWITCH(NC_PREFILL_RDMA_OVERLAP)
+AF_ASWITCH(NC_PREFILL_RDMA_WIN2)
+AF_ASWITCH(NC_PREFILL_P2B_PIPE)
+AF_ASWITCH(NC_FITQ2_MOE_OG10)
+AF_ASWITCH(NC_FITQ2_MOE_M64)
+AF_ASWITCH(NC_FITQ2_MOE_K128)
+AF_ASWITCH(NC_FITQ2_MOE_OGROUPED)
+AF_ASWITCH(NC_MTP_CACHE_ONLY)
 
 AF_ABUF(wide_streams,     33792,    0,       0, BASE, PAUSED,  "three residual streams, BF16")
 AF_ABUF(normed_a,         11264,    0,       0, BASE, PLAIN,   "mixer input")
@@ -143,3 +160,4 @@ AF_APHASE(QL, SEQ, "IDLE", "t:mixer_out t:wide_streams s:normed_a s:normed_b s:n
 
 #undef AF_ABUF
 #undef AF_APHASE
+#undef AF_ASWITCH

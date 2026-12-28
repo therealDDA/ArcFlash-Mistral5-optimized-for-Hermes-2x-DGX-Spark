@@ -62,11 +62,7 @@ std::string NemoChonkEngine::af_arena_refusal() const {
     if (tp_.world() != 2 || !tp_.rdma_active()) return "it needs two ranks over RDMA";
     if (weights_.lm_head.mode != WeightQuantMode::FITQ2 || c.dim != 5632 || c.num_residual_streams != 3) return "the model is not Flash FITQ2";
     if (B < 2048 || B > 32768 || B % 256 != 0) return "MAX_BATCH must be a multiple of 256 from 2048 to 32768";
-    for (const char* n : {"NC_FITQ2_TP2_SCRATCH_OPT", "NC_FITQ2_WIDE_FFN", "NC_GDP_WY_FUSE_CONV", "NC_PREFILL_RDMA_OVERLAP", "NC_PREFILL_RDMA_WIN2",
-                          "NC_PREFILL_P2B_PIPE", "NC_FITQ2_MOE_OG10", "NC_FITQ2_MOE_M64", "NC_FITQ2_MOE_K128", "NC_FITQ2_MOE_OGROUPED", "NC_MTP_CACHE_ONLY"}) {
-        if (!nc_env_on(n, true)) return std::string(n) + "=0 changes the prefill path";
-    }
-    if (const char* e = std::getenv("NC_DENSE_PREFILL_MX8"); e && (std::atoi(e) & 15) != 0) return "NC_DENSE_PREFILL_MX8 changes the prefill path";
+    if (const std::string n = af_slow_prefill_switch(); !n.empty()) return n + " changes the prefill path";
     const auto rotated = [](const LinearWeight& w) { return w.mode == WeightQuantMode::FITQ2 && w.fitq_rot_out > 1 && (w.N >> 7) >= 22; };
     const bool seq = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
     for (size_t i = 0; i < weights_.blocks.size(); ++i) {

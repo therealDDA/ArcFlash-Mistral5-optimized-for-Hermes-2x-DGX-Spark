@@ -31,14 +31,14 @@ uint64_t scratch_upstream(const AfMemSetup& s) {
     const uint64_t off_iqf = std::max(2 * MiB + al(attn_out, MiB), off_fh) + al(ro, MiB) + al(B * static_cast<uint64_t>(c.dsa_topk) * 4, MiB) +
                              al(B * static_cast<uint64_t>(c.dsa_q_dim()) * 2, MiB);
     const uint64_t og10 = ((L >> 7) * 164 + 31) & ~31ULL;
-    uint64_t t = B * 3 * D2 + ro + ro + std::min<uint64_t>(B, 1024) * D2 + ro + ro;                             // wide, normed_a/b, normed_ffn, mixer, shared
+    uint64_t t = B * 3 * D2 + ro + ro + (s.ffn_full ? B : std::min<uint64_t>(B, 1024)) * D2 + ro + ro;          // wide, normed_a/b, normed_ffn, mixer, shared
     t += B * qkvg + std::min<uint64_t>(B, 2048) * static_cast<uint64_t>(c.local_gdp_conv_dim(TP)) * 2;           // gdp_qkv_gate, gdp_qkv_conv
     t += B * static_cast<uint64_t>(c.local_gdp_dec_beta_dim(TP)) * 2 + 2 * B * static_cast<uint64_t>(c.local_gdp_out_dim(TP)) * 2;
     t += B * static_cast<uint64_t>(c.dsa_n_heads) * 4 + 32ULL * static_cast<uint64_t>(s.max_seq_len) * 4;        // idx_weights, idx_scores
     t += B * static_cast<uint64_t>(c.moe_num_experts) * 4 + B * K * 8 + 3 * B * L * 2;                           // router, top-k, latents
     t += std::max({B * K * H, 32 * K * H * 2, off_fh + ro, off_iqf + B * static_cast<uint64_t>(c.dsa_q_dim())});                                 // moe_inter and its aliases
     t += std::min<uint64_t>(B, 2048) * L * 4 + std::max(B * K * 4, 32 * K * L * 2) + std::max(B * K * og10, 32 * K * L * 2) + B * K * 8;
-    t += std::min<uint64_t>(B, 512) * ffn + std::min<uint64_t>(B, 2048) * 4 * D2;                                // ffn_inter, MTP
+    t += (s.ffn_full ? B : std::min<uint64_t>(B, 512)) * ffn + std::min<uint64_t>(B, 2048) * 4 * D2;             // ffn_inter, MTP
     return t;
 }
 
@@ -47,9 +47,10 @@ uint64_t scratch_separate(const AfMemSetup& s) {
     const uint64_t B = static_cast<uint64_t>(s.max_batch), D2 = static_cast<uint64_t>(s.cfg.dim) * 2, V = static_cast<uint64_t>(s.cfg.vocab_size);
     const uint64_t slots = static_cast<uint64_t>(std::max(1, s.slots)), win = std::max<uint64_t>(32, slots * 8), props = std::max<uint64_t>(5, slots * 4);
     uint64_t t = B * 4 + 128 * MiB + std::min<uint64_t>(B, 2048) * D2 + std::max<uint64_t>(win, 2048) * D2 + 32 * V * 4 + 32 * (V / 2) * 4 + 4 * V * 4;
-    t += std::min<uint64_t>(B, 2048) * 3 * D2;
+    const uint64_t cursor = std::min<uint64_t>(B, s.pf_cursor ? 4096 : 2048);                                    // Scratch::cursor_max_t
+    t += cursor * 3 * D2;
     t += D2 + 16 * 256 * 4 + V * 4 + 2 * 16 * 4096 * 4 + win * 4 * (4 + 6) + props * (4096 * 4 + 4096 * 8 + 4 + 8 + 8192 * 4) + 32 * 64 * (4 + 4 + 8 * 3 + 4);
-    t += 32 * 2048 * 8 + props * 4096 * 4 + slots * D2 * 2 + std::min<uint64_t>(B, 2048) * 4;
+    t += 32 * 2048 * 8 + props * 4096 * 4 + slots * D2 * 2 + cursor * 4;
     if (s.vision_here()) t += 55 * 55 * D2;
     if (s.vision) t += 16384 * 4;
     return t;
@@ -79,6 +80,13 @@ uint64_t af_mem_sum(const AfMemItems& items) {
     return t;
 }
 
+std::string af_slow_prefill_switch() {
+#define AF_ASWITCH(name) if (!nc_env_on(#name, true)) return #name "=0";
+#include "af_arena.def"
+    if (const char* e = std::getenv("NC_DENSE_PREFILL_MX8"); e && (std::atoi(e) & 15) != 0) return "NC_DENSE_PREFILL_MX8";
+    return "";
+}
+
 AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     AfMemSetup s;
     s.cfg         = cfg;
@@ -91,11 +99,14 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     if (const char* e = std::getenv("NC_KV_POOL_PAGES")) if (std::atoi(e) > 0) s.pool_pages = std::atoi(e);
     s.kv_split      = af_opt("AF_KV_SPLIT", 0);
     s.union_tokens  = af_opt("AF_KV_SPLIT_UNION_TOKENS", 0);
-    s.arena         = static_cast<int>(af(AF_SCRATCH_ARENA));
+    const bool slow = !af_slow_prefill_switch().empty();                                                 // then the engine runs without the arena
+    s.ffn_full      = slow && af(AF_FFN_ROWS_FIX) != 0;
+    s.arena         = slow ? 0 : static_cast<int>(af(AF_SCRATCH_ARENA));
     s.canary        = s.arena != 0 && af(AF_SCRATCH_CANARY) != 0;
     s.moe_early     = af_opt("AF_MOE_EARLY", 0) != 0;
     s.seq_trunk     = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
     s.prefill_yield = af_opt("AF_PREFILL_YIELD", 0) != 0;
+    s.pf_cursor     = af_opt("AF_PF_CURSOR_TP2", 0) != 0;
     s.ws_lazy       = af(AF_FITQ_WS_LAZY) != 0;
     s.vision_rank   = nc_env_on("NC_FITQ2_TP2_VISION_RANK1", true) ? 1 : 0;
     s.vis_compact   = af(AF_VISION_COMPACT) != 0;
@@ -190,6 +201,7 @@ uint64_t af_mem_tensor_bytes(const AfMemSetup& s, const std::string& name, uint6
         const uint64_t block = static_cast<uint64_t>(s.cfg.moe_latent_dim) / 16 * 8 * 28 * 4, n = bytes / block;
         return n * block != bytes ? bytes / TP : (n / TP + (s.rank == 0 ? n % TP : 0)) * block;
     }
+    if (s.seq_trunk && (has(name, ".attention.w_decay.") || has(name, ".attention.w_beta."))) return bytes;  // the trunk computes both halves
     if (has(name, ".down.s_row") || has(name, ".indexer.") || shared_kv()) return bytes;
     if (starts(name, "output.weight") || has(name, ".experts.") || has(name, ".attention.w") || has(name, "_conv1d.") || has(name, ".attention.o_norm") ||
         has(name, ".ffn.ffn.") || has(name, ".shared_experts."))

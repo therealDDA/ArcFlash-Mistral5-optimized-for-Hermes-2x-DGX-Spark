@@ -225,7 +225,7 @@ def test_same_plan_as_the_engine():
     names = dict(AF_CHUNK="chunk", AF_SLOTS="slots", AF_CTX="ctx", AF_PREFIX_ENTRIES="prefix", AF_MTP="mtp", AF_KV_SPLIT="split", PLAN_PCA="pca",
                  AF_SCRATCH_ARENA="arena", AF_SCRATCH_CANARY="canary", AF_MOE_EARLY="early", AF_TP2_SEQ_TRUNK="seq", AF_PREFILL_YIELD="yield",
                  AF_FITQ_WS_LAZY="lazy", PLAN_VISION="vision", NC_FITQ2_TP2_VISION_RANK1="vision_rank", AF_VISION_COMPACT="compact",
-                 AF_VISION_ARENA_ALIAS="alias", AF_MEM_DEBT_MIB="debt")
+                 AF_VISION_ARENA_ALIAS="alias", AF_MEM_DEBT_MIB="debt", AF_PF_CURSOR_TP2="cursor", PLAN_FFN_FULL="ffn_full")
     T, _ = mp.load_tensors()
     table = mp.read_arena_def()
     tensors = "".join(f"{n} {nb} {sh[0] * (16 if n.endswith('.streams') else 1)} {512 if '.experts.0.' in n else 1}\n" for n, (_, sh, nb) in T.items())
@@ -233,13 +233,14 @@ def test_same_plan_as_the_engine():
     cases = [[], ["AF_CHUNK=2048"], ["AF_CHUNK=32768", "AF_MTP=0"], ["AF_CHUNK=24576", "AF_KV_SPLIT=2", "AF_CTX=262144"], ["NC_FITQ2_TP2_VISION_RANK1=0", "PLAN_PCA=0"],
              big, big + ["AF_VISION_ARENA_ALIAS=1", "AF_CHUNK=32768"], big + ["AF_VISION_ARENA_ALIAS=1", "AF_VISION_RESIDENCY=stream", "AF_CHUNK=24576"],
              big + ["AF_VISION_RESIDENCY=cached", "AF_SCRATCH_ARENA=2", "AF_SCRATCH_CANARY=1"], big + ["AF_TP2_SEQ_TRUNK=1", "AF_MOE_EARLY=1", "AF_MEM_DEBT_MIB=300"],
-             ["PLAN_VISION=0", "AF_SCRATCH_ARENA=1", "AF_PREFILL_YIELD=1", "AF_SLOTS=16", "AF_PREFIX_ENTRIES=40"]]
+             ["PLAN_VISION=0", "AF_SCRATCH_ARENA=1", "AF_PREFILL_YIELD=1", "AF_SLOTS=16", "AF_PREFIX_ENTRIES=40"], ["AF_PF_CURSOR_TP2=1", "AF_TP2_SEQ_TRUNK=1"],
+             big + ["AF_PF_CURSOR_TP2=1", "NC_PREFILL_P2B_PIPE=0"], big + ["NC_FITQ2_MOE_K128=0", "AF_FFN_ROWS_FIX=0"]]
     with tempfile.TemporaryDirectory() as t:
         exe = os.path.join(t, "plan")
         subprocess.run([cxx, "-std=c++17", "-O2", "-I" + os.path.join(ROOT, "include")] + [os.path.join(ROOT, "src/af", f) for f in ("af_scratch_arena.cpp", "af_mem.cpp", "af_knobs.cpp")]
                        + [os.path.join(ROOT, "tests/test_af_mem.cpp"), "-o", exe], check=True)
         for case in cases:
-            cfg = mp.make_config([k.split("=") for k in case], [])
+            cfg = mp.settle(mp.make_config([k.split("=") for k in case], []), [])
             args = [f"{v}={cfg[k]}" for k, v in names.items()] + [f"pages={cfg['AF_POOL_TOKENS'] // 256}", f"streamed={int(mp.streamed(cfg))}"]
             for r in (0, 1):
                 early, _, _ = mp.early_items(T, cfg, r, table)
