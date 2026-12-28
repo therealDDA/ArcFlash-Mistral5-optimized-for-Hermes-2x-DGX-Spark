@@ -1,5 +1,6 @@
 #include "af_session_tier.h"
 
+#include "af_cpu.h"
 #include "af_crc32c.h"
 #include "af_knobs.h"
 
@@ -165,16 +166,16 @@ void SessionTier::start() {
     const int n = static_cast<int>(std::max<size_t>(2, std::min<size_t>(TIER_BUFFERS, cfg_.staging / 2 / size)));
     pages_per_buf_ = std::min<size_t>(SESS_SEG_PAGES, size / stride);
     uint8_t* mem = gpu_.alloc_host(2 * static_cast<size_t>(n) * size);
-    if (mem == nullptr) { say("off: no pinned memory"); off_ = true; return; }
+    if (mem == nullptr) return turn_off("no pinned memory");
     for (int l = 0; l < 2; ++l) {
         buf_[l].base = mem + static_cast<size_t>(l * n) * size;
         buf_[l].size = size;
         for (int i = n - 1; i >= 0; --i) buf_[l].free.push_back(i);
     }
-    for (int i = 0; i < cfg_.lanes; ++i) io_threads_.emplace_back([this] { lower_priority(); run_io(); });
-    threads_.emplace_back([this] { lower_priority(); run_net(); });
-    threads_.emplace_back([this] { lower_priority(); run_writer(); });
-    threads_.emplace_back([this] { lower_priority(); run_reader(); });
+    for (int i = 0; i < cfg_.lanes; ++i) io_threads_.emplace_back([this] { begin_thread(); run_io(); });
+    threads_.emplace_back([this] { begin_thread(); run_net(); });
+    threads_.emplace_back([this] { begin_thread(); run_writer(); });
+    threads_.emplace_back([this] { begin_thread(); run_reader(); });
 }
 
 void SessionTier::stop() {
@@ -196,13 +197,15 @@ void SessionTier::stop() {
     store_->close();
 }
 
-void SessionTier::lower_priority() {
+void SessionTier::begin_thread() {
+    gpu_.attach();
 #if defined(__linux__)
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
     if (cfg_.cpus.empty()) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     int count = 0;
+    const int proxy = af_proxy_cpu();  // busy with RDMA all the time
     for (const char* p = cfg_.cpus.c_str(); *p != 0;) {
         char* e = nullptr;
         const long a = std::strtol(p, &e, 10);
@@ -210,7 +213,11 @@ void SessionTier::lower_priority() {
         long b = a;
         p = e;
         if (*p == '-') { b = std::strtol(p + 1, &e, 10); if (e == p + 1) { count = 0; break; } p = e; }
-        for (long c = std::max(0L, a); c <= b && c < CPU_SETSIZE; ++c) { CPU_SET(static_cast<int>(c), &set); ++count; }
+        for (long c = std::max(0L, a); c <= b && c < CPU_SETSIZE; ++c) {
+            if (c == proxy) continue;
+            CPU_SET(static_cast<int>(c), &set);
+            ++count;
+        }
         if (*p == ',') ++p;
         else if (*p != 0) { count = 0; break; }
     }
@@ -465,7 +472,7 @@ void SessionTier::run_net() {
     uint64_t job;
     std::vector<uint8_t> body;
     while (!stop_ && receive(type, job, body, 0)) handle(type, job, body);
-    if (!stop_) turn_off("the connection to the other rank is lost");
+    if (!stop_) turn_off("the other rank has stopped or closed the connection");
 }
 
 void SessionTier::handle(uint32_t type, uint64_t id, const std::vector<uint8_t>& body) {
@@ -1059,6 +1066,7 @@ TierErr SessionTier::write_files(const JobPtr& j, CkptMeta& c, std::vector<SegMe
         else send(MSG_COPIED, j->id, {});
     }
     wait_tasks(*j);
+    if (!gpu_.sound()) j->fail(TierErr::LINK);
 
     bool segs = false;
     for (auto& f : files) {
@@ -1108,7 +1116,7 @@ void SessionTier::do_restore(const JobPtr& j) {
     auto out = std::make_shared<TierRestored>();
     TierErr err = off_ ? TierErr::OFF : read_files(j, *out);
     wait_tasks(*j);
-    { std::lock_guard<std::mutex> lk(j->mu); if (err == TierErr::NONE) err = j->err; }
+    { std::lock_guard<std::mutex> lk(j->mu); if (j->err != TierErr::NONE) err = j->err; }  // the first one says what is wrong
 
     if (cfg_.shape.rank != 0) {
         ByteOut o;
@@ -1164,7 +1172,7 @@ void SessionTier::do_restore(const JobPtr& j) {
 }
 
 TierErr SessionTier::read_files(const JobPtr& j, TierRestored& out) {
-    constexpr auto R = TierGpu::READ;
+    static constexpr auto R = TierGpu::READ;
     const SessShape& shape = cfg_.shape;
     const size_t stride = shape.stride();
     SessFs& fs = store_->fs();

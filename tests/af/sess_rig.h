@@ -100,6 +100,8 @@ public:
     Stream lane[2], main;  // destroyed first: main, then the lanes
     std::atomic<int> gathers{0}, scatters{0};
     bool ignore_ready = false;  // to show that the tests notice a missing wait
+    std::atomic<bool> lost{false};
+    bool sound() const override { return !lost; }
 
     uint8_t* page(uint32_t p) { return pages.data() + static_cast<size_t>(p) * shape.page_bytes; }
     uint8_t* section(int entry, int s, size_t& n) {
@@ -108,7 +110,8 @@ public:
         return v.data() + static_cast<size_t>(entry) * n;
     }
 
-    uint8_t* alloc_host(size_t n) override { void* p = nullptr; if (posix_memalign(&p, SESS_BLOCK, n)) return nullptr; host_ = p; std::memset(p, 0xEE, n); return static_cast<uint8_t*>(p); }
+    static inline bool no_memory = false;
+    uint8_t* alloc_host(size_t n) override { void* p = nullptr; if (no_memory || posix_memalign(&p, SESS_BLOCK, n)) return nullptr; host_ = p; std::memset(p, 0xEE, n); return static_cast<uint8_t*>(p); }
     void mark(int t) override { main.record(ready[t]); }
     void join(Lane l) override { lane[l].record(tail[l]); main.wait_for(tail[l]); }
     void begin(Lane l, int t) override { if (!ignore_ready) lane[l].wait_for(ready[t]); }

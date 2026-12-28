@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 struct ToyCounters {
@@ -35,6 +36,11 @@ extern std::function<void(int slot, int pos, int rows, int block)> toy_on_block;
 extern std::function<bool()> toy_on_idle;
 // Microseconds the emulated GPU needs for 1,000 rows of one block (0 = no delay). Useful with EMU_STREAMS=async.
 extern int toy_slow_us;
+// Microseconds the emulated GPU needs to put pages from a session file into the pool, and how many such copies were launched.
+extern int toy_slow_scatter_us;
+extern std::atomic<int> toy_scatters;
+// Runs before every read and write of a session file. Returns 0, or an errno that the access then fails with.
+extern std::function<int(bool write, int rank, const std::string& path)> toy_on_disk;
 
 struct ToyImage { int height = 0, width = 0; std::vector<float> rgb; };
 

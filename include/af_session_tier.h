@@ -34,6 +34,7 @@ public:
     enum Lane { WRITE = 0, READ = 1 };
     virtual ~TierGpu() = default;
     virtual uint8_t* alloc_host(size_t bytes) = 0;       // pinned, aligned to a file block, freed with the object
+    virtual void attach() {}                             // called first on every tier thread
     // Command thread
     virtual void mark(int ticket) = 0;                   // the point in the main stream that a job has to wait for
     virtual void join(Lane lane) = 0;                    // later work of the main stream runs after everything the lane has queued
@@ -44,6 +45,7 @@ public:
     virtual void state(Lane lane, int entry, SessSection what, uint64_t off, uint8_t* host, size_t n, bool to_host) = 0;
     virtual void fence(Lane lane, int buf) = 0;
     virtual void wait(Lane lane, int buf) = 0;           // host waits until the work before the fence has completed
+    virtual bool sound() const { return true; }          // false once the other rank is lost, because the GPU then computes without its data
 };
 constexpr int TIER_TICKETS = 64;  // jobs alive at a time, at most
 constexpr int TIER_BUFFERS = 64;  // staging buffers per lane, at most
@@ -154,7 +156,7 @@ private:
     void run_writer();
     void run_reader();
     void run_io();
-    void lower_priority();
+    void begin_thread();
 
     void do_persist(const JobPtr& j);
     void follow_plan(const JobPtr& j);

@@ -485,6 +485,25 @@ static void asymmetric() {
     }
 }
 
+// One rank has lost the other: its GPU went on with garbage. Nothing that was copied after that may be named on either rank.
+static void lost_peer() {
+    for (int rank = 0; rank < 2; ++rank) {
+        Pair p;
+        p.start();
+        CHECK(p.d->wait_ready());
+        const auto a = prompt(1, 100), b = prompt(2, 100);
+        CHECK(p.d->persist(p.d->compute(a)) && p.d->settle() && p.d->n_stored == 1);
+        const int before = p.files(0);
+        (rank ? p.f->r : *p.d->me).gpu.lost = true;
+        CHECK(p.d->persist(p.d->compute(b)) && p.d->settle() && p.d->n_stored == 1 && p.d->n_not_stored == 1);
+        CHECK(p.tidy(before));
+        p.verify();
+        p.restart();
+        CHECK(p.d->restore(b) == -1 && p.d->restore(a) >= 0 && p.d->settle() && p.d->n_restored == 1);
+        p.verify();
+    }
+}
+
 static void full_disk() {
     for (int rank = 0; rank < 2; ++rank) {
         for (uint64_t room : {0ull, 4000ull, 30000ull, 60000ull, 70000ull}) {
@@ -638,6 +657,15 @@ static void refusals() {
         CHECK(p.d->compute(prompt(1, 50)) >= 0);
         p.verify();
     }
+    {   // Without pinned memory the caller hears at once that nothing will come
+        Pair p(1);
+        RigGpu::no_memory = true;
+        p.start();
+        RigGpu::no_memory = false;
+        CHECK(!p.d->wait_ready(1000) && p.d->off == 1);
+        CHECK(p.d->compute(prompt(1, 50)) >= 0);
+        p.verify();
+    }
     // Strangers that connect first are ignored
     int port;
     const int fd = listen_local(port);
@@ -775,11 +803,11 @@ static int crash_check(Driver& d) {
     return found;
 }
 
-static void power_loss() {
+static void power_loss(int stride) {
     std::mt19937 rng(11);
     int cases = 0, with_data = 0;
     for (int victim = 0; victim < 2; ++victim) {
-        for (uint64_t at = 1;; ++at) {
+        for (uint64_t at = 1;; at += static_cast<uint64_t>(stride)) {
             Pair p;
             p.fs[victim]->power_off_at = at;
             p.start();
@@ -928,19 +956,21 @@ int main(int argc, char** argv) {
         std::printf("%-12s %.1f s%s\n", name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(), fails ? " FAILED" : "");
         std::fflush(stdout);
     };
-    part("kill", [&] { kill_everywhere(scale > 1 ? 1 : 2); });  // first, because it forks
+    // At scale 1 a crash comes at every 5th step, at scale 2 at every step, which takes minutes
+    part("kill", [&] { kill_everywhere(scale > 1 ? 1 : 5); });  // first, because it forks
     part("one rank", [] { basic(1); });
     part("two ranks", [] { basic(2); });
     part("late rank", late_rank);
     part("recomputed", recomputed);
     part("long session", [] { one_long_session(20, 600000); one_long_session(10, 300000); });  // the second one has room for one turn
     part("asymmetric", asymmetric);
+    part("lost peer", lost_peer);
     part("full disk", full_disk);
     part("cancels", cancels);
     part("ordering", ordering);
     part("connection", dead_connection);
     part("refusals", refusals);
-    part("power loss", power_loss);
+    part("power loss", [&] { power_loss(scale > 1 ? 1 : 5); });
     part("soak", [&] { for (unsigned s = 1; s <= 3; ++s) soak(2 * scale, s); });
     std::printf(fails ? "test_af_session_tier: %d FAILED\n" : "test_af_session_tier: ok\n", fails);
     return fails != 0;
