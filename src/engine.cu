@@ -11,6 +11,7 @@
 #include "af_multi_decide.cuh"
 #include "af_strict_sums.cuh"
 #include "af_multi_decide.h"
+#include "af_burst.h"
 #include "af_pf_quantum.h"
 #include "af_tap.h"
 
@@ -12479,6 +12480,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int  af_published     = 0;   // longest prefix of the prompt that is stored
         uint64_t af_admit_seq = 0;
         std::shared_ptr<AfParkedReply> af_parked;  // AF_PARK: this session goes on with an earlier reply
+        bool af_short = false;       // a new prompt that had at most one cursor buffer of rows to compute when it was admitted
         // [/AF]
 
         // Per-session prefix & adaptive speculative decoding state
@@ -12777,6 +12779,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             af_publish_partial(s, sess.d_prev_chunk_h);
         }
         back.af_q.parked    = p;
+        back.af_q.long_prompt = !sess.af_short;
         back.af_q.generated = p ? p->stats.generated_tokens : 0;
         back.af_q.since     = std::chrono::steady_clock::now();
         finish_session(s);
@@ -12838,6 +12841,34 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const int64_t off = sess.af_win.place(sess.prefill_pos);
         if (off < 0) throw std::runtime_error("[vision] image window has no room");  // excluded by its capacity
         return static_cast<int>(off);
+    };
+    // [/AF]
+
+    // [AF:PF_BURST_HOLD]
+    AfBurst  af_burst;
+    AfBlockMs af_block_ms;       // time of a block in the last pass of 257 rows or more
+    uint64_t af_newest_id = 0;   // number of the last request, read once per round
+    const int af_n_blocks = static_cast<int>(weights_.blocks.size());
+    // Whether a waiting prompt has the pages for all its rows, or gets them now. The rest of the pool decides when it does not
+    auto af_has_pages = [&](int s) {
+        return af_mid_chunk(s) > 0 || ensure_slot_kv_pages(s, static_cast<int>(active[s]->req.prompt_ids.size()) + 2, main_stream_);
+    };
+    auto af_rows_left = [&](int s) { return static_cast<int>(active[s]->req.prompt_ids.size()) - active[s]->prefill_pos; };
+    // The prompt of the burst for which the replies stand still, the first one admitted that can run within the limit. -1: go on writing
+    auto af_hold_next = [&]() {
+        int next = -1;
+        for (uint64_t after = 0; next < 0;) {
+            int s = -1;
+            for (int k = 0; k < num_slots; ++k) {
+                if (active[k] && !active[k]->prefill_done && active[k]->af_short && af_burst.has(active[k]->req.af_q.id) &&
+                    active[k]->af_admit_seq > after && (s < 0 || active[k]->af_admit_seq < active[s]->af_admit_seq)) s = k;
+            }
+            if (s < 0) return -1;
+            after = active[s]->af_admit_seq;
+            if (pf_cursor.active && pf_cursor.slot_id != s) continue;  // the chunk of another prompt has to end first, beside the replies
+            if (af_burst.fits(static_cast<double>(af(AF_PF_BURST_HOLD_MS)), af_n_blocks * af_block_ms.at(af_rows_left(s))) && af_has_pages(s)) next = s;
+        }
+        return next;
     };
     // [/AF]
 
@@ -13201,8 +13232,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess->pred_cursor      = p->pred_cursor;
                 }
                 // [/AF]
+                // [AF:PF_BURST_HOLD]
+                sess->af_short = !sess->req.af_q.parked && !sess->req.af_q.long_prompt && !sess->vision_pending &&
+                    static_cast<int>(sess->req.prompt_ids.size()) - sess->prefill_pos <=
+                        std::min(scratch_.cursor_max_t > 0 ? scratch_.cursor_max_t : 2048, weights_.rt.max_batch_tokens);
+                // [/AF]
                 active[chosen_slot] = std::move(sess);
             }
+            af_newest_id = af_request_seq_; // [AF:PF_BURST_HOLD] [/AF]
         }
         // [AF:SESS]
         for (auto& r : af_ended) if (r.on_done) r.on_done(r.af_q.stats);
@@ -13221,8 +13258,24 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         active_sessions_.store(cnt_active, std::memory_order_relaxed);
         update_kv_gauge();
+        if (cnt_active == 0) af_burst.empty(); // [AF:PF_BURST_HOLD] [/AF]
         if (cnt_active == 0) af_disk_wait(); // [AF:SESSION_DISK] [/AF]
         if (cnt_active == 0) continue;
+        // [AF:PF_BURST_HOLD] While the replies stand still the prompt runs as on an idle engine: whole, and before everything else
+        const bool af_hold_on = af(AF_PF_BURST_HOLD_MS) > 0;
+        const int  af_running = cnt_decoding;
+        int        af_hold_slot = -1;
+        double     af_hold_ms = 0.0;  // expected
+        const auto af_hold_t0 = std::chrono::steady_clock::now();
+        if (af_hold_on) {
+            af_burst.round(af_running, af_newest_id);
+            if (af_running > 0) af_hold_slot = af_hold_next();
+            if (af_hold_slot >= 0) {
+                af_hold_ms   = af_n_blocks * af_block_ms.at(af_rows_left(af_hold_slot));
+                cnt_decoding = 0;
+            }
+        }
+        // [/AF]
 
         // 2. Step A: Round 9 W1B Resumable VisionCursor + PrefillCursor + Packed Short Prefill!
         static const bool env_prefill_cursor = []() {
@@ -13445,7 +13498,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         // [/AF]
         // 2.0 Resumable VisionCursor (0 MiB extra scratch, sublayer-yielding under active decode!)
-        if (can_run_adm && has_vision_) {
+        if (can_run_adm && has_vision_ && af_hold_slot < 0 /* [AF:PF_BURST_HOLD] [/AF] */) {
             if (vis_cursor.active && (!active[vis_cursor.slot_id] || !active[vis_cursor.slot_id]->vision_pending)) {
                 vis_cursor = {};
             }
@@ -13881,6 +13934,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int rem = prompt_len - pos;
                 if (rem <= 0 || rem > env_packed_max_lane) continue;
                 if (pos < sess.af_stable_stop || sess.af_parked) continue; // [AF:TURN_CKPT] stops there first [/AF]
+                if (af_hold_slot >= 0 && !(sess.af_short && af_burst.has(sess.req.af_q.id))) continue; // [AF:PF_BURST_HOLD] [/AF]
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;
                 if (packed_rows + rem > eff_packed_max_rows) continue;
@@ -14080,8 +14134,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         // 2.3 Single-slot chunked prefill (starts resumable PrefillCursor under active decode; unsplit 4K when idle!)
         int pf_slot = -1;
+        // [AF:PF_BURST_HOLD]
+        if (af_hold_slot >= 0 && !ran_adm_quantum && !ran_packed_prefill) {
+            pf_slot = af_hold_slot;
+            prefill_rr = (pf_slot + 1) % num_slots;
+        }
+        // [/AF]
         // [AF:PREFILL_YIELD]
-        if (af_wide.active && !ran_adm_quantum && !ran_packed_prefill && can_run_adm) {
+        if (pf_slot < 0 && af_wide.active && !ran_adm_quantum && !ran_packed_prefill && can_run_adm) {
             pf_slot = af_short_slot();
             if (pf_slot >= 0) {
                 prefill_rr = (pf_slot + 1) % num_slots;
@@ -14096,7 +14156,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
         }
         // [/AF]
-        if (!af_wide.active && /* [AF:PREFILL_YIELD] [/AF] */ !af_worked && !ran_adm_quantum && !ran_packed_prefill && !pf_cursor.active && can_run_adm) {
+        if (pf_slot < 0 && !af_wide.active && /* [AF:PREFILL_YIELD] [/AF] */ !af_worked && !ran_adm_quantum && !ran_packed_prefill && !pf_cursor.active && can_run_adm) {
             // Round 28 Bet 1 (Guard 5): Under active decode, prioritize waiting short prompts ahead of long chunks
             if (cnt_decoding > 0 && use_pf_cur_v2) {
                 for (int k = 0; k < num_slots; ++k) {
@@ -14460,14 +14520,41 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 af_upload(scratch_.d_tokens, sess.req.prompt_ids.data() + pos, cur_len * sizeof(int), /*upstream_async=*/false);
                 // [/AF]
                 const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
+                // [AF:PF_BURST_HOLD] time a short prompt that runs in one piece. Its end waits for the GPU, so nothing else may be queued before it
+                const bool af_timed = af_hold_on && sess.af_short && cur_len > 256 && cur_len == remaining;
+                if (af_timed) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                const auto af_t0 = std::chrono::steady_clock::now();
+                // [/AF]
                 forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                               chunk_img_idx, sess.d_all_img_embeds, pf_slot);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, cur_len, next_chunk_is_last);
                 af_pace(); // [AF:CANCEL_PROBE] [/AF]
+                // [AF:PF_BURST_HOLD]
+                if (af_timed) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - af_t0).count();
+                    af_block_ms.set(af_strict_ms(ms / af_n_blocks, AfBlockMs::upstream(cur_len)), cur_len);
+                }
+                // [/AF]
             } else {
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, 0, false);
             }
         }
+
+        // [AF:PF_BURST_HOLD]
+        if (af_hold_slot >= 0) {
+            ++af_held_rounds_;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - af_hold_t0).count();
+            af_burst.held(af_strict_ms(ms, af_hold_ms));
+            if (env_pf_cur_log) {
+                std::fprintf(stderr, "[PF_HOLD] slot=%d ms=%.1f expected=%.1f sum=%.1f\n", af_hold_slot, ms, af_hold_ms, af_burst.held_ms());
+                std::fflush(stderr);
+            }
+        }
+        if (af_hold_on && af_running == 0 && std::any_of(active.begin(), active.end(), [](const auto& a) { return a && a->prefill_done; })) {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            af_burst.begin(af_request_seq_);
+        }
+        // [/AF]
 
         // 3. Step B: Unified Multi-Stream Speculative Batching ("Multi-Draft Lanes")!
         //    Handles B = 1..max_slots concurrently with heterogeneous per-lane draft depths,
@@ -14498,6 +14585,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         // [/AF]
         if (dec_slots.empty()) continue;
+        if (af_hold_on && af_hold_next() >= 0) continue; // [AF:PF_BURST_HOLD] the next prompt of the burst first [/AF]
 
         const int B = static_cast<int>(dec_slots.size());
         const int V = weights_.cfg.vocab_size;
@@ -16498,6 +16586,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             double dec_ms = std::chrono::duration<double, std::milli>(t_prof_end - t_prof_0).count();
             dec_ms = af_strict_ms(dec_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
             af_dec_ema_ms = af_pf_step_ema(af_dec_ema_ms, dec_ms); // [AF:AF_PF_CURSOR_TP2]
+            af_burst.decoded(dec_ms); // [AF:PF_BURST_HOLD] [/AF]
             if (env_adm_credit_pct >= 100) {
                 adm_credit_ms = std::max(adm_credit_ms, 1.0);
             } else {

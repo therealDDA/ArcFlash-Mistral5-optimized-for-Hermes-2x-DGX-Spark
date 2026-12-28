@@ -59,6 +59,8 @@ AF_KNOB(AF_MTP_CATCHUP_NOBCAST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2: the MTP c
 AF_KNOB(AF_NODE_PRIO_TP2, GRAPH, SAME_BITS, 0, 0, 0, 1, "TP=2: low graph node priority for MoE W1/W2 kernels in trunk graphs with 9 to 16 rows")
 AF_KNOB(AF_GRAPH_CANON, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: one set of trunk graphs for every lane count of the multi lane graph")
 AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: capture the multi lane graphs while the engine is idle")
+// --- starts of short prompts ---
+AF_KNOB(AF_PF_BURST_HOLD_MS, RUNTIME, PREFILL_NUM, 0, 0, 0, 60000, "short prompts that arrive together while no reply runs are all read before the first of them goes on writing. Longest time without a decode step in ms, for example 4000, 0 = off")
 // --- rdma ---
 AF_KNOB(AF_RDMA_ORDER, BOOT, FIX, 0, 1, 0, 2, "order collectives of different streams on the RDMA channel, which carries one at a time; 2 = also stop with both names when a second one opens; 0 = upstream (AF_KV_SPLIT turns 1 on)")
 AF_KNOB(AF_PEER_WATCH, BOOT, FIX, 0, 1, 0, 1, "end this rank in bounded time (exit code 75) when the other rank dies, hangs up or its link fails; 0 = spin forever as upstream")

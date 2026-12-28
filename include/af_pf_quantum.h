@@ -1,5 +1,5 @@
 #pragma once
-// Length of one prefill slice while other sessions decode (AF_PF_CURSOR_TP2, AF_PF_QUANTUM_FRAC).
+// Length of one prefill slice while other sessions decode (AF_PF_CURSOR_TP2, AF_PF_QUANTUM_FRAC, AF_PF_SHORT_SHARE), and the time of a block.
 
 namespace nc {
 
@@ -17,5 +17,15 @@ inline double af_pf_quantum_ms(int frac_pct, double ema_ms) {
     const double q = 0.01 * static_cast<double>(frac_pct) * ((ema_ms > 0.0) ? ema_ms : 50.0);
     return q < 16.0 ? 16.0 : (q > 80.0 ? 80.0 : q);
 }
+
+// Expected time of one block. Without a measurement it is upstream's estimate, 8 ms for 1024 rows, which is too low at TP=2. A measured
+// time is taken for fewer rows too, because half of a short pass or more is a fixed cost, and grows by 8 ms per 1024 rows beyond that.
+struct AfBlockMs {
+    double ms   = 0.0;  // last measurement, 0 = none
+    int    rows = 0;
+    static double upstream(int n) { const double e = 8.0 * (static_cast<double>(n) / 1024.0); return e > 0.5 ? e : 0.5; }
+    double at(int n) const { return ms <= 0.0 ? upstream(n) : (n <= rows ? ms : ms + 8.0 * (static_cast<double>(n - rows) / 1024.0)); }
+    void set(double block_ms, int n) { ms = block_ms; rows = n; }
+};
 
 } // namespace nc
