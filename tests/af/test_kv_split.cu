@@ -13,6 +13,8 @@
 //   refuse     settings that differ between the ranks, or that the split does not support, stop the start
 #include "kvs_ranks.cuh"
 
+#include "af_strict_sums.cuh"
+
 // ---- view -------------------------------------------------------------------------------------------------------------------------
 static void view_rank(int rank, RdmaMesh& mesh, const Wires& w, const char* name, int bound, int long_tokens) {
     SetUp su; su.cfg = small_flash(128, "M**"); su.rt.max_seq_len = long_tokens + 1024; su.rt.max_slots = 4; su.rt.max_batch_tokens = 2048;
@@ -243,6 +245,7 @@ static void attention_rank(int rank, RdmaMesh& mesh, const Wires& w, const char*
     setenv("AF_KV_SPLIT", keep.c_str(), 1); af_load_env();
     const bool ok_b = b.start(rank, mesh, w.fd[1], su);
     if (!ok_a || !ok_b || a.e->kvs_.on || !b.e->kvs_.on) { check(rank, "attention start", 1); return; }
+    if (af_strict()) for (Rank* k : {&a, &b}) af_strict_prepare(k->s(), su.cfg.moe_latent_dim);
     // Page commands to the worker are part of the fuzz test. Here both ranks run the same calls.
     for (Rank* k : {&a, &b}) { k->e->tp_.worker_fds_.clear(); std::mt19937 g(k == &a ? 3 : 4); std::shuffle(k->e->kv_pool_.free_list.begin(), k->e->kv_pool_.free_list.end(), g); }
 
@@ -365,12 +368,15 @@ static void attention_rank(int rank, RdmaMesh& mesh, const Wires& w, const char*
 }
 
 static void test_attention() {
+    // Threads and blocks in random order find the same top 2048 in another order. AF_STRICT_SUMS=1 sorts the lists, so that bytes can be compared.
+    auto random = [](const char* k) { const char* v = getenv(k); return v && std::string(v) == "rand"; };
+    const char* strict = random("EMU_CTA_ORDER") || random("EMU_THREAD_ORDER") ? "1" : "0";
     setenv("NC_FLASH_V7_DSA_SP_MIN_LONG", "512", 1);                         // sequence parallel DSA from 512 rows, so that small chunks reach it
     setenv("NC_KV_POOL_PAGES", "80", 1);
     const char* only = getenv("EMU_KVS_SCRATCH");
     for (const char* scratch : {"moe", "own"}) {
         if (only && std::string(only) != scratch) continue;
-        knobs({{"AF_KV_SPLIT_SCRATCH", scratch}, {"AF_KV_SPLIT_CHECK", scratch[0] == 'm' ? "1" : "0"}});
+        knobs({{"AF_KV_SPLIT_SCRATCH", scratch}, {"AF_KV_SPLIT_CHECK", scratch[0] == 'm' ? "1" : "0"}, {"AF_STRICT_SUMS", strict}});
         two_ranks([&](int r, RdmaMesh& m, const Wires& w) { attention_rank(r, m, w, scratch); });
     }
 }
