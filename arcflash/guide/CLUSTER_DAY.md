@@ -408,6 +408,7 @@ usable is left of a case that the arm can change, the result is `OPEN`.
 | `decode/c4+direct`, `decode/c8+direct` | the same as the HTTP server sends it for an answer without thinking, 256 tokens |
 | `decode/c8+short` | the same with questions of 200 tokens, 128 tokens |
 | `decode/c8+system` | a system prompt of about 600 tokens in front, behind which `AF_TURN_CKPT` cuts the prompt, 256 tokens |
+| `decode/c1+program`, `decode/c4+program` | each client writes a small program, 512 tokens. Not in the default list, ask for it by name |
 | `burst/5` | three replies are running, five short questions arrive together: the last first token (`last_ttft_ms`) and the longest pause of the running replies (`pause_ms`) |
 
 | Result | Meaning | Do |

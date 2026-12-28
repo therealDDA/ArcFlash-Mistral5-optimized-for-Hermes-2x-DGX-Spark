@@ -27,7 +27,8 @@ CASES = {("prefill", "tok_s"): "reading {}", ("decode", "tok_s"): "writing for {
          ("mixed", "prefill_tok_s"): "a {} prompt read beside 3 replies", ("late", "short_ttft_ms"): "wait of a short request behind a {} prompt", ("late", "prefill_tok_s"): "that {} prompt itself",
          ("burst", "last_ttft_ms"): "first word for {} short questions beside 3 replies", ("burst", "pause_ms"): "pause of 3 replies when {} short questions arrive",
          ("fanout", "last_ttft_ms"): "first word for {} clients with a common beginning", ("sessions", "turn_ttft_ms"): "first word of a turn, {} conversations"}
-ASKED = {"direct": "answered without thinking", "short": "with short questions", "system": "with a system prompt"}     # suites.ASKS
+ASKED = {"direct": "answered without thinking", "short": "with short questions", "system": "with a system prompt",
+         "program": "writing a program"}      # suites.ASKS
 WORDS = {"KEEP": "faster", "NO GAIN": "no gain", "HURTS": "slower", "MIXED": "faster and slower", "FAILED": "failed a check", "OPEN": "not clear", "PASSED": "checks passed", "NEEDED": "needed",
          "NO EFFECT": "no effect", "DROP": "better without it"}
 HEAD = ("knob", "what it does", "can it change answers?", "speed (+ is faster)", "quality", "memory left", "recommendation")
