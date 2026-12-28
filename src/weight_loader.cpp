@@ -2,6 +2,7 @@
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
+#include "af_knobs.h"
 #include "af_mem.h" // [AF:MEM]
 #include "af_vision_stream.h" // [/AF]
 
@@ -139,7 +140,9 @@ bool load_config_json_fallback(const std::string& model_dir, ModelConfig& cfg) {
     cfg.mtp_depth    = 3;
 
     cfg.n_blocks = cfg.n_gdp_layers() + cfg.n_smqa_layers();
-    if (cfg.dim == 5632 && cfg.n_blocks == 52) {
+    // [AF:TINY_MODEL] a cut down test checkpoint keeps the Flash code paths
+    if (cfg.dim == 5632 && (cfg.n_blocks == 52 || af(AF_TINY_MODEL))) {
+    // [/AF]
         cfg.profile = ModelProfile::FLASH_422B;
     } else if (cfg.dim == 3072 && cfg.n_blocks == 40) {
         cfg.profile = ModelProfile::NANO_95B;
@@ -224,7 +227,9 @@ bool load_params_json(const std::string& model_dir, ModelConfig& cfg) {
     }
 
     cfg.n_blocks = cfg.n_gdp_layers() + cfg.n_smqa_layers();
-    if (cfg.dim == 5632 && cfg.n_blocks == 52) {
+    // [AF:TINY_MODEL] a cut down test checkpoint keeps the Flash code paths
+    if (cfg.dim == 5632 && (cfg.n_blocks == 52 || af(AF_TINY_MODEL))) {
+    // [/AF]
         cfg.profile = ModelProfile::FLASH_422B;
     } else if (cfg.dim == 3072 && cfg.n_blocks == 40) {
         cfg.profile = ModelProfile::NANO_95B;

@@ -5,7 +5,7 @@
 //   eager  run at submission, host waits (default)
 //   async  ready ops run concurrently, as on the device
 //   lazy   nothing runs before a synchronising call, which then runs only what it depends on
-//   rand   like lazy, plus random ready ops at every call (EMU_SEED)
+//   rand   like lazy, plus random ready ops at every call (EMU_SEED), and everything that is ready while the host makes no calls
 // lazy and rand are legal but hostile schedules: work ordered by luck instead of by an event shows up as wrong data.
 #include "emu_cuda.h"
 
@@ -24,7 +24,7 @@ using namespace emu;
 
 struct CUevent_st { std::shared_ptr<Op> op; CUgraph_st* cap = nullptr; std::vector<CUgraphNode_st*> cap_nodes; u32 flags = 0; bool from_capture = false; };
 struct Capture { CUgraph_st* g; CUstream_st* origin; std::map<CUstream_st*, std::vector<CUgraphNode_st*>> front; std::thread::id th; int mode; };
-struct CUstream_st { std::shared_ptr<Op> last; int dev = 0; bool nonblocking = false; int prio = 0; int id = 0; Capture* cap = nullptr; };
+struct CUstream_st { std::shared_ptr<Op> last; int dev = 0; bool nonblocking = false; int prio = 0; int id = 0; Capture* cap = nullptr; int vid = -1; };
 struct CUgraphNode_st {
     int type = cudaGraphNodeTypeEmpty; CUgraph_st* g = nullptr; std::vector<CUgraphNode_st*> deps;
     Kernel* k = nullptr; std::vector<u8> params; std::vector<void*> pptr; dim3 gd, bd; u32 dyn = 0; int prio = 0;
@@ -43,6 +43,7 @@ struct Rt {
     std::set<CUstream_st*> streams;
     std::vector<std::shared_ptr<Op>> pending;                 // submitted, not done (lazy / rand / async)
     std::deque<std::shared_ptr<Op>> fnq; std::condition_variable fnq_cv; int fn_threads = 0, fn_idle = 0;
+    u64 calls = 0; bool idle = false;                         // rand: number of runtime calls, the host makes none at the moment
     u64 rng = 1; int next_stream = 1; std::map<void*, const char*> host_allocs;
 };
 Rt& rt() { static Rt* r = [] { core_init(); auto* x = new Rt(); x->rng = opt.seed * 0x9E3779B97F4A7C15ull | 1; return x; }(); return *r; }
@@ -66,17 +67,18 @@ CUstream_st* st(cudaStream_t s) {
 void finish(const std::shared_ptr<Op>& op);
 void exec_sync(const std::shared_ptr<Op>& op) {              // state is RUNNING
     op->t0 = now_ns();
-    if (op->grid) grid_run(op->grid); else if (op->fn) op->fn();
+    if (op->grid) grid_run(op->grid); else if (op->fn) { foot_set_current(foot_of(op->ord)); op->fn(); foot_set_current(nullptr); }
     finish(op);
 }
 void start_async_locked(const std::shared_ptr<Op>& op);
 void finish(const std::shared_ptr<Op>& op) {
+    if (op->ord) order_done(op->ord);
     auto& r = rt(); std::vector<std::shared_ptr<Op>> drop;    // destroy closures outside the lock
     std::unique_lock<std::mutex> l(r.mu);
     op->t1 = now_ns(); op->state = Op::DONE; activity++;
     auto it = std::find(r.pending.begin(), r.pending.end(), op); if (it != r.pending.end()) r.pending.erase(it);
     op->deps.clear(); auto fn = std::move(op->fn); op->fn = nullptr; auto g = std::move(op->grid);
-    for (auto& w : op->waiters) if (--w->ndep == 0 && opt.streams == 1 && w->state == Op::WAITING) start_async_locked(w);
+    for (auto& w : op->waiters) if (--w->ndep == 0 && (opt.streams == 1 || r.idle) && w->state == Op::WAITING) start_async_locked(w);
     drop.swap(op->waiters); r.cv.notify_all(); l.unlock();
 }
 void fn_worker() {
@@ -109,18 +111,36 @@ std::shared_ptr<Op> random_ready() {
     for (auto& p : r.pending) if (p->state == Op::WAITING && p->ndep == 0) v.push_back(p);
     return v.empty() ? nullptr : v[rnd(r.rng) % v.size()];
 }
+// rand: a GPU goes on when the host does something else, or waits in a kernel for another rank. After 20 ms without a call and without a finished
+// operation everything that is ready runs as in async mode, until the next call. Without this two processes can wait for each other for ever.
+void idle_main() {
+    auto& r = rt(); u64 calls = 0, act = 0; int n = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5)); std::lock_guard<std::mutex> l(r.mu);
+        if (r.idle || calls != r.calls || act != activity) { calls = r.calls; act = activity; n = 0; continue; }
+        if (++n < 4) continue;
+        r.idle = true; std::vector<std::shared_ptr<Op>> v; for (auto& p : r.pending) if (p->state == Op::WAITING && p->ndep == 0) v.push_back(p);
+        for (auto& p : v) start_async_locked(p);
+    }
+}
+void host_calls_locked(Rt& r) { r.calls++; r.idle = false; static bool once = [] { if (opt.streams == 3) std::thread(idle_main).detach(); return true; }(); (void)once; }
 void wait_op(std::shared_ptr<Op> op) {
     if (!op) return;
-    auto& r = rt(); std::unique_lock<std::mutex> l(r.mu);
+    auto& r = rt(); std::unique_lock<std::mutex> l(r.mu); host_calls_locked(r);
     while (op->state != Op::DONE) {
         if (opt.streams < 2) { r.cv.wait(l); continue; }
         std::set<Op*> seen; std::shared_ptr<Op> x = opt.streams == 3 ? random_ready() : ready_in_closure(op, seen, false);
         if (!x) { r.cv.wait(l); continue; }
         x->state = Op::RUNNING; l.unlock(); exec_sync(x); l.lock();
     }
+    if (op->ord) order_host_wait(op->ord);
 }
 void wait_all(int dev) {
     auto& r = rt();
+    if (opt.order) {
+        std::vector<std::shared_ptr<Op>> v; { std::lock_guard<std::mutex> l(r.mu); for (auto* s : r.streams) if (s->dev == dev && s->last) v.push_back(s->last); if (r.null_streams[dev].last) v.push_back(r.null_streams[dev].last); }
+        for (auto& o : v) wait_op(o);
+    }
     for (;;) {
         std::shared_ptr<Op> x;
         { std::lock_guard<std::mutex> l(r.mu); for (auto& p : r.pending) if (dev < 0 || p->dev == dev) { x = p; break; } }
@@ -131,12 +151,19 @@ void wait_all(int dev) {
 std::shared_ptr<Op> submit(CUstream_st* s, std::shared_ptr<Op> op, const std::vector<std::shared_ptr<Op>>& extra = {}) {
     auto& r = rt(); op->dev = s->dev;
     {
-        std::unique_lock<std::mutex> l(r.mu);
+        std::unique_lock<std::mutex> l(r.mu); host_calls_locked(r);
         auto dep = [&](const std::shared_ptr<Op>& d) { if (d && d->state != Op::DONE && std::find(op->deps.begin(), op->deps.end(), d) == op->deps.end()) { op->deps.push_back(d); d->waiters.push_back(op); op->ndep++; } };
         CUstream_st* n = &r.null_streams[s->dev]; n->dev = s->dev;
         dep(s->last); for (auto& e : extra) dep(e);
         if (s == n) { for (auto* x : r.streams) if (!x->nonblocking && x->dev == s->dev) dep(x->last); }
         else if (!s->nonblocking) dep(n->last);
+        if (opt.order) {
+            std::vector<std::shared_ptr<OrderOp>> d{s->last ? s->last->ord : nullptr}; for (auto& e : extra) if (e) d.push_back(e->ord);
+            if (s == n) { for (auto* x : r.streams) if (!x->nonblocking && x->dev == s->dev && x->last) d.push_back(x->last->ord); } else if (!s->nonblocking && n->last) d.push_back(n->last->ord);
+            std::string what = op->what; if (op->grid) what += " " + std::to_string(op->grid->g.x) + "x" + std::to_string(op->grid->g.y);
+            op->ord = order_submit(s->dev, s->id, s->vid, op->grid ? op->what : what, !strcmp(op->what, "event wait"), d);
+            if (op->grid) op->grid->foot = foot_of(op->ord);
+        }
         s->last = op; r.pending.push_back(op);
         if (opt.streams == 1) { if (op->ndep == 0) start_async_locked(op); return op; }
         if (opt.streams == 0) {
@@ -173,7 +200,7 @@ CUgraph_st* clone_graph(const CUgraph_st* g) {
     return c;
 }
 std::shared_ptr<Grid> make_grid(Kernel* k, const std::vector<u8>& params, dim3 g, dim3 b, u32 dyn, int dev) {
-    auto x = std::make_shared<Grid>(); x->k = k; x->params = params; x->g = {g.x, g.y, g.z}; x->b = {b.x, b.y, b.z}; x->dynshared = dyn; x->device = dev; return x;
+    auto x = std::make_shared<Grid>(); x->k = k; x->params = params; x->g = {g.x, g.y, g.z}; x->b = {b.x, b.y, b.z}; x->dynshared = dyn; x->device = dev; x->foot = foot_current(); return x;
 }
 void collect_handles(const CUgraph_st* g, std::vector<u64>& h) { h.insert(h.end(), g->handles.begin(), g->handles.end()); for (auto* n : g->nodes) { if (n->child) collect_handles(n->child, h); for (auto* b : n->bodies) collect_handles(b, h); } }
 void run_graph(CUgraph_st* g, int dev);
@@ -212,7 +239,7 @@ void run_graph(CUgraph_st* g, int dev) {
             auto* n = g->nodes[i];
             if (n->type == cudaGraphNodeTypeKernel) { auto x = make_grid(n->k, n->params, n->gd, n->bd, n->dyn, dev); x->on_done = [&complete, i] { complete(i); }; grid_submit(x); }
             else if (now.size() == 1 || n->type == cudaGraphNodeTypeEmpty) { run_node(n, dev); complete(i); }
-            else th.emplace_back([&, n, i] { run_node(n, dev); complete(i); });
+            else th.emplace_back([&, n, i, f = foot_current()] { foot_set_current(f); run_node(n, dev); complete(i); });
         }
         l.lock(); cv.wait(l, [&] { return !fin.empty(); });
         for (int i : fin) { done++; for (int o : out[i]) if (--nd[o] == 0) ready.push_back(o); } fin.clear();
@@ -275,7 +302,7 @@ bool check_kind(const void* d, const void* s, int kind) {
 size_t span2d(size_t pitch, size_t w, size_t h) { return h ? pitch * (h - 1) + w : 0; }
 void copy2d(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h) {
     if (!check_mem(d, span2d(dp, w, h), "copy destination") || !check_mem(s, span2d(sp, w, h), "copy source")) return;
-    for (size_t i = 0; i < h; i++) { memcpy((u8*)d + i * dp, (const u8*)s + i * sp, w); if (in_arena(d)) mark_init((u8*)d + i * dp, w); }
+    for (size_t i = 0; i < h; i++) { memcpy((u8*)d + i * dp, (const u8*)s + i * sp, w); if (in_arena(d)) mark_init((u8*)d + i * dp, w); foot_note((const u8*)s + i * sp, w, false); foot_note((u8*)d + i * dp, w, true); }
 }
 cudaError_t copy_any(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, int kind, cudaStream_t s_, bool async, const char* api) {
     if (!w || !h) return cudaSuccess;
@@ -346,6 +373,8 @@ cudaError_t cudaGetLastError(void) { auto e = tl_err; tl_err = cudaSuccess; retu
 cudaError_t cudaPeekAtLastError(void) { return tl_err; }
 cudaError_t cudaGetDevice(int* d) { rt(); *d = tl_dev; return cudaSuccess; }
 cudaError_t cudaSetDevice(int d) { rt(); if (d < 0 || d >= opt.devices) return fail(cudaErrorInvalidDevice, "device %d of %d (EMU_DEVICES)", d, opt.devices); tl_dev = d; return cudaSuccess; }
+void gpuemu_name(void* p, size_t n, const char* name) { rt(); if (opt.order) order_name_mem(p, n, name); }           // names in EMU_ORDER reports
+void gpuemu_name_stream(cudaStream_t s, const char* name) { rt(); if (opt.order) order_name_stream(st(s)->vid, name); }
 void gpuemu_set_devices(int n) { rt(); if (n > opt.devices) opt.devices = std::min(n, 16); }
 cudaError_t cudaGetDeviceCount(int* n) { rt(); *n = opt.devices; return cudaSuccess; }
 cudaError_t cudaDeviceSynchronize(void) { rt(); if (capture_unsafe("cudaDeviceSynchronize")) return cudaErrorStreamCaptureUnsupported; wait_all(tl_dev); return cudaSuccess; }
@@ -404,7 +433,7 @@ static cudaError_t memset_any(void* p, int v, size_t n, cudaStream_t s_, bool as
     if (!n) return cudaSuccess; CUstream_st* s = st(s_);
     if (!in_arena(p) && !opt.ats) { report(1, "memset: %p is not a device address", p); return tl_err = cudaErrorInvalidValue; }
     if (!check_mem(p, n, "memset")) return tl_err = cudaErrorInvalidValue;
-    auto fn = [=] { if (check_mem(p, n, "memset")) { memset(p, v, n); mark_init(p, n); } };
+    auto fn = [=] { if (check_mem(p, n, "memset")) { memset(p, v, n); mark_init(p, n); foot_note(p, n, true); } };
     if (auto* nd = capture_node(s)) { nd->type = cudaGraphNodeTypeMemset; nd->fn = fn; return cudaSuccess; }
     if (!async && capture_unsafe("cudaMemset")) return cudaErrorStreamCaptureUnsupported;
     auto op = submit_fn(s, fn, "memset"); if (!async && opt.streams == 0) wait_op(op); return cudaSuccess;   // cudaMemset is asynchronous on device memory
@@ -422,6 +451,7 @@ cudaError_t cudaStreamCreateWithPriority(cudaStream_t* s, unsigned int f, int pr
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned int f) { return cudaStreamCreateWithPriority(s, f, 0); }
 cudaError_t cudaStreamCreate(cudaStream_t* s) { return cudaStreamCreateWithPriority(s, 0, 0); }
 cudaError_t cudaStreamDestroy(cudaStream_t s) { auto& r = rt(); if (!s) return cudaErrorInvalidResourceHandle; std::lock_guard<std::mutex> l(r.mu); r.streams.erase(s); delete s; return cudaSuccess; }
+cudaError_t cudaStreamGetPriority(cudaStream_t s, int* prio) { rt(); *prio = st(s)->prio; return cudaSuccess; }
 cudaError_t cudaStreamSetAttribute(cudaStream_t, cudaStreamAttrID, const cudaStreamAttrValue*) { return cudaSuccess; }
 cudaError_t cudaStreamSynchronize(cudaStream_t s_) {
     auto& r = rt(); CUstream_st* s = st(s_); if (s->cap || capture_unsafe("cudaStreamSynchronize")) return fail(cudaErrorStreamCaptureUnsupported, "cudaStreamSynchronize");
@@ -449,8 +479,8 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t s_, cudaEvent_t e, unsigned int) {
         Capture* c = tl_cap; if (!c || c->g != e->cap) return fail(cudaErrorCapturedEvent, "cudaStreamWaitEvent on an event recorded in another capture");
         if (!s->cap) s->cap = c; auto& f = c->front[s]; f.insert(f.end(), e->cap_nodes.begin(), e->cap_nodes.end()); return cudaSuccess;
     }
-    if (s->cap) return cudaSuccess;                                                       // ordering against earlier eager work, which the launch keeps anyway
-    if (!e->op) return cudaSuccess;
+    if (s->cap) return e->op ? fail(cudaErrorStreamCaptureIsolation, "cudaStreamWaitEvent of a capturing stream on an event that was recorded outside the capture") : cudaSuccess;
+    if (!e->op) { if (opt.order) order_never_recorded("cudaStreamWaitEvent"); return cudaSuccess; }
     auto op = std::make_shared<Op>(); op->what = "event wait"; submit(s, op, {e->op}); return cudaSuccess;
 }
 cudaError_t cudaLaunchHostFunc(cudaStream_t s_, cudaHostFn_t fn, void* u) {

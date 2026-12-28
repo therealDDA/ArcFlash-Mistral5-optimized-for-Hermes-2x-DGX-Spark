@@ -79,6 +79,7 @@ class Entry:
         self.out = []
         self.maptext = []
         self.pc = 0
+        self.coop = False
         self.used_regs = set()
         self.soft_ftz = False
         self.call_params = {}
@@ -866,8 +867,10 @@ class Entry:
             p = 'f2i' if st == 'f32' else 'd2i'
             if TSIZE[dt] >= 4:
                 e = '%s_%s_%s(%s)' % (p, rnd, dt, x)
+            elif st == 'f32':
+                e = 'clampi<%s, s32>(f2i_%s_s32(%s))' % (dt, rnd, x)
             else:
-                e = 'clampi<%s, s32>(%s_%s_s32(%s))' % (dt, p, rnd, x)
+                e = 'd2i_small<%s>(%s, d2i_%s_s32(%s))' % (dt, x, rnd, x)
             return self.set(o[0], e, dt)
         if dt in FLOATT and ints(st):
             if rnd not in (None, 'rn') or satf or sat:
@@ -999,13 +1002,15 @@ class Entry:
             raise Unsupported('ld.param from unknown symbol ' + a)
         a = self.addr(o[1], 'shared' if sp == 'shared' else sp)
         poll = q['volatile'] or q['cache'] == 'cv' or q['order'] == 'acquire' or q['order'] == 'relaxed'
+        if sp == 'global' and (q['volatile'] or q['order']):
+            self.coop = True
         fn = {'global': 'ldg', 'const': 'ldg', 'shared': 'lds', 'generic': 'ldx', 'local': 'ldl'}[sp]
         tail = ''
         if poll:
             if sp == 'generic':
                 raise Unsupported('polling load through a generic address: ' + opc)
             if sp in ('global', 'const'):
-                fn, tail = 'ldg_poll', ', %d' % (q['order'] == 'acquire')
+                fn, tail = 'ldg_poll', ', %d' % (1 if q['order'] == 'acquire' else 2 if q['cache'] == 'cv' and not q['volatile'] and not q['order'] else 0)
             elif sp == 'shared':
                 fn = 'lds_poll'
         tot = n * nv
@@ -1049,6 +1054,7 @@ class Entry:
         fn = {'global': 'stg', 'shared': 'sts', 'generic': 'stx', 'local': 'stl'}[sp]
         if q['order'] in ('release', 'relaxed') or q['volatile']:
             if sp == 'global':
+                self.coop = True
                 fn = 'stg_rel' if q['order'] == 'release' else 'stg_rlx'
             elif sp != 'shared':
                 raise Unsupported(opc)
@@ -1066,6 +1072,37 @@ class Entry:
 
     ATOM = {'add': 'A_ADD', 'and': 'A_AND', 'or': 'A_OR', 'xor': 'A_XOR', 'min': 'A_MIN', 'max': 'A_MAX', 'exch': 'A_EXCH',
             'inc': 'A_INC', 'dec': 'A_DEC', 'cas': 'A_CAS'}
+
+    @staticmethod
+    def slot_atoms(stmts):
+        """Numbers of the global atomics whose result becomes part of an address (the thread has taken a slot in a list). The other ones
+        that somebody looks at count arrivals: whoever comes last goes on, so they need a fence in front of them like a flag does."""
+        names = re.compile(r'%[\w$]+')
+        flow, addr, todo = {}, set(), []
+        for i, (_, _, opc, ops) in enumerate(stmts):
+            q = opc.split('.')
+            if q[0] in ('ld', 'st', 'atom', 'red', 'cp', 'prefetch'):
+                for o in ops:
+                    if o.startswith('['):
+                        addr.update(names.findall(o))
+                if q[0] == 'atom' and 'global' in q:
+                    todo.append((i, names.findall(ops[0])))
+            elif len(ops) > 1 and q[0] not in ('setp', 'call', 'bar', 'mma'):
+                dst = names.findall(ops[0])
+                for o in ops[1:]:
+                    for x in names.findall(o):
+                        flow.setdefault(x, set()).update(dst)
+        out = set()
+        for i, start in todo:
+            seen, work = set(start), list(start)
+            while work:
+                for y in flow.get(work.pop(), ()):
+                    if y not in seen:
+                        seen.add(y)
+                        work.append(y)
+            if not start or seen & addr:
+                out.add(i)
+        return out
 
     def op_atom(self, opc, m, o, red=False):
         typ = m.pop()
@@ -1092,7 +1129,7 @@ class Entry:
         b = self.isrc(o[2], 'b%d' % n)
         c = self.isrc(o[3], 'b%d' % n) if k == 'cas' else '0'
         fn = {'global': 'atomg', 'shared': 'atoms', 'generic': 'atomx'}[sp]
-        poll = ', %s' % ('true' if k in ('cas', 'exch') and not red else 'false') if sp == 'global' else ''
+        poll = ', %s, %s' % ('true' if k in ('cas', 'exch') and not red else 'false', 'false' if red or self.pc in self.slots else 'true') if sp == 'global' else ''
         return self.set(o[0], '%s<%s, %s>(t, %s, (%s)%s, (%s)%s, %d%s)' % (fn, A, ct, a, ct, b, ct, c, self.pc, poll), 'b%d' % n)
 
     def op_red(self, opc, m, o):
@@ -1105,10 +1142,10 @@ class Entry:
         return self.set(o[0], '0', 'b64')
 
     def op_membar(self, opc, m, o):
-        return 'emu_fence();'
+        return 'emu_fence(t);'
 
     def op_fence(self, opc, m, o):
-        return 'emu_fence();'
+        return 'emu_fence(t);'
 
     # ---- control ---------------------------------------------------------------------------------------------------
     def op_bra(self, opc, m, o):
@@ -1433,6 +1470,7 @@ class Entry:
             seq.append(rec)
         self.dyn_off = align_up(self.sh_off, max([16] + list(self.dyn.values())))
         self.infer(stmts)
+        self.slots = self.slot_atoms(stmts)
         # f32 flush-to-zero policy (see emu_rt.h)
         need_soft = False
         for _, _, opc, _ in stmts:
@@ -1447,12 +1485,11 @@ class Entry:
         self.labels_seen = set()
         lines = []
         # Lanes of a warp only need to wait for each other in front of a shared load when some of them could still
-        # have to execute an earlier shared store. Inside a basic block that is known statically.
-        aligned = False
+        # have to execute an earlier shared store.
+        quiet = self.quiet_loads(seq)
         for rec in seq:
             if rec[0] == 'label':
                 self.labels_seen.add(rec[1])
-                aligned = False
                 lines.append('%s:;' % cname(rec[1]))
                 continue
             self.scopes, pred, opc, ops = rec
@@ -1464,21 +1501,72 @@ class Entry:
                 raise Unsupported('%s   [instruction %d: %s]' % (e, self.pc, text[:300]))
             except (KeyError, IndexError, ValueError, TypeError, AssertionError) as e:
                 raise Unsupported('%s %r   [instruction %d: %s]' % (type(e).__name__, e, self.pc, text[:300]))
-            q = opc.split('.')
-            if q[0] == 'ld' and 'shared' in q:
-                if aligned:
-                    c = c.replace('lds<', 'ldsq<')
-                elif not pred:
-                    aligned = True
-            elif (q[0] in ('st', 'atom', 'red') and 'global' not in q and 'local' not in q and 'param' not in q) or q[0] in ('cp', 'bra', 'brx', 'ret', 'exit'):
-                aligned = False
-            elif not pred and (q[:2] == ['bar', 'sync'] or q[0] in ('mma', 'ldmatrix') or (q[0] in ('shfl', 'vote') or q[:3] == ['bar', 'warp', 'sync']) and ops[-1] == '-1'):
-                aligned = True
+            if self.pc in quiet:
+                c = c.replace('lds<', 'ldsq<')
             if pred:
                 c = 'if (%s) { %s }' % (self.psrc(pred), c)
             lines.append(c)
             self.pc += 1
         return self.emit(lines)
+
+    def quiet_loads(self, seq):
+        """Numbers of the shared loads that need no lockstep. Between two instructions that gather the whole warp a lane can
+        be anywhere in the code that is reachable from the first one without passing another one. When such a region writes no
+        shared memory, its loads see the same bytes in every order of the lanes. Inside a basic block a load is also quiet
+        behind a lockstep load or a gathering instruction, up to the next store."""
+        code, at = [], {}
+        for rec in seq:
+            if rec[0] == 'label':
+                at[rec[1]] = len(code)
+            else:
+                code.append((rec[1], rec[2].split('.'), rec[3]))
+        n, kind, succ, leaders = len(code), [], [], set(at.values())
+        for i, (pred, q, ops) in enumerate(code):
+            k, nx = '', [i + 1] if i + 1 < n else []
+            if q[0] == 'ld' and 'shared' in q:
+                k = 'load'
+            elif (q[0] in ('st', 'atom', 'red') and 'global' not in q and 'local' not in q and 'param' not in q) or q[0] == 'cp':
+                k = 'store'
+            elif not pred and (q[:2] == ['bar', 'sync'] or q[0] in ('mma', 'ldmatrix') or (q[0] in ('shfl', 'vote') or q[:3] == ['bar', 'warp', 'sync']) and ops[-1] == '-1'):
+                k = 'sync'
+            if q[0] in ('bra', 'brx'):
+                to = self.branch_tables.get(ops[1], []) if q[0] == 'brx' else ops[:1]
+                nx = (nx if pred else []) + [at[x] for x in to if at.get(x, n) < n]
+                leaders.add(i + 1)
+            elif q[0] in ('ret', 'exit') and not pred:
+                nx = []
+            kind.append(k); succ.append(nx)
+        quiet, loud, seen = set(), set(), set()
+        for s in [0] + [i + 1 for i in range(n) if kind[i] == 'sync']:
+            region, todo, stores, loads = set(), [s] if s < n else [], False, []
+            while todo:
+                i = todo.pop()
+                if i in region:
+                    continue
+                region.add(i)
+                if kind[i] == 'load':
+                    loads.append(i)
+                stores |= kind[i] == 'store'
+                if kind[i] != 'sync':
+                    todo += succ[i]
+            seen.update(loads)
+            if stores:
+                loud.update(loads)
+        quiet, aligned = seen - loud, False
+        for i in range(n):
+            q = code[i][1]
+            if i in leaders:
+                aligned = False
+            if kind[i] == 'load':
+                if aligned:
+                    quiet.add(i)
+                elif not code[i][0] and i not in quiet:
+                    aligned = True
+            elif kind[i] == 'store' or q[0] in ('bra', 'brx', 'ret', 'exit'):
+                aligned = False
+            elif kind[i] == 'sync':
+                aligned = True
+        return quiet
 
     def decl_reg(self, st, scopes):
         m = re.match(r'^\.reg\s+\.(\w+)\s+(.*)$', st, re.S)
@@ -1536,7 +1624,7 @@ class Entry:
         o.append('static const u32 po[] = {%s0};' % ''.join('%d, ' % p[0] for p in self.param_list))
         o.append('static const u32 ps[] = {%s0};' % ''.join('%d, ' % p[1] for p in self.param_list))
         o.append('extern "C" __attribute__((visibility("default"))) const EmuKernelInfo emu_info = {EMU_ABI, %d, "%s", %d, po, ps, %d, %d, %d, %d, %d, %d, %d, emu_gvars, %d, emu_entry};' % (
-            0 if self.soft_ftz else 1, self.name, len(self.param_list), self.param_bytes, self.sh_off, self.dyn_off,
+            (0 if self.soft_ftz else 1) | (2 if self.coop else 0), self.name, len(self.param_list), self.param_bytes, self.sh_off, self.dyn_off,
             1 if self.dyn else 0, A.get('maxntid', 0), A.get('minnctapersm', 0), self.pc, len(gv)))
         return '\n'.join(o) + '\n'
 
