@@ -113,6 +113,7 @@ void emu_cp_wait(Thr*, u32 keep, u32 pc);
 void emu_race_check(Thr*, u32 addr, u32 size, u32 store, u32 pc);
 void emu_grace(Thr*, u64 addr, u32 size, const void* stored, u32 pc);
 void emu_unfenced(Thr*, u64 addr, u32 pc) EMU_COLD;
+u32  emu_fadd(Cta*, u64 addr, u32 add);
 void emu_flag_store(Thr*, u64 addr); bool emu_flag_other(Thr*, u64 addr);
 void emu_set_conditional(u64 handle, u32 value);
 int  emu_vprintf(Thr*, u64 fmt, u64 args);
@@ -327,6 +328,9 @@ template <AtomOp O, class T> EMU_INL T aop(T o, T b, T c) {
 template <AtomOp O, class T> EMU_INL T atomg(Thr* t, u64 a, T b, T c, u32 pc, bool poll = false, bool tells = false) {
     if (EMU_UNLIKELY(!gcheck(t, a, sizeof(T), FK_ATOM, pc))) return (T)0;
     if (tells) EMU_PUBLISH(t, a, pc);
+#ifdef EMU_FADD_EXACT
+    if constexpr (O == A_FADD && sizeof(T) == 4) if (!poll) { t->c->atomics = 1; t->c->progress++; EMU_FLAG(t, a); return (T)emu_fadd(t->c, a, (u32)b); }
+#endif
     t->c->atomics = 1; T o = __atomic_load_n((T*)a, __ATOMIC_RELAXED), n;
     do { n = aop<O, T>(o, b, c); } while (!__atomic_compare_exchange_n((T*)a, &o, n, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     if (n != o) t->c->progress++;
