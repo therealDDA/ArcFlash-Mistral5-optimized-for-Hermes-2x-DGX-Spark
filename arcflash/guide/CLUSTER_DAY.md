@@ -25,7 +25,7 @@ both() { bash -c "$1"; ssh -n "$W" "$1"; }        # the same command on both nod
 | How does one see that a benchmark or another long job uses it? | `ps -eo etime,args \| grep -i bench` during one, on the machine that runs it | `AF_OTHER_BUSY` |
 | Does `sudo` work without a password for these commands? | `sudo -n -l` | a password means: the swap cannot use them |
 | What is free on the internal NVMe disk of both nodes? | `both 'lsblk -o NAME,TRAN,SIZE,MOUNTPOINT; df -h ~; du -sh ~/models/* 2>/dev/null'` | the next question |
-| May both models stay on the internal disk? | the owner decides. ArcFlash needs about 185 GiB on each node, and 40 GiB have to stay free | without a yes: no copy, no day |
+| May both models stay on the internal disk? | the owner decides. ArcFlash needs about 170 GiB on each node, and 40 GiB have to stay free | without a yes: no copy, no day |
 | What does the other server say to a wrong model name? | `curl -s http://127.0.0.1:8888/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "not-loaded", "max_tokens": 1, "messages": [{"role": "user", "content": "Hi"}]}'`, one short request to the running model | if it answers, clients with a wrong name do not notice a swap |
 
 `arcflash/swap.sh status` and `arcflash/swap.sh mistral --dry-run` check most of this again without changing anything.
@@ -54,7 +54,7 @@ Allow half a day, mostly for copying. Read the operating notes of these machines
 | a | On the build machine: `make test-host` and `arcflash/tests/run.sh` for the exact commit | both pass |
 | b | `$AB check` | every line says `ok`, and none says `not in this engine` |
 | c | Build both engines, see below | two ids are written down |
-| d | `both 'df -h ~'` first, on **both** nodes, then weights and `nc_pca256.bin`, about 185 GiB each: [INSTALL.md](INSTALL.md), section 2 | 225 GiB free on both before the copy, 40 GiB after it |
+| d | `both 'df -h ~'` first, on **both** nodes, then weights and `nc_pca256.bin`, about 170 GiB each: [INSTALL.md](INSTALL.md), section 2 | 210 GiB free on both before the copy, 40 GiB after it |
 | e | `arcflash/local.sh` holds `AF_PORT=8890` | clients of the other model never meet this server |
 | f | `./start-arcflash.sh --check` | the only `FAIL` lines are the other model's container and the memory it uses |
 | g | Write down how the other model runs, see below | the files are in `$DAY` |
