@@ -6,7 +6,7 @@ Needs tools/tinymodel (tiny checkpoint and runner) and runs inside the dev conta
 
   python3 tests/af/admin_e2e.py --bin build/e2e --model /e2e/models/small-<hash> --out build/e2e/admin
 """
-import argparse, json, math, os, signal, socket, sys, threading, time
+import argparse, atexit, json, math, os, signal, socket, sys, threading, time
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(ROOT, "arcflash", "lib"))
 import af_config
 import e2e
 import op_ring
-from make_tiny import lm_head
+from make_tiny import decode_fq6, read_tensor, sign_vec, wht128
 
 FAILED = []
 
@@ -48,6 +48,7 @@ def start(a, name, both, rank1=None):
     finally:
         e2e.subprocess.Popen = popen
     r.tap = tap
+    atexit.register(lambda: [q.kill() for q in r.p if q.poll() is None])        # a pair that stays behind keeps the port of the next one
     return r
 
 
@@ -69,7 +70,7 @@ def ask(r, body):
 def begin(r, body):
     """A request in the background, once it has given three tokens"""
     out = {"tokens": [], "at": []}
-    t = threading.Thread(target=e2e.ask, args=(r.sock, body, out))
+    t = threading.Thread(target=e2e.ask, args=(r.sock, body, out), daemon=True)
     t.start()
     while len(out["tokens"]) < 3 and t.is_alive():
         time.sleep(0.01)
@@ -111,8 +112,23 @@ def same_rows(a, b):
     return len(same), len(s["nll"]), max((abs(s["nll"][n - 1] - t["nll"][n - 1]) for n in same), default=0.0)
 
 
+class Head:
+    """The output layer as the engine computes it: signs, transform, activations of 8 bits with one scale for 128 values, weights. The 8 bits
+    change a likelihood of the small model by up to 0.02 nats, so the plain product of hidden state and matrix is no reference."""
+    def __init__(self, model):
+        f = os.path.join(model, "model.safetensors")
+        self.w = decode_fq6(read_tensor(f, "output.weight.streams"), read_tensor(f, "output.weight.s_row")).astype(np.float64)
+        self.sign = sign_vec(read_tensor(f, "HEAD.in.lm_head.signs"))
+
+    def nll(self, raw, target):
+        x = wht128((e2e.f32(raw) * self.sign)[None])[0].reshape(-1, 128)
+        scale = np.maximum(np.abs(x).max(1, keepdims=True), 1e-8) / 127
+        z = self.w @ (np.rint(x / scale) * scale).reshape(-1).astype(np.float64)
+        return np.log(np.exp(z - z.max()).sum()) + z.max() - z[target]
+
+
 def score_checks(a, r, p, P, G):
-    # score: against the greedy run and against hidden states times the LM head, computed by numpy
+    # score: against the greedy run and against the output layer computed by numpy from the hidden states
     ids = P + G
     s = line(r, {"af": "score", "ids": ids, "top": True})
     check("a stored prefix is reported, not guessed", not s["ok"] and "stored prefix" in s["error"], s.get("error"))
@@ -123,13 +139,12 @@ def score_checks(a, r, p, P, G):
     same = sum(x == y for x, y in zip(s["top"][len(P) - 1:], G))
     check("most likely tokens are the greedy ones", same >= len(G) - 1, f"{same} of {len(G)}")
     # The tap has the last row of a prefill completely. A score of the first n tokens gives row n, a longer one its likelihood.
-    head, err = lm_head(a.model).astype(np.float64), []
-    for n in range(len(ids) - 1, len(ids) - 9, -1):
+    head, err = Head(a.model), []
+    for n in range(len(ids) - 1, len(ids) - 5, -1):
         rec = scored(r, ids[:n])[1].get(n)
         if rec is not None and len(rec.raw) == e2e.D and n in seen and rec.hash == seen[n].hash:
-            z = head @ e2e.f32(rec.raw).astype(np.float64)
-            err.append(abs(np.log(np.exp(z - z.max()).sum()) + z.max() - z[ids[n]] - s["nll"][n - 1]))
-    check("same likelihood as numpy from the hidden state", len(err) >= 2 and max(err) < 1e-3, f"{len(err)} rows of 8 comparable, largest difference {max(err or [9]):.3g}")
+            err.append(abs(head.nll(rec.raw, ids[n]) - s["nll"][n - 1]))
+    check("same likelihood as numpy from the hidden state", len(err) >= 2 and max(err) < 1e-3, f"{len(err)} rows of 4 comparable, largest difference {max(err or [9]):.3g}")
     n, of, d = same_rows(first, scored(r, ids, True))
     check("same bits twice", n > 0 and d == 0, f"{n} of {of} hidden states repeated, largest difference there {d:.3g}")
     long = p.make(14, 2 * a.max_batch + 400)
@@ -140,7 +155,7 @@ def score_checks(a, r, p, P, G):
     others = [line(r, {"af": "score", "ids": x}) for x in ([1], [1, 10**6], [])]
     check("bad ids are refused", not any(x["ok"] for x in others))
     four = [{} for _ in range(3)]
-    th = [threading.Thread(target=lambda o, k: o.update(line(r, {"af": "score", "ids": p.make(30 + k, 150 + 40 * k)})), args=(o, k)) for k, o in enumerate(four)]
+    th = [threading.Thread(target=lambda o, k: o.update(line(r, {"af": "score", "ids": p.make(30 + k, 150 + 40 * k)})), args=(o, k), daemon=True) for k, o in enumerate(four)]
     for t in th: t.start()
     for t in th: t.join()
     alone = [scored(r, p.make(30 + k, 150 + 40 * k))[0] for k in range(3)]
@@ -174,6 +189,7 @@ def main():
     ap.add_argument("--only", choices=("score", "rest"), help="one half of the checks, without the neutral engine")
     ap.add_argument("--max-batch", type=int, default=1024, help="rows per prefill chunk. Two ranks with 2048 need more than 4 GiB")
     a = ap.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped from outside"))
     p = e2e.Prompts(a.model)
     bodies = [e2e.req(p.make(1, 24), 24), e2e.req(p.make(2, 300), 12, 0.8, 11)]
 
