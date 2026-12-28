@@ -75,12 +75,11 @@ __device__ __forceinline__ void hist_add(uint32_t* hist, uint32_t bin, bool on) 
     const uint32_t same = __match_any_sync(active, bin);
     if ((threadIdx.x & 31) == static_cast<uint32_t>(__ffs(same) - 1)) atomicAdd(&hist[bin], static_cast<uint32_t>(__popc(same)));
 }
-// Places for the threads of a warp with `on` set, taken from a shared counter
-__device__ __forceinline__ uint32_t warp_places(uint32_t* counter, bool on) {
-    const uint32_t mask = __ballot_sync(0xffffffffu, on), lane = threadIdx.x & 31;
-    uint32_t base = 0u;
-    if (lane == 0 && mask != 0u) base = atomicAdd(counter, static_cast<uint32_t>(__popc(mask)));
-    return __shfl_sync(0xffffffffu, base, 0) + __popc(mask & ((1u << lane) - 1u));
+// Bit mask of the threads of a warp with `on` set, and how many of them come before this thread
+struct WarpPick { uint32_t mask, before; };
+__device__ __forceinline__ WarpPick warp_pick(bool on) {
+    const uint32_t mask = __ballot_sync(0xffffffffu, on);
+    return {mask, static_cast<uint32_t>(__popc(mask & ((1u << (threadIdx.x & 31)) - 1u)))};
 }
 
 // ---- Rows -------------------------------------------------------------------------------------------------------------------------
@@ -194,6 +193,9 @@ __global__ void __launch_bounds__(256) af_kvs_post_queries_kernel(
 // Both ranks hold both ordinal lists, so both find the same threshold: the K-th largest ordinal of the two lists together. Everything
 // above it is selected. The places that are left go to rows on the threshold as kvs_ties_of_rank0() says. A list holds at least as many
 // rows on the threshold as its rank can get: if the local selection dropped some of them, the list is full.
+//
+// The part this rank keeps stays in the order of its list, and of the rows on the threshold the first ones are kept. The result therefore
+// depends on the lists only and not on the order in which threads finish (AF_STRICT_SUMS puts the lists themselves into a fixed order).
 __global__ void __launch_bounds__(256) af_kvs_select_kernel(
     RdmaDevChannel ch, const KvsRows* __restrict__ rows, const uint32_t* __restrict__ own_ord, const int32_t* __restrict__ topk,
     int32_t* __restrict__ sel, int32_t* __restrict__ n_sel, uint4* __restrict__ q_peer, int R, int long_ctx, uint32_t tag,
@@ -209,7 +211,7 @@ __global__ void __launch_bounds__(256) af_kvs_select_kernel(
 
     if (long_ctx && rows->local.rows[row] != 0) {
         __align__(16) __shared__ uint32_t s_ord[2 * KVS_TOPK];   // own list, then the peer's
-        __shared__ uint32_t s_hist[256], s_warp[8], s_prefix, s_rem, s_eq[2], s_cnt[2];
+        __shared__ uint32_t s_hist[256], s_warp[8], s_prefix, s_rem, s_eq[2], s_run[2][KVS_TOPK / 32];
         const uint4*   own  = reinterpret_cast<const uint4*>(own_ord + static_cast<size_t>(row) * KVS_TOPK);
         const uint8_t* peer = msg + KVS_QP_HEADER + static_cast<size_t>(R) * KVS_QP_Q_ROW + static_cast<size_t>(row) * KVS_QP_O_ROW;
         uint4* so = reinterpret_cast<uint4*>(s_ord);
@@ -217,7 +219,7 @@ __global__ void __launch_bounds__(256) af_kvs_select_kernel(
             so[i]                = own[i];
             so[KVS_TOPK / 4 + i] = kvs_ld_cv16(peer + static_cast<size_t>(i) * 16);
         }
-        if (tid == 0) { s_prefix = 0u; s_rem = KVS_TOPK; s_eq[0] = s_eq[1] = 0u; s_cnt[0] = s_cnt[1] = 0u; }
+        if (tid == 0) { s_prefix = 0u; s_rem = KVS_TOPK; s_eq[0] = s_eq[1] = 0u; }
         __syncthreads();
 
         // Radix search from the top byte down. `rem` is the rank of the K-th entry among those that share the prefix.
@@ -261,19 +263,24 @@ __global__ void __launch_bounds__(256) af_kvs_select_kernel(
         const uint32_t t0   = kvs_ties_of_rank0(need, s_eq[ch.rank], s_eq[ch.rank ^ 1]);
         const uint32_t ties = ch.rank == 0 ? t0 : need - t0;
 
-        const int32_t* tk  = topk + static_cast<size_t>(row) * KVS_TOPK;
-        int32_t*       dst = sel + static_cast<size_t>(row) * KVS_TOPK;
+        // Entries i of a warp and a round are 32 neighbours: run r = i / 32. First the number of picks per run, then every warp adds up
+        // the runs before its own.
         for (int i = tid; i < KVS_TOPK; i += 256) {
-            const bool on = s_ord[i] > threshold;
-            const uint32_t p = warp_places(&s_cnt[0], on);
-            if (on) dst[p] = tk[i];
+            const WarpPick hi = warp_pick(s_ord[i] > threshold), eq = warp_pick(s_ord[i] == threshold);
+            if (lane == 0) { s_run[0][i >> 5] = __popc(hi.mask); s_run[1][i >> 5] = __popc(eq.mask); }
         }
         __syncthreads();
-        const uint32_t above = s_cnt[0];
-        for (int i = tid; i < KVS_TOPK; i += 256) {
-            const bool on = s_ord[i] == threshold;
-            const uint32_t p = warp_places(&s_cnt[1], on);
-            if (on && p < ties) dst[above + p] = tk[i];
+        const int32_t* tk  = topk + static_cast<size_t>(row) * KVS_TOPK;
+        int32_t*       dst = sel + static_cast<size_t>(row) * KVS_TOPK;
+        uint32_t above = 0u;
+        for (int r = 0; r < KVS_TOPK / 32; ++r) above += s_run[0][r];
+        uint32_t p_hi = 0u, p_eq = above;
+        for (int i = tid, r = 0; i < KVS_TOPK; i += 256) {
+            for (; r < (i >> 5); ++r) { p_hi += s_run[0][r]; p_eq += s_run[1][r]; }
+            const uint32_t o = s_ord[i];
+            const WarpPick hi = warp_pick(o > threshold), eq = warp_pick(o == threshold);
+            if (o > threshold) dst[p_hi + hi.before] = tk[i];
+            else if (o == threshold && p_eq + eq.before < above + ties) dst[p_eq + eq.before] = tk[i];
         }
         if (tid == 0) n_sel[row] = static_cast<int32_t>(above + ties);
     }
@@ -283,8 +290,9 @@ __global__ void __launch_bounds__(256) af_kvs_select_kernel(
 // ---- Attention ----------------------------------------------------------------------------------------------------------------------
 
 // Split-K attention of 16 heads over own rows, after sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<16>. Grid (ns, rows, 2): z = 0 are
-// the own heads, z = 1 the heads of the peer. Part z * ns + x of a row gets the x-th share of the selected rows.
-__global__ void __launch_bounds__(128) af_kvs_attn_kernel(
+// the own heads, z = 1 the heads of the peer. Part z * ns + x of a row gets the x-th share of the selected rows. The bounds ask for few
+// enough registers to have four blocks per SM, which is what the shared memory allows. Without them the compiler takes 143, room for three.
+__global__ void __launch_bounds__(128, 4) af_kvs_attn_kernel(
     const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ q_peer, const KvsRows* __restrict__ rows,
     const uint8_t* __restrict__ kv_layer, const int32_t* __restrict__ sel, const int32_t* __restrict__ n_sel,
     float* __restrict__ o_part, float* __restrict__ m_part, float* __restrict__ l_part)

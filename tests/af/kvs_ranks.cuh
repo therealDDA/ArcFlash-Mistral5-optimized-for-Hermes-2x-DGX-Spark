@@ -219,7 +219,7 @@ struct Flat {
 };
 
 static void knobs(std::initializer_list<std::pair<const char*, const char*>> kv) {
-    for (const char* k : {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE", "AF_KV_SPLIT_PRELAUNCH", "AF_KV_SPLIT_UNION_TOKENS", "AF_KV_SPLIT_CHECK", "AF_KV_SPLIT_SCRATCH", "AF_DSA_WIDE8", "AF_DSA_SHARED8"}) unsetenv(k);
+    for (const char* k : {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE", "AF_KV_SPLIT_PRELAUNCH", "AF_KV_SPLIT_UNION_TOKENS", "AF_KV_SPLIT_CHECK", "AF_KV_SPLIT_SCRATCH", "AF_DSA_WIDE8", "AF_DSA_SHARED8", "AF_STRICT_SUMS"}) unsetenv(k);
     setenv("AF_KV_SPLIT", "2", 1); setenv("AF_KV_SPLIT_DECODE", "0", 1);
     setenv("AF_PEER_WATCH", "0", 1);                     // a first run translates kernels for longer than the watch waits during start-up
     for (auto& p : kv) setenv(p.first, p.second, 1);

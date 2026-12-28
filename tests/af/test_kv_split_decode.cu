@@ -1,10 +1,12 @@
 // AF_KV_SPLIT_DECODE=1 on two emulated ranks: decode rows over a split history without copying it, against a replicated engine and
 // against a double precision reference on the host.
 //
-//   tools/gpuemu/run.sh -t tests/af/test_kv_split_decode.cu [-- layer graph eager far differ]
+//   tools/gpuemu/run.sh -t tests/af/test_kv_split_decode.cu [-- layer graph life strict eager far differ]
 //
 //   layer   the device path of the graph emitters for 1 to 8 lanes and 1 to 32 rows, called outside a graph
 //   graph   the same inside a captured CUDA graph that is replayed with other lengths, with an exchange open on another stream
+//   life    slots are released, refilled and forked from each other (shared pages, copy on write) behind a decode step that is still queued
+//   strict  AF_STRICT_SUMS=1: the same step again gives the same bytes, in random block and thread order
 //   eager   run_sparse_mqa_layer_lanes, and its way back to the history gather above 32 rows
 //   far     positions up to EMU_KVQ_FAR (default 300000)
 //   differ  the ranks decode different rows: both must notice
@@ -15,6 +17,7 @@
 #include "kvs_ranks.cuh"
 #include "af_kvs_decode.cuh"
 #include "af_rdma_order.h"
+#include "af_strict_sums.cuh"
 
 #include <cmath>
 #include <pthread.h>
@@ -70,10 +73,13 @@ struct Bench {
     void fill(const std::vector<std::pair<int, int>>& slots, int spare) {      // (keys, tokens)
         for (auto& s : slots) { kind.push_back(s.first); len.push_back(s.second); }
         for (size_t s = 0; s < slots.size(); ++s) { take_pages(a, s, len[s] + spare); take_pages(b, s, len[s] + spare); }
+        for (size_t s = 0; s < slots.size(); ++s) write_all(s, len[s]);
+    }
+    void write_all(int slot, int tokens) {
         // Pages of the other rank all map to the dump page, which nobody reads. A wide write stores there from many blocks at once, so the race
         // detector gets one page at a time.
         const int step = getenv("EMU_RACE") ? 256 : 4096;
-        for (size_t s = 0; s < slots.size(); ++s) for (int p = 0; p < len[s]; p += step) write_rows(s, p, std::min(step, len[s] - p));
+        for (int p = 0; p < tokens; p += step) write_rows(slot, p, std::min(step, tokens - p));
     }
 
     SmqaLaneBatch batch(Rank& k, Case& c, int& T) {
@@ -262,6 +268,61 @@ static void graph_rank(int rank, RdmaMesh& m, const Wires& w) {
     t.report(); t.stop();
 }
 
+// Between two decode steps a slot goes away and comes back: with new rows on pages that others have used before, or as a fork of another
+// slot. Everything is queued behind the running step without waiting for it. Both ranks draw the same numbers.
+static void life_rank(int rank, RdmaMesh& m, const Wires& w) {
+    Bench t; t.label = "life"; t.open = true; SetUp su = set_up(8192); su.rt.max_slots = 5; if (!t.start(rank, m, w, su)) return;
+    t.fill({{RANDOM, 5000}, {FEW, 3300}, {RANDOM, 700}, {RANDOM, 2045}, {SPARSE, 2561}}, 16);
+    const int S = 5, last = su.cfg.n_smqa_total_layers() - 1, steps = getenv("EMU_KVQ_LIFE") ? atoi(getenv("EMU_KVQ_LIFE")) : 14;
+    std::mt19937 g(77); auto pick = [&](int n) { return (int)(g() % (uint32_t)n); }; int forks = 0, fresh = 0, copies = 0, shared = 0; long long bad_ref = 0;
+    for (int it = 0; it < steps; ++it) {
+        const int gone = pick(S); Case c; c.name = "step " + std::to_string(it);
+        for (int s = 0; s < S; ++s) if (s != gone && (pick(4) || (c.ln.empty() && s >= S - 2))) c.ln.push_back({s, 0, 1 + pick(5), t.len[s]});
+        for (Rank* k : {&t.a, &t.b}) for (auto& n : c.ln) take_pages(*k, n.slot_id, n.start_pos + n.rows);
+        int T; SmqaLaneBatch x; t.put_b(c, T, x); t.inputs(c, T); const int l1 = it & 1 ? last : 0, l0 = last - l1;
+        for (int l : {l0, l1}) { t.layer = l; t.run_a(c); }                    // the layer that runs last is looked at
+        t.sync(); t.emit_b(x, T, Bench::is_long(c), {l0, l1});
+        std::vector<int> now = t.len; for (auto& n : c.ln) now[n.slot_id] = n.start_pos + 1 + pick(n.rows);          // some drafts are accepted
+        const int from = pick(3) ? (gone + 1 + pick(S - 1)) % S : -1, cut = from < 0 ? 0 : (pick(2) ? now[from] : 1 + pick(now[from])), n_new = 1 + pick(3000);
+        for (Rank* k : {&t.a, &t.b}) {
+            auto& e = *k->e; auto& p = e.kv_pool_; p.release_slot(gone); e.slots_[gone].reset(k->s());
+            if (from >= 0) {                                                   // as the scheduler does with a stored prefix
+                for (int i = 0; i < (cut + p.page_tokens() - 1) / p.page_tokens(); ++i) { const uint32_t q = p.slot_pages[from][i]; p.inc_ref(q); p.slot_pages[gone].push_back(q); }
+                const uint32_t q = p.slot_pages[gone].back(); e.cow_slot_last_page_if_shared(gone, cut, k->s()); e.tp_sync_slot_table(gone, 0, k->s());
+                if (k == &t.b) { copies += p.slot_pages[gone].back() != q; shared += (int)p.slot_pages[gone].size() - 1; }
+            } else take_pages(*k, gone, n_new);
+        }
+        t.verify(c); t.len = now;                                              // waits here
+        if (from >= 0) { ++forks; t.len[gone] = cut; t.kind[gone] = t.kind[from]; } else { ++fresh; t.len[gone] = n_new; t.kind[gone] = pick(3); t.write_all(gone, n_new); }
+        for (Rank* k : {&t.a, &t.b}) bad_ref += !k->e->kv_pool_.verify_invariants();
+    }
+    t.report(); check(rank, "life: page counts of both pools", bad_ref);
+    if (rank == 0) std::fprintf(g_out, "  %d forks (%d bundles shared, %d copies on write), %d new sequences\n", forks, shared, copies, fresh);
+    t.stop();
+}
+
+static void strict_rank(int rank, RdmaMesh& m, const Wires& w, bool on) {
+    Bench t; t.label = on ? "strict" : "not strict"; if (!t.start(rank, m, w, set_up(16384))) return;
+    for (Rank* k : {&t.a, &t.b}) af_strict_prepare(k->s(), t.su.cfg.moe_latent_dim);
+    t.fill(SLOTS, 64); long long moved = 0; uint32_t lists = 0;
+    std::vector<Case> cs = {{"3 lanes", {{0, 0, 4, 8190}, {1, 0, 4, 6100}, {5, 0, 3, 2047}}}, {"equal scores", {{2, 0, 2, 4607}, {3, 0, 3, 5100}, {1, 0, 1, 4095}}}, {"1 lane", {{0, 0, 5, 8959}}}};
+    for (auto& c : cs) {
+        t.run(c); auto& q = t.b.e->kvs_.qp; auto* o = t.b.e->scratch_.smqa_attn_out; int T; SmqaLaneBatch x; t.put_b(c, T, x);
+        const auto out = Bench::host<uint8_t>(o, (size_t)T * 8192); const auto sel = Bench::host<int32_t>(q.sel, (size_t)T * 2048), n = Bench::host<int32_t>(q.n_sel, T); const auto kr = Bench::host<KvsRows>(q.rows, 1); const uint32_t l0 = af_strict_stats().lists;
+        for (int again = 0; again < 3; ++again) {
+            t.emit_b(x, T, true, {t.layer}); t.sync();
+            const auto out2 = Bench::host<uint8_t>(o, out.size()); const auto sel2 = Bench::host<int32_t>(q.sel, sel.size()), n2 = Bench::host<int32_t>(q.n_sel, T);
+            for (size_t i = 0; i < out.size(); ++i) moved += out[i] != out2[i];
+            for (int r = 0; r < T; ++r) if (kr[0].local.rows[r]) { moved += n[r] != n2[r]; for (int i = 0; i < n[r]; ++i) moved += sel[(size_t)r * 2048 + i] != sel2[(size_t)r * 2048 + i]; }
+        }
+        lists += af_strict_stats().lists - l0; meet();
+    }
+    const AfStrictStats st = af_strict_stats(); t.report();
+    if (on) { check(rank, "strict: the same step gives the same bytes", moved); check(rank, "strict: every list was a correct top 2048", st.wrong); check(rank, "strict: lists were put in order", lists == 0); }
+    else std::fprintf(g_out, "  rank %d: %lld bytes and list entries differ between runs without AF_STRICT_SUMS\n", rank, moved);
+    t.stop();
+}
+
 static void eager_rank(int rank, RdmaMesh& m, const Wires& w) {
     Bench t; t.label = "eager"; if (!t.start(rank, m, w, set_up(16384))) return;
     t.fill(SLOTS, 128); constexpr int D = 256;
@@ -316,7 +377,7 @@ static void differ_rank(int rank, RdmaMesh& m, const Wires& w) {
 }
 
 int main(int argc, char** argv) {
-    std::vector<std::string> sel(argv + 1, argv + argc); if (sel.empty()) sel = {"differ", "layer", "graph", "eager", "far"};
+    std::vector<std::string> sel(argv + 1, argv + argc); if (sel.empty()) sel = {"differ", "layer", "graph", "life", "strict", "eager", "far"};
     g_fail = static_cast<int*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     g_sh = static_cast<Shared*>(mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     pthread_barrierattr_t at; pthread_barrierattr_init(&at); pthread_barrierattr_setpshared(&at, PTHREAD_PROCESS_SHARED); pthread_barrier_init(&g_sh->bar, &at, 2);
@@ -331,6 +392,12 @@ int main(int argc, char** argv) {
             if (parts & 2) go({}, [&](int r, RdmaMesh& m, const Wires& w) { layer_rank(r, m, w, "lanes", 2, true); });
             if (parts & 4) go({{"AF_DSA_WIDE8", "1"}, {"AF_DSA_SHARED8", "1"}}, [&](int r, RdmaMesh& m, const Wires& w) { layer_rank(r, m, w, "wide scorer", 3, false); });
         } else if (s == "graph")  go({}, graph_rank);
+        else if (s == "life")     go({{"AF_KV_SPLIT_CHECK", "1"}}, life_rank);
+        else if (s == "strict") {
+            std::map<std::string, std::string> was; for (const char* k : {"EMU_CTA_ORDER", "EMU_THREAD_ORDER"}) { was[k] = getenv(k) ? getenv(k) : "fwd"; setenv(k, "rand", 1); }
+            for (const char* on : {"0", "1"}) go({{"AF_STRICT_SUMS", on}}, [&](int r, RdmaMesh& m, const Wires& w) { strict_rank(r, m, w, *on == '1'); });
+            for (auto& k : was) setenv(k.first.c_str(), k.second.c_str(), 1);
+        }
         else if (s == "eager")    go({{"AF_KV_SPLIT_CHECK", "1"}}, eager_rank);
         else if (s == "far")      go({}, [&](int r, RdmaMesh& m, const Wires& w) { far_rank(r, m, w, far); });
         else if (s == "differ")   go({}, differ_rank);

@@ -3,6 +3,7 @@
 #include "af_kv_split.cuh"
 #include "af_kvs_rdma.cuh"
 #include "af_knobs.h"
+#include "af_peer.h"
 #include "af_rdma_order.h"
 #include "nc_engine.h"
 
@@ -232,6 +233,7 @@ int kvs_env(const char* name, int def) {
 void kvs_stop_on_error(const KvsDevice& d) {
     const volatile uint32_t* e = d.h_err;
     if (e == nullptr || e[0] == KVS_ERR_NONE) return;
+    if (af_peer_failed()) PeerWatch::park();   // the kernels ran on without the peer: PeerWatch has named the reason and ends the process
     kvs_fatal(d.rank, e[0] == KVS_ERR_PEER_LIST ? "the ranks gathered different bundles (layer, first entry, peer header)"
                     : e[0] == KVS_ERR_PEER_ROWS ? "the ranks decoded different rows (peer message and layer, own message and layer, peer row count)"
                                                 : "page tables are inconsistent (layer, page, bundle)", e[1], e[2], e[3]);
