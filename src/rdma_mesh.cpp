@@ -4,6 +4,7 @@
 #include "af_cpu.h"
 #include "af_knobs.h"
 #include "af_rdma_guard.h"
+#include "af_rdma_order.h"
 
 #include <atomic>
 #include <cerrno>
@@ -817,6 +818,7 @@ void RdmaMesh::shutdown() {
 #ifdef NC_HAVE_IBVERBS
     impl_->close_rails();
 #endif
+    rdma_order_drop(impl_->dev); // [AF:RDMA_ORDER] [/AF]
     if (impl_->dev.seq)    { cudaFree(impl_->dev.seq);    impl_->dev.seq = nullptr; }
     if (impl_->dev.ready)  { cudaFree(impl_->dev.ready);  impl_->dev.ready = nullptr; }
     if (impl_->dev.arrive) { cudaFree(impl_->dev.arrive); impl_->dev.arrive = nullptr; }
@@ -1753,6 +1755,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     cudaFree(d_gout);
     cudaStreamDestroy(st);
 
+    rdma_order_adopt(impl_->dev); // [AF:RDMA_ORDER] [/AF]
     impl_->active = true;
     std::printf("[rdma] Rank %d/%d Direct ConnectX-7 Full-Mesh RDMA ACTIVE (%d rail%s: %s%s%s, GID=%d, td=%d, dual>=%uKiB, slab=%.1f MiB HOST_NUMA) | "
                 "11 KiB AR = %.1f us, 44 KiB AR = %.1f us, 128 KiB AR = %.1f us, 46 MiB RS+AG = %.1f GB/s (128r=%.1f GB/s) algbw (all verified)\n",

@@ -1,7 +1,31 @@
 // AF_KV_SPLIT: rank agreement and startup refusals. Host only.
 #include "af_kv_split.h"
 
+#include "af_knobs.h"
+
+#include <algorithm>
+#include <cstdlib>
+
 namespace nc {
+
+KvsConfig kvs_config(int max_seq_len, int max_slots, int max_batch) {
+    const auto env = [](const char* name, int def) { const char* e = std::getenv(name); return e ? std::atoi(e) : def; };
+    KvsConfig c;
+    c.split        = static_cast<int32_t>(af(AF_KV_SPLIT));
+    c.decode       = static_cast<int32_t>(af(AF_KV_SPLIT_DECODE));
+    c.prelaunch    = static_cast<int32_t>(af(AF_KV_SPLIT_PRELAUNCH));
+    c.check        = static_cast<int32_t>(af(AF_KV_SPLIT_CHECK));
+    const std::string where = af_str(AF_KV_SPLIT_SCRATCH);
+    c.scratch      = where == "own" ? KVS_SCRATCH_OWN : where == "moe" ? KVS_SCRATCH_MOE : -1;
+    const int64_t ut = af(AF_KV_SPLIT_UNION_TOKENS);
+    c.union_tokens = ut > 0 ? static_cast<int32_t>(ut) : max_seq_len;
+    c.pool_pages   = std::max(0, env("NC_KV_POOL_PAGES", 0));
+    c.slots        = std::max(1, std::min(32, max_slots));
+    c.max_seq_len  = max_seq_len;
+    c.max_batch    = max_batch;
+    c.batched      = env("NC_USE_BATCHED_SMQA", 1) != 0 ? 1 : 0;
+    return c;
+}
 
 std::string kvs_first_difference(const KvsWire& a, const KvsWire& b) {
     if (a.magic != b.magic) return "KV split handshake (one rank runs a different build)";

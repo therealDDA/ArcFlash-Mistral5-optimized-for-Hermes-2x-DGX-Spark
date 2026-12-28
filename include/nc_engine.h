@@ -570,6 +570,7 @@ private:
     // [AF:ORDERED_UPLOAD] host to device copy in main_stream_ order. upstream_async picks the upstream call for knob value 0.
     void af_upload(void* d_dst, const void* h_src, size_t bytes, bool upstream_async = true);
     // [/AF]
+    void af_launch_graph(cudaGraphExec_t graph); // [AF:RDMA_ORDER] on main_stream_; its collectives take their turn on the channel [/AF]
 
     DeviceProfile device_;
     TpCommunicator tp_;
@@ -661,7 +662,10 @@ private:
     int dense_prefill_mx8_mask_       = 0;
     int dense_prefill_fuse_mask_      = 0;
     uint32_t prefill_numeric_mode_tag_ = 0;
-    static constexpr uint32_t SEQ_MODE_TAG = 1u << 24;   // [AF:SEQ_TRUNK] set in prefill_numeric_mode_tag_ while the trunk is on
+    // [AF:KNOBS] Bits 21 to 31: the PREFILL_NUM knobs that are on. After init and after every knob change, on both ranks
+    static constexpr int AF_TAG_SHIFT = 32 - AF_PREFILL_TAG_BITS;
+    void af_update_mode_tag() { prefill_numeric_mode_tag_ = (prefill_numeric_mode_tag_ & ((1u << AF_TAG_SHIFT) - 1u)) | (af_prefill_num_bits() << AF_TAG_SHIFT); }
+    // [/AF]
     SeqTrunkWire seq_wire_;
     SeqTrunk     seq_trunk_;                             // [/AF]
 

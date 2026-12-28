@@ -83,6 +83,11 @@ static void test_set() {
         CHECK(af_check_set({{"AF_MOE_EARLY", "1"}}, w).empty());
         af_set(static_cast<AfKnob>(arena), was);
     }
+    // A combination that no start accepts is refused here too (AF_RULE in af_knobs.def)
+    af_set(AfKnob::AF_SESSION_DISK, 1);
+    CHECK(has(af_check_set({{"AF_KV_TXN", "0"}}, w), "needs the fixes") && af(AF_KV_TXN) == 1);
+    af_set(AfKnob::AF_SESSION_DISK, 0);
+    CHECK(af_check_set({{"AF_KV_TXN", "0"}}, w).empty());
     // Both branches of the registry rule: every RUNTIME knob is accepted with its present value, every other one refused
     for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
         const auto k = static_cast<AfKnob>(i);
@@ -127,6 +132,17 @@ static void test_queue() {
     });
     CHECK(q.submit({}, 0.1, [] {}) == "late");
     slow.join();
+
+    // The scheduler ends: who waits gets the answer at once, and so does everybody who comes later
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread end([&] {
+        while (!q.pending()) std::this_thread::yield();
+        q.close("closed");
+    });
+    CHECK(q.submit({}, 30, [] {}) == "closed" && !q.pending());
+    end.join();
+    CHECK(q.submit({}, 30, [] {}) == "closed" && !q.pending());
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20));
 }
 
 struct WithDrain {

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace nc {
@@ -56,6 +57,19 @@ int af_load_env(std::string* report = nullptr);
 // Canonical "NAME=value" lines for every knob, in registry order, plus the FNV-1a 64 digest of that text.
 std::string af_dump(bool only_changed = false);
 uint64_t    af_digest();
+
+// One bit per PREFILL_NUM knob, set while it differs from its off value. The engine puts them into the numeric mode tag of every stored
+// prefix. A prompt may still mix the paths that one setting allows (a chunk of an idle engine and one beside running replies), so the tag
+// names the setting and not a path.
+constexpr int AF_PREFILL_TAG_BITS = 11;
+uint32_t af_prefill_num_bits();
+
+// The AF_RULE lines of the registry. arcflash/lib/af_config.py applies the same ones before it starts anything.
+struct AfRule { const char* when; const char* message; };
+const AfRule* af_rules(int& count);
+using AfValueOf = std::function<int64_t(AfKnob)>;                                 // values to judge, the current ones when empty
+bool          af_rule_applies(const char* when, std::string* unknown = nullptr, const AfValueOf& value = {});  // all conditions hold
+std::string   af_rule_refusal(const AfValueOf& value = {});                       // message of the first rule that applies, or ""
 
 } // namespace nc
 

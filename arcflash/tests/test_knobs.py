@@ -31,6 +31,37 @@ int main() {
     }
 }
 """
+# The refusals of the engine that need no GPU and no weights, with its own code. Arguments: context, slots, chunk
+REFUSALS = r"""
+#include "af_knobs.h"
+#include "af_kv_split.h"
+#include "af_seq_plan.h"
+#include <cstdio>
+#include <cstdlib>
+int main(int, char** a) {
+    using namespace nc;
+    std::string why;
+    if (af_load_env(&why) == 0) why = af_rule_refusal();
+    KvsFacts f;     // what the engine finds with Flash on two Sparks
+    f.world = 2; f.rdma_active = true; f.rdma_cap = 2u << 20; f.paged = true; f.fitq2 = true; f.dsa_heads = 8; f.dsa_topk = 2048; f.local_heads = 16;
+    if (why.empty()) why = kvs_refusal(kvs_config(std::atoi(a[1]), std::atoi(a[2]), std::atoi(a[3])), f);
+    if (why.empty()) why = seq_batch_refusal(std::atoi(a[3]), af(AF_TP2_SEQ_TRUNK) != 0);
+    std::fputs(why.c_str(), stdout);
+}
+"""
+
+
+def compiled(folder, text, *files):
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        raise unittest.SkipTest("no C++ compiler")
+    with open(f"{folder}/p.cpp", "w") as f:
+        f.write(text)
+    r = subprocess.run([cxx, "-std=c++17", "-I" + os.path.join(TREE, "include"), f"{folder}/p.cpp", *(os.path.join(TREE, n) for n in files), "-o", f"{folder}/p"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise AssertionError(r.stderr)
+    return f"{folder}/p"
 
 
 def sources():
@@ -45,16 +76,8 @@ class Registry(unittest.TestCase):
         self.reg = C.load_registry(DEF)
 
     def test_python_and_cpp_read_the_same(self):
-        cxx = shutil.which("g++") or shutil.which("clang++")
-        if not cxx:
-            self.skipTest("no C++ compiler")
         with tempfile.TemporaryDirectory() as d:
-            with open(f"{d}/p.cpp", "w") as f:
-                f.write(PRINTER)
-            r = subprocess.run([cxx, "-std=c++17", "-I" + os.path.join(TREE, "include"), f"{d}/p.cpp", os.path.join(TREE, "src/af/af_knobs.cpp"), "-o", f"{d}/p"],
-                               capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            out = subprocess.run([f"{d}/p"], capture_output=True, text=True, check=True).stdout.splitlines()
+            out = subprocess.run([compiled(d, PRINTER, "src/af/af_knobs.cpp")], capture_output=True, text=True, check=True).stdout.splitlines()
         klass, num = ("BOOT", "GRAPH", "RUNTIME"), ("SAME_BITS", "PREFILL_NUM", "DECODE_NUM", "FIX")
         got = {}
         for line in out:
@@ -77,6 +100,49 @@ class Registry(unittest.TestCase):
                 if n in self.reg:
                     with self.subTest(name + " " + n):
                         self.assertIsNone(C.check_knob(self.reg[n], v))
+
+
+class Refusals(unittest.TestCase):
+    """The launcher must find every combination that the engine would refuse, because an engine that stops at the start costs minutes."""
+    @classmethod
+    def setUpClass(cls):
+        cls.reg = C.load_registry(DEF)
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.dir.cleanup)
+        cls.probe = compiled(cls.dir.name, REFUSALS, "src/af/af_knobs.cpp", "src/af/af_kv_split.cpp")
+
+    def plan(self, cli):
+        return C.resolve({k: str(v) for k, v in cli.items()}, {}, {"AF_WORKER": "me@worker.invalid", "AF_MODEL_DIR": "/m"}, self.reg, PRESETS, home="/home/user", root="/repo")
+
+    def engine(self, plan):
+        env = {k: v for k, v in C.rank_env(plan, 0, {}) if not k.startswith("NCCL_")}
+        return subprocess.run([self.probe, *(plan["settings"][n]["value"] for n in ("AF_CTX", "AF_SLOTS", "AF_CHUNK"))], env=env, capture_output=True, text=True, check=True).stdout
+
+    def test_every_preset_starts(self):
+        for name in C.preset_names(PRESETS):
+            with self.subTest(name):
+                p = self.plan({"AF_PROFILE": name})
+                self.assertEqual((p["errors"], self.engine(p)), ([], ""))
+
+    def test_every_arm_of_the_benchmark_starts(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "bench"))
+        import matrix as mx
+        for path in sorted(glob.glob(os.path.join(os.path.dirname(HERE), "bench/matrix/*.json"))):
+            m = mx.load(os.path.basename(path)[:-5], self.reg)
+            for name, env in [("base", {})] + [(a.name, {**a.base_env, **a.env}) for a in m.arms]:
+                with self.subTest(m.name + " " + name):
+                    p = self.plan({"AF_PROFILE": m.profile, **m.env, **env})
+                    self.assertEqual((p["errors"], self.engine(p)), ([], ""))
+
+    def test_both_refuse_the_same(self):
+        """Every rule, once through the launcher and once through the engine."""
+        self.assertTrue(self.reg.rules)
+        for conds, msg in self.reg.rules:
+            with self.subTest(msg):
+                p = self.plan({"AF_PROFILE": "turbo", **{n: "1" if differs else v for n, differs, v in conds}})
+                self.assertIn(msg, p["errors"])
+                p["errors"].clear()
+                self.assertIn(self.engine(p), [m for c, m in self.reg.rules if C.rule_applies(c, lambda n: C.knob(p, n))])
 
 
 class Hooks(unittest.TestCase):

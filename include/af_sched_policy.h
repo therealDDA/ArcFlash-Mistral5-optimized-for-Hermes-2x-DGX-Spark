@@ -45,6 +45,15 @@ struct PrefillCand {
 // Fewest remaining tokens first, less 1500 per second of waiting, so that a long prompt is not starved. -1 when empty.
 int pick_prefill(const std::vector<PrefillCand>& cands);
 
+// How a prompt chunk of an idle engine runs. The sequence trunk (AF_TP2_SEQ_TRUNK) wins over AF_PREFILL_YIELD: it only runs whole chunks,
+// and it is the larger gain for the prompt, while nobody has measured what a pause costs. A short request then waits for the end of the
+// chunk, as without AF_PREFILL_YIELD. Chunks beside running replies go through the prefill cursor on the ordinary trunk instead.
+enum class IdleChunk { WHOLE, SEQ, SPLIT };
+inline IdleChunk idle_chunk_path(int rows, int cursor_rows, bool seq_takes_it, int64_t yield_blocks) {
+    if (seq_takes_it) return IdleChunk::SEQ;
+    return yield_blocks > 0 && rows > cursor_rows ? IdleChunk::SPLIT : IdleChunk::WHOLE;
+}
+
 struct StallCand {
     int      slot      = -1;
     uint64_t admit_seq = 0;

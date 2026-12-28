@@ -335,6 +335,22 @@ bool AfScratchArena::plan(std::string& err) {
 
 bool AfScratchArena::analyse(std::string& err) { return build(prob_, err) && af_arena_liveness(prob_, plan_, err); }
 
+bool AfScratchArena::clear_of_held(int rows, std::string& err) const {
+    const int h = static_cast<int>(AfBuf::wide_streams);
+    if (item_[h] < 0) return true;
+    const uint64_t lo = plan_.off[static_cast<size_t>(item_[h])], hi = lo + e_[h].full;
+    for (int i = 0; i < AF_BUF_COUNT; ++i) {
+        if (i == h || item_[i] < 0) continue;
+        const uint64_t off = plan_.off[static_cast<size_t>(item_[i])];
+        const uint64_t n   = e_[i].row == 0 ? e_[i].full : std::min(e_[i].full, std::max(e_[i].small, e_[i].row * static_cast<uint64_t>(rows)));
+        if (off < hi && lo < off + n) {
+            err = std::string(kBufs[i].name) + " overlaps the streams of a held chunk within " + std::to_string(rows) + " rows";
+            return false;
+        }
+    }
+    return true;
+}
+
 std::vector<AfRange> AfScratchArena::dead_ranges(AfPhase ph) const {
     using Span = std::pair<uint8_t*, uint8_t*>;
     const uint64_t live = plan_.live_in[stage_of(ph)];

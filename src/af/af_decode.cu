@@ -2,6 +2,7 @@
 
 #include "af_knobs.h"
 #include "af_multi_decide.h"
+#include "af_rdma_order.h"
 #include "nc_engine.h"
 
 #include <algorithm>
@@ -21,6 +22,11 @@ int env_int(const char* name, int def) {
 }
 
 } // namespace
+
+void NemoChonkEngine::af_launch_graph(cudaGraphExec_t graph) {
+    if (tp_.rdma_active()) rdma_graph_launch(tp_.rdma_dev(), "decode graph", graph, main_stream_);
+    else NC_CUDA_CHECK(cudaGraphLaunch(graph, main_stream_));
+}
 
 int32_t NemoChonkEngine::af_multi_graph_flags() const {
     if (weights_.lm_head.mode != WeightQuantMode::FITQ2 || tp_.world() != 2) return 0;

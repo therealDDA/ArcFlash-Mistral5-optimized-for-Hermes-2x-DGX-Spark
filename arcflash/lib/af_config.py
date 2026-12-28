@@ -206,6 +206,7 @@ class Knob:
 
 KNOB_RE = re.compile(r'^\s*AF_KNOB\(\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\s*,(.*?),\s*"((?:[^"\\]|\\.)*)"\s*\)\s*(?://.*)?$')
 SKNOB_RE = re.compile(r'^\s*AF_SKNOB\(\s*(\w+)\s*,\s*(\w+)\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)\s*(?://.*)?$')
+RULE_RE = re.compile(r'^\s*AF_RULE\(\s*"([^"\\]+)"\s*,\s*"([^"\\]+)"\s*\)\s*(?://.*)?$')
 
 
 def c_int(text: str) -> int:
@@ -237,10 +238,32 @@ def c_int(text: str) -> int:
         raise ConfigError(f"af_knobs.def: cannot read the integer {text.strip()!r}") from e
 
 
-def parse_registry(text: str) -> dict[str, Knob]:
-    out: dict[str, Knob] = {}
+class Registry(dict):
+    """name -> Knob, and the combinations the engine refuses: (((name, differs, value), ...), message)"""
+    def __init__(self, knobs=(), rules=()):
+        super().__init__(knobs)
+        self.rules = list(rules)
+
+
+def parse_rule(text: str, message: str, n: int) -> tuple:
+    conds = []
+    for word in text.split():
+        m = re.fullmatch(r"([A-Z][A-Z0-9_]*)(!?)=(\S*)", word)
+        if not m:
+            raise ConfigError(f"af_knobs.def l.{n}: cannot read the condition {word!r}")
+        conds.append((m[1], m[2] == "!", m[3]))
+    return tuple(conds), message
+
+
+def parse_registry(text: str) -> Registry:
+    out = Registry()
     for n, line in enumerate(text.splitlines(), 1):
         s = line.strip()
+        if s.startswith("AF_RULE("):
+            if not (m := RULE_RE.match(line)):
+                raise ConfigError(f"af_knobs.def l.{n}: cannot parse: {s[:100]}")
+            out.rules.append(parse_rule(m[1], m[2], n))
+            continue
         if not s.startswith(("AF_KNOB(", "AF_SKNOB(")):
             continue
         if m := KNOB_RE.match(line):
@@ -262,10 +285,26 @@ def parse_registry(text: str) -> dict[str, Knob]:
         if k.name in LAUNCH or k.name == "AF_NEUTRAL":
             raise ConfigError(f"af_knobs.def l.{n}: {k.name} is already a launcher setting")
         out[k.name] = k
+    for conds, _ in out.rules:
+        for name, _, value in conds:
+            if name not in out:
+                raise ConfigError(f"af_knobs.def: a rule names {name}, which is not declared")
+            if out[name].is_int:
+                c_int(value)
     return out
 
 
-def load_registry(path: str) -> dict[str, Knob]:
+def rule_applies(conds, value) -> bool:
+    """`value` gives the text of a knob. Same meaning as af_rule_applies in src/af/af_knobs.cpp."""
+    def same(name, want):
+        try:
+            return int(value(name), 0) == int(want, 0)
+        except ValueError:
+            return value(name) == want
+    return all(same(name, want) != differs for name, differs, want in conds)
+
+
+def load_registry(path: str) -> Registry:
     with open(path, encoding="utf-8") as f:
         return parse_registry(f.read())
 
@@ -573,21 +612,9 @@ def _derive(plan, home, root):
     }
 
 
-# Knob combinations that cannot work. Each row: names that must exist, test, message.
-def _rules():
-    return (
-        (("AF_VISION_ARENA_ALIAS",),
-         lambda p: knob_on(p, "AF_VISION_ARENA_ALIAS") and not knob_on(p, "AF_SCRATCH_ARENA"),
-         "AF_VISION_ARENA_ALIAS needs AF_SCRATCH_ARENA=1"),
-        (("AF_SCRATCH_ARENA", "AF_KV_SPLIT_SCRATCH"),
-         lambda p: knob_on(p, "AF_SCRATCH_ARENA") and kv_split(p) and knob(p, "AF_KV_SPLIT_SCRATCH") == "moe",
-         "AF_KV_SPLIT_SCRATCH=moe shares a buffer that AF_SCRATCH_ARENA moves, leave it at its default"),
-        (("AF_SESSION_DISK",),
-         lambda p: knob_on(p, "AF_SESSION_DISK") and any(
-             n in p["knobs"] and not knob_on(p, n) for n in ("AF_ORDERED_UPLOAD", "AF_KV_TXN", "AF_TURN_CKPT", "AF_IMG_SHA")),
-         "AF_SESSION_DISK needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored"),
-    )
-
+# Knobs that act on captured decode graphs only
+GRAPH_KNOBS = ("AF_MULTI_B8_TP2", "AF_MULTI_CONF_CAP", "AF_MULTI_K0", "AF_MULTI_MIXED", "AF_GRAPH_CANON", "AF_GRAPH_PREWARM", "AF_NODE_PRIO_TP2",
+               "AF_DSA_WIDE8", "AF_DSA_SHARED8")
 
 WORKER_RE = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -596,8 +623,6 @@ def _validate(plan, preset, registry, need_pair):
     err, warn = plan["errors"].append, plan["warnings"].append
     pool, ctx, chunk = (int(val(plan, n)) for n in ("AF_POOL_TOKENS", "AF_CTX", "AF_CHUNK"))
     split = kv_split(plan)
-    if split not in (0, 2):
-        err(f"AF_KV_SPLIT={split} is not supported. Use 0 (replicated) or 2 (rows and index split across both ranks)")
     if pool % (512 if split else 256):
         err(f"AF_POOL_TOKENS={pool} must be a multiple of {512 if split else 256}")
     pages = pool // KV_PAGE_TOKENS
@@ -618,8 +643,8 @@ def _validate(plan, preset, registry, need_pair):
         err(f"AF_MEMGUARD_HARD_GIB={hard:g} must be below AF_MEMGUARD_GIB={soft:g}")
     if reserve <= soft + 1:
         err(f"AF_RESERVE_GIB={reserve:g} must be more than 1 GiB above AF_MEMGUARD_GIB={soft:g}, or shadows fill the guard band")
-    for need, test, msg in _rules():
-        if all(n in registry for n in need) and test(plan):
+    for conds, msg in getattr(registry, "rules", ()):       # the engine refuses the same ones, see AF_RULE in af_knobs.def
+        if rule_applies(conds, lambda n: knob(plan, n)):
             err(msg)
     for n, r in plan["knobs"].items():
         if r["numerics"] in preset.forbid and n not in preset.allow and r["value"] != r["off"]:
@@ -648,7 +673,11 @@ def _validate(plan, preset, registry, need_pair):
             err(f"AF_MODEL_DIR={d!r} must be an absolute path")
     if knob_on(plan, "AF_SCRATCH_ARENA") and knob_on(plan, "AF_TP2_SEQ_TRUNK"):
         warn("AF_SCRATCH_ARENA with AF_TP2_SEQ_TRUNK: both reuse the wide prefill buffers and the pair has never run on hardware. "
-             "Boot once with AF_SCRATCH_CANARY=1 before trusting it")
+             "Boot once with AF_SCRATCH_CANARY=1 AF_RDMA_ORDER=2 before trusting it")
+    if split and knob(plan, "AF_KV_SPLIT_DECODE", "1") == "0" and (idle := [n for n in GRAPH_KNOBS if knob_on(plan, n)]):
+        warn("AF_KV_SPLIT_DECODE=0 decodes without graphs, so these have no effect: " + ", ".join(idle))
+    if knob_on(plan, "AF_TP2_SEQ_TRUNK") and knob_on(plan, "AF_PREFILL_YIELD"):     # idle_chunk_path in include/af_sched_policy.h
+        warn("AF_PREFILL_YIELD has no effect with AF_TP2_SEQ_TRUNK=1, which runs every idle chunk whole")
     if val(plan, "AF_NCCL_CHANNELS") != "4":
         warn("AF_NCCL_CHANNELS differs from upstream's 4")
 

@@ -12,6 +12,7 @@
 #include "af_dsa_wide8.cuh"
 #include "af_knobs.h"
 #include "af_kvs_rdma.cuh"
+#include "af_rdma_order.h"
 #include "nc_engine.h"
 
 #include <algorithm>
@@ -636,6 +637,7 @@ bool NemoChonkEngine::kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int 
     // Everything before this point ran next to the exchange that the caller may have left open. The remaining writers run behind the
     // flight of message 1.
     kvs_wait_open_collective();
+    RdmaUse use(ch, "split KV decode", st);   // both messages, main_stream_ has the channel until the merge is done
     const uint32_t tag = kvs_tag(1, layer, long_ctx);
     af_kvs_post_queries_kernel<<<R, 256, 0, st>>>(ch, scratch_.smqa_qkv, q.rows, scratch_.idx_scores, scratch_.idx_topk, q.own_ord, R, lng, tag);
     if (!long_ctx) launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, d_batch, num_lanes, max_rows, layer, st);

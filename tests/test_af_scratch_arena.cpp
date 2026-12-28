@@ -192,6 +192,7 @@ int main(int argc, char** argv) {
                 CHECK(ok);
                 CHECK(a.size_notes().empty());
                 CHECK(a.total() >= a.result().floor && a.total() % AF_ARENA_ALIGN == 0);
+                if (f & AF_AR_PAUSE) CHECK(a.clear_of_held(4096, err));  // Scratch::cursor_max_t with AF_PF_CURSOR_TP2
                 AfArenaProblem p;
                 CHECK(a.build(p, err));
                 for (uint32_t seed = 1; seed <= 2; ++seed) {
@@ -340,6 +341,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        CHECK(a.follows(AfPhase::YIELD, AfPhase::EMB) && a.follows(AfPhase::YIELD, AfPhase::QE) == (a.stage_of(AfPhase::QE) >= 0));  // go on, or the request was cancelled
         CHECK(a.follows(AfPhase::MGN, AfPhase::W1) && !a.follows(AfPhase::MGN, AfPhase::W2) && a.follows(AfPhase::W3L, AfPhase::IDLE));
     }
     CHECK(af_arena_features(1, 0, false, false, false, false) == AF_AR_BASE);

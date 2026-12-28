@@ -23,11 +23,16 @@ struct ToyCounters {
     std::atomic<long> work{0};         // rows x blocks done by rank 0, used as a clock
     std::atomic<long> prefill_rows{0}; // rows x blocks of prefill enqueued by rank 0
     std::atomic<long> fused_steps{0}, eager_steps{0};
+    std::atomic<long> plain_lanes{0};  // lanes without a draft inside a fused step (AF_MULTI_K0)
+    std::atomic<long> split_chunks{0}; // groups of blocks of an idle chunk that was cut (AF_PREFILL_YIELD)
+    std::atomic<long> scored{0}, score_bad{0};  // rows of score requests, and those whose hidden state belongs to another token
 };
 extern ToyCounters toy;
 
 // Runs on rank 0 in stream order before each block of a prefill range.
 extern std::function<void(int slot, int pos, int rows, int block)> toy_on_block;
+// Replaces af_prewarm_step(), which needs RDMA. Returns false when nothing is left to do.
+extern std::function<bool()> toy_on_idle;
 // Microseconds the emulated GPU needs for 1,000 rows of one block (0 = no delay). Useful with EMU_STREAMS=async.
 extern int toy_slow_us;
 
