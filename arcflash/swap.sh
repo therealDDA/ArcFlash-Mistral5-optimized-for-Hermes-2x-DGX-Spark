@@ -8,6 +8,7 @@
 #   --dry-run         run all checks, show the steps, change nothing
 #   --drain SECONDS   wait this long for requests in flight (60). If some are left then, nothing is touched
 #   --force           cut them off instead. Also replaces a model that runs but does not answer
+#   --ignore-busy     go on although AF_OTHER_BUSY or a running arcflash/bench/ab.py says that the model is needed. --force does not do that
 #
 # Everything is checked before the running model is touched. From its stop on, the swap runs on its own: a closed terminal or Ctrl-C only
 # ends the display. When the new model does not start or does not answer, the old one is started again. Weights are never moved or deleted,
@@ -101,11 +102,15 @@ sw_spills() {
 }
 sw_mem_percent() { awk '$1 == "MemTotal:" {t = $2} $1 == "MemAvailable:" {a = $2} END {if (t) printf "%d", 100 * a / t}' "${ARCFLASH_MEMINFO:-/proc/meminfo}"; }
 
-sw_each_spill() {
+sw_clear_spills() {
   local r line
   for r in 0 1; do
-    while IFS= read -r line; do log "spill files, rank $r, $line"; done < <(af_call "$r" sw_spills "$1" 2>&1)
+    while IFS= read -r line; do log "spill files, rank $r, $line"; done < <(af_call "$r" sw_spills clear 2>&1)
   done
+}
+sw_tell_spills() {
+  log "the swap deletes the saved sessions in ~/.cache/tensorfold-spill and ~/.cache/dsv41-tensorfold-spill:" \
+    "$(for r in 0 1; do echo "rank $r $(af_call "$r" sw_spills size 2>&1 | paste -sd ',' - | sed 's/,/, /g')"; done | paste -sd ';' - | sed 's/;/; /g')"
 }
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -160,7 +165,11 @@ sw_check_all() {
       af_check FAIL boot "arcflash-m5.service is enabled or active, so both models would start at boot. First: systemctl $v disable --now arcflash-m5"
     fi
   done
-  if pgrep -f "arcflash/bench/ab.py (run|solo)" >/dev/null 2>&1; then af_check FAIL benchmark "arcflash/bench/ab.py is running"; fi
+  if pgrep -f "arcflash/bench/ab.py (run|solo)" >/dev/null 2>&1; then af_check "$sw_busy_level" busy "arcflash/bench/ab.py is running"; fi
+  if why="$(sw_leave)"; then af_check "$sw_busy_level" busy "$why"
+  elif [[ "$sw_from" == other && -z "$AF_OTHER_BUSY" ]]; then
+    af_check WARN busy "AF_OTHER_BUSY is not set, so a benchmark on $AF_OTHER_NAME is only noticed by its requests"
+  fi
   for n in arc other; do
     if ! why="$(sw_running "$n")"; then af_check FAIL docker "$(paste -sd ';' - <<< "$why")"; break; fi
   done
@@ -189,13 +198,36 @@ sw_check_all() {
   else af_check PASS launcher "start-arcflash.sh --check has no objection"; fi
 }
 
+# 0 and the reason when AF_OTHER_BUSY says that the other model must be left alone. Like pgrep: 0 busy, 1 not, all else cannot tell
+sw_leave() {
+  local out rc
+  [[ "$sw_from" == other && -n "$AF_OTHER_BUSY" ]] || return 1
+  out="$(sw_hand 30 "$AF_OTHER_BUSY" 2>&1)"
+  rc=$?
+  case "$rc" in
+    0) echo "AF_OTHER_BUSY says that $AF_OTHER_NAME is needed now: $(head -n 1 <<< "$out" | cut -c1-200)" ;;
+    1) return 1 ;;
+    *) echo "AF_OTHER_BUSY ended with code $rc instead of 0 (busy) or 1 (not busy): $(tail -n 1 <<< "$out" | cut -c1-200)" ;;
+  esac
+}
+
+# One look is not enough: between two requests of a benchmark nothing is in flight either.
 sw_drain() {
-  local end=$((SECONDS + drain)) told="" n=0
+  local end=$((SECONDS + drain)) told="" n=0 since=""
   while :; do
     sw_look
     n="$busy"
     [[ "$who" == "$sw_from" ]] || { [[ "$force" == 1 ]] && return 0; refuse "$(sw_name "$sw_from") stopped answering"; }
-    if [[ "$n" == 0 ]]; then log "no request is in flight"; return 0; fi
+    if [[ "$n" == 0 ]]; then
+      if [[ "$dry" == 1 ]]; then log "no request is in flight. The swap starts when that holds for $AF_SWAP_QUIET s"; return 0; fi
+      since="${since:-$SECONDS}"
+      if (( SECONDS - since >= AF_SWAP_QUIET )); then log "no request was in flight for $AF_SWAP_QUIET s"; return 0; fi
+      [[ "$told" == 0 ]] || log "no request is in flight, looking for $AF_SWAP_QUIET s whether that lasts"
+      told=0
+      sleep "${ARCFLASH_POLL:-1}"
+      continue
+    fi
+    since=""
     [[ "$n" == "$told" ]] || log "requests in flight: $n"
     told="$n"
     if [[ "$dry" == 1 ]]; then return 0; fi
@@ -211,7 +243,8 @@ sw_drain() {
 # Steps. They only return a status: whatever fails, the caller goes on to a state with a model
 # ----------------------------------------------------------------------------------------------------------------------
 sw_why() { warn "$*"; sw_put "reason=$*"; return 1; }
-sw_hand() { timeout -k 30 "$1" bash -c "$2" 9>&- < /dev/null; }       # a command of local.sh, without our lock
+# A command of local.sh, without our lock. It is in a file, so that a pgrep or pkill in it does not find its own text in a command line.
+sw_hand() { printf '%s\n' "$2" > "$af_tmp/hand"; timeout -k 30 "$1" bash "$af_tmp/hand" 9>&- < /dev/null; }
 
 sw_stop() {
   log "stopping $(sw_name "$1")"
@@ -282,7 +315,7 @@ sw_go() {
     sw_stop "$sw_from" || warn "its stop command reported a problem"
     sw_gone "$sw_from" || return 1
   fi
-  sw_each_spill clear
+  sw_clear_spills
   [[ "$sw_to" != other || -z "$AF_OTHER_RELEASE" ]] || sw_hand 120 "$AF_OTHER_RELEASE" || warn "AF_OTHER_RELEASE failed"
   sw_put phase=starting
   sw_start "$sw_to" || return 1
@@ -392,11 +425,12 @@ sw_status() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------
-target="" dry=0 force=0 drain=60 work=""
+target="" dry=0 force=0 drain=60 work="" sw_busy_level=FAIL
 while (( $# )); do
   case "$1" in
     --dry-run) dry=1 ;;
     --force) force=1 ;;
+    --ignore-busy) sw_busy_level=WARN ;;
     --drain) drain="${2:-}"; [[ "$drain" =~ ^[0-9]+$ ]] || die "--drain needs a number of seconds"; shift ;;
     --work) work="${2:-}"; shift ;;                     # internal, "FROM TO"
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
@@ -446,21 +480,22 @@ sw_check_all
 echo
 (( af_fails == 0 )) || refuse "$af_fails check(s) failed"
 [[ "$sw_from" == none ]] || sw_drain
+sw_tell_spills
 
 if [[ "$dry" == 1 ]]; then
-  sw_each_spill size
   printf '\nThe swap would do this:\n'
   if [[ "$sw_to" == arc ]]; then
-    printf '  %s\n' "hold      ${AF_OTHER_HOLD:-(nothing set)}" "stop      $AF_OTHER_STOP" "clear     the spill files above" "start     $af_root/start-arcflash.sh" \
+    printf '  %s\n' "hold      ${AF_OTHER_HOLD:-(nothing set)}" "stop      $AF_OTHER_STOP" "delete    the saved sessions above" "start     $af_root/start-arcflash.sh" \
       "check     health, /v1/models and one request on $sw_url" "if not    $af_root/stop-arcflash.sh --now; ${AF_OTHER_RELEASE:+$AF_OTHER_RELEASE; }$AF_OTHER_START"
   else
-    printf '  %s\n' "stop      $af_root/stop-arcflash.sh --now" "clear     the spill files above" "release   ${AF_OTHER_RELEASE:-(nothing set)}" "start     $AF_OTHER_START" \
+    printf '  %s\n' "stop      $af_root/stop-arcflash.sh --now" "delete    the saved sessions above" "release   ${AF_OTHER_RELEASE:-(nothing set)}" "start     $AF_OTHER_START" \
       "check     health, /v1/models and one request on $sw_url" "if not    try again with $(sw_name "$([[ "$sw_from" == none ]] && echo other || echo "$sw_from")")"
   fi
   log "nothing was changed"
   exit 0
 fi
 
+if [[ "$sw_busy_level" == FAIL ]] && why="$(sw_leave)"; then refuse "$why"; fi          # it may have started while we waited
 sw_put "from=$(sw_name "$sw_from")" "to=$(sw_name "$sw_to")" "started=$(af_now_iso)" result=running phase=holding reason= failed= ended= commands=
 : > "$sw_log"
 setsid bash "$af_dir/swap.sh" --work "$sw_from $sw_to" >> "$sw_log" 2>&1 < /dev/null &

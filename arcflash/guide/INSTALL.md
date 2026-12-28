@@ -119,13 +119,17 @@ commands. `AF_PORT` has to be the port of the other model.
 
 - **Before the running model is touched**, both nodes are checked: every weight file complete and on the internal NVMe disk, engine and images present, settings,
   memory plan, ssh, `sudo`. The check also covers what the way back needs. Weights are never copied, moved or deleted.
-- **Requests in flight** get 60 seconds (`--drain SECONDS`). If some are left then, the swap stops there. `--force` cuts them off. A request that arrives
-  in the moment between that check and the stop is cut off too.
+- **Requests in flight** get 60 seconds (`--drain SECONDS`). If some are left then, the swap stops there. `--force` cuts them off. Before the stop, no
+  request may be in flight for 15 seconds (`AF_SWAP_QUIET`), because a benchmark pauses between its requests. **A request that arrives between the last
+  look and the stop is cut off**, and its client gets a connection error: neither server is told to take no more requests.
+- **A benchmark on the other model** is noticed by `AF_OTHER_BUSY`, a command that ends with 0 while one runs. The swap then refuses, also with `--force`.
+  Only `--ignore-busy` goes on. The command sees programs on rank 0. For a benchmark that runs on another machine it needs a sign of its own, such as a file.
 - **From the stop on**, the swap runs without the terminal. Ctrl-C or a lost connection only end the display.
 - **The new model counts as up** when health, `/v1/models` and one short request work. If not, it is stopped on both nodes and the old model is started again.
 - **At boot** nothing changes: the model that started at boot before still does. Do not enable `arcflash-m5.service` next to it.
 - **After a swap to ArcFlash** the watchdog stops both ranks when one dies, but nothing starts a model again. Run `arcflash/swap.sh other`, or start one by hand.
-- The prefix files in `~/.cache/tensorfold-spill` and `~/.cache/dsv41-tensorfold-spill` are cleared on both nodes, except their dotfiles.
+- **The saved sessions** in `~/.cache/tensorfold-spill` and `~/.cache/dsv41-tensorfold-spill` are deleted on both nodes, except their dotfiles. A line before
+  the stop, also in a dry run, says how large they are. The first request of a long session then reads its whole prompt again.
 
 A request with another model name gets a 404 that names the loaded model. `AF_MODEL_CHECK=0` turns this off, and the preset `upstream` never has it.
 

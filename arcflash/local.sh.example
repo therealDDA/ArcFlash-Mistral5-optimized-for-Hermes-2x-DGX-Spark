@@ -57,3 +57,8 @@ AF_PROFILE=turbo
 #AF_OTHER_HOLD='systemctl --user stop dsv41-tensorfold.service'
 #AF_OTHER_RELEASE=
 #AF_OTHER_TIMEOUT=1200
+
+# "Do not stop it now": a command that ends with 0 while a benchmark runs on it, else with 1. It only sees programs on this machine.
+#AF_OTHER_BUSY='pgrep -fa "receiptbench|sparkmodelbench|llama-benchy"'
+# Seconds without any request before a model is stopped
+#AF_SWAP_QUIET=15

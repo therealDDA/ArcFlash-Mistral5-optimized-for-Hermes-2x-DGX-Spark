@@ -41,6 +41,7 @@ The systemd unit does not retry after 2, 3 and 4.
 | `rank 1 needs N GiB with a large image` | something else uses memory on that node, or the preset is too large. As a warning the start goes on, because one part of the plan is an estimate until the first good start has measured it (saved in `arcflash/state/memory-plan.json`). As an error it stops before anything is touched |
 | `foreign GPU container NAME` | a container that computes on the GPU or holds more than 8 GiB. Dashboards that only read the GPU are listed, but do not block a start |
 | `The model ... is not loaded. This server has ...` (404) | the client asks for another model. Change the name in the client, or `arcflash/swap.sh` changes the model. `AF_MODEL_CHECK=0` answers any name |
+| `AF_OTHER_BUSY says that NAME is needed now` | a benchmark or another job uses the model that would leave. Wait for it, or add `--ignore-busy` |
 | `something started NAME during the swap` | a unit, a timer or a watchdog of the other model. Find it with `systemctl list-units` and stop it in `AF_OTHER_HOLD` |
 | `unknown setting AF_...` | a typing error, or a switch that this engine build does not have |
 | memory guard lines `trigger=hard` or `sustained` | free memory went below the floor and the guard stopped the engine before the whole machine would freeze. Use a smaller pool, fewer prefix entries, or a larger `AF_RESERVE_GIB` |

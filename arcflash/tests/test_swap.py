@@ -67,7 +67,7 @@ class Swap(unittest.TestCase):
         self.settings = {
             "AF_OTHER_NAME": "oldmodel", "AF_OTHER_MODEL_ID": "Other-Model-1", "AF_OTHER_HEALTH": f"http://127.0.0.1:{lab.http_port}/health",
             "AF_OTHER_START": f"{self.other} start", "AF_OTHER_STOP": f"cd {lab.dir} && {self.other} stop", "AF_OTHER_CONTAINERS": "other-tf other-vision", "AF_OTHER_IMAGES": "other:1",
-            "AF_OTHER_FILES": f"{lab.dir}/recipe0/start.sh:{lab.dir}/other0", "AF_OTHER_WORKER_FILES": f"{lab.dir}/other1", "AF_OTHER_TIMEOUT": "30",
+            "AF_OTHER_FILES": f"{lab.dir}/recipe0/start.sh:{lab.dir}/other0", "AF_OTHER_WORKER_FILES": f"{lab.dir}/other1", "AF_OTHER_TIMEOUT": "30", "AF_SWAP_QUIET": "0",
             "AF_OTHER_HOLD": f"touch {lab.state}/hold", "AF_OTHER_RELEASE": f"rm -f {lab.state}/hold"}
         with open(f"{lab.repo}/arcflash/local.sh") as f:
             self.base = f.read()
@@ -139,9 +139,11 @@ class Swap(unittest.TestCase):
         out = self.swap("mistral", "--dry-run")
         self.assertIn("nothing was changed", out)
         self.assertEqual((self.touched(), self.boxes(), self.record()), ([], self.OLD, None))
-        self.assertRegex(out, r"spill files, rank 1, dsv41-tensorfold-spill: \d+ MiB")
+        told = r"the swap deletes the saved sessions in .*: rank 0 tensorfold-spill: \d+ MiB, dsv41-tensorfold-spill: \d+ MiB; rank 1 tensorfold-spill: \d+ MiB, "
+        self.assertRegex(out, told)
         out = self.swap("mistral")
-        for want in ("no request is in flight", "holding oldmodel", "oldmodel is gone from both nodes", "2 shards as in the index", "without the agent of this login",
+        self.assertRegex(out[:out.index("stopping oldmodel")], told)
+        for want in ("no request was in flight for 0 s", "holding oldmodel", "oldmodel is gone from both nodes", "2 shards as in the index", "without the agent of this login",
                      "expected free memory after the other model has stopped: 118.6 and 118.6 GiB", "mistral serves now"):
             self.assertIn(want, out)
         self.assertEqual((self.boxes(), self.record()), (self.NEW, "swapped"))
@@ -223,6 +225,35 @@ class Swap(unittest.TestCase):
         self.assertEqual(self.boxes(), self.NEW)
         self.assertIn("requests in flight are cut off: 2", self.swap("other", "--drain", "0", "--force"))
         self.assertEqual(self.boxes(), self.OLD)
+
+    def test_pauses_of_a_benchmark(self):
+        self.old()
+        self.local(AF_SWAP_QUIET="4")
+        self.lab.flag("other_busy", "benchmark")
+        self.refused("looking for 4 s whether that lasts", "still in flight after 5 s", args=("mistral", "--drain", "5"))
+        self.lab.flag("other_busy", "0")
+        self.assertIn("no request was in flight for 4 s", self.swap("mistral"))
+
+    def test_model_is_needed(self):
+        self.old()
+        self.local(AF_OTHER_BUSY='pgrep -fa "[r]eceipt-bench-4711|receipt-bench-4712"')
+        self.assertNotIn("is needed now", self.swap("mistral", "--dry-run"), "the command must not find itself")
+        p = subprocess.Popen(["bash", "-c", "exec -a receipt-bench-4711 sleep 200"])
+        self.addCleanup(p.kill)
+        self.until(lambda: subprocess.run(["pgrep", "-f", "receipt-bench-4711"], stdout=subprocess.DEVNULL).returncode == 0)
+        for args in ((), ("--force",)):
+            self.refused("AF_OTHER_BUSY says that oldmodel is needed now", "receipt-bench-4711", args=("mistral", *args))
+        self.local(AF_OTHER_BUSY="no-such-command")
+        self.refused("AF_OTHER_BUSY ended with code 127")
+        self.local(AF_OTHER_BUSY=f"test -e {self.lab.state}/late")          # begins while the swap waits for a request
+        self.lab.flag("other_busy", "1")
+        q = self.begin("mistral")
+        time.sleep(4)
+        self.lab.flag("late")
+        self.lab.flag("other_busy", "0")
+        self.assertEqual((q.wait(60), self.boxes()), (REFUSED, self.OLD))
+        self.assertIn("WARN", self.swap("mistral", "--ignore-busy"))
+        self.assertEqual(self.boxes(), self.NEW)
 
     def test_two_callers(self):
         self.old()

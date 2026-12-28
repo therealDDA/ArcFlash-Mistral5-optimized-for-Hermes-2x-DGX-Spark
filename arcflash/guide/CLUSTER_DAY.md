@@ -22,6 +22,7 @@ both() { bash -c "$1"; ssh -n "$W" "$1"; }        # the same command on both nod
 | Which containers and images belong to it? | `both 'docker ps --format "{{.Names}} {{.Image}}"'` | `AF_OTHER_CONTAINERS`, `AF_OTHER_IMAGES` |
 | What restarts it? | `both 'systemctl list-units --type=service,timer --state=active --no-legend; systemctl --user list-units --type=service,timer --state=active --no-legend; crontab -l; docker inspect -f "{{.Name}} restart={{.HostConfig.RestartPolicy.Name}}" $(docker ps -q)'` | `AF_OTHER_HOLD`, `AF_OTHER_RELEASE` |
 | Which command stops it so that it stays down? | `systemctl cat UNIT` for each unit found above: `Restart=always` brings it back after a plain stop of the containers, `ExecStop=` shows the way that is meant | `AF_OTHER_STOP` |
+| How does one see that a benchmark or another long job uses it? | `ps -eo etime,args \| grep -i bench` during one, on the machine that runs it | `AF_OTHER_BUSY` |
 | Does `sudo` work without a password for these commands? | `sudo -n -l` | a password means: the swap cannot use them |
 | What is free on the internal NVMe disk of both nodes? | `both 'lsblk -o NAME,TRAN,SIZE,MOUNTPOINT; df -h ~; du -sh ~/models/* 2>/dev/null'` | the next question |
 | May both models stay on the internal disk? | the owner decides. ArcFlash needs about 185 GiB on each node, and 40 GiB have to stay free | without a yes: no copy, no day |
