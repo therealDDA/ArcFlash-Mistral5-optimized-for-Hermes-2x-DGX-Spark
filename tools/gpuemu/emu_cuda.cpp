@@ -43,6 +43,7 @@ struct Rt {
     std::set<CUstream_st*> streams;
     std::vector<std::shared_ptr<Op>> pending;                 // submitted, not done (lazy / rand / async)
     std::deque<std::shared_ptr<Op>> fnq; std::condition_variable fnq_cv; int fn_threads = 0, fn_idle = 0;
+    u64 schedule = 0;                                         // see gpuemu_schedule()
     u64 calls = 0; bool idle = false;                         // rand: number of runtime calls, the host makes none at the moment
     u64 rng = 1; int next_stream = 1; std::map<void*, const char*> host_allocs;
 };
@@ -152,6 +153,8 @@ std::shared_ptr<Op> submit(CUstream_st* s, std::shared_ptr<Op> op, const std::ve
     auto& r = rt(); op->dev = s->dev;
     {
         std::unique_lock<std::mutex> l(r.mu); host_calls_locked(r);
+        for (const char* c = op->what; *c; c++) r.schedule = (r.schedule ^ (u8)*c) * 1099511628211ull;
+        r.schedule = (r.schedule ^ ((u64)s->id << 32 | (op->grid ? op->grid->g.x : 0))) * 1099511628211ull;
         auto dep = [&](const std::shared_ptr<Op>& d) { if (d && d->state != Op::DONE && std::find(op->deps.begin(), op->deps.end(), d) == op->deps.end()) { op->deps.push_back(d); d->waiters.push_back(op); op->ndep++; } };
         CUstream_st* n = &r.null_streams[s->dev]; n->dev = s->dev;
         dep(s->last); for (auto& e : extra) dep(e);
@@ -376,6 +379,7 @@ cudaError_t cudaSetDevice(int d) { rt(); if (d < 0 || d >= opt.devices) return f
 void gpuemu_name(void* p, size_t n, const char* name) { rt(); if (opt.order) order_name_mem(p, n, name); }           // names in EMU_ORDER reports
 void gpuemu_name_stream(cudaStream_t s, const char* name) { rt(); if (opt.order) order_name_stream(st(s)->vid, name); }
 void gpuemu_mark(const char* text) { rt(); if (opt.order) order_mark(text); }
+unsigned long long gpuemu_schedule() { auto& r = rt(); std::lock_guard<std::mutex> l(r.mu); u64 h = r.schedule; r.schedule = 0; return h; }   // hash of the operations since the last call: stream, name, blocks
 void gpuemu_set_devices(int n) { rt(); if (n > opt.devices) opt.devices = std::min(n, 16); }
 cudaError_t cudaGetDeviceCount(int* n) { rt(); *n = opt.devices; return cudaSuccess; }
 cudaError_t cudaDeviceSynchronize(void) { rt(); if (capture_unsafe("cudaDeviceSynchronize")) return cudaErrorStreamCaptureUnsupported; wait_all(tl_dev); return cudaSuccess; }
