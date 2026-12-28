@@ -50,7 +50,8 @@ python3 -m venv .venv
 .venv/bin/pip install numpy pillow 'mistral-common[opencv]>=1.13.1' huggingface_hub
 ```
 
-Keep the version number: with the newest numpy, `pip` otherwise picks 1.9.1, which cannot read this model's tokenizer. The start checks it.
+Keep the version number: with the newest numpy, `pip` otherwise picks 1.9.1, which cannot read this model's tokenizer. The start checks it with a
+short chat, and the HTTP server does not run without the official tokenizer.
 
 Another environment works too, set `AF_PYTHON` in `arcflash/local.sh`.
 
@@ -98,6 +99,29 @@ on rank 0 must have the same sources as the build. Otherwise name the build: `AF
 
 The start waits until both ranks are ready, reads their logs (RDMA active, two rails, pool size, equal settings on both ranks), starts the HTTP
 server and sends a few requests. The first start takes the longest, because the weights are read from disk.
+
+### Clients
+
+The address is `http://<rank 0>:<AF_PORT>/v1`, the name of the model is `AF_MODEL_NAME`. A follow-up is fast when the client sends the conversation back as it was,
+because then the engine only reads what is new. Three things help with that:
+
+- **Send the reasoning back.** The server returns it as `reasoning_content` and expects it there again. It stays in the prompt, also that of earlier turns,
+  and it **counts against the context**. `NC_DROP_OLD_REASONING=1` in `arcflash/local.sh` leaves out the reasoning before the last question, as the original
+  server does. That saves context, but with every new question the last answer is read again, with all its tool calls. Only the exact value `1` counts.
+  `--neutral` and the preset `upstream` set it by themselves, and the start says so.
+- **Keep one reasoning effort per conversation.** It stands in the prompt between the tools and the first question. After a change the whole conversation is usually
+  read again, system prompt and tools included. Two clients with different default efforts share nothing for the same reason.
+- **Hermes** removes the reasoning before it sends a conversation, unless its configuration has this line:
+
+  ```yaml
+  model:
+    reasoning_echo: true
+  ```
+
+  The line is not tied to one provider. After a switch to another model it still sends the reasoning, and a strict provider can refuse
+  that with HTTP 400 or 422. Take the line out for such a model.
+
+What still cannot be found again is listed in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#a-follow-up-is-read-again).
 
 ## 7. Start at boot
 

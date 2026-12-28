@@ -13,7 +13,7 @@ Start with `arcflash/status.sh`, then `arcflash/fleet-doctor.py`. Both only read
 | 4 | the GPU is used by a container of another recipe | stop that one first, or set `AF_ALLOW_FOREIGN=1` if you are sure |
 | 5 | the old pair did not stop, too little memory is free, or the memory guard did not start | `./stop-arcflash.sh --now`, then look at free memory with `fleet-doctor.py` |
 | 6 | the engine did not start | the reason and the last log lines are printed. Both logs are in `arcflash/state` |
-| 7 | the HTTP server did not start | its log is in `arcflash/state`, often a missing Python package |
+| 7 | the HTTP server did not start | its last lines are printed, its log is in `arcflash/state`. Often a missing or too old Python package |
 | 8 | the pair is up but the smoke test failed | try a request by hand before you trust it |
 | 130 | Ctrl-C, a lost terminal or a stop by systemd | what this start had begun was stopped on both nodes, and nothing serves if the old pair was down already |
 
@@ -60,8 +60,30 @@ One rank cannot serve without the other. Whatever ended one of them, both are st
 | `The model ... is not loaded. This server has ...` (404) | the client asks for another model. Change the name in the client, or `arcflash/swap.sh` changes the model. `AF_MODEL_CHECK=0` answers any name |
 | `AF_OTHER_BUSY says that NAME is needed now` | a benchmark or another job uses the model that would leave. Wait for it, or add `--ignore-busy` |
 | `something started NAME during the swap` | a unit, a timer or a watchdog of the other model. Find it with `systemctl list-units` and stop it in `AF_OTHER_HOLD` |
+| `cannot read .../tekken.json`, `leaves out ... of a chat`, `the official tokenizer of ... did not load` | the Python package mistral-common is missing or too old, see [INSTALL.md](INSTALL.md#3-python-for-the-http-server). The server would go on with a simple replacement: other prompts, no tools, no reasoning effort. So it ends with code 78, in neutral mode too and also under the original launchers. `NC_ALLOW_FALLBACK_TOKENIZER=1` allows the replacement, and the answers get worse |
+| `the check of the tokenizer was not done after 90 s` | the disk or the machine is very busy. It says nothing about the package, so the start goes on. If the tokenizer does not load, the HTTP server ends and the start with it |
+| `every request with a picture will fail` | OpenCV is missing. Install `mistral-common[opencv]`. Text works without it |
 | `unknown setting AF_...` | a typing error, or a switch that this engine build does not have |
 | memory guard lines `trigger=hard` or `sustained` | free memory went below the floor and the guard stopped the engine before the whole machine would freeze. Use a smaller pool, fewer prefix entries, or a larger `AF_RESERVE_GIB` |
+
+## A follow-up is read again
+
+`prompt_tokens_details.cached_tokens` in the `usage` of a reply says how much of the prompt was found again. In a conversation this should be the last prompt and the
+last answer. When it is less, the engine reads a part again. **The answer is not wrong, it only starts later.** The first two points to check are in
+[INSTALL.md](INSTALL.md#clients): the client has to send the reasoning back, and the reasoning effort has to stay the same.
+
+These answers cannot be matched, because the copy that a client sends back gives other tokens:
+
+| Answer | What is read again |
+|---|---|
+| a tool call with a number like `1.0`, with JSON without spaces, or with `\u` escapes: the arguments are parsed and written again | the answer |
+| a tool call whose client sorts the arguments, as Hermes does, when the model did not | the answer |
+| an empty reasoning block, white space before a tool call, white space at the end of an answer without reasoning | the answer |
+| white space around the text, when the request was not streamed | the answer |
+| an answer without reasoning (`reasoning_effort: "none"`, in Pi the thinking level `off`) | always the answer |
+| only reasoning and no text, because the length limit cut it, or an answer that was aborted right after a question. Clients leave it out, and the two questions around it become one | the last question too, everything before it is found (`AF_TURN_CKPT`). In a loop of tool calls the last prompt is still found |
+
+This list comes from reading the code and from the tokenizer. How often the model writes such answers has not been measured.
 
 ## It hangs
 
