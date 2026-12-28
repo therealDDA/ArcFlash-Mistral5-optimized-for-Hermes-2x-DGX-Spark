@@ -1,11 +1,16 @@
 {
  "name": "shadows",
- "about": "max with room for the optional copies in memory (shadows). Without the vision tower in memory they fit on both ranks",
+ "about": "Admission and time of three lossless shadows. Confirm actual admission on both ranks from startup logs.",
  "profile": "max",
  "allow_memory_change": true,
- "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x4 c4x3 c8x2"],
+ "suites": ["decode c1x4 c4x3 c8x2", "prefill 16384x4 131072x2", "exact 100 2049 16385", "crosstalk 4 image"],
  "arms": {
-  "cached": {"env": {"AF_VISION_RESIDENCY": "cached"}, "touches": ["*", "memory"], "about": "vision layers are read from disk when an image comes and kept while there is free memory"},
-  "uneven": {"env": {"AF_SHADOW_SYMMETRIC": 0}, "touches": ["*", "memory"], "about": "rank 0 takes its shadows although rank 1 has none, as turbo does"}
+  "stream": {"env": {"AF_VISION_RESIDENCY": "stream"}, "touches": ["*", "memory"]},
+  "cached": {"env": {"AF_VISION_RESIDENCY": "cached"}, "touches": ["*", "memory"]},
+  "none": {"env": {"AF_VISION_RESIDENCY": "stream", "NC_FITQ2_PCA_U8_SHADOW": 0, "NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0}, "touches": ["memory", "crosstalk/4+image"]},
+  "u8": {"env": {"AF_VISION_RESIDENCY": "stream", "NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0}, "touches": ["decode/*", "memory", "crosstalk/4+image"]},
+  "bf": {"env": {"AF_VISION_RESIDENCY": "stream", "NC_FITQ2_PCA_U8_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0}, "touches": ["prefill/*", "memory", "crosstalk/4+image"]},
+  "optc": {"env": {"AF_VISION_RESIDENCY": "stream", "NC_FITQ2_PCA_U8_SHADOW": 0, "NC_PREFILL_BF16_SHADOW": 0}, "touches": ["prefill/*", "memory", "crosstalk/4+image"]},
+  "ucache": {"env": {"AF_VISION_RESIDENCY": "cached", "NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0}, "touches": ["decode/*", "memory", "crosstalk/4+image"]}
  }
 }
