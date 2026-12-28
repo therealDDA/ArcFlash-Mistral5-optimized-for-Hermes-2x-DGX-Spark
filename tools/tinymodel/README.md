@@ -41,7 +41,7 @@ scenarios with `-s`.
 | `long` | the same prompt and 80 tokens more | prefill across the limit, DSA selection in decode |
 | `chunks` | the same and 1,200 tokens more, greedy | two chunks entirely behind the DSA limit |
 | `cold` * | 3,300 tokens that nothing has cached | four chunks in one request |
-| `wide` * | 260 tokens, then 2,055 more; needs `-e '--max-batch 2304' -g 8` | one chunk wide enough for `AF_TP2_SEQ_TRUNK` behind a cached prefix |
+| `wide` * | 260 tokens, then 2,048 more; needs `-e '--max-batch 2048' -g 8` | one chunk wide enough for `AF_TP2_SEQ_TRUNK` behind a cached prefix |
 | `copy` * | repeated text, greedy and sampled | drafts copied from the prompt |
 | `yield` * | 3,400 tokens, and 60 tokens a moment later | a short request arriving while a long prompt is read |
 | `mix8` * | 8 at once, needs `-e '--slots 8'` | greedy, sampled, repeating and short lanes together, one of them past 2,048 tokens |
@@ -53,6 +53,8 @@ Named alone they start cold and take correspondingly longer.
 Prefill chunks have at most 1,024 rows. `-e '--max-batch 2048'` or more reaches wider chunks and needs more
 memory: about 0.3 GB per rank for 2,048 rows, so it does not fit under the limit of 4 GB unless `-g 8` switches the shadow copies off. When the limit
 is reached the kernel kills a rank, which shows as exit code -9 and is named in the result.
+With `AF_SCRATCH_POISON` and `AF_SCRATCH_CANARY` it needs more again: 2,304 rows hit the limit with `-g 8` alone, 2,048 rows passed (peak
+3,475 MB) with `-g 8`, `--slots 1 --max-seq-len 4096`, `NC_PREFILL_BF16_SHADOW=0 NC_FITQ2_OPTC_SHADOW=0 NC_FITQ2_PCA_U8_SHADOW=0`.
 
 Prompts are runs of the model's own next token chain with random jumps, so drafts are accepted and rejected.
 
