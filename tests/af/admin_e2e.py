@@ -20,6 +20,7 @@ import op_ring
 from make_tiny import decode_fq6, read_tensor, sign_vec, wht128
 
 FAILED = []
+ON = {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1", "AF_ALLOW_RUNTIME_KNOBS": "1", "AF_SCORE": "1"}
 
 
 def check(name, ok, info=""):
@@ -149,9 +150,14 @@ def score_checks(a, r, p, P, G):
         if rec is not None and len(rec.raw) == e2e.D and n in seen and rec.hash == seen[n].hash:
             err.append(abs(head.nll(rec.raw, ids[n]) - s["nll"][n - 1]))
     check("same likelihood as numpy from the hidden state", len(err) >= 2 and max(err) < 1e-3, f"{len(err)} rows of 4 comparable, largest difference {max(err or [9]):.3g}")
-    del head                                            # 90 MB that the long prompt needs
     n, of, d = same_rows(first, scored(r, ids, True))
     check("same bits twice", n > 0 and d == 0, f"{n} of {of} hidden states repeated, largest difference there {d:.3g}")
+
+
+def long_scores(a, p):
+    print("longer scores")
+    r = start(a, "long", ON)
+    r.wait_ready(1800)
     long = p.make(14, 2 * a.max_batch + 400)
     s = line(r, {"af": "score", "ids": long})
     chain = [x for x, (u, v) in zip(s.get("nll", []), zip(long, long[1:])) if p.next[u] == v]
@@ -167,6 +173,7 @@ def score_checks(a, r, p, P, G):
     d = [float(np.median([abs(x - y) for x, y in zip(u["nll"], v["nll"])])) for u, v in zip(four, alone)]
     mixed = float(np.median([abs(x - y) for x, y in zip(four[0]["nll"], alone[1]["nll"])]))
     check("three at once like one after the other", max(d) < 0.1 * mixed, f"median difference {max(d):.3g} nats, between two different texts {mixed:.3g}")
+    end(r)
 
 
 def result():
@@ -211,7 +218,7 @@ def drain_checks(a, p):
     end(r)
 
 
-def mismatch(a):
+def mismatch(a, p):
     print("ranks that do not match")
     r = start(a, "mismatch", {"AF_PAIR_CHECK": "1"}, {"NC_MTP_THRESH": "0.25", "AF_HEALTH": "1"})
     t0 = time.time()
@@ -225,19 +232,19 @@ def mismatch(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True); ap.add_argument("--model", required=True); ap.add_argument("--out", required=True)
-    ap.add_argument("--only", choices=("score", "rest", "drain", "mismatch"), help="one part of the checks, without the neutral engine")
+    ap.add_argument("--only", choices=("score", "long", "rest", "drain", "mismatch"), help="one part of the checks, without the neutral engine")
     ap.add_argument("--max-batch", type=int, default=512, help="rows per prefill chunk. The score of three chunks of 1024 needs more than the 4 GiB of the container")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped from outside"))
     p = e2e.Prompts(a.model)
     bodies = [e2e.req(p.make(1, 24), 24), e2e.req(p.make(2, 300), 12, 0.8, 11)]
 
-    if a.only in ("drain", "mismatch"):
-        drain_checks(a, p) if a.only == "drain" else mismatch(a)
+    if a.only in ("long", "drain", "mismatch"):
+        {"long": long_scores, "drain": drain_checks, "mismatch": mismatch}[a.only](a, p)
         return result()
     ref = None if a.only else neutral(a, bodies)
     print("everything on")
-    r = start(a, "on", {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1", "AF_ALLOW_RUNTIME_KNOBS": "1", "AF_SCORE": "1"})
+    r = start(a, "on", ON)
     r.wait_ready(1800)
     check("both ranks compared", all("both ranks run the same engine with the same settings" in text(r, k) for k in (0, 1)))
     out = [ask(r, b) for b in bodies]
@@ -247,10 +254,10 @@ def main():
     h0 = line(r, {"health": True})
     check("health fields", h0.get("af_admin") == 1 and h0["af_progress"] > 0 and h0["af_idle_ms"] >= 0 and h0["af_epoch"] == 0 and len(h0["af_digest"]) == 16, h0)
 
-    if a.only != "rest":
+    if a.only in (None, "score"):
         score_checks(a, r, p, bodies[0]["prompt_ids"], ref[0])
     if a.only == "score":
-        r.stop()
+        end(r)
         return result()
 
     # knobs
@@ -308,8 +315,8 @@ def main():
 
     end(r)
     if a.only != "rest":
-        drain_checks(a, p)
-        mismatch(a)
+        for part in (long_scores, drain_checks, mismatch):
+            part(a, p)
     return result()
 
 
