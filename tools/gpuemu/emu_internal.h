@@ -28,7 +28,7 @@ struct Options {
     int warn_uninit = 1;             // EMU_UNINIT       warn | error | off   (shared memory)
     int poison = 1;                  // EMU_POISON       0/1 fill new device and shared memory with junk
     int track_init = 0;              // EMU_TRACK_INIT   report reads of never written device memory
-    int race = 0;                    // EMU_RACE         shared memory race detector: 1 warn, 2 error
+    int race = 0;                    // EMU_RACE         races in shared and global memory, missing fences: 1 warn, 2 error
     int fair = 0;                    // EMU_WARPS        run | fair: a warp runs until it blocks | until its next warp level operation
     int verbose = 0;                 // EMU_VERBOSE      1 kernels, 2 jit commands
     int profile = 0;                 // EMU_PROFILE      per kernel host time summary at exit
@@ -37,6 +37,7 @@ struct Options {
     int jit_jobs = 4;                // EMU_JIT_JOBS     parallel compiles when a manifest is prewarmed
     int lockstep = 2;                // EMU_LOCKSTEP     off | cp | full: where lanes of a warp wait for each other as SIMT hardware does
     int ats = 0;                     // EMU_ATS          allow kernels to touch plain host memory
+    int order = 0;                   // EMU_ORDER        find conflicting work on streams without an order (emu_order.cpp)
     std::string home, cache, manifest, cxxflags;
 };
 extern Options opt;
@@ -72,6 +73,8 @@ struct Grid {
     u32 cap = 0, resident = 0;
     std::vector<u32> order;
     std::function<void()> on_done;               // called without locks held
+    struct Foot* foot = nullptr;                 // EMU_ORDER: where the accesses are recorded
+    u32 race_id = 0;                             // EMU_RACE: number of this launch in the global shadow, 0 if not checked
     u64 t0 = 0;
 };
 
@@ -103,4 +106,15 @@ u8* module_var(Module* m, const EmuGVar& v);
 
 extern std::atomic<u64> n_errors, n_warnings, activity;
 void set_conditional(u64 handle, u32 v);
+
+// EMU_ORDER (emu_order.cpp)
+struct Foot; struct OrderOp;
+Foot* foot_current(); void foot_set_current(Foot*); Foot* foot_of(const std::shared_ptr<OrderOp>&);
+void foot_note(const void* p, size_t n, bool store);              // access of the host function that runs on this thread
+std::shared_ptr<OrderOp> order_submit(int dev, int sid, int& vid, const std::string& what, bool is_wait, const std::vector<std::shared_ptr<OrderOp>>& deps);
+void order_host_wait(const std::shared_ptr<OrderOp>&);
+void order_done(const std::shared_ptr<OrderOp>&);
+void order_never_recorded(const char* what);
+void order_name_mem(const void* p, size_t n, const char* name); void order_name_stream(int& vid, const char* name);
+void order_summary();
 }  // namespace emu
