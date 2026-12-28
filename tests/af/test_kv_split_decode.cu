@@ -55,6 +55,10 @@ struct Bench {
         setenv("AF_KV_SPLIT", "0", 1); af_load_env(); const bool ok_a = a.start(r, m, w.fd[0], su);
         setenv("AF_KV_SPLIT", "2", 1); af_load_env(); const bool ok_b = b.start(r, m, w.fd[1], su);
         if (!ok_a || !ok_b || a.e->kvs_.on || !b.e->kvs_.on || !b.e->kvs_.qp.block) { check(r, label + " start", 1); return false; }
+        if (su.rt.max_seq_len <= 16384) for (Rank* k : {&a, &b}) {              // NaN wherever no row was written: a rank that reads there shows it
+            auto& p = k->e->kv_pool_; const size_t n = (size_t)p.num_layers * p.layer_pages();
+            CK(cudaMemsetAsync(p.kv_base, 0xFF, n * KV_PAGE_BYTES, k->s())); CK(cudaMemsetAsync(p.idx_base, 0xFF, n * INDEXER_PAGE_BYTES, k->s()));
+        }
         for (Rank* k : {&a, &b}) { k->e->tp_.worker_fds_.clear(); std::mt19937 g(k == &a ? 3 : 4); std::shuffle(k->e->kv_pool_.free_list.begin(), k->e->kv_pool_.free_list.end(), g); }
         da = dev<SmqaLaneBatch>(1); db = dev<SmqaLaneBatch>(1); ar_in = dev<__nv_bfloat16>(AR); ar_out = dev<__nv_bfloat16>(AR); ar_ref = dev<__nv_bfloat16>(AR);
         CK(cudaMemsetAsync(ar_in, 0x3D, AR * 2, a.s())); launch_rdma_allreduce_bf16(m.dev(), ar_in, ar_ref, AR, a.s()); CK(cudaStreamSynchronize(a.s()));
