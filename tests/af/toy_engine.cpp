@@ -741,12 +741,14 @@ void launch_greedy_verify_from_argmax(const int32_t* arg, int B, const ParallelV
 }
 void set_moe_prefill_allow_persist_l2(bool) {}
 void set_moe_small_uniq_counter(int32_t*) {}
-void run_pixtral_vision_encode(cublasLtHandle_t, const VisionWeights&, const ImageInput& img, __nv_bfloat16* d_out, cudaStream_t s) {
+std::string run_pixtral_vision_encode(cublasLtHandle_t, const VisionWeights&, const ImageInput& img, __nv_bfloat16* d_out, cudaStream_t s) {
     const uint64_t seed = image_seed(img.height, img.width, img.rgb_chw.data(), img.rgb_chw.size());
     const int n = (img.height / 28) * (img.width / 28);
     on_stream(s, [=] { for (int i = 0; i < n; ++i) hid_row(d_out, i) = Row{mix(seed, i), TOY_IMG, 0, 0, 0}; });
+    return "";
 }
 void ModelWeights::free_all() {}
+void NemoChonkEngine::kvs_release() {}  // the toy has no split KV, and nothing else calls into af_kv_split.cu with it off
 
 // =====================================================================================================================
 // session files with faults: sched.mk makes these two replaceable

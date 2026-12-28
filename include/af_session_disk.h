@@ -36,6 +36,7 @@ public:
     void state(Lane lane, int entry, SessSection what, uint64_t off, uint8_t* host, size_t n, bool to_host) override;
     void fence(Lane lane, int buf) override;
     void wait(Lane lane, int buf) override;
+    bool sound() const override;
 
 private:
     struct Entry { uint8_t* part[3]; };  // convolution, recurrent state, last hidden row

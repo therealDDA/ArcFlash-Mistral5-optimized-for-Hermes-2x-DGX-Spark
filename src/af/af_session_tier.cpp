@@ -1,5 +1,6 @@
 #include "af_session_tier.h"
 
+#include "af_cpu.h"
 #include "af_crc32c.h"
 #include "af_knobs.h"
 
@@ -204,6 +205,7 @@ void SessionTier::begin_thread() {
     cpu_set_t set;
     CPU_ZERO(&set);
     int count = 0;
+    const int proxy = af_proxy_cpu();  // busy with RDMA all the time
     for (const char* p = cfg_.cpus.c_str(); *p != 0;) {
         char* e = nullptr;
         const long a = std::strtol(p, &e, 10);
@@ -211,7 +213,11 @@ void SessionTier::begin_thread() {
         long b = a;
         p = e;
         if (*p == '-') { b = std::strtol(p + 1, &e, 10); if (e == p + 1) { count = 0; break; } p = e; }
-        for (long c = std::max(0L, a); c <= b && c < CPU_SETSIZE; ++c) { CPU_SET(static_cast<int>(c), &set); ++count; }
+        for (long c = std::max(0L, a); c <= b && c < CPU_SETSIZE; ++c) {
+            if (c == proxy) continue;
+            CPU_SET(static_cast<int>(c), &set);
+            ++count;
+        }
         if (*p == ',') ++p;
         else if (*p != 0) { count = 0; break; }
     }
@@ -1060,6 +1066,7 @@ TierErr SessionTier::write_files(const JobPtr& j, CkptMeta& c, std::vector<SegMe
         else send(MSG_COPIED, j->id, {});
     }
     wait_tasks(*j);
+    if (!gpu_.sound()) j->fail(TierErr::LINK);
 
     bool segs = false;
     for (auto& f : files) {

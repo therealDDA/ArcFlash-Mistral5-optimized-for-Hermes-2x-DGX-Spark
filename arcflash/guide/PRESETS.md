@@ -1,0 +1,87 @@
+# Settings and presets
+
+A value comes from the first place that has one: command line, environment, `arcflash/local.sh`, preset, default.
+`arcflash/config.sh` prints the result with the source of every value.
+
+```bash
+./start-arcflash.sh agents                              # preset on the command line
+./start-arcflash.sh AF_PROFILE=turbo AF_SLOTS=4         # and one value changed
+arcflash/switch.sh agents                               # change local.sh and restart
+```
+
+## Kinds of settings
+
+| Names | Meaning |
+|---|---|
+| `AF_POOL_TOKENS`, `AF_SLOTS`, `AF_PORT` and others | launcher settings, `arcflash/config.sh` lists them |
+| `AF_...` in `include/af_knobs.def` | engine switches of ArcFlash |
+| `NC_...`, `NCCL_...` | settings of the original engine. They are passed on unchanged. The launcher refuses those that it sets itself |
+
+An unknown `AF_` name stops the start, with a suggestion, because a typing error would otherwise look like a setting without effect.
+
+## Presets
+
+| | upstream | sprint | turbo | agents | quality | max |
+|---|---|---|---|---|---|---|
+| `AF_POOL_TOKENS` | 1,638,400 | 1,638,400 | 4,194,304 | 4,194,304 | 4,194,304 | 4,194,304 |
+| `AF_KV_SPLIT` | 0 | 0 | 2 | 2 | 2 | 2 |
+| `AF_SLOTS` | 4 | 8 | 8 | 8 | 8 | 8 |
+| `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 16 |
+| `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 4 |
+| Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB |
+| ArcFlash fixes | off | on | on | on | on | on |
+| ArcFlash speed switches | off | off | off | off | refused if they can change a token | all recommended ones, **unmeasured** |
+
+All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows. The sizes are exact arithmetic from the allocation code. The memory
+plan that a start prints adds the weights and work buffers, and one estimated row for what CUDA itself takes.
+
+A preset is a text file in `arcflash/presets`. A speed switch moves from `max.conf` to the other presets only after it has a row
+in [RESULTS.md](RESULTS.md).
+
+### Can a switch change the output?
+
+`include/af_knobs.def` sorts every switch into a class:
+
+| Class | Meaning |
+|---|---|
+| `SAME_BITS` | the same numbers as before, only sooner |
+| `PREFILL_NUM` | rounding differs while a prompt is read |
+| `DECODE_NUM` | rounding or draft choices differ while tokens are written |
+| `FIX` | changes results only where they were wrong |
+
+`quality` refuses `PREFILL_NUM` and `DECODE_NUM`, with one exception. The split pool is needed for 4,194,304 tokens, and it adds partial sums from two
+ranks, which can change the last bits. For upstream's exact arithmetic use `AF_KV_SPLIT=0 AF_POOL_TOKENS=1638400`.
+
+Every start ends with the line `knobs that can change tokens`, with the names and classes of those that are on, and `arcflash/config.sh` says where each one
+comes from. In the presets they are:
+
+| Preset | Switches that can change tokens |
+|---|---|
+| `upstream`, `sprint` | none |
+| `turbo`, `agents`, `quality` | `AF_KV_SPLIT` |
+| `max` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_CURSOR_TP2`, `AF_PREFILL_YIELD`, `AF_TP2_SEQ_TRUNK` |
+
+## Try one switch
+
+```bash
+./start-arcflash.sh AF_PROFILE=turbo AF_MOE_M128=2                 # one switch on top of turbo
+./start-arcflash.sh AF_PROFILE=max AF_TP2_SEQ_TRUNK=0              # everything except one
+./start-arcflash.sh AF_PROFILE=upstream AF_MOE_M128=2              # one switch on top of the unchanged engine
+```
+
+A start says nothing about speed, because clocks and temperature move results by more than most switches do. `arcflash/bench/ab.py` compares two
+settings in the order A, B, B, A, checks the tokens, and tells a gain from noise:
+
+```bash
+arcflash/bench/ab.py plan moe                    # what would run, and about how long
+arcflash/bench/ab.py run moe --arms n256         # stops and starts the pair as needed
+arcflash/bench/ab.py run ablation                # everything in max on, one part off at a time
+```
+
+A comparison of your own is a small file like those in `arcflash/bench/matrix`. [CLUSTER_DAY.md](CLUSTER_DAY.md) explains the result table.
+
+## The preset max
+
+It exists to see whether the whole stack runs, and how fast it is together. If it fails, halve the list: turn off one group of `max.conf` on
+the command line and start again. The groups are routed experts, prefill trunk, decode, scheduler, and memory.
+A switch that the engine does not have is skipped and reported.

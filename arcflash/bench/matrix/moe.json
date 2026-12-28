@@ -1,0 +1,16 @@
+{
+ "name": "moe",
+ "about": "routed expert kernels",
+ "profile": "sprint",
+ "suites": ["prefill 16384x2 131072x1", "decode c1x1 c4x1 c8x2", "exact 100 2049 16385 turns"],
+ "arms": {
+  "n256": {"env": {"AF_MOE_M128": 2}, "touches": ["prefill/*"], "about": "128 rows x 256 columns, 8 warps"},
+  "n128": {"env": {"AF_MOE_M128": 1}, "touches": ["prefill/*"], "about": "128 rows x 128 columns, 4 warps"},
+  "n256-n128": {"env": {"AF_MOE_M128": 2, "AF_MOE_M128_W1": 2, "AF_MOE_M128_W2": 1}, "touches": ["prefill/*"], "about": "wide tiles for the first matrix only"},
+  "n128-n256": {"env": {"AF_MOE_M128": 2, "AF_MOE_M128_W1": 1, "AF_MOE_M128_W2": 2}, "touches": ["prefill/*"], "about": "wide tiles for the second matrix only"},
+  "epi": {"env": {"AF_MOE_EPI_FAST": 1}, "touches": ["prefill/*", "decode/*"], "about": "cheaper decoder and epilogue where the 128 row tiles are not used"},
+  "chase": {"env": {"AF_MOE_CHASE": 8}, "touches": ["prefill/*"], "about": "both matrices in one launch", "after": ["n256"]},
+  "bound": {"env": {"AF_MOE_CHUNK_BOUND": 1}, "touches": ["decode/c8", "decode/c4"], "about": "no empty blocks for 17 to 51 rows"},
+  "lmhead": {"env": {"AF_LMHEAD_M32": 1}, "touches": ["decode/c8", "decode/c4"], "about": "one pass over the LM head for 17 to 32 rows"}
+ }
+}

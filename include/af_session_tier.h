@@ -45,6 +45,7 @@ public:
     virtual void state(Lane lane, int entry, SessSection what, uint64_t off, uint8_t* host, size_t n, bool to_host) = 0;
     virtual void fence(Lane lane, int buf) = 0;
     virtual void wait(Lane lane, int buf) = 0;           // host waits until the work before the fence has completed
+    virtual bool sound() const { return true; }          // false once the other rank is lost, because the GPU then computes without its data
 };
 constexpr int TIER_TICKETS = 64;  // jobs alive at a time, at most
 constexpr int TIER_BUFFERS = 64;  // staging buffers per lane, at most

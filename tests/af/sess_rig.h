@@ -100,6 +100,8 @@ public:
     Stream lane[2], main;  // destroyed first: main, then the lanes
     std::atomic<int> gathers{0}, scatters{0};
     bool ignore_ready = false;  // to show that the tests notice a missing wait
+    std::atomic<bool> lost{false};
+    bool sound() const override { return !lost; }
 
     uint8_t* page(uint32_t p) { return pages.data() + static_cast<size_t>(p) * shape.page_bytes; }
     uint8_t* section(int entry, int s, size_t& n) {

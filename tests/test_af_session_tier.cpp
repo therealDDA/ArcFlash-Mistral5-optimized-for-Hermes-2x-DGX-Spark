@@ -485,6 +485,25 @@ static void asymmetric() {
     }
 }
 
+// One rank has lost the other: its GPU went on with garbage. Nothing that was copied after that may be named on either rank.
+static void lost_peer() {
+    for (int rank = 0; rank < 2; ++rank) {
+        Pair p;
+        p.start();
+        CHECK(p.d->wait_ready());
+        const auto a = prompt(1, 100), b = prompt(2, 100);
+        CHECK(p.d->persist(p.d->compute(a)) && p.d->settle() && p.d->n_stored == 1);
+        const int before = p.files(0);
+        (rank ? p.f->r : *p.d->me).gpu.lost = true;
+        CHECK(p.d->persist(p.d->compute(b)) && p.d->settle() && p.d->n_stored == 1 && p.d->n_not_stored == 1);
+        CHECK(p.tidy(before));
+        p.verify();
+        p.restart();
+        CHECK(p.d->restore(b) == -1 && p.d->restore(a) >= 0 && p.d->settle() && p.d->n_restored == 1);
+        p.verify();
+    }
+}
+
 static void full_disk() {
     for (int rank = 0; rank < 2; ++rank) {
         for (uint64_t room : {0ull, 4000ull, 30000ull, 60000ull, 70000ull}) {
@@ -934,6 +953,7 @@ int main(int argc, char** argv) {
     part("recomputed", recomputed);
     part("long session", [] { one_long_session(20, 600000); one_long_session(10, 300000); });  // the second one has room for one turn
     part("asymmetric", asymmetric);
+    part("lost peer", lost_peer);
     part("full disk", full_disk);
     part("cancels", cancels);
     part("ordering", ordering);

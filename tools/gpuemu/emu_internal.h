@@ -37,6 +37,7 @@ struct Options {
     int jit_jobs = 4;                // EMU_JIT_JOBS     parallel compiles when a manifest is prewarmed
     int lockstep = 2;                // EMU_LOCKSTEP     off | cp | full: where lanes of a warp wait for each other as SIMT hardware does
     int ats = 0;                     // EMU_ATS          allow kernels to touch plain host memory
+    int fadd_exact = 0;              // EMU_FADD         round | exact: sums of atomicAdd(float) do not depend on the order of the adds
     int order = 0;                   // EMU_ORDER        find conflicting work on streams without an order (emu_order.cpp)
     std::string home, cache, manifest, cxxflags;
 };
@@ -63,6 +64,10 @@ struct Module {
 
 struct Dim { u32 x, y, z; u64 n() const { return (u64)x * y * z; } };
 
+// EMU_FADD=exact: the running sums of one launch in twice double precision, one page per 4 KiB of device memory
+struct SumPage { std::atomic_flag busy = ATOMIC_FLAG_INIT; double hi[1024]{}, lo[1024]{}; };
+struct SumTable { u64 id; struct { std::mutex mu; std::unordered_map<u64, std::unique_ptr<SumPage>> page; } part[16]; };
+
 struct Grid {
     Kernel* k = nullptr;
     std::vector<u8> params;
@@ -75,6 +80,7 @@ struct Grid {
     std::function<void()> on_done;               // called without locks held
     struct Foot* foot = nullptr;                 // EMU_ORDER: where the accesses are recorded
     u32 race_id = 0;                             // EMU_RACE: number of this launch in the global shadow, 0 if not checked
+    std::shared_ptr<SumTable> sums;              // EMU_FADD=exact
     u64 t0 = 0, nic0 = 0;                        // nic0: writes that had arrived from other ranks before the start
 };
 
@@ -116,6 +122,6 @@ std::shared_ptr<OrderOp> order_submit(int dev, int sid, int& vid, const std::str
 void order_host_wait(const std::shared_ptr<OrderOp>&);
 void order_done(const std::shared_ptr<OrderOp>&);
 void order_never_recorded(const char* what);
-void order_name_mem(const void* p, size_t n, const char* name); void order_name_stream(int& vid, const char* name);
+void order_name_mem(const void* p, size_t n, const char* name); void order_name_stream(int& vid, const char* name); void order_mark(const char* text);
 void order_summary();
 }  // namespace emu

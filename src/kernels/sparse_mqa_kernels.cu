@@ -1,4 +1,7 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_kernels.cuh"
+#include "af_dsa_wide8.cuh"
+#include "af_knobs.h"
 
 #include <cmath>
 #include <cuda_bf16.h>
@@ -7093,6 +7096,12 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     constexpr int WARPS = 8;
     dim3 score_grid(64, max_rows, num_lanes); // Fixed grid-stride (512 keys/wave) -> 100% CUDA Graph safe!
     if (dsa_n_heads == 8) {
+        // [AF:AF_DSA_WIDE8]
+        if (af(AF_DSA_WIDE8) && g_dsa_dec.ready && eff_rows <= DEC_MAX_ROWS && max_rows <= AF_DSA_WIDE8_MAX_ROWS) {
+            launch_af_dsa_wide8(q_fp8, weights, d_batch, num_lanes, cache_layer_idx, score_scratch, topk,
+                                g_dsa_dec.sm_count, af(AF_DSA_SHARED8) != 0, stream);
+        } else
+        // [/AF]
         dsa_indexer_score_lanes_dev_kernel<8><<<score_grid, WARPS * 32, 0, stream>>>(
             q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
         if (g_dsa_dec.ready && eff_rows <= DEC_MAX_ROWS && max_rows <= 7) {

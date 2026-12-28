@@ -481,6 +481,7 @@ void grid_submit(std::shared_ptr<Grid> g) {
         g->order.resize(g->ncta); for (u32 i = 0; i < g->ncta; i++) g->order[i] = opt.cta_order == 1 ? (u32)g->ncta - 1 - i : i;
         if (opt.cta_order == 2) for (u32 i = (u32)g->ncta; i > 1; i--) std::swap(g->order[i - 1], g->order[rnd(s) % i]);
     }
+    if (opt.fadd_exact) { static std::atomic<u64> id{0}; g->sums = std::make_shared<SumTable>(); g->sums->id = ++id; }
     std::lock_guard<std::mutex> l(g_mu); g_active.push_back(g); g_cv.notify_all();
 }
 void grid_run(std::shared_ptr<Grid> g) {
@@ -676,13 +677,13 @@ void core_init() {
         opt.workers = env_i("EMU_WORKERS", 0); opt.serial = env_i("EMU_SERIAL", 0); opt.seed = (unsigned)env_i("EMU_SEED", 1); if (!opt.seed) opt.seed = 1;
         opt.cta_order = env_pick("EMU_CTA_ORDER", {"fwd", "rev", "rand"}, 0); opt.thr_order = env_pick("EMU_THREAD_ORDER", {"fwd", "rev", "rand"}, 0);
         opt.streams = env_pick("EMU_STREAMS", {"eager", "async", "lazy", "rand"}, 0); opt.fatal = !env_pick("EMU_ON_ERROR", {"abort", "continue"}, 0);
-        opt.warn_uninit = env_pick("EMU_UNINIT", {"off", "warn", "error"}, 1); opt.poison = env_i("EMU_POISON", 1); opt.track_init = env_i("EMU_TRACK_INIT", 0); opt.race = env_i("EMU_RACE", 0); opt.fair = env_pick("EMU_WARPS", {"run", "fair"}, 0);
+        opt.warn_uninit = env_pick("EMU_UNINIT", {"off", "warn", "error"}, 1); opt.poison = env_i("EMU_POISON", 1); opt.track_init = env_i("EMU_TRACK_INIT", 0); opt.race = env_i("EMU_RACE", 0); opt.fair = env_pick("EMU_WARPS", {"run", "fair"}, 0); opt.fadd_exact = env_pick("EMU_FADD", {"round", "exact"}, 0);
         opt.verbose = env_i("EMU_VERBOSE", 0); opt.profile = env_i("EMU_PROFILE", 0); opt.hang_sec = env_i("EMU_HANG_SEC", 120); opt.devices = env_i("EMU_DEVICES", 1); opt.jit_jobs = env_i("EMU_JIT_JOBS", 4); opt.ats = env_i("EMU_ATS", 0); opt.lockstep = env_pick("EMU_LOCKSTEP", {"off", "cp", "full"}, 2); opt.order = env_i("EMU_ORDER", 0);
         const char* r = getenv("EMU_RESIDENCY"); if (r && strcmp(r, "hw")) { opt.hw_residency = 0; opt.max_resident = atoi(r); }
         const char* h = getenv("EMU_HOME"); if (h) opt.home = h; else { Dl_info di{}; dladdr((void*)&core_init, &di); std::string p = di.dli_fname ? di.dli_fname : "."; opt.home = p.substr(0, p.rfind('/')); }
         const char* c = getenv("EMU_CACHE"); opt.cache = c ? c : "/tmp/gpuemu-cache"; run_cmd("mkdir -p '" + opt.cache + "'"); const char* m = getenv("EMU_MANIFEST"); if (m) opt.manifest = m;
         opt.cxxflags = "-O1 -std=c++17 -march=native -shared -fPIC -fwrapv -fno-strict-aliasing -fno-exceptions -fno-rtti -fno-math-errno -ffp-contract=off -fno-trapping-math -fno-stack-protector -fno-asynchronous-unwind-tables -w -Wframe-larger-than=100000 -Werror=frame-larger-than=100000 -Wl,--unresolved-symbols=ignore-all";
-        if (opt.track_init) opt.cxxflags += " -DEMU_TRACK_INIT"; if (opt.race) opt.cxxflags += " -DEMU_RACE"; if (opt.order) opt.cxxflags += " -DEMU_ORDER"; if (opt.lockstep == 2) opt.cxxflags += " -DEMU_LOCKSTEP_FULL"; if (const char* x = getenv("EMU_CXXFLAGS")) opt.cxxflags += std::string(" ") + x;
+        if (opt.track_init) opt.cxxflags += " -DEMU_TRACK_INIT"; if (opt.race) opt.cxxflags += " -DEMU_RACE"; if (opt.order) opt.cxxflags += " -DEMU_ORDER"; if (opt.fadd_exact) opt.cxxflags += " -DEMU_FADD_EXACT"; if (opt.lockstep == 2) opt.cxxflags += " -DEMU_LOCKSTEP_FULL"; if (const char* x = getenv("EMU_CXXFLAGS")) opt.cxxflags += std::string(" ") + x;
         struct sigaction st{}; st.sa_handler = [](int) { if (!g_watching) std::_Exit(124); g_term = 1; }; sigaction(SIGTERM, &st, nullptr);
         g_toolhash = hash_text(slurp(opt.home + "/emu_rt.h") + slurp(opt.home + "/ptx2cpp.py") + opt.cxxflags);
         if (slurp(opt.home + "/ptx2cpp.py").empty()) die("cannot find ptx2cpp.py in %s (set EMU_HOME)", opt.home.c_str());
@@ -725,6 +726,18 @@ void emu_poll(Thr* t, u64 a, u64 v, u32 pc) {
             return;
         }
     u32 i = t->poll_i++; t->poll_a[i & 7] = a; t->poll_v[i & 7] = v; if ((i & 4095) == 4095) t->polled = 1;
+}
+// atomicAdd(float) with EMU_FADD=exact. The cell always holds the exact sum so far, rounded once, so the last value is the same for every order of the
+// adds. The exact sum is kept as hi + lo (two-sum). When the cell holds something else, somebody has stored a new value and the sum starts from there.
+u32 emu_fadd(Cta* c, u64 a, u32 add) {
+    SumTable& T = *c->g->sums; u64 pg = a >> 12; static thread_local struct { u64 id, pg; SumPage* p; } last{};
+    if (last.id != T.id || last.pg != pg) {
+        auto& part = T.part[(pg ^ pg >> 4) & 15]; std::lock_guard<std::mutex> l(part.mu); auto& p = part.page[pg]; if (!p) p = std::make_unique<SumPage>(); last = {T.id, pg, p.get()};
+    }
+    SumPage& p = *last.p; u32 i = (u32)(a >> 2) & 1023; float* cell = (float*)a; double b = F(add); while (p.busy.test_and_set(std::memory_order_acquire)) {}
+    float old = *cell; double hi = p.hi[i], lo = p.lo[i]; if (!((float)hi == old)) { hi = old; lo = 0; }
+    double s = hi + b, x = s - hi, e = (hi - (s - x)) + (b - x); if (__builtin_isfinite(s)) { lo += e; hi = s + lo; lo -= hi - s; } else { hi = s; lo = 0; }
+    p.hi[i] = hi; p.lo[i] = lo; __atomic_store_n((u32*)a, U((float)hi), __ATOMIC_RELEASE); p.busy.clear(std::memory_order_release); return U(old);
 }
 void emu_spin(Thr* t) { t->polled = 0; t->w->spun |= 1u << t->lane; switch_out(t); }
 
@@ -854,7 +867,7 @@ void emu_grace(Thr* t, u64 a, u32 n, const void* val, u32 pc) {
 }
 // The stores that raise flags (.release, .relaxed, .volatile, atomics) are remembered, so that a poll that never had to wait is judged like one that did
 void emu_flag_store(Thr* t, u64 a) { if (const u64 key = t->c->gkey) __atomic_store_n(&g_gw[(a - (u64)emu_arena) >> 2], key | GFLAG | (u64)t->lin << 4 | 15, __ATOMIC_RELAXED); }
-bool emu_flag_other(Thr* t, u64 a) { const u64 key = t->c->gkey, w = key ? __atomic_load_n(&g_gw[(a - (u64)emu_arena) >> 2], __ATOMIC_RELAXED) : 0; return is_nic(w) || (w & GFLAG) && w >> 48 == key >> 48 && (w ^ key) >> 28; }
+bool emu_flag_other(Thr* t, u64 a) { const u64 key = t->c->gkey, w = key ? __atomic_load_n(&g_gw[(a - (u64)emu_arena) >> 2], __ATOMIC_RELAXED) : 0; return is_nic(w) || ((w & GFLAG) && w >> 48 == key >> 48 && (w ^ key) >> 28); }
 void emu_unfenced(Thr* t, u64 a, u32 pc) {
     if (warn_once(t, pc, 0x5000)) report(opt.race > 1, "%s is written to tell others about earlier stores, but no fence or .release covers those\n    %s", describe_addr(a).c_str(), (where(t, pc) + "\n    store: " + ins_text(t->c->g->k, t->unfenced - 1)).c_str());
 }

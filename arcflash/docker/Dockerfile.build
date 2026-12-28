@@ -1,0 +1,12 @@
+# Compiler image for arcflash/build.sh. The source tree is mounted, nothing is copied into the image.
+ARG BASE=nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:4ff859525f99de5782aa73607ce24219b07dddd48d12b97c1c301d7e1cfb0a87
+FROM ${BASE}
+
+# Without libibverbs-dev the Makefile builds an engine without RDMA and says nothing, so the package is checked here.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ make libibverbs-dev python3 git \
+ && rm -rf /var/lib/apt/lists/* \
+ && test -f /usr/include/infiniband/verbs.h \
+ && git config --system --add safe.directory '*'
+
+LABEL arcflash.role="build"

@@ -1,0 +1,75 @@
+#pragma once
+// ArcFlash routed expert kernels (src/af/moe_*.cu), called from launch_moe_fitq2_latent in src/kernels/fitq_kernels.cu.
+
+#include <cstddef>
+#include <cstdint>
+#include <cuda_runtime.h>
+
+namespace nc {
+
+// Same layout as FitqChunkMeta: rows start .. start + count - 1 of one expert. pad bit 0: last chunk of the expert, bit 1: only chunk.
+struct AfMoeChunk {
+    int32_t expert_id;
+    int32_t start;
+    int32_t count;
+    int32_t pad;
+};
+
+// Buffers of one expert pass. H is the expert hidden width of this rank, L the latent width, both multiples of 128.
+struct AfMoeArgs {
+    const uint32_t*   x_q;           // [T, L/4] rotated int8 rows
+    const float*      x_sc;          // [T, L/128]
+    const int32_t*    gather_tok;    // [slots] row of x_q for every slot, grouped by expert
+    const float*      gather_wt;     // [slots]
+    const AfMoeChunk* chunks;
+    const int32_t*    num_chunks;    // [1]
+    const uint32_t*   w1_streams;    // [E, H/16, L/16, 28]
+    const float*      w1_srow;       // [E, H]
+    const uint32_t*   w1_sign_out;   // [E, H/32]
+    const uint32_t*   w2_sign_in;    // [E, H/32]
+    const uint32_t*   w2_streams;    // [E, L/16, H/16, 28]
+    const float*      w2_srow;       // [E, L]
+    uint32_t*         inter_q;       // [slots, H/4]
+    float*            inter_sc;      // [slots, H/128]
+    uint8_t*          og10;          // [slots, og10 slot bytes]
+    int   H, L;
+    float clamp_scale;
+    int   l2_mode;                   // NC_FITQ2_MOE_M64_L2MODE semantics
+    int   grid_chunks;               // upper bound of *num_chunks
+};
+
+// AF_MOE_M128: 128 row tiles, two N16 stripes per warp. The chunk list must be built with 128 row chunks.
+//   1 = 4w2t: N128 per CTA, 4 warps, 2 CTAs per SM      2 = 8w2t: N256 per CTA, 8 warps, 1 CTA per SM
+struct AfMoeM128Plan {
+    int w1 = 0, w2 = 0;              // tile mode per kernel, 0 = upstream M64 kernels for both
+    explicit operator bool() const { return w1 != 0; }
+};
+// Reads the AF_MOE_M128 knobs. Both modes are set or none, because W1 and W2 share one chunk list.
+AfMoeM128Plan af_moe_m128_plan(int T, int H, int L);
+void af_launch_moe_w1_m128(const AfMoeArgs& a, int mode, cudaStream_t stream);
+void af_launch_moe_w2_og10_m128(const AfMoeArgs& a, int mode, cudaStream_t stream);
+
+// AF_MOE_EPI_FAST: W1 on upstream's 64 row chunk list with the cheaper decoder and epilogue.
+void af_launch_moe_w1_m64(const AfMoeArgs& a, cudaStream_t stream);
+
+// AF_MOE_CHASE: W1 and W2 in one launch with a ring of chunk slots between them, see src/af/moe_chase.cu. The ring uses the first
+// ring x 128 slots of inter_q and inter_sc, their final content is undefined.
+struct AfMoeChase {
+    int mode = 0;                    // tile mode as in AfMoeM128Plan, 0 = off
+    int lag = 0, ring = 0;           // chunks, 0 <= lag < ring
+    int quota = 0;                   // tiles per block
+    uint32_t* state = nullptr;       // device scratch, cleared by the launch
+    explicit operator bool() const { return mode != 0; }
+};
+AfMoeChase af_moe_chase_plan(const AfMoeM128Plan& tiles, int total_slots, int max_chunks, void* state, size_t state_bytes);
+void af_launch_moe_chase(const AfMoeArgs& a, const AfMoeChase& c, cudaStream_t stream);
+
+// Prints one line on stderr for every expert path that is taken for the first time, and one when a knob is set but cannot act, so
+// that an A/B run can prove what it measured. Silent with all knobs at off and with AF_LOG_KNOBS=0. `og10_m64` tells whether
+// the launch is on upstream's M64 path with og10 output, the only one that has 128 row tiles.
+void af_moe_note_path(int T, const AfMoeM128Plan& tiles, const AfMoeChase& chase, bool epi_fast, bool og10_m64);
+
+// For tests: the K128 scales of the last W1 output on this stream, [slots, H/128], unless AF_MOE_CHASE ran.
+const float* af_moe_inter_scale(cudaStream_t stream);
+
+} // namespace nc

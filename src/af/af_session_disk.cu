@@ -4,6 +4,7 @@
 #include "af_session_disk.h"
 
 #include "af_knobs.h"
+#include "af_peer.h"
 #include "af_session_pages.h"
 #include "nc_engine.h"
 
@@ -61,6 +62,8 @@ void CudaTierGpu::mark(int ticket) { NC_CUDA_CHECK(cudaEventRecord(ready_[ticket
 void CudaTierGpu::begin(Lane lane, int ticket) { NC_CUDA_CHECK(cudaStreamWaitEvent(lane_[lane], ready_[ticket], 0)); }
 void CudaTierGpu::fence(Lane lane, int buf) { NC_CUDA_CHECK(cudaEventRecord(fence_[lane][buf], lane_[lane])); }
 void CudaTierGpu::wait(Lane lane, int buf) { NC_CUDA_CHECK(cudaEventSynchronize(fence_[lane][buf])); }
+
+bool CudaTierGpu::sound() const { return !af_peer_failed(); }
 
 void CudaTierGpu::join(Lane lane) {
     NC_CUDA_CHECK(cudaEventRecord(tail_[lane], lane_[lane]));
@@ -501,7 +504,7 @@ void NemoChonkEngine::af_disk_round(int active_sessions, int owed_pages, uint64_
     for (auto& q : pending_queue_) {
         if (!may_read || ++looked > 64) break;
         const int n = static_cast<int>(q.prompt_ids.size());
-        if (n < af(AF_SESSION_DISK_MIN)) continue;
+        if (n < af(AF_SESSION_DISK_MIN) || q.af_score) continue;
         if (q.af_q.disk && q.af_q.disk->state != State::OPEN && q.af_q.disk->state != State::WAIT) continue;
         af_match_prefix(q);
         if (n - q.af_q.match_len < gain) { if (q.af_q.disk) q.af_q.disk->state = State::OPEN; continue; }
@@ -645,7 +648,7 @@ void NemoChonkEngine::af_disk_flush(uint64_t& lru) {
 // Any thread. Hashing a long prompt takes milliseconds, so the thread that brings a request does it.
 void NemoChonkEngine::af_disk_prepare(ConcurrentRequest& req) const {
     const int n = static_cast<int>(req.prompt_ids.size());
-    if (!af_disk_ || n < af(AF_SESSION_DISK_MIN)) return;
+    if (!af_disk_ || n < af(AF_SESSION_DISK_MIN) || req.af_score) return;  // a score needs every row computed
     auto a = std::make_shared<AfDiskAsk>();
     a->spans = to_disk(af_image_spans(req));
     extend_page_keys(req.prompt_ids.data(), n, a->spans, kv_pool_.page_tokens(), a->keys);
