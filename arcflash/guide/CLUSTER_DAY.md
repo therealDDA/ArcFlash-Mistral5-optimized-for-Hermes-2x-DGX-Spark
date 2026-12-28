@@ -36,7 +36,8 @@ Paste this into every new shell. Adapt the first three lines.
 
 ```bash
 W=user@spark-2                                    # rank 1, as in arcflash/local.sh
-OLD_START="sudo spark-model deepseek"             # the command that starts the other model
+OLD_START="cd ~/ArcFlash-v150-final && PREPARE=0 ./start.sh"       # the command that starts the other model, AF_OTHER_START of arcflash/local.sh
+OLD_STOP="cd ~/ArcFlash-v150-final && ./stop.sh"                   # and stops it, AF_OTHER_STOP
 OLD_URL=http://127.0.0.1:8888                     # where it answers
 DAY=~/cluster-day; mkdir -p "$DAY"
 AB="python3 arcflash/bench/ab.py"
@@ -115,11 +116,12 @@ Set the two ids first: `U=...` (upstream) and `A=...` (this build), then `echo "
 ### 0. Stop the other model
 
 ```bash
-sudo systemctl stop UNIT.timer UNIT.service       # the names from before.txt, watchdog first
+sudo systemctl stop UNIT.timer UNIT.service       # only if before.txt has any, watchdog first
+bash -c "$OLD_STOP"
 both 'docker ps; nvidia-smi --query-compute-apps=pid,name --format=csv'; free_gib
 ```
 
-Clear that engine's spill folders as its notes say.
+Clear that engine's spill folders as its notes say. Also stop dashboards that poll these two machines from elsewhere, and write down how to start them again.
 **Go** if no container and no compute process is left and both nodes have more than 110 GiB available.
 **No-go**: find what holds the memory. Do not start anything next to it.
 
@@ -265,7 +267,7 @@ About 10 minutes, possible at any time, also in the middle of a benchmark (Ctrl-
 ./stop-arcflash.sh
 both 'docker ps -a --format "{{.Names}} {{.Status}}" | grep arcflash-m5'          # has to print nothing
 free_gib                                                                          # as in step 0
-$OLD_START
+bash -c "$OLD_START"
 until curl -sf "$OLD_URL/health"; do sleep 10; done
 models "$OLD_URL" | diff - "$DAY/before-model.txt" && echo same model
 both 'docker ps --format "{{.Names}} {{.Image}} {{.Status}}"'                     # compare with before.txt
@@ -275,9 +277,9 @@ Once ArcFlash is on port 8888 and `arcflash/local.sh` has the confirmed `AF_OTHE
 `arcflash/swap.sh other`. It ends with 0, or it says what to do. `arcflash/swap.sh status` shows what serves.
 
 1. If `./stop-arcflash.sh` fails: `both 'docker rm -f arcflash-m5'`.
-2. If an image was built on rank 0 today: `sudo systemctl restart docker` before `$OLD_START`.
+2. If an image was built or loaded today: `both 'sudo -n systemctl restart docker'` before `$OLD_START`, while nothing runs.
 3. If `$OLD_START` bypasses the switch command of these machines, clear the spill folders on both nodes first and start the watchdog timer again.
-4. Send one real request and run the short benchmark from the day before. Its numbers have to match.
+4. Send one real request, run the command of `AF_OTHER_CHECK` from `arcflash/local.sh`, then the short benchmark from the day before. Its numbers have to match.
 
 Nothing of the other model is changed during the day: its files, images and units stay where they are. Results stay in `arcflash/results`.
 

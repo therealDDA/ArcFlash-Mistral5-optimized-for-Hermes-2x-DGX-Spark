@@ -314,7 +314,11 @@ class Runner:
             except ec.Refused as e:
                 rec["problems"].append(f"the engine refused a request: {e}")
                 t0, t1, h0, h1, guard = time.time(), time.time(), {}, {}, self.pair.guard_lines()
-            rec.update(t0=t0, t1=t1, ended=now_iso(), epoch=h1.get("af_epoch"), host=metrics.summary(self.sampler.between(t0, t1)))
+            self.sampler.wait(5, t0)                                    # a visit can be shorter than the time between two lines
+            samples = self.sampler.between(t0, time.time())
+            rec.update(t0=t0, t1=t1, ended=now_iso(), epoch=h1.get("af_epoch"), host=metrics.summary(samples))
+            blind = metrics.unobserved(samples, t0, t1)
+            rec["problems"] += blind
             rec["disturbed"] += metrics.disturbed(rec["host"], (compare or {}).get("host"))
             if self.pair.guard_lines() != guard:
                 rec["disturbed"].append("the memory guard reported low memory")
@@ -330,6 +334,10 @@ class Runner:
                 self.say(f"    {x}")
             if not rec["problems"] and not rec["disturbed"]:
                 return rec
+            if blind and kind != "solo":
+                if attempt == RETRIES:
+                    raise Give(f"{', '.join(blind)}, so clocks, memory and other programs there are unknown")
+                self.watch()
             if attempt < RETRIES and kind != "solo":
                 self.say("    repeating the visit")
         return rec
@@ -490,7 +498,16 @@ class Runner:
         self.decoder = Prompts(self.opts["settings"], self.out)
         self.say("building the prompts")
         self.prompts = self.decoder.build(wants)
+        if missing := self.watch():
+            self.sampler.close()
+            raise Give(f"no measurements from {' and '.join(f'rank {r}' for r in missing)} (arcflash/bench/env.sh sample), so clocks, memory and other programs there are unknown")
+
+    def watch(self) -> list:
+        """Starts the measurements on both nodes, again if they ran before. Returns the ranks that send nothing."""
+        if self.sampler is not None:
+            self.sampler.close()
         self.sampler = self.pair.sampler()
+        return self.sampler.wait(60)
 
     def groups(self) -> list:
         out: dict = {}
