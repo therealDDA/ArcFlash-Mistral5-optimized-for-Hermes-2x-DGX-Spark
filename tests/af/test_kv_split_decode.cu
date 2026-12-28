@@ -70,7 +70,10 @@ struct Bench {
     void fill(const std::vector<std::pair<int, int>>& slots, int spare) {      // (keys, tokens)
         for (auto& s : slots) { kind.push_back(s.first); len.push_back(s.second); }
         for (size_t s = 0; s < slots.size(); ++s) { take_pages(a, s, len[s] + spare); take_pages(b, s, len[s] + spare); }
-        for (size_t s = 0; s < slots.size(); ++s) for (int p = 0; p < len[s]; p += 4096) write_rows(s, p, std::min(4096, len[s] - p));
+        // Pages of the other rank all map to the dump page, which nobody reads. A wide write stores there from many blocks at once, so the race
+        // detector gets one page at a time.
+        const int step = getenv("EMU_RACE") ? 256 : 4096;
+        for (size_t s = 0; s < slots.size(); ++s) for (int p = 0; p < len[s]; p += step) write_rows(s, p, std::min(step, len[s] - p));
     }
 
     SmqaLaneBatch batch(Rank& k, Case& c, int& T) {
@@ -190,7 +193,8 @@ struct Bench {
         std::fflush(g_out); meet();
     }
     void run(Case c) {
-        int T; SmqaLaneBatch x; put_b(c, T, x); inputs(c, T); run_a(c); emit_b(x, T, is_long(c), {layer}); verify(c);
+        int T; SmqaLaneBatch x; put_b(c, T, x); inputs(c, T); run_a(c); sync();     // both engines use the static buffers of the decode kernels
+        emit_b(x, T, is_long(c), {layer}); verify(c);
     }
     void report() {
         check(rank, label + ": attended keys are the exact global top 2048", bad_keys); check(rank, label + ": shares of the ranks", bad_split); check(rank, label + ": same keys as the replicated engine", bad_same);
@@ -278,6 +282,7 @@ static void eager_rank(int rank, RdmaMesh& m, const Wires& w) {
         for (Rank* k : {&t.a, &t.b}) {
             if (tail) k->e->run_sparse_mqa_layer(W, t.layer, x, T, c.ln[0].start_pos, y, c.ln[0].slot_id, true);
             else      k->e->run_sparse_mqa_layer_lanes(W, t.layer, x, c.ln.data(), (int)c.ln.size(), T, y, true);
+            t.sync();
         }
         const bool gathered = t.b.e->kvs_.gathers != g0; check(rank, c.name + ": " + (T > 32 ? "gathers" : "does not gather"), gathered != (T > 32));
         if (T <= 32) t.verify(c, true);
