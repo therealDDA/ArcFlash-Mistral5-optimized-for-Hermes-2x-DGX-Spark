@@ -32,7 +32,8 @@ static void moe(cudaStream_t s) {
     m.fitq_w2_sign_in = up(bits<uint32_t>((size_t)E * H / 32, g)); m.fitq_w2_sign_out = up(bits<uint32_t>((size_t)E * L / 32, g));
     m.fitq_w1_srow = up(scales((size_t)E * H, g, 0.008f, 0.004f)); m.fitq_w2_srow = up(scales((size_t)E * L, g, 0.008f, 0.004f));
     std::vector<int32_t> ids(SL); std::vector<float> w(SL);
-    for (int t = 0; t < T; t++) for (int k = 0; k < 10; k++) { ids[t * 10 + k] = k < 4 ? k + t % 3 : (t * 7 + k * 5) % E; w[t * 10 + k] = 0.05f + 0.02f * k; }
+    for (int t = 0; t < T; t++) for (int k = 0; k < 10; k++) { ids[t * 10 + k] = k == 0 ? E - 2 : k < 4 ? k + t % 3 : (t * 7 + k * 5) % (E - 2);       // expert 30 gets every token: a full chunk of 64 and one row more
+        w[t * 10 + k] = 0.05f + 0.02f * k; }
     auto* x = up(normal16((size_t)T * L, 1, 0.45f)); auto* di = up(ids); auto* dw = up(w);
     auto* inter = dev<__nv_bfloat16>((size_t)SL * H); auto* acc = dev<float>((size_t)T * L); auto* xg = dev<__nv_bfloat16>((size_t)SL * L); auto* og = dev<__nv_bfloat16>((size_t)SL * L);
     auto* gi = dev<int32_t>(SL); auto* gw = dev<float>(SL); auto* out = dev<__nv_bfloat16>((size_t)T * L);

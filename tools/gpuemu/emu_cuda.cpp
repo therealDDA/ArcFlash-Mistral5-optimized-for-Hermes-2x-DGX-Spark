@@ -465,7 +465,7 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t s_, cudaEvent_t e, unsigned int) {
         Capture* c = tl_cap; if (!c || c->g != e->cap) return fail(cudaErrorCapturedEvent, "cudaStreamWaitEvent on an event recorded in another capture");
         if (!s->cap) s->cap = c; auto& f = c->front[s]; f.insert(f.end(), e->cap_nodes.begin(), e->cap_nodes.end()); return cudaSuccess;
     }
-    if (s->cap) return cudaSuccess;                                                       // ordering against earlier eager work, which the launch keeps anyway
+    if (s->cap) return e->op ? fail(cudaErrorStreamCaptureIsolation, "cudaStreamWaitEvent of a capturing stream on an event that was recorded outside the capture") : cudaSuccess;
     if (!e->op) { if (opt.order) order_never_recorded("cudaStreamWaitEvent"); return cudaSuccess; }
     auto op = std::make_shared<Op>(); op->what = "event wait"; submit(s, op, {e->op}); return cudaSuccess;
 }
