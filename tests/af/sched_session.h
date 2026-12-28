@@ -8,6 +8,12 @@ static TierStats disk_stats(Bench& b) { return b.e->af_disk_ ? b.e->af_disk_->ti
 // Ends the session threads of both ranks. Before this they may still call toy_on_disk.
 static void close_disk(Bench& b) { b.e->af_disk_.reset(); toy_rank1()->af_disk_.reset(); toy_on_disk = nullptr; }
 
+// The threads have read the headers of all files. Faults that are meant for later begin after this.
+static void wait_ready(Bench& b) {
+    for (int k = 0; k < 1000 && b.e->af_disk_ && !b.e->af_disk_->tier->ready(); ++k) usleep(10000);
+    CHECK(!b.e->af_disk_ || b.e->af_disk_->tier->ready());
+}
+
 static void first_life(const char* name) {
     std::fflush(stdout);
     const pid_t pid = fork();
@@ -179,14 +185,18 @@ static void disk_hangs() {
     first_life("-disk_first_life");
     const int rank = atoi(getenv("TOY_RANK"));
     auto t = four_talks();
-    std::atomic<bool> slow{true};
+    std::atomic<bool> slow{false};
+    std::atomic<int> hung{0};
     toy_on_disk = [&](bool write, int r, const std::string& path) {
-        for (int i = 0; i < 300 && slow && !write && r == rank && path.find("/seg/") != std::string::npos; ++i) usleep(10000);
+        if (!slow || write || r != rank || path.find("/seg/") == std::string::npos) return 0;
+        ++hung;
+        for (int i = 0; i < 400 && slow; ++i) usleep(10000);
         return 0;
     };
     Bench b(4);
     b.start();
-    for (int k = 0; k < 400 && b.e->af_disk_ && !b.e->af_disk_->tier->ready(); ++k) usleep(10000);
+    wait_ready(b);
+    slow = true;
     const auto t0 = std::chrono::steady_clock::now();
     t.resize(2);
     for (int i = 0; i < 2; ++i) t[i].next(2400 + i, 300);
@@ -196,11 +206,15 @@ static void disk_hangs() {
     std::vector<Talk> more(3);  // use the pages again while the reads still hang
     for (int i = 0; i < 3; ++i) more[i].prompt = text(2410 + i, 3000);
     turn(b, more, true);
+    CHECK(slow && hung > 0, "%d reads hung", hung.load());
     slow = false;
+    usleep(100000);  // now they return, and must not touch pages that belong to others
+    for (int i = 0; i < 3; ++i) { b.expect(more[i].ask(), *more[i].r); more[i].next(2420 + i, 200); }
+    turn(b, more, true);
     b.finish();
     close_disk(b);
     for (auto& x : t) { b.expect(x.ask(), *x.r); CHECK(x.r->st.cached_tokens == 0); }
-    for (auto& x : more) b.expect(x.ask(), *x.r);
+    for (auto& x : more) { b.expect(x.ask(), *x.r); CHECK(x.r->st.cached_tokens >= 3000); }
     CHECK(s.restores == 0);
     CHECK(s1 < 2.0, "the requests waited %.1f s for the disk", s1);
 }
@@ -210,12 +224,15 @@ static void disk_cancel() {
     first_life("-disk_first_life");
     auto t = four_talks();
     std::atomic<int> reads{0};
+    std::atomic<bool> slow{false};
     toy_on_disk = [&](bool write, int, const std::string& path) {
-        if (!write && path.find("/seg/") != std::string::npos) { ++reads; usleep(150000); }
+        if (slow && !write && path.find("/seg/") != std::string::npos) { ++reads; usleep(150000); }
         return 0;
     };
     Bench b(4);
     b.start();
+    wait_ready(b);
+    slow = true;
     t.resize(2);
     for (int i = 0; i < 2; ++i) t[i].next(2500 + i, 300);
     std::atomic<bool> gone{false};
@@ -230,6 +247,32 @@ static void disk_cancel() {
     b.finish();
     close_disk(b);
     for (auto& x : t) { b.expect(x.ask(), *x.r); CHECK(x.r->st.cached_tokens > 0); }
+}
+
+// The client leaves while the GPU puts its prefix into the pool. The next requests get the same pages, and their rows have to come last.
+static void disk_cancel_copy() {
+    first_life("-disk_first_life");
+    auto t = four_talks();
+    Bench b(4);
+    b.start();
+    toy_slow_scatter_us = 150000;
+    t[2].next(2520, 300);
+    std::atomic<bool> gone{false};
+    Ask a = t[2].ask();
+    a.cancelled = [&] { return gone.load(); };
+    const auto left = b.submit(a);
+    while (toy_scatters < 2) usleep(100);
+    gone = true;
+    b.wait({left});
+    CHECK(left->toks.empty() && left->st.error == "cancelled", "%s", left->st.error.c_str());
+    std::vector<Talk> more(3);
+    for (int i = 0; i < 3; ++i) more[i].prompt = text(2530 + i, 3000);
+    turn(b, more, true);
+    for (int i = 0; i < 3; ++i) { b.expect(more[i].ask(), *more[i].r); more[i].next(2540 + i, 200); }
+    turn(b, more, true);
+    toy_slow_scatter_us = 0;
+    b.finish();
+    for (auto& x : more) { b.expect(x.ask(), *x.r); CHECK(x.r->st.cached_tokens >= 3000); }
 }
 
 // Writes fail on one rank, now with a full disk and now with an I/O error. No text changes, and nothing half written is used.

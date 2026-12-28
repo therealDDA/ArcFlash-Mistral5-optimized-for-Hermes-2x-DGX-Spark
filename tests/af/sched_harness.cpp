@@ -667,6 +667,7 @@ static std::vector<Case>& cases() {
         {"disk_hangs_0", "AF_SESSION_RESTORE_MS=60000", DISK "TOY_RANK=0 AF_SESSION_RESTORE_MS=300", "requests wait for a disk that hangs", disk_hangs},
         {"disk_hangs_1", "AF_SESSION_RESTORE_MS=60000", DISK "TOY_RANK=1 AF_SESSION_RESTORE_MS=300", "requests wait for a disk that hangs", disk_hangs},
         {"disk_cancel", nullptr, DISK, "", disk_cancel},
+        {"disk_cancel_copy", nullptr, DISK, "", disk_cancel_copy},
         {"disk_write_errors_0", nullptr, DISK "TOY_RANK=0", "", disk_write_errors},
         {"disk_write_errors_1", nullptr, DISK "TOY_RANK=1", "", disk_write_errors},
         {"disk_rotation_4", "AF_SESSION_DISK=0", DISK "TOY_CLIENTS=4 NC_KV_POOL_PAGES=60 NC_PREFIX_GLOBAL_LRU=12", "a client that returns starts from zero", disk_rotation},
