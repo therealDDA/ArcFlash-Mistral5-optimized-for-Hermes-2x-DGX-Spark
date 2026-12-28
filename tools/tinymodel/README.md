@@ -33,15 +33,20 @@ scenarios with `-s`.
 | `sampled` | 40 and 9 prompt tokens, temperature 0.8 and 0.3 | conditional graph with drafts, distributed sampling |
 | `prefix` | 600 tokens, then extended, repeated, forked at 512 | prefix cache: publish, extend, exact hit, fork |
 | `streams` | 4 at once (20 to 420 tokens), then 2 at once | packed prefill, prefill beside running streams, multi lane graphs, mixed greedy and sampled lanes |
-| `boundary` | 2,040 prompt tokens, decode past 2,048 | the switch from dense attention to DSA selection |
-| `long` | 2,300 prompt tokens | two chunks, DSA selection in prefill and decode |
-| `chunks` | 4,400 prompt tokens, greedy | three chunks, the last one entirely behind the DSA limit |
+| `boundary` | 2,040 prompt tokens, decode past 2,048 | cold prefill in two chunks, the switch from dense attention to DSA selection |
+| `long` | the same prompt and 80 tokens more | prefill across the limit, DSA selection in decode |
+| `chunks` | the same and 1,200 tokens more, greedy | two chunks entirely behind the DSA limit |
+| `cold` * | 3,300 tokens that nothing has cached | four chunks in one request |
 | `copy` * | repeated text, greedy and sampled | drafts copied from the prompt |
 | `yield` * | 3,400 tokens, and 60 tokens a moment later | a short request arriving while a long prompt is read |
 | `mix8` * | 8 at once, needs `-e '--slots 8'` | greedy, sampled, repeating and short lanes together, one of them past 2,048 tokens |
 
 Those with a star run only when named with `-s`. `-e '--gap 2'` changes the time between the requests of a wave, `-e '--serial'` sends them one
-after the other, which is the reference for a concurrent run.
+after the other, which is the reference for a concurrent run. `boundary`, `long` and `chunks` find the prefix of the one before in the cache.
+Named alone they start cold and take correspondingly longer.
+
+Prefill chunks have at most 1,024 rows. `-e '--max-batch 2048'` or more reaches wider chunks and needs about 0.5 GB more per rank. Two such runs at
+the same time do not fit into the 10 GB of the shared VM: the kernel then kills a rank, which shows as exit code -9.
 
 Prompts are runs of the model's own next token chain with random jumps, so drafts are accepted and rejected.
 
