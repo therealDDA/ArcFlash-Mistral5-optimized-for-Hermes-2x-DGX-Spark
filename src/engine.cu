@@ -1225,8 +1225,11 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     af_mem_mark("state"); // [AF:AF_MEM_REPORT] [/AF]
     allocate_scratchpads();
     // [AF:AF_KV_SPLIT]
-    if (!kvs_attach(kvs_.cfg.scratch == KVS_SCRATCH_BOUND ? scratch_.kvs_hist : reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES,
-                    kvs_scratch_need())) return false;
+    if (kvs_.cfg.scratch == KVS_SCRATCH_BOUND) {
+        if (!kvs_attach(scratch_.kvs_hist, af_sa_.bytes(AfBuf::kvs_hist))) return false;
+    } else if (!kvs_attach(reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES, kvs_scratch_need())) {
+        return false;
+    }
     // [/AF]
     if (!seq_attach()) return false;        // [AF:SEQ_TRUNK] [/AF]
     af_mem_mark("scratch"); // [AF:AF_MEM_REPORT] [/AF]
