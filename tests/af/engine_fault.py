@@ -7,7 +7,8 @@ Needs tools/tinymodel (tiny checkpoint and runner) and runs inside the dev conta
   python3 tests/af/engine_fault.py --bin build/e2e --model /e2e/models/small-<hash> --out build/e2e/fault [case ...]
 
 Checked per case: the clients get a final error line, no wrong token leaves the engine (what arrived is a prefix of an undisturbed
-run), and both processes end with the expected code in bounded time. A short pause must change nothing at all.
+run), and both processes end with the expected code in bounded time. A short pause must change nothing at all; that case uses one
+greedy request, because the batches of several requests, and with them sampled tokens, depend on timing.
 """
 import argparse, os, signal, sys, threading, time
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ CASES = {
 
 
 def requests(p):
-    return [e2e.req(p.make(1, 24), 24), e2e.req(p.make(2, 40), 32, 0.8, 11), e2e.req(p.make(7, 60), 24, 0.8, 14)]
+    return [e2e.req(p.make(1, 24), 24), e2e.req(p.make(2, 40), 32, 0.8, 11), e2e.req(p.make(7, 60), 24, 0.8, 14)], [e2e.req(p.make(20, 24), 40)]
 
 
 def start(a, name):
@@ -36,7 +37,7 @@ def start(a, name):
     os.makedirs(out, exist_ok=True)
     env = dict(os.environ, AF_TINY_MODEL="1", NC_RDMA_PROXY_CPU="-1", AF_RDMA_SILENT_MS="4000", AF_RDMA_STALL_MS="120000", AF_RDMA_SELFTEST_MS="300000")
     env.pop("AF_E2E_TAP", None)
-    for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "900")):
+    for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "900"), ("EMU_ON_ERROR", "continue")):   # as e2e.py run
         env.setdefault(k, v)
     r = e2e.Ranks(SimpleNamespace(bin=a.bin, model=a.model, out=out, max_seq_len=16384, max_batch=2048, slots=4, mtp=3, no_pca=False), env)
     print(f"  {name}: ready after {r.wait_ready(1800):.0f} s", flush=True)
@@ -57,20 +58,24 @@ def main():
     ap.add_argument("--bin", required=True); ap.add_argument("--model", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("cases", nargs="*", default=[])
     a = ap.parse_args()
-    bodies, failed = requests(e2e.Prompts(a.model)), 0
+    (many, one), failed = requests(e2e.Prompts(a.model)), 0
 
     r = start(a, "reference")
-    ref, th = send(r, bodies)
-    for t in th:
-        t.join()
+    refs = []
+    for bodies in (one, many):
+        ref, th = send(r, bodies)
+        for t in th:
+            t.join()
+        if any("done" not in o for o in ref):
+            r.stop()
+            sys.exit(f"the undisturbed run failed: {ref}")
+        refs.append([o["tokens"] for o in ref])
+        print(f"  reference: {[len(t) for t in refs[-1]]} tokens, checker errors so far {sum(len(e2e.checker_lines(r.log(k))[0]) for k in (0, 1))}", flush=True)
     r.stop()
-    if any("done" not in o for o in ref):
-        sys.exit(f"the undisturbed run failed: {ref}")
-    ref = [o["tokens"] for o in ref]
-    print(f"  reference: {[len(t) for t in ref]} tokens", flush=True)
 
-    for name in a.cases or CASES:
+    for name in [c for c in a.cases or CASES if c != "reference"]:   # "reference" alone: only the undisturbed run
         who, sig, resume, codes, limit, busy = CASES[name]
+        bodies, ref = (one, refs[0]) if resume is not None else (many, refs[1])
         r = start(a, name)
         outs, th = send(r, bodies) if busy else ([], [])
         while busy and sum(len(o["tokens"]) for o in outs) < 12 and any(t.is_alive() for t in th):
@@ -84,11 +89,11 @@ def main():
             for t in th:
                 t.join(600)
             if [o["tokens"] for o in outs] != ref or any("done" not in o for o in outs):
-                problems.append("tokens differ from the undisturbed run")
+                problems.append(f"tokens differ from the undisturbed run: {[o['tokens'] for o in outs]} against {ref}")
             if r.dead():
                 problems.append(f"rank {r.dead()} ended")
             r.stop()
-            info = "all tokens as in the undisturbed run"
+            info = f"{len(ref[0])} tokens, no alarm"
         else:
             other, end = 1 - who, {}
             while len(end) < 2 and time.time() - t0 < 60:
