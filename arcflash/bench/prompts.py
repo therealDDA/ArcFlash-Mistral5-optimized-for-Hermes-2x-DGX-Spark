@@ -100,7 +100,10 @@ class Words:
             out.append(t)
         return out
 
-    def encode_chat(self, messages, reasoning_effort="none"):
+    def empty_thinking_block(self):
+        return [5, 6]
+
+    def encode_chat(self, messages, reasoning_effort="low"):
         ids, images = [1, 3], []
         for part in messages[-1]["content"] if isinstance(messages[-1]["content"], list) else [{"type": "text", "text": messages[-1]["content"]}]:
             if part["type"] == "text":
@@ -122,6 +125,12 @@ def pieces(tok, r: random.Random, n: int) -> list[int]:
     while len(out) < n:
         out += tok.encode_text(prose(r, min(4000, max(60, n - len(out)))) + "\n\n")
     return out[:n]
+
+
+def direct(tok, content) -> tuple[list, list]:
+    """(token ids, pictures) of a message that is answered without thinking first, as the HTTP server sends it for reasoning_effort "none"."""
+    ids, images = tok.encode_chat([{"role": "user", "content": content}], reasoning_effort="low")
+    return [*ids, *tok.empty_thinking_block()], images
 
 
 def picture(tok, colour: str) -> dict:
@@ -155,9 +164,8 @@ def code(tok, want: dict, r: random.Random) -> list[int] | dict:
     first = f"The code word is {code_word(want['word'])} .\n\n"
     body = fill(r, n - 28) + "\n\n" if n > 40 else ""
     if not colour:
-        return tok.encode_chat([{"role": "user", "content": front + first + body + ask}], reasoning_effort="none")[0]
-    ids, images = tok.encode_chat([{"role": "user", "content": [{"type": "text", "text": front + first + body}, picture(tok, colour), {"type": "text", "text": ask}]}],
-                                  reasoning_effort="none")
+        return direct(tok, front + first + body + ask)[0]
+    ids, images = direct(tok, [{"type": "text", "text": front + first + body}, picture(tok, colour), {"type": "text", "text": ask}])
     return {"ids": ids, "images": [one_colour(*x) for x in images]}
 
 
@@ -172,8 +180,8 @@ def build(tok, want: dict) -> list[int] | dict:
         # The notes are different for every seed, the task decides what the reply is like.
         task = TASKS[want.get("topic", 0) % len(TASKS)]
         notes = tok.decode_ids(pieces(tok, r, max(8, n - 80))) if not isinstance(tok, Words) else prose(r, n - 40)
-        return tok.encode_chat([{"role": "user", "content": f"Notes from the archive:\n\n{notes}\n\nUsing the mood of these notes, write {task}. "
-                                 "Write at least 2,000 words of continuous prose without headings or lists."}], reasoning_effort="none")[0]
+        return direct(tok, f"Notes from the archive:\n\n{notes}\n\nUsing the mood of these notes, write {task}. Write at least 2,000 words of continuous prose "
+                           "without headings or lists.")[0]
     if kind == "needle":
         body = pieces(tok, r, n) if not isinstance(tok, Words) else None
         parts, at = [], 0
@@ -185,8 +193,7 @@ def build(tok, want: dict) -> list[int] | dict:
             parts.append(f"\n\nImportant: secret code number {i} is {needle} . Remember it.\n\n")
             at = cut
         parts.append(tok.decode_ids(body[at:]) if body is not None else " ".join(words[at:]))
-        return tok.encode_chat([{"role": "user", "content": "".join(parts) + "\n\nThe text above contains four secret codes. List all four, in order, "
-                                 "one per line, and nothing else."}], reasoning_effort="none")[0]
+        return direct(tok, "".join(parts) + "\n\nThe text above contains four secret codes. List all four, in order, one per line, and nothing else.")[0]
     if kind == "code":
         return code(tok, want, r)
     if kind == "source":
