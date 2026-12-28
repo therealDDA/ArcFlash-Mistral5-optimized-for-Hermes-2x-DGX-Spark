@@ -1,5 +1,7 @@
 """The checks that judge correctness: crosstalk, paused, the strict matrix, the stop with session files. Runs with planted faults against the
 fake engine. Each fault has to be found and named, and a healthy engine has to pass."""
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -9,7 +11,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_ab  # noqa: E402
-from test_ab import FakePair, ab, ec, prompts, report, suites  # noqa: E402
+from test_ab import FakePair, ab, af_config, ec, mx, prompts, report, sheet, suites  # noqa: E402
 
 
 class CodeWords(unittest.TestCase):
@@ -354,6 +356,89 @@ class Stop(test_ab.Bench):
         d = self.stop(expect=1)
         self.assertEqual(d["result"][0], "FAILED")
         self.assertIn("rank 0 ended with code 75 (it lost the other rank, start both again), rank 1 ended with code 139", d["result"][1])
+
+
+class Sheet(test_ab.Bench):
+    """The page for the owner: one row per knob, whatever part of the runs exists."""
+    def rows(self, *folders, every=False):
+        return {r["knob"]: r for r in sheet.rows(sheet.Folders(list(folders)), sheet.later(af_config.load_registry(ab.registry_path(None))) if every else [])}
+
+    def run_as(self, name, **kw):
+        res = self.go("--suites", "prefill 4096", "exact 100 2048", **kw)
+        os.rename(self.out, f"{self.dir}/{name}")
+        return f"{self.dir}/{name}", res
+
+    def test_values_of_one_knob_share_a_row(self):
+        self.sim(effects={"AF_FAST": {"prefill": 0.05}})
+        a, _ = self.run_as("a", arms={"one": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}, "two": {"env": {"AF_FAST": 2}, "touches": ["prefill/*"]}})
+        got = self.rows(a)
+        self.assertEqual(len(got), 1)
+        row, = got.values()
+        self.assertEqual((row["advice"], len(row["others"])), ("TURN ON", 1))
+        self.assertRegex(row["others"][0], r"^AF_FAST=[12] faster \(\+5.0%\)$")
+
+    def test_the_newer_run_counts_if_it_measured_something(self):
+        a, _ = self.run_as("a")
+        self.sim(effects={})
+        b, _ = self.run_as("b")
+        self.assertEqual(self.rows(a)["AF_FAST=1"]["advice"], "TURN ON")
+        self.assertEqual(self.rows(b, a)["AF_FAST=1"]["advice"], "LEAVE OFF")
+        for name, d in (("run", {"started": "2099-01-01T00:00:00"}), ("state", {"blocks": [], "checked": {}})):
+            with open(f"{b}/{name}.json") as f:
+                old = json.load(f)
+            test_ab.write(f"{b}/{name}.json", json.dumps({**old, **d}))
+        self.assertEqual(self.rows(a, b)["AF_FAST=1"]["advice"], "TURN ON", "an interrupted run does not hide the finished one")
+        self.assertEqual(self.rows(b)["AF_FAST=1"]["advice"], "NOT MEASURED YET")
+
+    def test_folders_that_hold_nothing(self):
+        os.mkdir(f"{self.dir}/empty")
+        self.solo("sprint", "--suites", "exact 100")
+        text = self.ab("sheet", f"{self.dir}/empty", self.out, f"{self.dir}/none")
+        for x in ("no result yet", "one visit without a comparison, no row", f"{self.dir}/empty: left out", f"{self.dir}/none: left out"):
+            self.assertIn(x, text)
+
+    def test_failed_and_untested(self):
+        self.sim(tokens={"AF_FAST": 5}, effects={"AF_WIDE": {"prefill": 0.08}})
+        a, _ = self.run_as("a", arms={"fast": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}, "wide": {"env": {"AF_WIDE": 1}, "touches": ["prefill/*"]}})
+        got = self.rows(a)
+        self.assertEqual((got["AF_FAST=1"]["advice"], got["AF_FAST=1"]["why"], got["AF_FAST=1"]["speed"]), ("DO NOT USE", "a check failed, see quality", ["not measured, a check failed first"]))
+        self.assertEqual(got["AF_FAST=1"]["quality"][0], ("bad", "same tokens in 0 of 2 replies, it must not change any"))
+        self.assertEqual((got["AF_WIDE=1"]["advice"], got["AF_WIDE=1"]["why"]), ("MEASURE AGAIN", "faster, but a quality check is missing"))
+        self.assertIn(("open", "NOT TESTED: codes hidden in a long prompt"), got["AF_WIDE=1"]["quality"])
+
+    def test_no_memory_left(self):
+        FakePair.lines = {n: "{} 2097152 61 2400 97 81 0x0 1" for n in range(1, 99)}
+        a, _ = self.run_as("a")
+        self.assertEqual((self.rows(a)["AF_FAST=1"]["advice"], self.rows(a)["AF_FAST=1"]["why"]), ("DO NOT USE", "only 2.0 GiB stay free, 3 are needed"))
+
+    def test_the_example_with_everything(self):
+        """The whole page once: single knobs, the strict run, the full set, a run cut short, the stop check."""
+        import sheet_example
+        top = f"{self.dir}/x"
+        with contextlib.redirect_stdout(io.StringIO()):
+            out = sheet_example.Example().make(top)
+        got = self.rows(*out, every=True)
+        want = {"AF_MOE_M128=2": "TURN ON", "AF_TP2_SEQ_TRUNK=1": "YOUR DECISION", "AF_GDP_PIPE2=1": "DO NOT USE", "AF_BALANCED_CHUNKS=1": "DO NOT USE", "AF_MOE_EPI_FAST=1": "LEAVE OFF",
+                "AF_SESSION_DISK=1": "YOUR DECISION", "AF_DSA_WIDE8=1": "NOT MEASURED YET", "AF_SCRATCH_ARENA": "NOT MEASURED YET", "AF_MOE_EARLY=1": "NOT MEASURED YET"}
+        self.assertEqual({k: got[k]["advice"] for k in want}, want)
+        self.assertEqual(got["AF_MOE_M128=2"]["quality"][0], ("ok", "every bit PROVEN equal"))
+        self.assertTrue(any("inside the full set" in x for x in got["AF_MOE_M128=2"]["speed"]))
+        self.assertTrue(got["AF_PROFILE=max"]["whole"])
+        self.assertTrue(all(r["what"] for r in got.values()), got)
+        self.ab("sheet", *out, "--all", "--html", f"{self.dir}/page.html")
+        with open(f"{self.dir}/page.html") as f:
+            page = f.read()
+        self.assertEqual(page.count("<tr>"), len(got) + 2)
+        self.assertIn("<p class=fake>FAKE ENGINE", page)
+        self.assertNotRegex(page, r"https?://|<script")
+
+    def test_every_knob_of_the_matrices_has_plain_words(self):
+        reg = af_config.load_registry(ab.registry_path(None))
+        text = sheet.plain()
+        used = {n for f in os.listdir(os.path.join(test_ab.REPO, "arcflash/bench/matrix")) for a in mx.load(f[:-5], reg).arms for n in a.env}
+        self.assertEqual(sorted(n for n in used if n.startswith("AF_") and n not in text), [])
+        self.assertEqual(sorted(n for n in text if n not in reg and n not in af_config.LAUNCH), [])
+        self.assertEqual([k for k, v in text.items() if len(v) > 115 or not v.endswith(".")], [])
 
 
 if __name__ == "__main__":

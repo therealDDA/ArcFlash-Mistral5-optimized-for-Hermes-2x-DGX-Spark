@@ -31,6 +31,7 @@ import matrix as mx  # noqa: E402
 import metrics  # noqa: E402
 import prompts  # noqa: E402
 import report  # noqa: E402
+import sheet  # noqa: E402
 import stats  # noqa: E402
 import suites  # noqa: E402
 
@@ -604,14 +605,16 @@ class Runs(Bench):
 
     def test_sheet_has_a_row_per_knob(self):
         self.go(arms={**self.ARMS, "wide": {"env": {"AF_WIDE": 1}, "touches": ["prefill/*"]}})
-        text = io.StringIO()
-        with contextlib.redirect_stdout(text):
-            self.assertEqual(ab.main(["sheet", self.out]), 0)
-        rows = text.getvalue().split("\n\n")
-        self.assertEqual(len(rows), 4)
-        for want in (r"knob: +AF_WIDE=1\n", r"class: +PREFILL_NUM\n", r"speed: +prefill/4096 \+8.0%", r"quality: +tokens 0 of 4 equal, score/3000 \+0.00000, needle/4096 4/4\n", r"result: +KEEP"):
-            self.assertRegex(rows[2], want)
-        self.assertRegex(rows[1], r"(?s)class: +SAME_BITS\n.*speed: +nothing shown.*tokens 4 of 4 equal.*result: +NO GAIN")
+        rows = sheet.rows(sheet.Folders([self.out]), [])
+        self.assertEqual([(r["knob"], r["advice"]) for r in rows], [("AF_WIDE=1", "YOUR DECISION"), ("AF_FAST=1", "TURN ON"), ("AF_NOTHING=1", "LEAVE OFF")])
+        self.assertEqual((rows[0]["answers"], rows[0]["speed"][0]), ("yes, last digits while reading (PREFILL_NUM)", "reading 4K +8.0%, 16K +8.0%"))
+        self.assertEqual(rows[0]["quality"], [("ok", "same tokens in 0 of 4 replies, other ones are allowed here"), ("ok", "likelihood of a text unchanged"), ("ok", "hidden codes found: 4 of 4 in 4K")])
+        self.assertEqual((rows[2]["answers"], rows[2]["quality"][0], rows[2]["memory"]), ("no (SAME_BITS)", ("ok", "same tokens in 4 of 4 replies"), "8.0 and 8.0 GiB"))
+        self.assertRegex(rows[2]["speed"][0], r"^no change above \d.\d%: reading 4K, 16K$")
+        text = self.ab("sheet", self.out)
+        self.assertTrue(text.startswith("FAKE ENGINE. These numbers are made up"), text)
+        self.assertLessEqual(max(map(len, text.splitlines())), 220)
+        self.assertIn("1 your decision, 1 turn on, 1 leave off", text)
 
     def test_runtime_arm_on_top_of_one_that_needs_a_start(self):
         """Switching alone would measure the second knob without the first."""
@@ -639,7 +642,8 @@ class Runs(Bench):
         self.assertEqual(res.exact("fast")["stable"], 0, self.text)
         self.assertEqual(res.decision("fast")[0], "OPEN", self.text)
         self.assertRegex(res.decision("fast")[1], r"prefill/4096 \+\d.*only 0 of 4 replies could be compared")
-        self.assertIn("(4 not comparable)", report.sheet([res]))
+        row = next(r for r in sheet.rows(sheet.Folders([self.out]), []) if r["knob"] == "AF_FAST=1")
+        self.assertEqual((row["quality"][0], row["advice"]), (("open", "same tokens in 0 of 0 replies (4 not comparable)"), "MEASURE AGAIN"))
 
     def test_one_crash_is_repeated_two_end_the_arm(self):
         self.sim(crash={"knob": "AF_FAST", "times": 1, "tokens": 300})

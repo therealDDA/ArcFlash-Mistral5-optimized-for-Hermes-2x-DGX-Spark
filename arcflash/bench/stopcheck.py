@@ -89,6 +89,7 @@ class Check:
         self.say("  starting the pair")
         self.sock = self.boot()
         t0 = time.time()
+        self.d["device"] = (ec.health(self.sock) or {}).get("device")
         while not (d := self.disk()).get("ready"):
             if not d or time.time() - t0 > READY:
                 why = next((x.split("] ", 1)[1] for x in self.said() if " off: " in x), "its health reply has no session_disk" if not d else f"not ready after {READY} s")

@@ -492,25 +492,6 @@ def table(res: Result, every=False) -> str:
     return "\n".join(out)
 
 
-def sheet(results: list) -> str:
-    """One row per arm: what somebody needs to decide on one knob. Speed holds the cases with a verdict, quality every check that ran."""
-    rows = [["knob", "class", "speed", "quality", "lowest free memory", "result"]]
-    for res in results:
-        for arm, d in res.run["arms"].items():
-            eff, ver, x = res.effects(arm), res.verdicts(arm), res.exact(arm)
-            speed = [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {eff[(c, m)][2].percent:+.1f}%" for (c, m), v in ver.items() if v in ("WIN", "LOSS")]
-            good = [f"tokens {x['equal']} of {x['stable']} equal" + (f" ({len(x['unstable'])} not comparable)" if x["unstable"] else "")] if x else []
-            good += [f"{s['case']} {s['mean']:+.5f}" for s in res.score(arm)] + [f"{c} {a:.1f}% ({b:.1f}%)" for c, a, b, _ in res.agree(arm)]
-            good += [f"{c} {f}/{of}" for c, f, _, of in res.needles(arm)] + [f"{s} NOT TESTED" for s in d.get("untested", [])]
-            kinds = [k for k in d.get("classes", []) if k != "SAME_BITS"] or (["SAME_BITS"] if d["same_bits"] else ["launch setting that can change tokens"])
-            mem = res.memory(arm) if eff else None
-            rows.append([" ".join(f"{k}={v}" for k, v in d["env"].items()) + (f" (with {' '.join(f'{k}={v}' for k, v in d['base_env'].items())})" if d["base_env"] else ""),
-                         "+".join(kinds), ", ".join(speed) or ("nothing shown" if eff else "not measured"), ", ".join(good) or "not tested",
-                         "" if mem is None else " / ".join(f"{b:.1f}" for _, b in mem) + " GiB", ": ".join(res.decision(arm))])
-    return "\n\n".join("\n".join(f"{h + ':':<20} {v}" for h, v in zip(rows[0], r) if v) for r in rows[1:]) + (
-        "\n\nscore: nats per token against the control, positive is worse. agree: replies that are the first choice of the prefill path, control in brackets")
-
-
 def show(res: Result, every=False) -> str:
     return table(res, every) if res.run["arms"] else solo(res)
 

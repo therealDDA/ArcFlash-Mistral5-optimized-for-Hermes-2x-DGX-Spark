@@ -7,7 +7,8 @@
   ab.py solo PRESET --suites ...    one start, every case once, no comparison. For a soak or a first look
   ab.py stop PRESET                 how long a stop takes with a full pool and session files on, and whether a damaged file is ever used
   ab.py report FOLDER               the result table, --all with every metric
-  ab.py sheet FOLDER...             one row per knob for the owner's decision: class, speed, quality, memory, result
+  ab.py sheet FOLDER...             one row per knob for the owner's decision, in plain words. Takes unfinished runs too. --html FILE writes it as a page,
+                                    --all adds the knobs that no run has seen yet
   ab.py compare FOLDER FOLDER       two results of different days. Not an A/B test, only a comparison of absolute numbers
   ab.py check [FILE]                every matrix against the presets and the knob list, by default that of this source tree
 
@@ -42,6 +43,7 @@ import engine_client as ec  # noqa: E402
 import matrix as mx  # noqa: E402
 import metrics  # noqa: E402
 import report  # noqa: E402
+import sheet  # noqa: E402
 import stopcheck  # noqa: E402
 import suites  # noqa: E402
 
@@ -313,7 +315,7 @@ class Runner:
                     live = self.live
                 boot = live["boot"]
                 facts = boot.get("facts") or {}
-                rec.update(boot_id=live["id"], engine=boot["engine"], image=boot.get("image"), env_digest=boot.get("env_digest"), profile=boot["plan"]["settings"]["AF_PROFILE"]["value"],
+                rec.update(boot_id=live["id"], device=live["health"].get("device"), engine=boot["engine"], image=boot.get("image"), env_digest=boot.get("env_digest"), profile=boot["plan"]["settings"]["AF_PROFILE"]["value"],
                            settings={k: v["value"] for k, v in boot["plan"]["settings"].items() if v["source"] != "default"},
                            knobs={**{k: v["value"] for k, v in boot["plan"]["knobs"].items() if v["value"] != v["off"]},
                                   **{k: v for k, v in group.base_env.items() if k in self.opts["registry"]}, **({} if arm is None else arm.env)},
@@ -804,7 +806,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("what", nargs="*")
     ap.add_argument("--arms"); ap.add_argument("--suites", nargs="+"); ap.add_argument("--blocks", type=int); ap.add_argument("--set", action="append")
     ap.add_argument("--restarts", action="store_true"); ap.add_argument("--skip-missing", action="store_true"); ap.add_argument("--budget", type=float)
-    ap.add_argument("--resume"); ap.add_argument("--out"); ap.add_argument("--all", action="store_true"); ap.add_argument("--fill", type=int)
+    ap.add_argument("--resume"); ap.add_argument("--out"); ap.add_argument("--all", action="store_true"); ap.add_argument("--fill", type=int); ap.add_argument("--html")
     ap.add_argument("--cool", default="60:60", help="wait before a visit until both GPUs are below C degrees, at most S seconds (C:S)")
     return ap
 
@@ -816,7 +818,12 @@ def main(argv=None, pair_class=Pair) -> int:
         if a.cmd == "check":
             return cmd_check(a.what[0] if a.what else registry_path(None))
         if a.cmd == "sheet":
-            print(report.sheet([report.Result(x) for x in a.what]))
+            got = sheet.Folders(a.what)
+            rows = sheet.rows(got, sheet.later(af_config.load_registry(registry_path(None))) if a.all else [])
+            if a.html:
+                with open(a.html, "w", encoding="utf-8") as f:
+                    f.write(sheet.web(got, rows))
+            print(f"written to {a.html}" if a.html else sheet.page(got, rows))
             return 0
         if a.cmd in ("report", "compare"):
             if len(a.what) != (1 if a.cmd == "report" else 2):

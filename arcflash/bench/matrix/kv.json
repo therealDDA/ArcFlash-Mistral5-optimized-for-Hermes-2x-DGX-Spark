@@ -6,7 +6,7 @@
  "suites": ["prefill 32768x2 131072x1 262144x1", "decode c1x2 c4x1 c8x1 c1@131072x1", "exact 100 2048 2049 16385 32801 repeat turns", "needle 32768 131072", "score 65536", "agree 1 8 2@65536"],
  "arms": {
   "split": {"env": {"AF_KV_SPLIT": 2, "AF_KV_SPLIT_DECODE": 0}, "touches": ["*", "memory"], "about": "same number of tokens, half the memory"},
-  "split-4m": {"env": {"AF_KV_SPLIT": 2, "AF_KV_SPLIT_DECODE": 0, "AF_POOL_TOKENS": 4194304, "AF_RESERVE_GIB": 4}, "touches": ["*", "memory"], "about": "the target size"},
+  "split-4m": {"env": {"AF_KV_SPLIT": 2, "AF_KV_SPLIT_DECODE": 0, "AF_POOL_TOKENS": 4194304, "AF_RESERVE_GIB": 4}, "touches": ["*", "memory"], "about": "split memory with room for 4,194,304 tokens, the target size"},
   "split-inline": {"env": {"AF_KV_SPLIT_PRELAUNCH": 0}, "touches": ["prefill/*"], "about": "how much of the gather is hidden", "after": ["split"]},
   "split-moe-scratch": {"env": {"AF_KV_SPLIT_SCRATCH": "moe"}, "touches": ["prefill/*", "memory"], "about": "no gather buffer of its own", "after": ["split"]}
  }
