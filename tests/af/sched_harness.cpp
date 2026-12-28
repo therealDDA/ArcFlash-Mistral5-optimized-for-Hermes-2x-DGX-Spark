@@ -862,6 +862,78 @@ static void burst_beside_reply() {
     for (size_t i = 1; i < rs.size(); ++i) CHECK(rs[i]->s_first > rs[i - 1]->s_first, "no step between two starts");
 }
 
+// AF_PF_SHORT_SHARE: the prompts beside the reply take fewer steps each, and at least one, so the reply goes on.
+static void short_share() {
+    Bench b(8);
+    Ask old;
+    old.prompt = text(2300, 300);
+    old.max_tokens = 400;
+    old.stop = {-1};
+    const auto asks = shorts(2301, 5);
+    std::vector<std::shared_ptr<Reply>> rs;
+    old.hook = [&] { rs = submit_all(b, asks); };
+    old.hook_at = 5;
+    b.start();
+    auto r0 = b.submit(old);
+    b.wait({r0});
+    b.wait(rs);
+    b.finish();
+    b.expect(old, *r0);
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("five prompts beside a reply", rs);
+    const long most = std::atol(std::getenv("TOY_STEPS"));
+    for (size_t i = 1; i < rs.size(); ++i) {
+        const long d = rs[i]->s_first - rs[i - 1]->s_first;
+        CHECK(d >= 1 && d <= most, "%ld steps for a prompt", d);
+    }
+}
+
+// A long prompt beside two replies takes the same number of steps with and without the larger share, its last rows included. The cases
+// share_long_off and share_long_on run it both ways (a second engine in one process would find the toy's old state).
+static void share_long_prompt() {
+    Bench b(4);
+    auto olds = shorts(2310, 2, 1500, 100);
+    Ask big;
+    big.prompt = text(2312, 15000);
+    big.max_tokens = 2;
+    std::shared_ptr<Reply> r;
+    long at = 0;
+    olds[1].hook = [&] { at = toy.fused_steps + toy.eager_steps; r = b.submit(big); };
+    olds[1].hook_at = 5;
+    const auto rs = submit_all(b, olds);
+    b.start();
+    b.wait(rs);
+    b.wait({r});
+    b.finish();
+    for (int i = 0; i < 2; ++i) b.expect(olds[i], *rs[i]);
+    b.expect(big, *r);
+    CHECK(r->t_first < rs[0]->t_done && r->t_first < rs[1]->t_done, "the replies ended too early");
+    CHECK(r->s_first - at == std::atol(std::getenv("TOY_STEPS")), "%ld steps", r->s_first - at);
+    CHECK(b.e->af_short_rounds_ == 0, "%ld rounds with the larger share", b.e->af_short_rounds_);
+}
+
+// A short prompt that cannot get its pages beside a reply gets no larger share.
+static void share_no_pages() {
+    Bench b(2);
+    Ask old, late;
+    old.prompt = text(2320, 2000);
+    old.max_tokens = 40;
+    old.stop = {-1};
+    late.prompt = text(2321, 1500);
+    std::shared_ptr<Reply> r;
+    old.hook = [&] { r = b.submit(late); };
+    old.hook_at = 2;
+    b.start();
+    auto r0 = b.submit(old);
+    b.wait({r0});
+    b.wait({r});
+    b.finish();
+    b.expect(old, *r0);
+    b.expect(late, *r);
+    CHECK(r->t_first > r0->t_done, "there was room for both");
+    CHECK(b.e->af_short_rounds_ == 0, "%ld rounds with the larger share", b.e->af_short_rounds_);
+}
+
 // Two bursts while a long prompt is read, so the engine is never empty. The replies of the first one get one or two steps, which is less
 // than the time they stood still, so the second burst has to do without.
 static void burst_again() {
@@ -999,6 +1071,16 @@ static std::vector<Case>& cases() {
         {"burst_leaves", nullptr, HOLD "4000", "", burst_leaves},
         {"burst_sizes", "AF_PF_BURST_HOLD_MS=0", HOLD "4000", "", burst_sizes},
 #undef HOLD
+#define SHARE "AF_STRICT_SUMS=1 AF_PF_SHORT_SHARE=80 "
+        {"short_share", "AF_PF_SHORT_SHARE=0", SHARE "TOY_STEPS=1", "a prompt takes four slices of one or two blocks", short_share},
+        {"short_share_v2", "AF_PF_SHORT_SHARE=0", SHARE "AF_PF_CURSOR_TP2=1 TOY_STEPS=2", "a prompt takes five slices", short_share},
+        {"short_share_ms", "AF_PF_SHORT_MS=16", SHARE "AF_PF_SHORT_MS=30 TOY_STEPS=3", "slices are not longer than AF_PF_SHORT_MS", short_share},
+        {"share_long_off", nullptr, "AF_STRICT_SUMS=1 TOY_STEPS=58", "", share_long_prompt},
+        {"share_long_on", nullptr, SHARE "TOY_STEPS=58", "", share_long_prompt},
+        {"share_long_v2_off", nullptr, "AF_STRICT_SUMS=1 AF_PF_CURSOR_TP2=1 TOY_STEPS=47", "", share_long_prompt},
+        {"share_long_v2_on", nullptr, SHARE "AF_PF_CURSOR_TP2=1 TOY_STEPS=47", "", share_long_prompt},
+        {"share_no_pages", nullptr, SHARE "AF_ADMIT_PAGES=0 NC_KV_POOL_PAGES=12", "", share_no_pages},
+#undef SHARE
         {"admin_at_stop", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_at_stop},
         {"admin_while_parked", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1 AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=16", "", admin_while_parked},
         {"admin_beside_prewarm", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_beside_prewarm},

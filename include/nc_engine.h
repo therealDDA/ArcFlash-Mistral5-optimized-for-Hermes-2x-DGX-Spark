@@ -638,6 +638,7 @@ private:
     int32_t  af_prewarm_flags_         = -1;    // [AF:AF_GRAPH_PREWARM]
     int      af_prewarm_next_          = 0;     // [AF:AF_GRAPH_PREWARM]
     long     af_held_rounds_           = 0;     // [AF:PF_BURST_HOLD] rounds without a decode step, for the tests
+    long     af_short_rounds_          = 0;     // [AF:PF_SHORT_SHARE] rounds with the larger share, for the tests
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;

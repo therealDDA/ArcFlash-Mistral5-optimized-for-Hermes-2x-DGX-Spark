@@ -12849,11 +12849,17 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     AfBlockMs af_block_ms;       // time of a block in the last pass of 257 rows or more
     uint64_t af_newest_id = 0;   // number of the last request, read once per round
     const int af_n_blocks = static_cast<int>(weights_.blocks.size());
-    // Whether a waiting prompt has the pages for all its rows, or gets them now. The rest of the pool decides when it does not
-    auto af_has_pages = [&](int s) {
-        return af_mid_chunk(s) > 0 || ensure_slot_kv_pages(s, static_cast<int>(active[s]->req.prompt_ids.size()) + 2, main_stream_);
-    };
+    // Whether a waiting prompt has the pages for all its rows, or gets them now
+    auto af_has_pages = [&](int s) { return ensure_slot_kv_pages(s, static_cast<int>(active[s]->req.prompt_ids.size()) + 2, main_stream_); };
     auto af_rows_left = [&](int s) { return static_cast<int>(active[s]->req.prompt_ids.size()) - active[s]->prefill_pos; };
+    // [AF:PF_SHORT_SHARE] A prompt that was short when it was admitted waits and has its pages. The last rows of a long prompt do not count
+    auto af_short_waits = [&]() {
+        for (int s = 0; s < num_slots; ++s) {
+            if (active[s] && !active[s]->prefill_done && active[s]->af_short && af_has_pages(s)) return true;
+        }
+        return false;
+    };
+    // [/AF]
     // The prompt of the burst for which the replies stand still, the first one admitted that can run within the limit. -1: go on writing
     auto af_hold_next = [&]() {
         int next = -1;
@@ -13399,6 +13405,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             eff_cap = 1.2 * eff_q;
         }
         // [/AF]
+        // [AF:PF_SHORT_SHARE] Longer slices and more credit while a short prompt waits, whichever prompt the cursor is at. 0: upstream
+        const int    af_share   = cnt_decoding > 0 && af(AF_PF_SHORT_SHARE) > 0 && af_short_waits() ? static_cast<int>(af(AF_PF_SHORT_SHARE)) : 0;
+        const double af_short_q = af_share > 0 ? af_pf_short_ms(af_share, static_cast<double>(af(AF_PF_SHORT_MS)), af_dec_ema_ms) : 0.0;
+        if (af_share > 0) {
+            ++af_short_rounds_;
+            eff_q   = std::max(eff_q, af_short_q);
+            eff_cap = std::max(eff_cap, std::min(1.2 * eff_q, static_cast<double>(af(AF_PF_SHORT_MS))));
+        }
+        // [/AF]
         if (cnt_decoding == 0) {
             pf_last_q_bucket = -1;
         } else {
@@ -13419,8 +13434,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const double* base_a = env_pf_cur_refit ? r28_base_a : old_base_a;
             const double* base_b = env_pf_cur_refit ? r28_base_b : old_base_b;
             const double* cls_r = cls_r_ov ? cls_r_ov : (is_small ? pf_cls_r_small : pf_cls_r);
-            const double q_tgt  = is_small ? env_pf_cur_small_q : eff_q;
-            const double c_tgt  = is_small ? (env_pf_cur_small_q + 6.0) : eff_cap;
+            const double q_tgt  = is_small ? std::max(env_pf_cur_small_q, af_short_q) : eff_q;           // [AF:PF_SHORT_SHARE]
+            const double c_tgt  = is_small ? std::max(env_pf_cur_small_q + 6.0, af_short_q) : eff_cap;   // [/AF]
             const double d_cur  = use_d_ov ? d_ov : (is_small ? 0.0 : pf_deficit_ms);
             out_pred = env_pf_cur_f;
             out_cls_cnt[0] = out_cls_cnt[1] = out_cls_cnt[2] = 0;
@@ -13846,7 +13861,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                                    slice_is_small, v2_pred_ms, v2_cls_cnt);
             } else {
                 step_blocks = std::max(1, std::min(n_blocks - pf_cursor.next_block,
-                                       static_cast<int>(std::floor(env_prefill_quantum_ms / std::max(0.5, pf_cursor.ema_block_ms)))));
+                                       static_cast<int>(std::floor(std::max(env_prefill_quantum_ms, af_short_q) / std::max(0.5, pf_cursor.ema_block_ms))))); // [AF:PF_SHORT_SHARE]
                 // Round 23 Bet 5 (Rule 5): Never yield between a no-FFN GDP block and its following SMQA block!
                 int next_end = pf_cursor.next_block + step_blocks;
                 if (next_end < n_blocks &&
@@ -13901,6 +13916,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 } else {
                     if (!finished_chunk && step_blocks > 0) {
                         pf_cursor.ema_block_ms = 0.70 * pf_cursor.ema_block_ms + 0.30 * (q_ms / static_cast<double>(step_blocks));
+                        if (slice_len > 256) af_block_ms.set(pf_cursor.ema_block_ms, slice_len); // [AF:PF_SHORT_SHARE] [/AF]
                     }
                     if (env_pf_cur_log) {
                         std::fprintf(stderr, "[PF_CUR_V1] b=%d+%d n=%d fin=%d q_ms=%.2f ema=%.2f\n",
@@ -14434,6 +14450,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 // [/AF]
                 const int n_blocks = static_cast<int>(weights_.blocks.size());
                 double init_blk_ms = std::max(0.5, 8.0 * (static_cast<double>(cur_len) / 1024.0));
+                if (af_share > 0) init_blk_ms = af_block_ms.at(cur_len); // [AF:PF_SHORT_SHARE] a slice that is too long hurts more now [/AF]
                 double v2_pred_ms = 0.0;
                 int v2_cls_cnt[3] = {0, 0, 0};
                 int step_blocks = 0;
@@ -14442,7 +14459,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                                        v2_pred_ms, v2_cls_cnt);
                 } else {
                     step_blocks = std::max(1, std::min(n_blocks,
-                                           static_cast<int>(std::floor(env_prefill_quantum_ms / init_blk_ms))));
+                                           static_cast<int>(std::floor(std::max(env_prefill_quantum_ms, af_short_q) / init_blk_ms)))); // [AF:PF_SHORT_SHARE]
                     // Round 23 Bet 5 (Rule 5): Never yield between a no-FFN GDP block and its following SMQA block!
                     if (step_blocks < n_blocks &&
                         weights_.blocks[step_blocks - 1].spec.ffn == FfnType::NONE &&
@@ -14496,6 +14513,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (pf_cursor.active && step_blocks > 0) {
                         pf_cursor.ema_block_ms = q_ms / static_cast<double>(step_blocks);
                     }
+                    if (step_blocks > 0 && cur_len > 256) af_block_ms.set(q_ms / step_blocks, cur_len); // [AF:PF_SHORT_SHARE] [/AF]
                     if (env_pf_cur_log) {
                         std::fprintf(stderr, "[PF_CUR_V1] b=0+%d n=%d fin=%d q_ms=%.2f ema=%.2f\n",
                                      step_blocks, cur_len, finished_chunk ? 1 : 0, q_ms, pf_cursor.ema_block_ms);
@@ -16587,10 +16605,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             dec_ms = af_strict_ms(dec_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
             af_dec_ema_ms = af_pf_step_ema(af_dec_ema_ms, dec_ms); // [AF:AF_PF_CURSOR_TP2]
             af_burst.decoded(dec_ms); // [AF:PF_BURST_HOLD] [/AF]
-            if (env_adm_credit_pct >= 100) {
+            const int af_pct = std::max(env_adm_credit_pct, af_share); // [AF:PF_SHORT_SHARE] [/AF]
+            if (af_pct >= 100) {
                 adm_credit_ms = std::max(adm_credit_ms, 1.0);
             } else {
-                double earn = dec_ms * (static_cast<double>(env_adm_credit_pct) / static_cast<double>(100 - env_adm_credit_pct));
+                double earn = dec_ms * (static_cast<double>(af_pct) / static_cast<double>(100 - af_pct));
                 adm_credit_ms = std::min(40.0, adm_credit_ms + earn);
             }
         }

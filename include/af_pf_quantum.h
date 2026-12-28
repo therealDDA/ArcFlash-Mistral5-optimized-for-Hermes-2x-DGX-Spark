@@ -18,6 +18,12 @@ inline double af_pf_quantum_ms(int frac_pct, double ema_ms) {
     return q < 16.0 ? 16.0 : (q > 80.0 ? 80.0 : q);
 }
 
+// The slice that gives prefill share_pct percent (1 to 95) of the time when one slice runs per decode step, from 16 ms to max_ms.
+inline double af_pf_short_ms(int share_pct, double max_ms, double ema_ms) {
+    const double q = ((ema_ms > 0.0) ? ema_ms : 50.0) * static_cast<double>(share_pct) / static_cast<double>(100 - share_pct);
+    return q < 16.0 ? 16.0 : (q > max_ms ? max_ms : q);
+}
+
 // Expected time of one block. Without a measurement it is upstream's estimate, 8 ms for 1024 rows, which is too low at TP=2. A measured
 // time is taken for fewer rows too, because half of a short pass or more is a fixed cost, and grows by 8 ms per 1024 rows beyond that.
 struct AfBlockMs {
