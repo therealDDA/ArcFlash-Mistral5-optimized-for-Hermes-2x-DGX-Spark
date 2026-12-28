@@ -322,6 +322,7 @@ In the tables:
   that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
 - `lowest free memory` per rank. Below 3 GiB a preset is not fit to serve.
 - `NOTE, disturbed in every attempt`: heat, another process, another client, or a different number of optional shadows. The arm is `OPEN` then.
+  When the switch itself takes the memory of a shadow, `"allow_memory_change": true` in the matrix accepts that.
 - `settings of all KEEP arms` is a candidate, not a result, until it ran as one arm.
 
 Only a result with its folder goes into [RESULTS.md](RESULTS.md), and only its measured numbers are ever quoted.
