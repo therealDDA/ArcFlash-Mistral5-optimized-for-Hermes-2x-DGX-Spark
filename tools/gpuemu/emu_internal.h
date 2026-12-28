@@ -28,7 +28,7 @@ struct Options {
     int warn_uninit = 1;             // EMU_UNINIT       warn | error | off   (shared memory)
     int poison = 1;                  // EMU_POISON       0/1 fill new device and shared memory with junk
     int track_init = 0;              // EMU_TRACK_INIT   report reads of never written device memory
-    int race = 0;                    // EMU_RACE         shared memory race detector: 1 warn, 2 error
+    int race = 0;                    // EMU_RACE         races in shared and global memory, missing fences: 1 warn, 2 error
     int fair = 0;                    // EMU_WARPS        run | fair: a warp runs until it blocks | until its next warp level operation
     int verbose = 0;                 // EMU_VERBOSE      1 kernels, 2 jit commands
     int profile = 0;                 // EMU_PROFILE      per kernel host time summary at exit
@@ -74,6 +74,7 @@ struct Grid {
     std::vector<u32> order;
     std::function<void()> on_done;               // called without locks held
     struct Foot* foot = nullptr;                 // EMU_ORDER: where the accesses are recorded
+    u32 race_id = 0;                             // EMU_RACE: number of this launch in the global shadow, 0 if not checked
     u64 t0 = 0;
 };
 

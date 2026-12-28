@@ -17,11 +17,11 @@
 
 extern "C" __attribute__((weak)) void gpuemu_set_devices(int);     // only in libgpuemu.so
 
-// A failure of the mesh ends the test, in trees where RdmaMesh has the peer watch
-template <class M> auto arm_mesh(M& m, int r, int) -> decltype(m.arm(std::function<void(const std::string&)>()), void()) {
-    m.arm([r](const std::string& why) { std::fprintf(stderr, "rank %d: the mesh failed: %s\n", r, why.c_str()); std::fflush(nullptr); std::_Exit(96); });
+// Branches with the peer watch (RdmaMesh::arm) report a broken link through a callback; without it the engine only prints.
+template <class Mesh> auto arm_mesh(Mesh& m, int r, int) -> decltype(m.arm(nullptr)) {
+    return m.arm([r](const std::string& why) { std::fprintf(stderr, "rank %d: the mesh failed: %s\n", r, why.c_str()); std::fflush(nullptr); std::_Exit(96); });
 }
-template <class M> void arm_mesh(M&, int, long) {}
+template <class Mesh> void arm_mesh(Mesh&, int, long) {}
 
 inline void run_ranks(int world, const std::function<void(int, int, nc::RdmaMesh&, cudaStream_t)>& fn) {
     if (gpuemu_set_devices) gpuemu_set_devices(world);

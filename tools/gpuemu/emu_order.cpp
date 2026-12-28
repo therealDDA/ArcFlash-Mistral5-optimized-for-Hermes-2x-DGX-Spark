@@ -59,7 +59,7 @@ namespace {
 struct Hit { u64 addr = 0, words = 0; bool p_store = false, q_store = false; };
 struct State {
     std::mutex mu; std::vector<u64> host; std::vector<std::shared_ptr<OrderOp>> last;      // last operation per stream
-    std::vector<std::shared_ptr<OrderOp>> hist, all; std::vector<std::vector<u64>> hostclk;
+    std::vector<std::shared_ptr<OrderOp>> hist, all; std::set<std::shared_ptr<OrderOp>> open; std::vector<std::vector<u64>> hostclk;
     struct Pair { u64 p, q; Hit h; }; std::vector<Pair> pairs;                             // ordered across streams, EMU_ORDER=2
     std::set<std::string> told; u64 bad = 0, ops = 0, nwait = 0; std::FILE* trace = nullptr;
     std::map<u64, std::pair<u64, std::string>> names; std::map<int, std::string> snames;
@@ -130,7 +130,7 @@ std::shared_ptr<OrderOp> order_submit(int dev, int sid, int& vid, const std::str
     auto o = std::make_shared<OrderOp>(); o->dev = dev; o->sid = sid; o->vid = vid; o->what = what; o->is_wait = is_wait; o->idx = ++s.ops; o->vc = s.host;
     bool first = true; for (auto& d : deps) { if (d) { join(o->vc, d->vc); if (!first) o->waits.push_back(d); if (opt.order > 1) o->dep_idx.push_back(d->idx); } first = false; }
     if (o->vc.size() <= (size_t)vid) o->vc.resize(vid + 1);
-    o->seq = ++o->vc[vid]; s.last[vid] = o; s.nwait += is_wait;
+    o->seq = ++o->vc[vid]; s.last[vid] = o; s.open.insert(o); s.nwait += is_wait;
     if (opt.order > 1) { s.all.push_back(o); s.hostclk.push_back(s.host); }
     return o;
 }
@@ -153,9 +153,11 @@ void order_done(const std::shared_ptr<OrderOp>& o) {
     }
     // An operation that every later one is ordered after (stream order or host synchronisation) is not needed any more.
     std::vector<u64> low; bool any = false;
-    if (opt.order > 1) low = s.host;
-    else for (auto& t : s.last) { if (!t) continue; std::vector<u64> v = t->vc; join(v, s.host); if (!any) { low = v; any = true; } else { low.resize(std::max(low.size(), v.size())); v.resize(low.size()); for (size_t i = 0; i < low.size(); i++) low[i] = std::min(low[i], v[i]); } }
-    s.hist.erase(std::remove_if(s.hist.begin(), s.hist.end(), [&](const std::shared_ptr<OrderOp>& p) { return before(*p, low) && !(opt.order > 1 && p->seq > s.host[p->vid]); }), s.hist.end());
+    auto meet = [&](std::vector<u64> v) { if (!any) { low = std::move(v); any = true; return; } low.resize(std::max(low.size(), v.size())); v.resize(low.size()); for (size_t i = 0; i < low.size(); i++) low[i] = std::min(low[i], v[i]); };
+    if (opt.order > 1) meet(s.host);
+    else for (auto& t : s.last) { if (!t) continue; std::vector<u64> v = t->vc; join(v, s.host); meet(std::move(v)); }
+    s.open.erase(o); for (auto& t : s.open) meet(t->vc);     // submitted before the host waited, not finished yet: knows nothing of that wait
+    s.hist.erase(std::remove_if(s.hist.begin(), s.hist.end(), [&](const std::shared_ptr<OrderOp>& p) { return before(*p, low); }), s.hist.end());
     l.unlock();
     for (auto& m : msgs) report(1, "%s", m.c_str());
 }
