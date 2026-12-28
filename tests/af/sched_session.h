@@ -589,6 +589,34 @@ static void disk_eight_slots() {
     CHECK(s.restores == 8, "%llu read", (unsigned long long)s.restores);
 }
 
+// Eight long prefixes come from a slow disk one after the other. All of that takes longer than AF_SESSION_RESTORE_MS, no single one does.
+static void disk_queue() {
+    first_life("-disk_first_eight");
+    auto t = eight_talks();
+    std::vector<int> had;
+    for (int i = 0; i < 8; ++i) { had.push_back(static_cast<int>(t[i].prompt.size())); t[i].next(2850 + i, 100); }
+    std::atomic<bool> slow{false};
+    toy_on_disk = [&](bool write, int r, const std::string& path) {
+        if (slow && !write && r == 0 && path.find("/ckpt/") != std::string::npos) usleep(40000);
+        return 0;
+    };
+    Bench b(8);
+    b.start();
+    wait_ready(b);
+    slow = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    turn(b, t, true);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    b.finish();
+    close_disk(b);
+    std::printf("  %.1f s\n", s);
+    for (int i = 0; i < 8; ++i) {
+        b.expect(t[i].ask(), *t[i].r);
+        CHECK(t[i].r->st.cached_tokens >= had[i], "conversation %d found %d of %d tokens", i, t[i].r->st.cached_tokens, had[i]);
+    }
+    CHECK(s > 0.8, "the disk was not slow enough for this test: %.1f s", s);
+}
+
 // Everything at once in a pool that is too small: persists, restores, evictions, clients that leave, a slow disk that sometimes fails.
 static void disk_soak() {
     Bench b(getenv("TOY_SLOTS") ? atoi(getenv("TOY_SLOTS")) : 4);
