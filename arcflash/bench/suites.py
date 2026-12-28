@@ -81,7 +81,7 @@ CHECKS = ("exact", "needle", "score", "agree", "sampled", "long", "crosstalk", "
 COMMANDS = ("score", "agree", "sampled", "paused")     # need the socket commands of ArcFlash
 # What has to be tested before a knob that can change tokens is called good, by class and for knobs that need more than their class
 QUALITY = {"PREFILL_NUM": ("score", "needle"), "DECODE_NUM": ("agree",)}
-QUALITY_OF = {"AF_PREFILL_YIELD": ("paused",), "AF_PF_CURSOR_TP2": ("paused",), "AF_PF_QUANTUM_FRAC": ("paused",)}
+QUALITY_OF = {"AF_PREFILL_YIELD": ("paused",), "AF_PF_CURSOR_TP2": ("paused",), "AF_PF_QUANTUM_FRAC": ("paused",), "AF_PF_PACK": ("agree", "crosstalk")}
 SETS = {     # names for several suites
     "quick": ["prefill 32768x2 131072x1", "decode c1x2 c4x1 c8x1"],
     "checks": ["exact 100 2048 2049 16385 32801 repeat turns", "needle 32768"],
