@@ -2,6 +2,7 @@
 
   prefill   cold prompt, one token of reply          prefill 16384x3 32768x3 65536x2 131072x2 131105x1 262144x1
   decode    N clients, 512 tokens each, prose        decode c1x3 c4x2 c8x1
+            c1+program, c4+program: 512 tokens of source code from generated programming tasks with sample data
             c4@65536: each client's prompt is that long, all but its last 256 tokens are the same for all clients
             c8+direct: the requests as the HTTP server sends them for an answer without thinking, with the hint that the last two tokens of the
             prompt are not worth storing. c8+short: the same with prompts of 200 tokens. c8+system: a system prompt of about 600 tokens in front,
@@ -93,8 +94,8 @@ MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("user_tok_s", "higher"), 
         "fanout": [("median_ttft_ms", "lower"), ("computed", "lower")], "sessions": [("worst_ttft_ms", "lower"), ("computed", "lower")]}
 # decode: these count only while all clients write. A window shorter than this share of a reply says nothing
 COMMON_RATE, WINDOW = ("tok_s", "gap_p95_ms"), 0.25
-# decode: (tokens of a prompt, tokens of its reply) by kind. The kinds are about the start, so their replies are shorter
-ASKS = {"": (1000, 512), "direct": (1000, 256), "short": (200, 128), "system": (1000, 256)}
+# decode: (tokens of a prompt, tokens of its reply) by kind. Startup cases use shorter replies.
+ASKS = {"": (1000, 512), "program": (1024, 512), "direct": (1000, 256), "short": (200, 128), "system": (1000, 256)}
 SYSTEM = 600
 
 PREFIX, TAIL = 14848, 1000
@@ -214,7 +215,7 @@ def decode(n: int, reps: int, context=0, kind="") -> Case:
                         "ttft_ms": stats.median([s.ttft_ms for s in ss]), "last_ttft_ms": max(s.ttft_ms for s in ss),
                         "accept_pct": 100 * m["accepted"] / m["drafted"] if m["drafted"] else 0.0}
         return [r]
-    chat = {"kind": "chat", "tokens": size}
+    chat = {"kind": "program" if kind == "program" else "chat", "tokens": size}
     if context:
         chat = {"kind": "piece", "tokens": 256}
     if kind == "system":
