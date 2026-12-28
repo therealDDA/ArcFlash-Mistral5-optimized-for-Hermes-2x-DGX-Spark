@@ -1,4 +1,5 @@
 // Modified for ArcFlash (2026), see NOTICE.
+#include "af_knobs.h"
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
@@ -1825,7 +1826,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                     cleanup_staging(); return false;
                 }
             }
-            if (is_fitq2 && tp == 4 && D == 5632) {
+            if (is_fitq2 && (tp == 4 || (tp == 2 && af(AF_TP2_SEQ_TRUNK) != 0)) && D == 5632) {   // [AF:SEQ_TRUNK] [/AF]
                 // Round 20 Bet 1: Load full rank-grouped w_decay_beta_full [160, 5632] BF16 (+54.1 MB net)
                 // and view rank-sharded w_decay_beta [40, 5632] directly inside it (0-copy, decode bit-identical!).
                 std::vector<LinearPiece> db_full_pieces;

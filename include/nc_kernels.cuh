@@ -1,4 +1,5 @@
 #pragma once
+// Modified for ArcFlash (2026), see NOTICE.
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -376,6 +377,21 @@ void launch_fitq_ffn_pair(
     cudaStream_t stream,
     void* optc_scratch = nullptr,
     size_t optc_scratch_bytes = 0);
+
+// [AF:SEQ_TRUNK] Prefill FFN pair on rows that already hold the A8 set of W1 (codes [M, K], scales [M, K / 128], sums [M]).
+void launch_fitq_ffn_pair_a8_prefill(
+    const uint32_t* aq,
+    const float* asc,
+    const float* asum,
+    const LinearWeight& W1,
+    const LinearWeight& W2,
+    __nv_bfloat16* Y,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream,
+    void* optc_scratch = nullptr,
+    size_t optc_scratch_bytes = 0);
+// [/AF]
 
 // Round 17: Expose stream workspace A8 buffers + pre-quantized FFN pair launcher for fused AR+Wide+RMSNorm->A8!
 void get_fitq_a8_buffers(

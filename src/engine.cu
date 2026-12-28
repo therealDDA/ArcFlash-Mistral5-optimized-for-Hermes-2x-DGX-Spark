@@ -886,6 +886,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         rt_eff.enable_sharded_lm_head = want_shard && tp_.rdma_active();
     }
 
+    if (!seq_configure(rt)) return false;   // [AF:SEQ_TRUNK] [/AF]
     if (!load_nemochonk_weights(rt_eff, weights_, main_stream_)) {
         return false;
     }
@@ -1185,6 +1186,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     // [AF:AF_KV_SPLIT]
     if (!kvs_attach(reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES, kvs_scratch_need())) return false;
     // [/AF]
+    if (!seq_attach()) return false;        // [AF:SEQ_TRUNK] [/AF]
     prepare_prefill_dense_weights();
     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
 
@@ -2977,6 +2979,15 @@ void NemoChonkEngine::forward_trunk_range(
         ? ((v5_seq_override & 1) != 0 && seq_prefill_eligible)
         : (env_v5_seq_prefill && env_v5_owner_moe && seq_prefill_eligible);
 
+    // [AF:SEQ_TRUNK] rank 0 decides, bit 16 of the header carries the decision to rank 1
+    const bool seq_tp2_ok  = !rdma_fused_single_pre &&
+        seq_takes_chunk(T, (start_block == 0) && (end_block == n_blocks), record_spec_snapshots, wide_buf, out_final_hidden);
+    const bool use_seq_tp2 = (v5_seq_override >= 0) ? ((v5_seq_override & 2) != 0) : seq_tp2_ok;
+    if (use_seq_tp2 && !seq_tp2_ok) {
+        std::fprintf(stderr, "[seq-trunk] rank %d cannot take the chunk of %d rows that rank 0 started, stopping.\n", tp_.rank(), T);
+        std::abort();
+    }   // [/AF]
+
     const bool has_mm = (d_img_embed_idx != nullptr && d_image_embeds != nullptr);
     if (tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
@@ -2988,7 +2999,8 @@ void NemoChonkEngine::forward_trunk_range(
         hdr.e  = ((wide_buf == scratch_.cursor_wide_streams) ? 1 : 0) |
                  (record_spec_snapshots ? 2 : 0) |
                  (has_mm ? 4 : 0) |
-                 (use_seq_prefill ? 8 : 0);
+                 (use_seq_prefill ? 8 : 0) |
+                 (use_seq_tp2 ? 16 : 0);   // [AF:SEQ_TRUNK] [/AF]
         int32_t cur_pos_wire = st.cur_pos;
         hdr.payload_bytes = sizeof(cur_pos_wire);
         tp_.send_cmd(hdr, &cur_pos_wire);
@@ -3135,7 +3147,8 @@ void NemoChonkEngine::forward_trunk_range(
     }();
     const bool pipe_sub3 = env_fitq2_sub3 && (tp_.world() == 4) && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
 
-    for (int bi = start_block; bi < end_block; ++bi) {
+    if (use_seq_tp2) run_seq_trunk(T, wide_buf, out_final_hidden, slot_idx);         // [AF:SEQ_TRUNK] all blocks at once
+    for (int bi = use_seq_tp2 ? end_block : start_block; bi < end_block; ++bi) {     // [/AF]
         const auto& blk = weights_.blocks[bi];
         bool is_moe = (blk.spec.ffn == FfnType::MOE);
         // P0.4: Collective topology MUST be purely deterministic across all TP ranks (independent of rank-local cuBLASLt plan state!).
@@ -16428,7 +16441,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 bool use_cursor = (hdr.e & 1) != 0;
                 bool rec_spec   = (hdr.e & 2) != 0;
                 bool has_mm     = (hdr.e & 4) != 0;
-                int  v5_seq_ov  = (hdr.e & 8) ? 1 : 0;
+                int  v5_seq_ov  = ((hdr.e & 8) ? 1 : 0) | ((hdr.e & 16) ? 2 : 0);   // [AF:SEQ_TRUNK] [/AF]
                 if (payload.size() >= sizeof(int32_t) && s >= 0 && s < static_cast<int>(slots_.size())) {
                     int32_t cur_pos_wire = 0;
                     std::memcpy(&cur_pos_wire, payload.data(), sizeof(cur_pos_wire));

@@ -162,7 +162,10 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     cudaStream_t stream,
     size_t split_after_pairs = 0,
     cudaEvent_t split_event = nullptr,
-    __nv_bfloat16* out1_owned = nullptr);   // Round 20 Bet 2a: optional compact owner copy of out1_normed
+    __nv_bfloat16* out1_owned = nullptr,    // Round 20 Bet 2a: optional compact owner copy of out1_normed
+    int train_pairs = 0,                    // [AF:SEQ_PART] event i of train_evs[0..n_train) fires when rows
+    cudaEvent_t* train_evs = nullptr,       //   [0, min(T, (i + 1) * train_pairs * 256 * world)) of all outputs are done;
+    int n_train = 0);                       //   all n_train events are always recorded
 
 // Round 20 Bet 1: Fused RS + WideResidual + Dual RMSNorm + bit-exact FITQ2 A8 rot-quant + A8 Row AG
 //   - Cuts AG wire by 48.3% (5,824 B/row vs 11,264 B/row BF16) and eliminates receiver fitq_rot_quant_a8_decode!
@@ -188,7 +191,10 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     int T, int D, int num_streams, float eps,
     cudaStream_t stream,
     size_t split_after_pairs = 0,
-    cudaEvent_t split_event = nullptr);
+    cudaEvent_t split_event = nullptr,
+    int train_pairs = 0,                    // [AF:SEQ_PART] see launch_rdma_allreduce_bf16_rs_ag_wide
+    cudaEvent_t* train_evs = nullptr,
+    int n_train = 0);
 
 // Round 20 Bet 1: Tiny AllGather of owner-computed rank-grouped `w_decay_beta_full` ([N_owned_padded, 4*db_local])
 //   scatters each rank's `[rank*db_local .. (rank+1)*db_local)` slice directly into `db_out[global_t, db_local]`!
@@ -264,7 +270,8 @@ void launch_wide_write_read1_owned(
     __nv_bfloat16* out1_owned,              // [N_owned_padded, D]
     int T, int D, int num_streams, float eps,
     int rank, int n_full_macros, int q_tail,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int world = 4);                         // [AF:SEQ_PART] ranks that share the rows (af_seq_part.h)
 
 // Round 23 Bet 2: Local WideResidual write + Dual Read RMSNorm on compact owner rows (pre-QP_SMQA GDP owner-wo!)
 //   Writes BOTH out1_owned (next SMQA normed_a_owned) and out2_owned (next MoE normed_b_owned), zeroing padded tail rows.
@@ -282,7 +289,8 @@ void launch_wide_write_dual_read_owned(
     __nv_bfloat16* out2_owned,              // [N_owned_padded, D] (nullable)
     int T, int D, int num_streams, float eps,
     int rank, int n_full_macros, int q_tail,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int world = 4);                         // [AF:SEQ_PART] ranks that share the rows (af_seq_part.h)
 
 // Round 23 Bet 5 + R24 Bet 5: Pure local owned wide write (no read, no RDMA; optional FP32 in_owned + in_owned_b)
 void launch_wide_write_only_owned(
@@ -294,7 +302,8 @@ void launch_wide_write_only_owned(
     int T, int D, int num_streams,
     int rank, int n_full_macros, int q_tail,
     cudaStream_t stream,
-    const __nv_bfloat16* in_owned_b = nullptr);
+    const __nv_bfloat16* in_owned_b = nullptr,
+    int world = 4);                         // [AF:SEQ_PART]
 
 // Round 23 Bet 2: Single-shot dual-rail RDMA_OP_RS All-to-All for pre-QP_SMQA GDP Owner-wo (K_loc=640 -> K_full=2560).
 //   Fuses gdp_gated_rmsnorm(head_dim=64) + wo.sign_in + WHT-128 + A8 quant (672 B/row) and shuffles heads -> owner rows!

@@ -1,0 +1,123 @@
+// Engine side of the two-rank sequence-parallel prefill trunk (AF_TP2_SEQ_TRUNK): both ranks compare their settings before the
+// weights are loaded, the trunk borrows the prefill scratch, and forward_trunk_range hands whole-model chunks to it.
+#include "af_knobs.h"
+#include "nc_engine.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace nc {
+namespace {
+
+// Sends `mine` to the other of two ranks and receives its counterpart.
+bool swap_with_peer(TpCommunicator& tp, const SeqTrunkWire& mine, SeqTrunkWire& peer) {
+    return tp.is_master() ? (tp.recv_from_worker(1, &peer, sizeof(peer)) && tp.send_to_worker(1, &mine, sizeof(mine)))
+                          : (tp.send_to_master(&mine, sizeof(mine)) && tp.recv_from_master(&peer, sizeof(peer)));
+}
+
+bool refuse(const std::string& why) {
+    std::fprintf(stderr, "[seq-trunk] Refusing to start: %s.\n", why.c_str());
+    std::fflush(stderr);
+    return false;
+}
+
+} // namespace
+
+// Runs before the weights are loaded, because AF_TP2_SEQ_TRUNK changes what the loader keeps. Always compared between two
+// ranks, also with the trunk off: a rank that got other settings would enter other collectives and both would hang.
+bool NemoChonkEngine::seq_configure(const RuntimeConfig& rt) {
+    seq_wire_              = SeqTrunkWire{};
+    seq_wire_.enabled      = static_cast<int32_t>(af(AF_TP2_SEQ_TRUNK));
+    seq_wire_.stripe_pairs = static_cast<int32_t>(af(AF_TP2_SEQ_STRIPE_PAIRS));
+    seq_wire_.unit_stripes = static_cast<int32_t>(af(AF_TP2_SEQ_UNIT_STRIPES));
+    seq_wire_.max_batch    = rt.max_batch_tokens;
+    if (!tp_.active() || tp_.world() != SEQ_TRUNK_WORLD) {
+        return seq_wire_.enabled == 0 || refuse("AF_TP2_SEQ_TRUNK=1 needs two ranks");
+    }
+    SeqTrunkWire peer;
+    if (!swap_with_peer(tp_, seq_wire_, peer)) return refuse("no settings received from the other rank");
+    if (const std::string diff = seq_first_difference(seq_wire_, peer); !diff.empty()) return refuse(diff + " differs between the two ranks");
+    if (const std::string why = seq_batch_refusal(rt.max_batch_tokens, seq_wire_.enabled != 0); !why.empty()) return refuse(why);
+    return true;
+}
+
+// Runs after allocate_scratchpads.
+bool NemoChonkEngine::seq_attach() {
+    if (seq_wire_.enabled == 0) return true;
+    const auto& cfg = weights_.cfg;
+    const int   tp  = tp_.world();
+    const size_t B  = static_cast<size_t>(weights_.rt.max_batch_tokens);
+
+    SeqTrunkBufs b;
+    b.max_batch          = weights_.rt.max_batch_tokens;
+    b.normed_a           = scratch_.normed_a;
+    b.normed_b           = scratch_.normed_b;
+    b.mixer_out          = scratch_.mixer_out;
+    b.shared_out         = scratch_.shared_out;
+    b.gdp_qkv_gate       = scratch_.gdp_qkv_gate;
+    b.gdp_dec_beta       = scratch_.gdp_dec_beta;
+    b.gdp_norm_out       = scratch_.gdp_norm_out;
+    b.gdp_norm_out_bytes = B * static_cast<size_t>(cfg.local_gdp_out_dim(tp)) * sizeof(__nv_bfloat16);
+    b.smqa_qkv           = scratch_.smqa_qkv;
+    b.idx_kw_raw         = scratch_.idx_kw_raw;
+    b.router_logits      = scratch_.moe_router_logits;
+    b.topk_ids           = scratch_.moe_topk_ids;
+    b.topk_weights       = scratch_.moe_topk_weights;
+    b.latent_in          = scratch_.moe_latent_in;
+    b.latent_o           = scratch_.moe_latent_o;
+    b.latent_n           = scratch_.moe_latent_n;
+    b.moe_inter          = scratch_.moe_inter;
+    b.moe_inter_bytes    = B * static_cast<size_t>(cfg.moe_top_k) * static_cast<size_t>(cfg.local_moe_expert_hidden(tp));
+    b.moe_accum_f32      = scratch_.moe_accum_f32;
+    b.moe_x_grouped      = scratch_.moe_x_grouped;
+    b.moe_o_grouped      = scratch_.moe_o_grouped;
+    b.moe_gather_idx     = scratch_.moe_gather_idx;
+    b.moe_gather_wt      = scratch_.moe_gather_wt;
+    b.w_dequant          = scratch_.w_dequant;
+    b.w_dequant_bytes    = scratch_.w_dequant_bytes;
+
+    std::string why;
+    if (!tp_.rdma_active() || rdma_stream_ == nullptr || moe_stream_ == nullptr) why = "the RDMA mesh is not active";
+    else if (dense_prefill_mx8_mask_ != 0) why = "NC_DENSE_PREFILL_MX8 is on";
+    else why = SeqTrunk::refusal(weights_, b, tp);
+    if (!why.empty()) std::fprintf(stderr, "[seq-trunk] AF_TP2_SEQ_TRUNK=1 cannot be used on rank %d: %s.\n", tp_.rank(), why.c_str());
+
+    seq_wire_.usable = why.empty() ? 1 : 0;
+    seq_wire_.blocks = static_cast<int32_t>(weights_.blocks.size());
+    SeqTrunkWire peer;
+    if (!swap_with_peer(tp_, seq_wire_, peer)) return refuse("no answer from the other rank");
+    if (const std::string diff = seq_first_difference(seq_wire_, peer); !diff.empty()) return refuse(diff + " differs between the two ranks");
+    if (seq_wire_.usable == 0) return refuse("AF_TP2_SEQ_TRUNK=1 does not fit this model, build or configuration, set it to 0");
+
+    seq_trunk_.init(weights_, b, seq_wire_.stripe_pairs, seq_wire_.unit_stripes);
+    prefill_numeric_mode_tag_ |= SEQ_MODE_TAG;
+    std::printf("[seq-trunk] Two-rank sequence-parallel prefill on for chunks of %d to %d rows (stripes of %d rows, units of %d stripes).\n",
+                SEQ_MIN_ROWS, b.max_batch, seq_wire_.stripe_pairs * SEQ_PAIR_ROWS, seq_wire_.unit_stripes);
+    std::fflush(stdout);
+    return true;
+}
+
+// Rank 0 decides per chunk and tells rank 1 in the FORWARD_TRUNK_RANGE header.
+bool NemoChonkEngine::seq_takes_chunk(int T, bool whole_model, bool spec_snapshots, const __nv_bfloat16* wide_buf, const __nv_bfloat16* out_final_hidden) const {
+    return seq_trunk_.ready() && whole_model && !spec_snapshots && T >= SEQ_MIN_ROWS && T <= seq_wire_.max_batch &&
+           wide_buf == scratch_.wide_streams && out_final_hidden != nullptr;
+}
+
+void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat16* out_final_hidden, int slot_idx) {
+    auto& st = slots_[slot_idx];
+    seq_trunk_.run(
+        weights_, tp_.rdma_dev(), SeqTrunkStreams{main_stream_, moe_stream_, rdma_stream_}, lt_handle_, T, wide_buf, out_final_hidden,
+        [&](int bi, const __nv_bfloat16* normed, int rows, __nv_bfloat16* out, bool precomputed) {
+            const auto& blk = weights_.blocks[bi];
+            if (blk.spec.mixer == MixerType::GDP) {
+                run_gdp_layer(blk.gdp, blk.spec.gdp_idx, normed, rows, /*record_spec_snapshots=*/false, out, slot_idx,
+                              /*defer_allreduce=*/true, precomputed);
+            } else {
+                run_sparse_mqa_layer(blk.smqa, blk.spec.smqa_idx, normed, rows, st.cur_pos, out, slot_idx,
+                                     /*defer_allreduce=*/true, precomputed);
+            }
+        },
+        [&](__nv_bfloat16* buf, size_t count, cudaStream_t stream) { tp_.allreduce_bf16_inplace(buf, count, stream, /*profile_ar=*/false); });
+}
+
+} // namespace nc
