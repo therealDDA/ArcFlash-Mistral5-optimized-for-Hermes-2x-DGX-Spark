@@ -954,7 +954,7 @@ void SessionTier::follow_plan(const JobPtr& j) {
 
 // Writes and names all files of a checkpoint and lists them in this rank's manifest. Leaves nothing behind on failure.
 TierErr SessionTier::write_files(const JobPtr& j, CkptMeta& c, std::vector<SegMeta>& fresh, uint32_t n_spans) {
-    constexpr auto W = TierGpu::WRITE;
+    static constexpr auto W = TierGpu::WRITE;
     const SessShape& shape = cfg_.shape;
     const size_t stride = shape.stride();
     std::vector<std::shared_ptr<OutFile>> files;
