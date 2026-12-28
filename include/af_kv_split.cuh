@@ -79,6 +79,14 @@ void launch_kvs_check_tables(const KvsDevice& d, int layer, const KvsLanes& lane
 //     kvs_wait_open_collective() before its first exchange on main_stream_.
 //   - KVS_QP_DECODE_READY = true lifts the startup refusal and the aborts at the top of both emitters.
 
+// For other paths that call run_sparse_mqa_layer:
+//   - The gather runs in line on main_stream_, so no collective may be open on another stream at that moment. A path whose collectives all
+//     run on rdma_stream_ and may still be open calls kvs_gather_on_rdma_stream() with the arguments of the layer right before it. The
+//     sequence parallel trunk needs this: the shortcut all-gather of the attention block is open while its mixer runs.
+//   - A path with a collective open on moe_stream_ sets KvsState::open_ev to an event behind its last kernel instead.
+//   - A scratch arena calls kvs_use_caller_scratch() before the pool is allocated and passes its buffer to kvs_attach(). AF_KV_SPLIT_SCRATCH
+//     = moe must not reach an arena, because the history would then lie in a buffer that the arena counts as free.
+
 // State of the split inside the engine
 struct KvsState {
     bool        on = false;

@@ -296,6 +296,12 @@ bool NemoChonkEngine::kvs_configure(const RuntimeConfig& rt) {
     return true;
 }
 
+void NemoChonkEngine::kvs_use_caller_scratch() {
+    if (!kvs_.on) return;
+    kvs_.cfg.scratch = KVS_SCRATCH_BOUND;
+    kv_pool_.scratch_pages = 0;
+}
+
 size_t NemoChonkEngine::kvs_scratch_need() const {
     return kvs_.on ? kvs_scratch_bytes(kvs_.cfg.scratch_pages(), KV_PAGE_BYTES, INDEXER_PAGE_BYTES) : 0;
 }
@@ -384,7 +390,11 @@ void NemoChonkEngine::kvs_gather(int layer, const KvsLanes& ln, const int* slots
 }
 
 void NemoChonkEngine::kvs_prelaunch(int layer, int slot, int start, int rows) {
-    if (!kvs_.on || !kvs_.cfg.prelaunch || rdma_stream_ == nullptr || start <= 0) return;
+    if (kvs_.on && kvs_.cfg.prelaunch) kvs_gather_on_rdma_stream(layer, slot, start, rows);
+}
+
+void NemoChonkEngine::kvs_gather_on_rdma_stream(int layer, int slot, int start, int rows) {
+    if (!kvs_.on || rdma_stream_ == nullptr || start <= 0) return;
     if (kvs_.ready_layer >= 0) kvs_fatal(tp_.rank(), "a gather was started twice (layer, slot)", kvs_.ready_layer, kvs_.ready_slot);
     KvsLanes ln;
     ln.add(kv_pool_.slot_bundles_dev(slot), start, rows);

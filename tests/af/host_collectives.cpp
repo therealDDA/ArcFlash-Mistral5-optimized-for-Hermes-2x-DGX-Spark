@@ -129,6 +129,13 @@ void launch_rdma_allreduce_bf16_rs_ag(const Ch& ch, const __nv_bfloat16* in, __n
     on_stream(s, [=] { rs_ag(ch, in, out, n); });
     for (cudaEvent_t e : {split, early}) if (e != nullptr) cudaEventRecord(e, s);
 }
+// The same call with the event list of AF_AR_TRAIN (stream trunk). nc_rdma.h declares one of the two, the other is never called.
+void launch_rdma_allreduce_bf16_rs_ag(const Ch& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n, cudaStream_t s, size_t, size_t,
+                                      cudaEvent_t split, size_t, cudaEvent_t early, const size_t*, const cudaEvent_t* train, int n_train) {
+    on_stream(s, [=] { rs_ag(ch, in, out, n); });
+    for (cudaEvent_t e : {split, early}) if (e != nullptr) cudaEventRecord(e, s);
+    for (int i = 0; train != nullptr && i < n_train; ++i) cudaEventRecord(train[i], s);
+}
 void launch_rdma_broadcast_bytes(const Ch& ch, void* buf, size_t n, cudaStream_t st) {
     on_stream(st, [=] {
         for (size_t o = 0; o < n; o += ch.cap) {

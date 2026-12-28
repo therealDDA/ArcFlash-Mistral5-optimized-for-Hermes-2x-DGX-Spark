@@ -379,6 +379,7 @@ __global__ void bug_diverge2(uint32_t* o) {        // the translator relies on t
 __global__ void bug_deadlock(uint32_t* o) { if (threadIdx.x < 16) __syncthreads(); else __syncwarp(~0u); o[threadIdx.x] = 1; }
 __global__ void ok_fill(uint32_t* o, uint32_t v) { o[blockIdx.x * blockDim.x + threadIdx.x] = v; }
 __global__ void ok_copy(const uint32_t* a, uint32_t* o) { int i = blockIdx.x * blockDim.x + threadIdx.x; o[i] = a[i]; }
+__global__ void ok_fadd(float* o, const float* v) { int k = blockIdx.x * 32 + threadIdx.x; atomicAdd(&o[k * 7 & 7], v[k]); }
 __global__ void ok_dyn(uint32_t* o) { extern __shared__ uint32_t s[]; s[threadIdx.x] = 1; __syncthreads(); o[threadIdx.x] = s[threadIdx.x]; }
 
 static void order_case(bool wait, bool sync) {
@@ -389,6 +390,11 @@ static void order_case(bool wait, bool sync) {
     ok_copy<<<8, 32, 0, b>>>(x, y);
 }
 
+static int fadd_case() {                            // 2 launches of 64 blocks: is each sum the exact one, rounded once?
+    std::vector<float> h(8, 0.37f), r(8), v(2048); for (int i = 0; i < 2048; i++) v[i] = (float)((i * 7919 % 4093 - 2000) * (i % 5 ? 1.7e-3 : 3.1e-9)); float *d = up(h), *x = up(v); int bad = 0;
+    for (int n = 0; n < 2; n++) { ok_fadd<<<64, 32>>>(d, x); std::vector<long double> e(h.begin(), h.end()); for (int i = 0; i < 2048; i++) e[i * 7 & 7] += v[i]; for (int i = 0; i < 8; i++) h[i] = (float)e[i]; }
+    CK(cudaMemcpy(r.data(), d, 32, cudaMemcpyDeviceToHost)); for (int i = 0; i < 8; i++) bad += r[i] != h[i]; std::printf(bad ? "%d sums rounded in between\n" : "all sums exact\n", bad); return 97;
+}
 struct Case { const char* name; const char* env; const char* expect; std::function<int()> run; };
 static std::vector<Case> cases() {
     auto buf = [] { return up(std::vector<uint32_t>(256, 0)); };
@@ -437,6 +443,10 @@ static std::vector<Case> cases() {
         {"order checker, host waits for one stream while the other is still pending", "EMU_ORDER=1 EMU_STREAMS=lazy", "no order between ok_fill", [=] {
              cudaStream_t s[3]; auto *x = buf(), *y = buf(), *z = buf(); CK(cudaDeviceSynchronize()); for (auto& t : s) CK(cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking));
              ok_fill<<<1, 32, 0, s[0]>>>(x, 7); ok_copy<<<1, 32, 0, s[1]>>>(x, y); ok_fill<<<1, 32, 0, s[2]>>>(z, 1); CK(cudaStreamSynchronize(s[0])); CK(cudaStreamSynchronize(s[2])); return 0; }},
+        {"float sums, every add rounds", "", "sums rounded in between", [=] { return fadd_case(); }},
+        {"float sums do not depend on the order", "EMU_FADD=exact", "all sums exact", [=] { return fadd_case(); }},
+        {"float sums do not depend on the order, reversed", "EMU_FADD=exact EMU_CTA_ORDER=rev EMU_THREAD_ORDER=rev", "all sums exact", [=] { return fadd_case(); }},
+        {"float sums do not depend on the order, random", "EMU_FADD=exact EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand", "all sums exact", [=] { return fadd_case(); }},
         {"order checker explains the event wait", "EMU_ORDER=2", "1 of 1 needed", [=] { order_case(true, false); return 97; }},
         {"disjoint halves need no order", "EMU_ORDER=1", " 0 unordered pairs", [=] {
              cudaStream_t s[2]; auto* x = buf(); CK(cudaDeviceSynchronize()); for (int i = 0; i < 2; i++) { CK(cudaStreamCreateWithFlags(&s[i], cudaStreamNonBlocking)); ok_fill<<<4, 32, 0, s[i]>>>(x + 128 * i, 7); } return 97; }},

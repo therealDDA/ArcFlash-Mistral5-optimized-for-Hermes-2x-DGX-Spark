@@ -134,7 +134,7 @@ sw_check_all() {
   done
   [[ -z "$AF_OTHER_NAME" || ( "$AF_OTHER_NAME" =~ ^[a-z0-9][a-z0-9._-]*$ && ! "$AF_OTHER_NAME" =~ ^(mistral|status|nothing)$ ) ]] ||
     af_check FAIL settings "AF_OTHER_NAME=$AF_OTHER_NAME cannot be used as a name here"
-  for n in AF_OTHER_START AF_OTHER_STOP AF_OTHER_HOLD AF_OTHER_RELEASE; do
+  for n in AF_OTHER_START AF_OTHER_STOP AF_OTHER_HOLD AF_OTHER_RELEASE AF_OTHER_BUSY AF_OTHER_CHECK; do
     why="$(bash -n -c "${!n}" 2>&1)" || af_check FAIL settings "$n is no valid command: $(tail -n 1 <<< "$why")"
   done
   if [[ ! "$AF_OTHER_HEALTH" =~ ^http://[^/]+:([0-9]+)/ || "${BASH_REMATCH[1]}" != "$AF_PORT" ]]; then
@@ -294,8 +294,19 @@ sw_start() {
 }
 
 sw_ready() {      # MODEL SECONDS
-  local text
-  if text="$(sw_ask ready "$sw_url" "$(sw_health "$1")" "$(sw_id "$1")" "$2")"; then log "$text on port $AF_PORT"; return 0; fi
+  local text try
+  if text="$(sw_ask ready "$sw_url" "$(sw_health "$1")" "$(sw_id "$1")" "$2")"; then
+    log "$text on port $AF_PORT"
+    [[ "$1" == other && -n "$AF_OTHER_CHECK" ]] || return 0
+    for try in 1 2 3; do
+      if text="$(sw_hand 60 "$AF_OTHER_CHECK" 2>&1)"; then log "AF_OTHER_CHECK passed"; sw_put note=; return 0; fi
+      sleep "$sw_poll"
+    done
+    text="$AF_OTHER_NAME answers, but AF_OTHER_CHECK failed: $(tail -n 1 <<< "${text:-no output}" | cut -c1-200)"
+    warn "$text. It is left running"                    # a model that answers is not taken down for this
+    sw_put "note=$text"
+    return 0
+  fi
   sw_why "$(sw_name "$1") does not work on port $AF_PORT: $text"
 }
 
@@ -416,6 +427,7 @@ sw_status() {
       interrupted) result="INTERRUPTED while $(sw_get phase)" ;;
     esac
     echo "last swap   $(sw_get from) to $(sw_get to), $(sw_get started): $result"
+    [[ -z "$(sw_get note)" ]] || echo "WARN        $(sw_get note)"
     echo "log         $sw_log"
     if [[ "$up" != 1 && "$result" =~ ^(FAILED|INTERRUPTED) ]]; then
       printf '\nNO MODEL SERVES. Run these by hand on this machine:\n\n%s\n\n' "$(sw_by_hand)"
@@ -496,7 +508,7 @@ if [[ "$dry" == 1 ]]; then
 fi
 
 if [[ "$sw_busy_level" == FAIL ]] && why="$(sw_leave)"; then refuse "$why"; fi          # it may have started while we waited
-sw_put "from=$(sw_name "$sw_from")" "to=$(sw_name "$sw_to")" "started=$(af_now_iso)" result=running phase=holding reason= failed= ended= commands=
+sw_put "from=$(sw_name "$sw_from")" "to=$(sw_name "$sw_to")" "started=$(af_now_iso)" result=running phase=holding reason= failed= note= ended= commands=
 : > "$sw_log"
 setsid bash "$af_dir/swap.sh" --work "$sw_from $sw_to" >> "$sw_log" 2>&1 < /dev/null &
 pid=$!
