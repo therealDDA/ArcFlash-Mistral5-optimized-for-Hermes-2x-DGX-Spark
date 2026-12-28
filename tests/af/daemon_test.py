@@ -87,10 +87,10 @@ def last(s):
     return out
 
 
-def check(name, off_env, fn):
+def check(name, off_env, fn, on_env={}):
     global bad
-    for env, want in ((off_env, False), ({}, True)):
-        d = Daemon(TOY_SLOW_US=os.environ.get("SLOW", "0"), **env) if fn is not cancel else Daemon(TOY_SLOW_US="40000", **env)
+    for env, want in ((off_env, False), (on_env, True)):
+        d = Daemon(**{"TOY_SLOW_US": SLOW.get(fn, "0"), **env})
         try:
             ok, text = fn(d)
         finally:
@@ -123,6 +123,19 @@ def sigterm(d):
     return rc == 0 and all(told), f"exit status {rc}, clients told: {told}"
 
 
+def dead_peer(d):
+    """Work that never ends, as when rank 1 is gone: the process must not outlive its deadline."""
+    s = d.ask(words(7, 500))
+    time.sleep(0.5)
+    d.p.send_signal(signal.SIGTERM)
+    try:
+        rc = d.p.wait(8)
+    except subprocess.TimeoutExpired:
+        rc = "still running"
+    s.close()
+    return rc == 143, f"exit status {rc}"
+
+
 def cancel(d):
     prompt = words(4, 15000)
     t0 = time.time()
@@ -148,7 +161,9 @@ def big_request(d):
     return "error" in end, json.dumps(end)[:120]
 
 
+SLOW = {cancel: "40000", dead_peer: "100000000"}
 check("sigterm", {"AF_GRACEFUL_STOP": "0"}, sigterm)
+check("dead_peer", {"AF_STOP_SEC": "0"}, dead_peer, {"AF_STOP_SEC": "3"})
 check("cancel", {"AF_CANCEL_PROBE": "0"}, cancel)
 check("impossible", {"AF_ADMIT_PAGES": "0", "AF_KV_TXN": "0"}, impossible)
 for reader in ("0", "1"):

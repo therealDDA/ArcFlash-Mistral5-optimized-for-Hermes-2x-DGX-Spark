@@ -429,7 +429,17 @@ public:
         thread_ = std::thread([this, on_stop] {
             uint64_t v = 0;
             while (read(g_af_stop_fd, &v, sizeof(v)) < 0 && errno == EINTR) {}
-            if (!done_) on_stop();
+            if (done_) return;
+            on_stop();
+            // Rank 0 waits for ever in a collective when rank 1 has ended first
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(af(AF_STOP_SEC));
+            while (!done_) {
+                if (af(AF_STOP_SEC) > 0 && std::chrono::steady_clock::now() > end) {
+                    std::fprintf(stderr, "[daemon] Not stopped after %d s, ending the process\n", static_cast<int>(af(AF_STOP_SEC)));
+                    std::_Exit(128 + SIGTERM);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
         });
         struct sigaction sa {};
         sa.sa_handler = af_on_stop_signal;
