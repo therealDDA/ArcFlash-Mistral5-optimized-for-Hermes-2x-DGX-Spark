@@ -1,22 +1,25 @@
 // Times single layers of the Flash FITQ2 model on one GPU, with the shapes one of two ranks has and synthetic weights. No model files, no
 // second rank, no network. Every ArcFlash knob that changes a local kernel runs against the upstream path in the same process.
 //
-//   build/af/bench_layers [--only PART[,PART]] [--rows LIST] [--repeat N] [--max-gib N] [--quick] [--json FILE] [--budget SEC] [--list]
+//   build/af/bench_layers [--only PART[,PART]] [--rows LIST] [--repeat N] [--max-gib N] [--keep-gib N] [--quick] [--json FILE] [--budget SEC] [--list]
 //
 //   --only     bandwidth, experts, ffn, trunk, gdp, smqa, dsa, lmhead (default: all)
 //   --rows     1 to 32 are decode batches, larger ones prefill chunks (default 1,2,4,8,16,32,1024,2048,4096,8192,16384)
 //   --repeat   samples of each arm, at least 5 (default 10)     --max-gib  limit for GPU memory of this process (default 40)
+//   --keep-gib memory of the machine that always stays free where CPU and GPU share it (default 8)
 //   --quick    fewer rows, widths and variants, and no new case after 95 s     --json  one JSON object per line, - for stdout
 //   --tiny     toy shapes, only to prove on the CPU emulator that everything runs: tools/gpuemu/run.sh -t tests/af/bench_layers.cu -- --tiny
-//   --wrong    adds a variant that is wrong on purpose. The run has to print WRONG and to end with exit code 1
+//   --wrong    adds a variant that is wrong on purpose, and one whose control varies now and then. The run has to print WRONG for the first
+//              one only, to count one variant without a verdict and to end with exit code 1
 //
 // Method. A sample is the time between two GPU events around the launch calls of the engine. A read of 96 MiB runs before it, which
 // empties the L2 cache and keeps the GPU busy until everything is queued. Decode batches run as a captured graph, as in the engine.
 // Each arm runs warm first, then control and variant alternate A B B A. `spread` is the distance from the 10th to the 90th percentile
 // of the samples, the larger one of both arms. A difference inside the spread is "not shown". Before the timing the outputs are compared:
-// control against control, then every variant against control. Some upstream kernels add floats in the order of their atomics. If
-// the control does not repeat its own bits, that is said, and it is no finding about the knob, unless the variant is off by more than
-// ten times as much ("control varies far LESS", which needs a look but does not fail the run).
+// control against control, then every variant against control. Some upstream kernels add floats in the order of their atomics, and only
+// now and then in another one. So before a difference counts as WRONG the control gets eight more runs to show that it varies too. Then
+// there is no verdict on the bits of the knob, the last line says how many variants that concerns. A variant that is off by more than ten
+// times as much as the control ("control varies far LESS") needs a look but does not fail the run.
 //
 // What this is not: weights, activations and routing are random, so top-k positions are spread over the whole history and expert skew is
 // an assumption (lognormal, sigma 1). The engine overlaps some of these layers on two streams and with RDMA, here each one runs alone.
@@ -56,7 +59,7 @@ struct Options {
     std::vector<std::string> only;
     std::vector<int> rows;
     int    repeat = 10;
-    double max_gib = 40.0, budget = 0.0;
+    double max_gib = 40.0, keep_gib = 8.0, budget = 0.0;
     bool   quick = false, tiny = false, wrong = false;
     std::string json;
 } g_opt;
@@ -85,7 +88,7 @@ cublasLtHandle_t   g_lt = nullptr;
 bool               g_emu = false;
 double             g_read_gbs = 0.0;
 FILE*              g_json = nullptr;
-int                g_wrong = 0, g_skipped = 0, g_cases = 0;
+int                g_wrong = 0, g_skipped = 0, g_cases = 0, g_unjudged = 0;
 std::chrono::steady_clock::time_point g_t0;
 double seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t0).count(); }
 
@@ -99,11 +102,14 @@ double seconds() { return std::chrono::duration<double>(std::chrono::steady_cloc
 
 // ---- memory ---------------------------------------------------------------------------------------------------------
 size_t g_used = 0, g_peak = 0;
+bool shared_memory() {
+    static const bool shared = [] { cudaDeviceProp p{}; NC_CUDA_CHECK(cudaGetDeviceProperties(&p, 0)); return p.integrated != 0; }();
+    return shared;
+}
 size_t free_bytes() {
     size_t fr = 0, tot = 0;
     NC_CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
-    static const bool shared = [] { cudaDeviceProp p{}; NC_CUDA_CHECK(cudaGetDeviceProperties(&p, 0)); return p.integrated != 0; }();
-    if (!shared) return fr;
+    if (!shared_memory()) return fr;
     // GB10 shares its memory with the CPU, and CUDA does not count the page cache as free although the kernel gives it back
     unsigned long long kib = 0;
     char line[128];
@@ -120,7 +126,10 @@ struct Pool {   // frees everything at the end of a part
         const size_t b = (std::max<size_t>(n * sizeof(T), 4) + 255) & ~size_t(255);
         if (g_used + b > static_cast<size_t>(g_opt.max_gib * 1073741824.0))
             die("%.2f GiB more would pass --max-gib %.1f (%.2f GiB in use). Use fewer --rows or parts", b / 1073741824.0, g_opt.max_gib, g_used / 1073741824.0);
-        if (free_bytes() < b + (1ULL << 30)) die("only %.2f GiB of memory are free, %.2f GiB needed", free_bytes() / 1073741824.0, b / 1073741824.0);
+        // A Spark that runs out of memory gives no CUDA error, it stops answering
+        const double keep = shared_memory() ? g_opt.keep_gib : 1.0;
+        if (free_bytes() < b + static_cast<size_t>(keep * 1073741824.0))
+            die("only %.2f GiB of memory are free, %.2f GiB needed and %.1f GiB must stay free (--keep-gib)", free_bytes() / 1073741824.0, b / 1073741824.0, keep);
         void* p = nullptr;
         NC_CUDA_CHECK(cudaMalloc(&p, b));
         all.push_back({p, b});
@@ -317,7 +326,7 @@ struct Case {
     std::vector<Output>  outs;
     std::vector<Variant> vars;
 };
-struct Record { std::string name, variant; int rows; double x, ms, control; };
+struct Record { std::string name, variant; int rows; double x, ms, control, noise; };       // control: median of the samples paired with ms, noise: spread in ms
 std::vector<Record> g_records;
 
 AfNum numerics(const Variant& v) {
@@ -345,7 +354,7 @@ void report(const std::string& part, const Case& c, const Variant* v, const std:
     std::printf("%-34s %6d  %-26s %10.4f %7.2f%% %9s  %-9s %7s  %s\n", c.name.c_str(), c.rows, v ? v->name.c_str() : "upstream", b, sp, rel, verdict,
                 rate, bits.c_str());
     std::fflush(stdout);
-    g_records.push_back({c.name, v ? v->name : "upstream", c.rows, c.x, b, a});
+    g_records.push_back({c.name, v ? v->name : "upstream", c.rows, c.x, b, a, sp * a / 100.0});
     if (!g_json) return;
     std::fprintf(g_json, "{\"type\":\"case\",\"emulated\":%s,\"part\":\"%s\",\"case\":\"%s\",\"rows\":%d,\"x\":%.0f,\"variant\":\"%s\",\"numerics\":\"%s\"",
                  g_emu ? "true" : "false", part.c_str(), c.name.c_str(), c.rows, c.x, v ? v->name.c_str() : "upstream", v ? class_name(numerics(*v)) : "");
@@ -394,14 +403,16 @@ void measure(const std::string& part, const Case& c) {
         NC_CUDA_CHECK(cudaStreamSynchronize(g_s));
     };
     struct Seen { uint64_t words = 0, order = 0; uint32_t rows = 0; double err = 0.0; };
+    auto differs = [](const Seen& s) { return s.words != 0 || s.rows != 0; };
     std::vector<Seen> seen(arms.size() + 1);
     {
         Pool m;
         std::vector<uint8_t*> ref;
         for (const auto& o : c.outs) ref.push_back(m.get<uint8_t>(o.bytes));
         Diff* d = m.get<Diff>(1);
-        auto look = [&](const Arm& a, Seen& s) {
+        auto look = [&](const Arm& a, Seen& most) {
             produce(a);
+            Seen s;
             for (size_t i = 0; i < c.outs.size(); ++i) {
                 const auto& o = c.outs[i];
                 NC_CUDA_CHECK(cudaMemsetAsync(d, 0, sizeof(Diff), g_s));
@@ -412,25 +423,31 @@ void measure(const std::string& part, const Case& c) {
                 (o.set_row ? s.order : s.words) += h.words; s.rows += h.rows;
                 if (r > 0.0f) s.err = std::max(s.err, static_cast<double>(e) / r);
             }
+            most.words = std::max(most.words, s.words); most.order = std::max(most.order, s.order); most.rows = std::max(most.rows, s.rows); most.err = std::max(most.err, s.err);
         };
         if (!c.outs.empty()) {
             produce(ctl);
             for (size_t i = 0; i < c.outs.size(); ++i) NC_CUDA_CHECK(cudaMemcpyAsync(ref[i], c.outs[i].p, c.outs[i].bytes, cudaMemcpyDeviceToDevice, g_s));
             look(ctl, seen[0]);
-            for (size_t i = 0; i < arms.size(); ++i) look(arms[i], seen[i + 1]);
+            bool suspect = false;
+            for (size_t i = 0; i < arms.size(); ++i) {
+                look(arms[i], seen[i + 1]);
+                suspect = suspect || (numerics(*arms[i].v) == AfNum::SAME_BITS && differs(seen[i + 1]));
+            }
+            for (int i = 0; suspect && i < 8 && !differs(seen[0]); ++i) look(ctl, seen[0]);
         }
     }
-    const bool repeats = seen[0].words == 0 && seen[0].rows == 0;
+    const bool repeats = !differs(seen[0]);
     auto bits = [&](const Seen& s, const Variant* v) -> std::string {
         char t[200];
         if (c.outs.empty()) return "";
-        if (s.words == 0 && s.rows == 0) return s.order == 0 ? "same bits" : "same sets, other order";
+        if (!differs(s)) return s.order == 0 ? "same bits" : "same sets, other order";
         const int n = s.rows ? std::snprintf(t, sizeof t, "%llu words, %u top-k sets differ, max err %.1e", static_cast<unsigned long long>(s.words), s.rows, s.err)
                              : std::snprintf(t, sizeof t, "%llu words differ, max err %.1e", static_cast<unsigned long long>(s.words), s.err);
         if (!v) std::snprintf(t + n, sizeof t - n, " between two control runs");
         else if (!repeats) std::snprintf(t + n, sizeof t - n, s.err > 10.0 * seen[0].err || s.rows > seen[0].rows ? ", control varies far LESS" : ", control varies too");
         else std::snprintf(t + n, sizeof t - n, " (%s)%s", class_name(numerics(*v)), numerics(*v) == AfNum::SAME_BITS ? " WRONG" : "");
-        if (v && repeats && numerics(*v) == AfNum::SAME_BITS) ++g_wrong;
+        if (v && numerics(*v) == AfNum::SAME_BITS) ++(repeats ? g_wrong : g_unjudged);
         return t;
     };
 
@@ -507,6 +524,15 @@ void part_bandwidth() {
     if (g_opt.wrong) c.vars = {{"one byte wrong on purpose", {}, [=] { bench_copy_kernel<<<slices(n), 512, 0, g_s>>>(b, a, n); NC_CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(b) + n / 2, 0x5A, 1, g_s)); }}};
     measure("bandwidth", c);
     c.vars.clear();
+    if (g_opt.wrong) {                                                           // the control looks stable twice, its fifth run differs
+        auto calls = std::make_shared<int>(0);
+        Case k = c;
+        k.name = "copy that varies now and then";
+        auto copy = [=](bool flip) { bench_copy_kernel<<<slices(n), 512, 0, g_s>>>(b, a, n); if (flip) NC_CUDA_CHECK(cudaMemsetAsync(b, 0x5A, 1, g_s)); };
+        k.run = [=] { copy(++*calls % 5 == 0); };
+        k.vars = {{"differs in the same byte", {}, [=] { copy(true); }}};
+        measure("bandwidth", k);
+    }
     c.name = "cudaMemcpy, read and write";
     c.run = [&] { NC_CUDA_CHECK(cudaMemcpyAsync(b, a, n, cudaMemcpyDeviceToDevice, g_s)); };
     measure("bandwidth", c);
@@ -602,12 +628,14 @@ void part_experts() {
         if (g_opt.tiny && T > 32 && c.vars.size() > 1 && (kind[0] == 'f' || H != g_dim.H)) c.vars.erase(c.vars.begin(), c.vars.end() - 1);
         c.bytes = 2.0 * uniq * (H / 16.0) * (L / 16.0) * 112 + 2.0 * T * 10 * H + T * 10.0 * L * (T >= 256 ? 1.29 : 0.0) + 2.0 * T * L;
         const bool defer = T >= 512;                                             // NC_FITQ2_OVERLAP_RED_SH: the reduction moves to the RDMA stream
+        const bool floats = T <= 16 && (T < 5 || T > 8);                         // skip_f32_cvt_this_blk: the all-reduce of the engine takes the float sums
         c.run = [=] {
             bool deferred = false;
-            launch_moe_mxfp4_latent(x, r.ids, r.wts, w, inter, acc, latent, T, CLAMP, g_s, wdq, g_dim.w_dequant, xg, og, gidx, gwt, false, defer ? &deferred : nullptr);
+            launch_moe_mxfp4_latent(x, r.ids, r.wts, w, inter, acc, latent, T, CLAMP, g_s, wdq, g_dim.w_dequant, xg, og, gidx, gwt, floats, defer ? &deferred : nullptr);
         };
         if (defer) c.post = [=] { launch_moe_fitq2_reduce_og10(og, reinterpret_cast<int32_t*>(xg), r.ids, w, latent, T, 8, g_s); };
-        c.outs = {{"latent", latent, static_cast<size_t>(T) * L * 2, 'h'}};
+        if (floats) c.outs = {{"latent", acc, static_cast<size_t>(T) * L * 4, 'f'}};
+        else        c.outs = {{"latent", latent, static_cast<size_t>(T) * L * 2, 'h'}};
         if (H == g_dim.H) std::printf("  %s, %d rows: %d of %d experts in use, %d slots in the busiest one%s\n", c.name.c_str(), T, uniq, E, top,
                                       T >= 256 ? ". CHUNK_BOUND cannot act here, CHASE, W1 and W2 need M128" : "");
         measure("experts", c);
@@ -684,12 +712,19 @@ void part_ffn() {
         Case c;
         c.graph = true; c.rows = T;
         c.outs = {{"out", out, static_cast<size_t>(T) * D * 2, 'h'}};
-        c.name = "shared expert pair"; c.bytes = static_cast<double>(sw1.data_bytes() + sw2.data_bytes());
-        c.run = [=] { launch_fitq_ffn_pair(mixed, sw1, sw2, out, T, CLAMP, g_s); };
-        measure("ffn", c);
-        c.name = "dense FFN pair"; c.bytes = static_cast<double>(dw1.data_bytes() + dw2.data_bytes());
-        c.run = [=] { launch_fitq_ffn_pair(mixed, dw1, dw2, out, T, CLAMP, g_s); };
-        measure("ffn", c);
+        // The all-reduce before the pair leaves its input rotated and quantized. Here an untimed pass of the whole pair does that, with its output
+        // elsewhere, and the sums that the second half of the pair adds to start at zero again. The emulator run compares with the whole pair.
+        auto pair = [&](const char* name, const LinearWeight& p1, const LinearWeight& p2) {
+            uint32_t* q; float *qs, *q_sum, *q_sum2;
+            get_fitq_a8_buffers(g_s, q, qs, q_sum, q_sum2);
+            c.name = name; c.bytes = static_cast<double>(p1.data_bytes() + p2.data_bytes());
+            c.prep = [=] { launch_fitq_ffn_pair(mixed, p1, p2, wide, T, CLAMP, g_s); NC_CUDA_CHECK(cudaMemsetAsync(q_sum2, 0, T * sizeof(float), g_s)); };
+            c.run  = [=] { launch_fitq_ffn_pair_prequant(p1, p2, out, T, CLAMP, g_s); };
+            if (g_opt.tiny) c.vars = {{"the whole pair", {}, [=] { launch_fitq_ffn_pair(mixed, p1, p2, out, T, CLAMP, g_s); }}};
+            measure("ffn", c);
+        };
+        pair("shared expert pair", sw1, sw2);
+        pair("dense FFN pair", dw1, dw2);
     }
 }
 
@@ -982,15 +1017,14 @@ void part_dsa() {
     std::vector<uint32_t> tab(2ULL * lanes_max * ctx);
     uint32_t* d_tab = m.get<uint32_t>(tab.size());
     auto* d_batch = m.get<SmqaLaneBatch>(1);
-    const int stride = ((g_dim.hist[1] + 32 + 15) / 16) * 16;
     bf16 *x = normal(m, 32ULL * D), *qn = m.get<bf16>(32ULL * D), *qr = m.get<bf16>(32ULL * DSA_Q), *kw = m.get<bf16>(32ULL * KW), *kn = m.get<bf16>(32ULL * 128);
     bf16 *qkv = m.get<bf16>(32ULL * SMQA_QKV), *att = m.get<bf16>(32ULL * ATT_Q), *out = m.get<bf16>(32ULL * D), *wdq = m.get<bf16>(g_dim.w_dequant / 2);
-    uint8_t* q8 = m.get<uint8_t>(32ULL * DSA_Q); float *wt = m.get<float>(32ULL * DSA_H), *sc = m.get<float>(32ULL * stride);
+    uint8_t* q8 = m.get<uint8_t>(32ULL * DSA_Q); float *wt = m.get<float>(32ULL * DSA_H), *sc = m.get<float>(g_dim.score_floats);
     int32_t* topk = m.get<int32_t>(32ULL * TOPK);
     const std::vector<Variant> vars = {{"DSA_WIDE8", {{AfKnob::AF_DSA_WIDE8, 1}}}, {"DSA_WIDE8 DSA_SHARED8", {{AfKnob::AF_DSA_WIDE8, 1}, {AfKnob::AF_DSA_SHARED8, 1}}}};
     for (int T : dr) for (int start : {g_dim.hist[0], g_dim.hist[1]}) for (int shared = 0; shared < 2; ++shared) {
         SmqaLaneBatch b{};
-        b.num_lanes = (T + 3) / 4; b.score_stride = stride; b.kv_layer_stride_rows = pages * 256;
+        b.num_lanes = (T + 3) / 4; b.score_stride = static_cast<int>((g_dim.score_floats / T) & ~int64_t(15)); b.kv_layer_stride_rows = pages * 256;
         if (shared && b.num_lanes < 2) continue;
         const int last = (start - 1) / 256;                                      // pages from here on are never shared
         for (int l = 0; l < b.num_lanes; ++l) {
@@ -1078,6 +1112,8 @@ void part_lmhead() {
         NC_CUDA_CHECK(cudaMemcpy(pv2.tile_argmax, garg.data(), garg.size() * 4, cudaMemcpyHostToDevice));
         const int B = (T + 3) / 4;
         c.vars.clear();
+        // Two ranks verify sampled rows with the scan below. For greedy rows their argmax is part of the RDMA kernel, which cannot run here.
+        // launch_parallel_block_verify() belongs to an engine that has the whole LM head, it only shows what such a scan costs.
         for (int greedy = 1; greedy >= 0; --greedy) {
             std::vector<ParallelVerifyRowDesc> rd(32); std::vector<ParallelVerifyLaneDesc> ld(8);
             for (int l = 0; l < B; ++l) {
@@ -1087,10 +1123,10 @@ void part_lmhead() {
             }
             NC_CUDA_CHECK(cudaMemcpy(d_rows, rd.data(), rd.size() * sizeof rd[0], cudaMemcpyHostToDevice));
             NC_CUDA_CHECK(cudaMemcpy(d_lanes, ld.data(), ld.size() * sizeof ld[0], cudaMemcpyHostToDevice));
-            c.name = greedy ? "argmax and greedy verification" : "sampled verification"; c.bytes = 4.0 * T * V * (greedy ? 1 : 2);
+            c.name = greedy ? "unsplit head, greedy verification" : "unsplit head, sampled verification"; c.bytes = 4.0 * T * V * (greedy ? 1 : 2);
             c.run = [=]() mutable { launch_parallel_block_verify(logits, T, B, V, d_rows, d_lanes, arena, win, pv, acc, next, true, g_s); };
             c.outs = {{"accepted", acc, static_cast<size_t>(B) * 4, 'w'}, {"next", next, static_cast<size_t>(B) * 4, 'w'}};
-            measure("lmhead", c);
+            if (!g_opt.quick) measure("lmhead", c);
         }
         c.name = "sampled verification, one rank"; c.bytes = 4.0 * T * V;       // the scan each rank runs over its half of the vocabulary
         c.run = [=]() mutable { launch_dist_pv_k2_local(logits, T, V, 0, 32768, d_rows, arena, win, pv2, sums, pairs, cnt, owner, g_s); };
@@ -1100,19 +1136,22 @@ void part_lmhead() {
 }
 
 // ---- projection -----------------------------------------------------------------------------------------------------
-// Milliseconds at x from the measured points of one case and variant, linear in between and at the ends.
-bool at(const std::string& name, const std::string& variant, int rows, double x, bool by_prefix, double& ms) {
-    std::map<double, double> p;
+// Milliseconds at x from the measured points of one case and variant, linear in between and at the ends. Returns the number of points.
+struct Point { double ms = 0.0, control = 0.0, noise = 0.0; };
+int at(const std::string& name, const std::string& variant, int rows, double x, bool by_prefix, Point& out) {
+    std::map<double, Point> p;
     for (const auto& r : g_records)
-        if (r.rows == rows && r.variant == variant && (by_prefix ? r.name.compare(0, name.size(), name) == 0 : r.name == name)) p[r.x] = r.ms;
-    if (p.empty()) return false;
-    if (p.size() == 1) { ms = p.begin()->second; return true; }
+        if (r.rows == rows && r.variant == variant && (by_prefix ? r.name.compare(0, name.size(), name) == 0 : r.name == name)) p[r.x] = {r.ms, r.control, r.noise};
+    if (p.empty()) return 0;
+    if (p.size() == 1) { out = p.begin()->second; return 1; }
     auto hi = p.lower_bound(x);
     if (hi == p.begin()) ++hi;
     if (hi == p.end()) --hi;
     const auto lo = std::prev(hi);
-    ms = lo->second + (hi->second - lo->second) * (x - lo->first) / (hi->first - lo->first);
-    return true;
+    const double f = (x - lo->first) / (hi->first - lo->first);
+    auto mix = [f](double a, double b) { return a + (b - a) * f; };
+    out = {mix(lo->second.ms, hi->second.ms), mix(lo->second.control, hi->second.control), std::max(lo->second.noise, hi->second.noise)};
+    return static_cast<int>(p.size());
 }
 void projection() {
     const auto pre = prefill_rows();
@@ -1124,40 +1163,54 @@ void projection() {
         {"routed_up", N_MOE}, {"shared expert pair", N_MOE}, {"dense FFN pair", N_DENSE}};
     if (std::none_of(g_records.begin(), g_records.end(), [&](const Record& r) { return r.rows == T; })) return;
     std::printf("\n%sPROJECTION, not a measurement: time per layer x layers of the 52 block pattern x %d chunks of %d rows = a prompt of %d tokens on one rank.\n"
-                "Leaves out RDMA, drafter, embedding and first token, and adds up layers that the engine partly runs side by side. Expert layers count with\n"
-                "their real widths and the skewed routing, attention with the history of each chunk, both linear between the measured points.\n",
+                "Leaves out RDMA, drafter, embedding and first token, and adds up layers that the engine partly runs side by side (the expert output reduction\n"
+                "beside the shared expert, for one). Expert layers count with their real widths and the skewed routing, attention with the history of each chunk,\n"
+                "both linear between the measured points. A variant is compared with the control samples taken in turn with its own.\n",
                 g_emu ? "EMULATED, the numbers mean nothing. " : "", chunks, T, PROMPT);
     std::printf("%-30s %6s  %-26s %12s %14s %12s\n", "layer", "layers", "variant", "ms / layer", "128K prompt", "vs upstream");
     double total = 0.0;
+    std::string missing, missing_json;
     for (const auto& p : parts) {
         const bool experts = p.name == "experts skewed", hist = p.name.find("history") != std::string::npos;
         std::vector<std::string> variants = {"upstream"};
         for (const auto& r : g_records)
             if (r.rows == T && (r.name == p.name || (hist && r.name.compare(0, p.name.size(), p.name) == 0)) && std::find(variants.begin(), variants.end(), r.variant) == variants.end()) variants.push_back(r.variant);
-        double base = 0.0;
         for (const auto& v : variants) {
-            double sum = 0.0, ms = 0.0;
+            Point sum;
+            int points = 0;
+            auto add = [&](double x, bool acts, int layers) {
+                Point q;
+                points = at(p.name, acts ? v : "upstream", T, x, experts || hist, q);
+                if (!acts) { q.control = q.ms; q.noise = 0.0; }
+                sum.ms += q.ms * layers; sum.control += q.control * layers; sum.noise += q.noise * layers;
+                return points > 0;
+            };
             bool ok = true;
             for (int c = 0; c < chunks && ok; ++c) {
                 const double start = hist ? static_cast<double>(c) * T * g_dim.hist[1] / PROMPT : 0.0;
-                if (experts) for (const auto& w : kExpertWidths) { ok = ok && at(p.name, v, T, static_cast<double>(w.first) * g_dim.H / 3584.0, true, ms); sum += ms * w.second; }
-                else {
-                    ok = at(p.name, v, T, start, hist, ms) || (hist && at(p.name, "upstream", T, start, hist, ms));
-                    if (hist && v != "upstream" && start + T <= 65535) at(p.name, "upstream", T, start, hist, ms);      // the knob acts on positions past 64K only
-                    sum += ms * p.layers;
-                }
+                if (experts) for (const auto& w : kExpertWidths) ok = ok && add(static_cast<double>(w.first) * g_dim.H / 3584.0, true, w.second);
+                else ok = add(start, !hist || v == "upstream" || start + T > 65535, p.layers);       // the knob of the index acts on positions past 64K only
             }
-            if (!ok) continue;
-            if (v == "upstream") { base = sum; total += sum; }
+            if (!ok) {
+                if (v == "upstream") { missing += (missing.empty() ? "" : ", ") + p.name; missing_json += (missing_json.empty() ? "\"" : ",\"") + p.name + "\""; }
+                continue;
+            }
+            const double delta = sum.ms - sum.control;
+            if (v == "upstream") total += sum.ms;
+            const char* few = points > 1 ? "" : experts ? "  one width stands for all layers" : hist ? "  one history stands for all chunks" : "";
             char d[32] = "";
-            if (v != "upstream") std::snprintf(d, sizeof d, "%+.1f ms", sum - base);
-            std::printf("%-30s %6d  %-26s %12.4f %11.1f ms %12s\n", p.name.c_str(), p.layers, v.c_str(), sum / chunks / p.layers, sum, d);
+            if (v != "upstream") std::snprintf(d, sizeof d, "%+.1f ms", delta);
+            std::printf("%-30s %6d  %-26s %12.4f %11.1f ms %12s%s%s\n", p.name.c_str(), p.layers, v.c_str(), sum.ms / chunks / p.layers, sum.ms, d,
+                        v != "upstream" && std::fabs(delta) <= sum.noise ? "  inside the spread" : "", few);
             if (g_json) std::fprintf(g_json, "{\"type\":\"projection\",\"emulated\":%s,\"rdma\":\"left out\",\"layer\":\"%s\",\"layers\":%d,\"chunks\":%d,\"rows\":%d,\"variant\":\"%s\",\"ms_per_layer\":%.6f,"
-                                     "\"prompt_ms\":%.4f,\"delta_ms\":%.4f}\n", g_emu ? "true" : "false", p.name.c_str(), p.layers, chunks, T, v.c_str(), sum / chunks / p.layers, sum, sum - base);
+                                     "\"prompt_ms\":%.4f,\"delta_ms\":%.4f,\"spread_ms\":%.4f,\"points\":%d}\n", g_emu ? "true" : "false", p.name.c_str(), p.layers, chunks, T, v.c_str(),
+                                     sum.ms / chunks / p.layers, sum.ms, delta, sum.noise, points);
         }
     }
-    std::printf("%-30s %6s  %-26s %12s %11.1f ms   sum of the upstream rows above, one after the other\n", "all of them", "", "upstream", "", total);
-    if (g_json) std::fprintf(g_json, "{\"type\":\"projection_sum\",\"emulated\":%s,\"rdma\":\"left out\",\"prompt_ms\":%.4f}\n", g_emu ? "true" : "false", total);
+    std::printf("%-30s %6s  %-26s %12s %11.1f ms   sum of the upstream rows above, one after the other\n", missing.empty() ? "all of them" : "INCOMPLETE SUM", "", "upstream", "", total);
+    if (!missing.empty()) std::printf("Not measured with %d rows and not in the sum: %s\n", T, missing.c_str());
+    if (g_json) std::fprintf(g_json, "{\"type\":\"projection_sum\",\"emulated\":%s,\"rdma\":\"left out\",\"prompt_ms\":%.4f,\"complete\":%s,\"missing\":[%s]}\n", g_emu ? "true" : "false", total,
+                             missing.empty() ? "true" : "false", missing_json.c_str());
 }
 
 // ---- main -----------------------------------------------------------------------------------------------------------
@@ -1181,6 +1234,7 @@ void parse(int argc, char** argv) {
             rows_given = true;
         } else if (a == "--repeat") { g_opt.repeat = std::max(1, std::atoi(value().c_str())); repeat_given = true; }
         else if (a == "--max-gib") g_opt.max_gib = std::atof(value().c_str());
+        else if (a == "--keep-gib") g_opt.keep_gib = std::max(1.0, std::atof(value().c_str()));
         else if (a == "--budget") g_opt.budget = std::atof(value().c_str());
         else if (a == "--json") g_opt.json = value();
         else if (a == "--quick") g_opt.quick = true;
@@ -1195,7 +1249,7 @@ void parse(int argc, char** argv) {
     if (g_opt.tiny) {
         g_dim.D = 256; g_dim.L = 256; g_dim.E = 16; g_dim.H = 512; g_dim.SH = 512; g_dim.DH = 512; g_dim.V = 2048; g_dim.B = 1024;
         g_dim.hist[0] = 2560; g_dim.hist[1] = 4096; g_dim.sp_min = 256; g_dim.score_floats = 8LL << 20; g_dim.w_dequant = 4ULL << 20;
-        g_flush_bytes = 1 << 20;
+        g_flush_bytes = 1 << 20; g_opt.keep_gib = std::min(g_opt.keep_gib, 1.0);
         if (!repeat_given) g_opt.repeat = 1;                     // nothing is timed there
     } else {
         g_opt.repeat = std::max(5, g_opt.repeat);
@@ -1243,8 +1297,9 @@ int main(int argc, char** argv) {
     }
     projection();
     std::printf("\n%d cases in %.0f s, %d skipped, plain read %.1f GB/s. %s\n", g_cases, seconds(), g_skipped, g_read_gbs,
-                g_wrong ? "FAILED: a knob that must not change results changed them" : "Every SAME_BITS variant gave the bits of the control, where the control repeats itself");
-    if (g_json) { std::fprintf(g_json, "{\"type\":\"end\",\"cases\":%d,\"skipped\":%d,\"wrong\":%d,\"seconds\":%.1f}\n", g_cases, g_skipped, g_wrong, seconds()); std::fflush(g_json); }
+                g_wrong ? "FAILED: a knob that must not change results changed them" : "Every SAME_BITS variant that could be judged gave the bits of the control");
+    if (g_unjudged) std::printf("No verdict on the bits of %d variants: their control does not repeat its own bits.\n", g_unjudged);
+    if (g_json) { std::fprintf(g_json, "{\"type\":\"end\",\"cases\":%d,\"skipped\":%d,\"wrong\":%d,\"unjudged\":%d,\"seconds\":%.1f}\n", g_cases, g_skipped, g_wrong, g_unjudged, seconds()); std::fflush(g_json); }
     std::fflush(stdout);
     return g_wrong ? 1 : 0;
 }
