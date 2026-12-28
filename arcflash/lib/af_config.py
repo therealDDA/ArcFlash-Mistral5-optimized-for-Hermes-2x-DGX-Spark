@@ -130,6 +130,7 @@ LAUNCH: dict[str, Setting] = dict([
     _s("AF_OTHER_WORKER_FILES", "str", "", "the same for rank 1"),
     _s("AF_OTHER_HOLD", "str", "", "command that keeps units and timers from starting it until the next boot"),
     _s("AF_OTHER_RELEASE", "str", "", "command that undoes AF_OTHER_HOLD"),
+    _s("AF_OTHER_CHECK", "str", "", "command that ends with 0 when the other model runs as it should, asked after it answers. A failure is only reported"),
     _s("AF_OTHER_BUSY", "str", "", "command that ends with 0 while the other model must not be stopped, for example during a benchmark, else with 1"),
     _s("AF_SWAP_QUIET", "int", 15, "seconds without any request before arcflash/swap.sh stops a model", 0, 3600),
     _s("AF_OTHER_TIMEOUT", "int", 1200, "seconds until it has to answer", 30, 86400),
