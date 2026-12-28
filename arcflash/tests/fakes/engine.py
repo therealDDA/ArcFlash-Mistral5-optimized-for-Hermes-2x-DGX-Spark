@@ -21,6 +21,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   noise     1e-6: likelihoods that differ by this from run to run, while AF_STRICT_SUMS is off or, with "restless", always
   by_start  1e-9: likelihoods that differ by this from one start to the next
   rounded   likelihoods without "digits", as older engines
+  ends      7: every reply ends after this many tokens with the end token, as those of a real model, "cut": it stops there without that token
   deaf      code words are not repeated                                 no_vision  true or "AF_X": requests with pictures are refused
   hold      [[3, 512, 32, 5]]: when three replies of 512 tokens run and have 32, they stand still until five other requests wait, for 5 real
             seconds at most. Without it a slow client comes too late, because the replies cost no real time
@@ -366,6 +367,8 @@ class Engine:
         return out
 
     def token(self, r, i):
+        if i + 1 == SIM.get("ends") and not SIM.get("cut"):
+            return 2
         if i < len(r["say"]):
             return r["say"][i]
         salt = "".join(k for k, at in SIM.get("tokens", {}).items() if all(map(self.on, k.split("+"))) and (i >= at if at >= 1 else i % round(1 / at) == 1))
@@ -404,7 +407,7 @@ class Engine:
         if (x := self.fault("hang")) and self.generated >= x.get("tokens", 1):
             self.happened("hang")
             time.sleep(3600)
-        if r["n"] >= r["max"]:
+        if r["n"] >= min(r["max"], SIM.get("ends") or r["max"]):
             self.leave(r)
 
     def leave(self, r):

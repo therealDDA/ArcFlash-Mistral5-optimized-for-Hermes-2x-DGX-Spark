@@ -104,7 +104,7 @@ KINDS = ("prefix", "quit", "image", "queued")                   # of crosstalk
 SIZES = (25, 1500, 60, 3000, 150, 2100, 400, 900)               # its prompts, short ones next to long ones
 BURSTS, COMMON, OPENER, REPLY = 3, 2560, 18432, 32               # the opener is longer than one chunk
 SHORTS = 6                                                      # requests that disturb a prompt in paused
-END = 2                                                         # the token that ends a reply. The engine goes on behind it, that part says nothing
+END = 2                                                         # the token that ends a reply. The engine stops there, whatever was asked for
 SHM = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()        # the engine's containers see the first one
 
 
@@ -147,8 +147,9 @@ def sha(ids) -> str:
     return hashlib.sha256(b"".join(int(i).to_bytes(4, "little") for i in ids)).hexdigest()
 
 
-def result(name: str, streams: list, cold=True, want_tokens=None, **extra) -> dict:
-    """The part of a record that is the same for every case. `problems` make the visit invalid."""
+def result(name: str, streams: list, cold=True, want_tokens=None, may_end=False, **extra) -> dict:
+    """The part of a record that is the same for every case. `problems` make the visit invalid. `may_end`: a reply that the model ends by itself is complete.
+    That is so in the checks. In the speed cases a shorter reply is another amount of work."""
     d = [s.done for s in streams]
     total = lambda k: sum(int(x.get(k) or 0) for x in d)
     out = {"case": name, "prompt_sha256": sha(i for s in streams for i in s.body["prompt_ids"]), "prompt_tokens": total("prompt_tokens"),
@@ -159,7 +160,7 @@ def result(name: str, streams: list, cold=True, want_tokens=None, **extra) -> di
     for s in streams:
         if s.done["prompt_tokens"] != len(s.body["prompt_ids"]):
             out["problems"].append(f"{name}: the engine saw {s.done['prompt_tokens']} of {len(s.body['prompt_ids'])} prompt tokens")
-        if len(s.tokens) != (want_tokens or s.body["max_tokens"]):
+        if len(s.tokens) != (want_tokens or s.body["max_tokens"]) and not (may_end and s.tokens and s.tokens[-1] == END):
             out["problems"].append(f"{name}: {len(s.tokens)} tokens instead of {want_tokens or s.body['max_tokens']}")
     return out
 
@@ -338,7 +339,7 @@ def exact(names: list) -> Case:
 
     def one(c, name, ids, tokens=256, cold=True):
         s = ec.ask(c.sock, ec.Stream(ids, tokens), case.limit)
-        return {**result(name, [s], cold), "tokens": [s.tokens]}, s
+        return {**result(name, [s], cold, may_end=True), "tokens": [s.tokens]}, s
 
     def run(c, rep):
         out = []
@@ -353,13 +354,13 @@ def exact(names: list) -> Case:
                 r, s = one(c, "exact/turns", ids, 64, cold=False)
                 ss.append(s)
                 ids = ids + s.tokens + c.prompts[f"exact/turns/{t}"]
-            out.append({**result("exact/turns", ss, False), "tokens": [s.tokens for s in ss]})
+            out.append({**result("exact/turns", ss, False, may_end=True), "tokens": [s.tokens for s in ss]})
         if "eight" in names:
             alone = [one(c, "exact/alone", c.prompts[f"exact/eight/{i}"], 128)[1] for i in range(8)]
-            out.append({**result("exact/alone", alone), "tokens": [s.tokens for s in alone]})
+            out.append({**result("exact/alone", alone, may_end=True), "tokens": [s.tokens for s in alone]})
             ss = [ec.Stream(c.prompts[f"exact/eight/{i}"], 128) for i in range(8)]
             ec.drive(c.sock, ss, case.limit)
-            out.append({**result("exact/eight", ss, False), "tokens": [s.tokens for s in ss], "like_alone": sum(a.tokens == b.tokens for a, b in zip(alone, ss))})
+            out.append({**result("exact/eight", ss, False, may_end=True), "tokens": [s.tokens for s in ss], "like_alone": sum(a.tokens == b.tokens for a, b in zip(alone, ss))})
         return out
     wants = {want(n): {"kind": "text", "tokens": n, "seed": f"exact/{n}"} for n in lengths}
     if "repeat" in names and 2048 not in lengths:
@@ -385,7 +386,7 @@ def needle(lengths: list) -> Case:
             s = ec.ask(c.sock, ec.Stream(c.prompts[f"needle/{n}"], 96), case.limit)
             text = c.decode_text([s.tokens])[0]
             from prompts import NEEDLES
-            out.append({**result(f"needle/{n}", [s]), "found": sum(x in text for x in NEEDLES), "of": len(NEEDLES), "reply": text[:400]})
+            out.append({**result(f"needle/{n}", [s], may_end=True), "found": sum(x in text for x in NEEDLES), "of": len(NEEDLES), "reply": text[:400]})
         return out
     case = Case("needle", "needle", 1, sum(n / PREFILL_TOK_S + 2 for n in lengths), run,
                 {f"needle/{n}": {"kind": "needle", "tokens": n, "seed": f"needle/{n}"} for n in lengths})
@@ -431,7 +432,7 @@ def agree(n: int, _reps=1, context=0, tokens=256) -> Case:
             first = ec.ask(c.sock, ec.Stream(common, 1), case.limit).done["prompt_tokens"]
         ss = [ec.Stream(common + c.prompts[f"{name}/{i}"], tokens) for i in range(n)]
         ec.drive(c.sock, ss, case.limit)
-        r = result(name, ss, cold=False)
+        r = result(name, ss, cold=False, may_end=True)
         r["prompt_tokens"] += first
         same = 0
         for s in ss:
@@ -440,7 +441,7 @@ def agree(n: int, _reps=1, context=0, tokens=256) -> Case:
             top = ec.command(c.sock, "score", case.limit, ids=ids, top=True, seconds=case.limit)["top"]
             same += sum(x == y for x, y in zip(top[len(s.body["prompt_ids"]) - 1:], s.tokens))
             r["prompt_tokens"] += len(ids)
-        r.update(first_choice=same, rows=n * tokens)
+        r.update(first_choice=same, rows=sum(len(s.tokens) for s in ss))
         return [r]
     wants = {f"{name}/{i}": {"kind": "piece", "tokens": 256, "seed": f"{name}/{i}"} if context else {"kind": "chat", "tokens": 700, "seed": f"{name}/{i}", "topic": i} for i in range(n)}
     if context:
@@ -455,11 +456,11 @@ def long(n: int) -> Case:
         text = c.decode_text([s.tokens])[0]
         from prompts import NEEDLES
         h = ec.health(c.sock) or {}
-        first = {**result(f"long/{n}", [s]), "found": sum(x in text for x in NEEDLES), "of": len(NEEDLES), "kv_used_tokens": h.get("kv_used_tokens")}
+        first = {**result(f"long/{n}", [s], may_end=True), "found": sum(x in text for x in NEEDLES), "of": len(NEEDLES), "kv_used_tokens": h.get("kv_used_tokens")}
         ss = [ec.Stream(c.prompts[f"long/eight/{i}"], 64) for i in range(8)]
         ec.drive(c.sock, ss, case.limit)
         h = ec.health(c.sock) or {}
-        return [first, {**result("long/eight", ss), "kv_used_tokens": h.get("kv_used_tokens")}]
+        return [first, {**result("long/eight", ss, may_end=True), "kv_used_tokens": h.get("kv_used_tokens")}]
     each = n // 2
     case = Case("long", f"long/{n}", 1, (n + 8 * each) / PREFILL_TOK_S * 1.5, run,
                 {f"long/{n}": {"kind": "needle", "tokens": n, "seed": "long"}, **{f"long/eight/{i}": {"kind": "text", "tokens": each, "seed": f"long/eight/{i}"} for i in range(8)}})
@@ -574,13 +575,13 @@ def crosstalk(names: list) -> Case:
         out = []
         for name in ("crosstalk/alone", "crosstalk/alone+image"):
             if one := {k: s for k, s in alone.items() if (k in colours) == name.endswith("+image")}:
-                out.append({**result(name, list(one.values()), False), "tokens": [s.tokens for s in one.values()], "asked": len(one), "right": sum(good[k] for k in one)})
+                out.append({**result(name, list(one.values()), False, may_end=True), "tokens": [s.tokens for s in one.values()], "asked": len(one), "right": sum(good[k] for k in one)})
         out[0]["prompt_tokens"] += tiny
         for (n, kind), x in bursts.items():
             stay = [(b, j, k, s) for b, (keys, ss, _) in enumerate(x) for j, (k, s) in enumerate(zip(keys, ss)) if s.leave is None]
             gone = [s for _, ss, _ in x for s in ss if s.leave is not None]
             before = [s for _, _, more in x for s in more]
-            r = {**result(label(n, kind), [s for *_, s in stay], False), "tokens": [s.tokens for *_, s in stay], "asked": len(stay), "right": 0, "unread": 0, "left": len(gone),
+            r = {**result(label(n, kind), [s for *_, s in stay], False, may_end=True), "tokens": [s.tokens for *_, s in stay], "asked": len(stay), "right": 0, "unread": 0, "left": len(gone),
                  "stored": sum(s.done["cached_tokens"] > (COMMON + 256 if kind == "prefix" else 0) for *_, s in stay), "maybe_tokens": sum(len(s.body["prompt_ids"]) for s in gone), "wrong": [], "other": []}
             r["prompt_tokens"] += sum(s.done["prompt_tokens"] for s in before)
             for b, j, k, s in stay:
@@ -626,7 +627,7 @@ def paused(n: int, _reps=1) -> Case:
         good, texts = [w in t for w, t in zip(words, texts)], texts[SHORTS:]        # a prompt that the model answers wrongly on its own cannot show anything
         mixed_up = lambda i, t: any(w in t for k, w in enumerate(words) if k != i % SHORTS) or good[i % SHORTS] and words[i % SHORTS] not in t
         d = [q - p for p, q in zip(a.done["nll"], b.done["nll"])]
-        r = result(name, [x, y, *alone, *s1, *s2], cold=False)
+        r = result(name, [x, y, *alone, *s1, *s2], cold=False, may_end=True)
         r["prompt_tokens"] += 2 * n + tiny
         r.update(rows=len(d), mean_nll=sum(a.done["nll"]) / len(d), shift=sum(d) / len(d), worst=max(map(abs, d)), from_row=next((i for i, v in enumerate(d) if v), None),
                  top_changed=sum(p != q for p, q in zip(a.done["top"], b.done["top"])) / len(d), tokens=[x.tokens, y.tokens],
