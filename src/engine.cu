@@ -3336,7 +3336,7 @@ void NemoChonkEngine::forward_trunk_range(
         // aliases moe_inter. The mixer expands weights in w_dequant [0, 82.5 MiB), routed_down goes above that.
         constexpr size_t af_early_wdq = 96ULL << 20;
         const bool af_moe_early =
-            af(AF_MOE_EARLY) != 0 && overlap_prefill_rdma && is_fitq2_moe && tp_.world() == 2 && T >= 2048 &&
+            af(AF_MOE_EARLY) != 0 && af_arena_allows(AF_AR_EARLY) && overlap_prefill_rdma && is_fitq2_moe && tp_.world() == 2 && T >= 2048 &&
             blk.spec.mixer == MixerType::GDP && !use_seq_prefill && !record_spec_snapshots &&
             blk.moe.experts.is_fitq2 && scratch_.w_dequant_bytes > af_early_wdq &&
             (blk.moe.routed_down_proj.mode == WeightQuantMode::BF16 || blk.moe.routed_down_proj.mode == WeightQuantMode::FITQ2) &&
@@ -5719,9 +5719,11 @@ void NemoChonkEngine::forward_trunk_range(
                 const bool lazy_wide_dense =
                     env_tp2_wide_lazy && is_fitq2_tp2_p2b && fuse_wide_dense && use_a8_dense_gdp;
 
-                NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, stripe0_ready_ev_, 0));
                 // [AF:AR_TRAIN]
                 const bool af_train_a = af_plan_a.n >= 2 && fuse_wide_dense && split_rows > 16 && rem_rows > 16;
+                if (!af_train_a) // [/AF]
+                NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, stripe0_ready_ev_, 0));
+                // [AF:AR_TRAIN]
                 for (int s = 0; af_train_a && s < af_plan_a.n; ++s) {
                     const int    r0  = af_plan_a.row_begin(s);
                     const size_t o_d = static_cast<size_t>(r0) * cfg.dim;
@@ -14114,6 +14116,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }();
             const bool use_balanced_pf = !use_cursor_now && env_prefill_balanced &&
                 (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
+            const bool af_balanced = !use_cursor_now && tp_.world() == 2 && remaining > chunk_sz && af(AF_BALANCED_CHUNKS) != 0; // [AF:BALANCED_CHUNKS] [/AF]
             if (use_balanced_pf && remaining > chunk_sz) {
                 int n_chunks = (remaining + chunk_sz - 1) / chunk_sz;
                 int target_end = pos + (remaining + n_chunks - 1) / n_chunks;
@@ -14124,8 +14127,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (aligned_end > prompt_len) aligned_end = prompt_len;
                 cur_len = std::max(1, aligned_end - pos);
-            } else if (!use_cursor_now && tp_.world() == 2 && remaining > chunk_sz && af(AF_BALANCED_CHUNKS) != 0) { // [AF:BALANCED_CHUNKS]
-                cur_len = af_balanced_chunk_len(pos, prompt_len, chunk_sz, sess.forced_ckpt_pos, KV_PAGE_TOKENS); // [/AF]
+            } else if (af_balanced) { // [AF:BALANCED_CHUNKS] only up to the next place where a checkpoint is cut
+                const int stop = af_first_stop(pos, prompt_len, {sess.forced_ckpt_pos, sess.af_turn_pos, sess.af_stable_stop});
+                cur_len = af_balanced_chunk_len(pos, prompt_len, chunk_sz, stop, KV_PAGE_TOKENS); // [/AF]
             } else if (use_cursor_now && use_pf_cur_v2 && env_pf_cur_lookahead &&
                        remaining > env_prefill_cursor_min_len) {
                 // Round 28 Bet 1: 3-Point Cliff-Robust Whole-Remainder Lookahead 256-Aligned Chunk Selector
@@ -14282,7 +14286,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (af(AF_TURN_CKPT) && paged_kv_enabled_ && cur_len > 0) {
                 if (pos < sess.af_stable_stop) af_target = sess.af_stable_stop;
                 int len = std::min(cur_len, af_target - pos);
-                if (!used_lookahead_plan && !use_balanced_pf && !use_pf_cur_v2) {
+                if (!used_lookahead_plan && !use_balanced_pf && !use_pf_cur_v2 && !af_balanced) {
                     len = next_prefill_chunk_len(pos, af_target, chunk_sz, sess.af_turn_pos);
                 } else if (pos < sess.af_turn_pos && pos + len > sess.af_turn_pos) {
                     len = sess.af_turn_pos - pos;

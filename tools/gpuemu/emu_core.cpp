@@ -473,6 +473,10 @@ void grid_submit(std::shared_ptr<Grid> g) {
     if (g->b.n() == 0 || g->b.n() > 1024) die("invalid block size in %s", describe_kernel(g->k).c_str());
     if (ssize > 232448) die("%s needs %u bytes of shared memory, GB10 has 232448 per SM", describe_kernel(g->k).c_str(), ssize);
     g->cap = residency(*g, ssize); g->t0 = now_ns(); g->nic0 = g_nic_count;
+    if (!opt.one_by_one.empty()) {
+        std::string name = describe_kernel(g->k), x; std::stringstream s(opt.one_by_one);
+        while (std::getline(s, x, ',')) if (!x.empty() && name.find(x) != std::string::npos) g->cap = 1;
+    }
     if (opt.race) {                                              // launch numbers wrap after 65535: forget everything then, a launch that still runs only loses reports
         static std::atomic<u32> next{0}; do { g->race_id = ++next & 0xffff; if (!g->race_id) { madvise(g_gw, ARENA * 2, MADV_DONTNEED); madvise(g_gr, ARENA * 2, MADV_DONTNEED); } } while (!g->race_id);
     }
@@ -682,6 +686,7 @@ void core_init() {
         const char* r = getenv("EMU_RESIDENCY"); if (r && strcmp(r, "hw")) { opt.hw_residency = 0; opt.max_resident = atoi(r); }
         const char* h = getenv("EMU_HOME"); if (h) opt.home = h; else { Dl_info di{}; dladdr((void*)&core_init, &di); std::string p = di.dli_fname ? di.dli_fname : "."; opt.home = p.substr(0, p.rfind('/')); }
         const char* c = getenv("EMU_CACHE"); opt.cache = c ? c : "/tmp/gpuemu-cache"; run_cmd("mkdir -p '" + opt.cache + "'"); const char* m = getenv("EMU_MANIFEST"); if (m) opt.manifest = m;
+        const char* o = getenv("EMU_ONE_BY_ONE"); if (o) opt.one_by_one = o;
         opt.cxxflags = "-O1 -std=c++17 -march=native -shared -fPIC -fwrapv -fno-strict-aliasing -fno-exceptions -fno-rtti -fno-math-errno -ffp-contract=off -fno-trapping-math -fno-stack-protector -fno-asynchronous-unwind-tables -w -Wframe-larger-than=100000 -Werror=frame-larger-than=100000 -Wl,--unresolved-symbols=ignore-all";
         if (opt.track_init) opt.cxxflags += " -DEMU_TRACK_INIT"; if (opt.race) opt.cxxflags += " -DEMU_RACE"; if (opt.order) opt.cxxflags += " -DEMU_ORDER"; if (opt.fadd_exact) opt.cxxflags += " -DEMU_FADD_EXACT"; if (opt.lockstep == 2) opt.cxxflags += " -DEMU_LOCKSTEP_FULL"; if (const char* x = getenv("EMU_CXXFLAGS")) opt.cxxflags += std::string(" ") + x;
         struct sigaction st{}; st.sa_handler = [](int) { if (!g_watching) std::_Exit(124); g_term = 1; }; sigaction(SIGTERM, &st, nullptr);

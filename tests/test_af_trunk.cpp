@@ -119,6 +119,8 @@ static void test_balanced() {
     CHECK(small1 == 16384, "a multiple of the chunk size does not change");
     CHECK(walk(0, 131105, 16384, -1, true, small1) == 9 && small1 > 14000, "smallest %d", small1);
     CHECK(af_balanced_chunk_len(0, 131105, 16384, -1) == 14592, "%d", af_balanced_chunk_len(0, 131105, 16384, -1));
+    CHECK(af_first_stop(0, 100, {0, -1, 0}) == -1 && af_first_stop(0, 100, {100, 120}) == -1, "unset or behind the prompt");
+    CHECK(af_first_stop(10, 100, {10, 60, 40}) == 40 && af_first_stop(40, 100, {10, 60, 40}) == 60 && af_first_stop(60, 100, {10, 60, 40}) == -1, "the next one");
 }
 
 int main() {
