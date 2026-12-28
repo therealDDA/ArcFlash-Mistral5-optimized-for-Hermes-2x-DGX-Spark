@@ -8,6 +8,7 @@
 // the fix off would prove nothing, so that is an error too.
 #include "toy_engine.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -740,6 +741,36 @@ static void yield_beside_seq() {
     CHECK(toy.split_chunks == 0, "%ld groups", toy.split_chunks.load());
 }
 
+// Lengths of the chunks an idle engine cuts a prompt into. No chunk may be needed in addition to the ones of the plan without the knob.
+static std::vector<int> chunks_of(const std::vector<int>& prompt) {
+    Bench b(2, 32768, 4096);
+    std::mutex m;
+    std::vector<int> len;
+    toy_on_block = [&](int, int, int rows, int block) { if (block == 0) { std::lock_guard<std::mutex> l(m); len.push_back(rows); } };
+    Ask a;
+    a.prompt = prompt;
+    a.max_tokens = 1;
+    b.start();
+    auto r = b.submit(a);
+    b.wait({r});
+    b.finish();
+    toy_on_block = nullptr;
+    b.expect(a, *r);
+    std::printf("  %zu tokens:", prompt.size());
+    for (int n : len) std::printf(" %d", n);
+    std::printf("\n");
+    return len;
+}
+static void balanced_chunks() {
+    const auto c = chunks_of(text(2100, 4 * 4096 + 33));
+    CHECK(c.size() == 5 && *std::min_element(c.begin(), c.end()) >= 3000, "short chunk");
+}
+// [INST] after 9000 tokens: the prefill stops behind it, and the part in front of it is spread evenly
+static void balanced_turn() {
+    const auto c = chunks_of(text(2101, 9000) + std::vector<int>{3} + text(2102, 40));
+    CHECK(c.size() == 4 && c[0] + c[1] + c[2] == 9001 && *std::min_element(c.begin(), c.begin() + 3) >= 2500, "chunks up to the turn boundary");
+}
+
 static std::vector<Case>& cases() {
     static std::vector<Case> c = {
         {"mixed_load", nullptr, "", "", mixed_load},
@@ -764,6 +795,10 @@ static std::vector<Case>& cases() {
         {"prefill_yield_cancel", nullptr, "AF_PREFILL_YIELD=2", "", prefill_yield_cancel},
         {"prefill_order", "AF_PREFILL_ORDER=0", "AF_PREFILL_ORDER=1", "", prefill_order},
         {"yield_beside_seq", "TOY_SEQ=0", "AF_PREFILL_YIELD=2", "the chunk is cut", yield_beside_seq},
+        {"balanced_chunks", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1", "a full chunk is followed by a short one", balanced_chunks},
+        {"balanced_beside_cursor", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1 AF_PF_CURSOR_TP2=1", "a full chunk is followed by a short one", balanced_chunks},
+        {"balanced_turn", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1", "a short chunk in front of the turn boundary", balanced_turn},
+        {"balanced_turn_cursor", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1 AF_PF_CURSOR_TP2=1", "a short chunk in front of the turn boundary", balanced_turn},
         {"plain_lanes", "AF_MULTI_K0=0", "AF_MULTI_K0=1", "one lane without a draft sends the batch to the eager path", plain_lanes},
         {"admin_at_stop", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_at_stop},
         {"admin_while_parked", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1 AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=16", "", admin_while_parked},

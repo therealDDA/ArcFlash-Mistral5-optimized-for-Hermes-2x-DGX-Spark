@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 namespace nc {
 
@@ -105,6 +106,13 @@ inline int af_dsa_msg_rows(int xfer_rows, size_t row_bytes, size_t cap) {
 }
 
 // ---- AF_BALANCED_CHUNKS ---------------------------------------------------------------------------------------------
+// First position in front of the end of the prompt where a chunk has to stop, -1 if there is none. The candidates may be unset (0 or -1).
+inline int af_first_stop(int pos, int prompt_len, std::initializer_list<int> stops) {
+    int first = -1;
+    for (int s : stops) if (s > pos && s < prompt_len && (first < 0 || s < first)) first = s;
+    return first;
+}
+
 // Length of the next idle prefill chunk when the rest of the prompt is spread over equal chunks that end on KV pages. The
 // stretch ends at `boundary` when a checkpoint has to be cut there (pos < boundary < prompt_len), so rows are never moved
 // across it. Chunk count and chunk size limit are the ones of the unbalanced plan.
