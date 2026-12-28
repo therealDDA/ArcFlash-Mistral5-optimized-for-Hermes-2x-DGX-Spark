@@ -148,7 +148,7 @@ struct Rank {
 
         void* low = nullptr; const size_t need = e->kvs_scratch_need();
         if (bound == 1) { CK(cudaMalloc(&low, need + 4096)); }
-        if (bound) { e->kvs_.cfg.scratch = KVS_SCRATCH_BOUND; e->kv_pool_.scratch_pages = 0; }
+        if (bound) e->kvs_use_caller_scratch();
         e->kv_pool_.allocate(su.pages, su.rt.max_slots, su.rt.max_seq_len, su.cfg.n_smqa_total_layers());
         e->slots_.resize(su.rt.max_slots);
         for (int i = 0; i < su.rt.max_slots; ++i) {
@@ -521,8 +521,9 @@ static void attention_rank(int rank, RdmaMesh& mesh, const Wires& w, const char*
             for (auto& l : ln) take_pages(*k, l.slot_id, l.start_pos + l.rows);
             // The MoE of a decode step may still use the head of its buffer, also after the gather
             if (k == &b && e.kvs_.cfg.scratch == KVS_SCRATCH_MOE) CK(cudaMemsetAsync(e.scratch_.moe_o_grouped, 0x5A, KVS_MOE_SKIP_BYTES, e.moe_stream_));
-            if (k == &b && mode == AHEAD) {                                  // the block before the layer: gather, then its own collectives
-                e.kvs_prelaunch(layer, ln[0].slot_id, ln[0].start_pos, ln[0].rows);
+            if (k == &b && mode == AHEAD) {                                  // on rdma_stream_: a collective, the gather, another collective
+                launch_rdma_allreduce_bf16(mesh.dev(), ar_in, ar_out, arn, e.rdma_stream_);
+                if (salt & 1) e.kvs_prelaunch(layer, ln[0].slot_id, ln[0].start_pos, ln[0].rows); else e.kvs_gather_on_rdma_stream(layer, ln[0].slot_id, ln[0].start_pos, ln[0].rows);
                 launch_rdma_allreduce_bf16(mesh.dev(), ar_in, ar_out, arn, e.rdma_stream_);
             }
             if (k == &b && mode == OPEN) {                                   // the MoE projection exchange of a decode step is still open
