@@ -1,8 +1,9 @@
 // SeqTrunk::run (src/af/seq_trunk.cu) on two emulated ranks, each in its own process with three streams, against serial
 // full-row implementations of the same model.
 //
-//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep]
-//   EMU_WORKERS=1 tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- --w2-fq5 --T 2303
+//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick]
+//   EMU_WORKERS=1 tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- --w2-fq5 --quick --T 2303
+//   --quick: only A and the trunk, --sweep: more stripe and unit sizes
 //
 // Model: six blocks that contain every transition of the hybrid pattern (GDP+dense, GDP without FFN, SMQA+MoE, GDP+MoE twice,
 // GDP+dense) with random FITQ2 weights, tensor-parallel shards as in the engine. The mixers are stand-ins that consume
@@ -26,7 +27,7 @@ using namespace nc;
 using namespace seqtest;
 
 static int g_rank = 0, g_ctl = -1;
-static FitqCode g_w2 = FitqCode::FQ6;
+static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false;
 
 static std::string swap_str(uint64_t mine, uint64_t& peer) {   // both sides write, then read: 8 bytes always fit
     if (write(g_ctl, &mine, 8) != 8 || read(g_ctl, &peer, 8) != 8) { std::printf("rank %d lost its peer\n", g_rank); std::exit(5); }
@@ -251,8 +252,8 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
             const auto h0 = rnd16(size_t(T) * 3 * D, 77u + T, 1.0f);
             auto fresh = [&] { CK(cudaMemset(tap.wide, 0x7f, tap.wide.n * 2)); tap.wide.put(h0); };
             fresh(); serial(rig, T, tap.wide, tap.fin, true);  const Shot A = shoot(tap, T, D, m.w);
-            fresh(); serial(rig, T, tap.wide, tap.fin, false); const Shot Bs = shoot(tap, T, D, m.w);
-            same_as_peer(tag + " serial A: final hidden", hash_of(A.fin)); same_as_peer(tag + " serial B: final hidden", hash_of(Bs.fin));
+            Shot Bs; if (!g_quick) { fresh(); serial(rig, T, tap.wide, tap.fin, false); Bs = shoot(tap, T, D, m.w); }
+            same_as_peer(tag + " serial A: final hidden", hash_of(A.fin)); if (!g_quick) same_as_peer(tag + " serial B: final hidden", hash_of(Bs.fin));
 
             auto trunk = [&](int stripe, int unit) {
                 SeqTrunk tr; tr.init(m.w, sc.bufs(), stripe, unit); fresh();
@@ -278,6 +279,7 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
             };
             const Shot X = trunk(4, 2); exact(X, "stripes of 2048, units of 2");
             if (sweep) for (auto p : {std::pair<int, int>{1, 1}, {1, 3}, {2, 1}, {3, 2}, {64, 1}}) exact(trunk(p.first, p.second), "stripes of " + std::to_string(512 * p.first) + ", units of " + std::to_string(p.second));
+            if (g_quick) continue;
             show(tag + " trunk against upstream arithmetic (B)", compare(Bs, X, T, D, m.w));
             set_rdma_wide_vec4_opt(true);
             const Shot V = trunk(4, 2); same_as_peer(tag + " vec4: final hidden", hash_of(V.fin));
@@ -299,7 +301,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--T") { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) Ts.push_back(std::atoi(t)); }
-        else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5;
+        else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5; else if (a == "--quick") g_quick = true;
     }
     if (Ts.empty()) Ts = {2048, 2049, 2303, 3333, 4096};
     std::string joined; for (int t : Ts) joined += (joined.empty() ? "" : ",") + std::to_string(t);
@@ -313,7 +315,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout); pid = fork();
         if (pid == 0) {
             setenv("SEQ_TEST_CHILD", (std::to_string(a[1]) + "," + std::to_string(b[1])).c_str(), 1); unsetenv("EMU_MANIFEST"); close(a[0]); close(b[0]);
-            std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5");
+            std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick");
             std::vector<char*> p; for (auto& s : v) p.push_back(s.data()); p.push_back(nullptr);
             execv("/proc/self/exe", p.data()); std::perror("execv"); _exit(1);
         }
