@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 #include "nc_config.h"
+#include "af_kv_split.h"
 
 #define NC_CUDA_CHECK(call)                                                      \
     do {                                                                         \
@@ -311,8 +312,17 @@ struct KvPagePool {
     size_t    total_bytes    = 0;
     // [AF:SESS]
     AfUploadRing* af_ring    = nullptr;                    // ordered table uploads, owned by the engine
-    int page_tokens() const { return KV_PAGE_TOKENS; }     // sequence tokens per entry of slot_pages (the KV split has its own
-    int max_slot_pages() const { return table_stride; }    // versions of these two)
+    // [AF:AF_KV_SPLIT] With the split on, page_capacity counts 512 token bundles, every layer has one more page (the dump page, id
+    // page_capacity) and scratch_pages follow the last layer. See af_kv_split.h.
+    int       split_rank     = -1; // rank of this engine, -1 = every rank stores every row
+    int       scratch_pages  = 0;
+    int page_tokens() const { return split_rank >= 0 ? KVS_BUNDLE_TOKENS : KV_PAGE_TOKENS; } // sequence tokens per entry of slot_pages
+    int layer_pages() const { return page_capacity + (split_rank >= 0 ? 1 : 0); }            // physical pages from one layer to the next
+    int max_slot_pages() const { return table_stride / (page_tokens() / KV_PAGE_TOKENS); }
+    // Bank R of a slot: bundle number -> physical page. Same as slot_table_dev with the split off.
+    uint32_t* slot_bundles_dev(int slot) const {
+        return d_page_tables ? (d_page_tables + static_cast<size_t>(slot) * table_stride) : nullptr;
+    }
     // [/AF]
 
     std::vector<uint32_t> refcount;
@@ -324,9 +334,12 @@ struct KvPagePool {
 
     int free_page_count() const { return static_cast<int>(free_list.size()); }
     int used_page_count() const { return page_capacity - static_cast<int>(free_list.size()); }
-    int kv_layer_stride_rows() const { return page_capacity * KV_PAGE_TOKENS; }
+    int kv_layer_stride_rows() const { return layer_pages() * KV_PAGE_TOKENS; } // [AF:AF_KV_SPLIT] was page_capacity [/AF]
 
     uint32_t* slot_table_dev(int slot) const {
+        // [AF:AF_KV_SPLIT] bank W: logical page -> own page or dump page
+        if (split_rank >= 0 && d_page_tables) return d_page_tables + static_cast<size_t>(max_slots + slot) * table_stride;
+        // [/AF]
         return d_page_tables ? (d_page_tables + static_cast<size_t>(slot) * table_stride) : nullptr;
     }
 

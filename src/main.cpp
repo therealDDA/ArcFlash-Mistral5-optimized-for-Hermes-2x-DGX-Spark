@@ -607,8 +607,15 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"prefix_cache_queries\":" << m.prefix_cache_queries
                        << ",\"mtp_drafted_total\":" << m.mtp_drafted_total
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
-                       << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
-                       << "}\n";
+                       << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted;
+                    // [AF:AF_KV_SPLIT]
+                    if (m.kv_split) {
+                        os << ",\"kv_split\":" << m.kv_split << ",\"kv_page_tokens\":" << m.kv_page_tokens
+                           << ",\"kvs_gathers_total\":" << m.kvs_gathers << ",\"kvs_gathers_ahead_total\":" << m.kvs_gathers_ahead
+                           << ",\"kvs_messages_total\":" << m.kvs_messages << ",\"kvs_bundles_total\":" << m.kvs_bundles;
+                    }
+                    // [/AF]
+                    os << "}\n";
                     send_all(cli, os.str());
                     close(cli);
                     return;

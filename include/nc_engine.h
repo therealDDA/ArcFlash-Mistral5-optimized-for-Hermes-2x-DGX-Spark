@@ -14,6 +14,7 @@
 #include "af_page_plan.h"
 #include "af_sched_policy.h"
 #include "af_upload_ring.h"
+#include "af_kv_split.cuh"
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -61,6 +62,14 @@ struct EngineMetricsSnapshot {
     int kv_used_pages                = 0;
     int kv_total_pages               = 0;
     bool kv_paged                    = false;
+    // [AF:AF_KV_SPLIT]
+    int kv_page_tokens               = KV_PAGE_TOKENS; // sequence tokens per page of kv_used_pages and kv_total_pages
+    int kv_split                     = 0;
+    uint64_t kvs_gathers             = 0;              // history gathers since startup, one per SMQA layer call
+    uint64_t kvs_gathers_ahead       = 0;              // of those, started behind the GDP block before
+    uint64_t kvs_messages            = 0;
+    uint64_t kvs_bundles             = 0;
+    // [/AF]
     uint64_t prompt_tokens_total     = 0;
     uint64_t cached_tokens_total     = 0;
     uint64_t generation_tokens_total = 0;
@@ -238,6 +247,19 @@ public:
 private:
     void allocate_scratchpads();
     void free_scratchpads();
+    // [AF:AF_KV_SPLIT] defined in src/af/af_kv_split.cu
+    bool   kvs_configure(const RuntimeConfig& rt);                  // knobs, rank agreement, refusals. Before the pool is allocated
+    size_t kvs_scratch_need() const;                                // bytes of a caller supplied gather scratch (0 with the split off)
+    bool   kvs_attach(void* scratch, size_t scratch_bytes);         // after the scratchpads. The arguments are unused for "own"
+    void   kvs_release();
+    void   kvs_gather(int layer, const KvsLanes& ln, const int* slots, cudaStream_t stream);
+    void   kvs_prelaunch(int layer, int slot, int start, int rows); // gather on rdma_stream_ behind the block before the layer
+    void   kvs_wait_open_collective();
+    KvsLayer kvs_layer(int layer, int slot, int start, int rows);   // history ready on main_stream_, returns what the kernels need
+    bool   kvs_lanes_fit(const SpecLane* lanes, int num_lanes) const;
+    void   kvs_lanes(int layer, const SpecLane* lanes, SmqaLaneBatch& idx_batch, SmqaLaneBatch& kv_batch);
+    void   kvs_unsupported(const char* path) const;                 // aborts when the split is on
+    // [/AF]
     void prepare_prefill_dense_weights();
 
     // Round 3 Bet 1B helper: dispatches cuBLASLt MXFP8 (with optional pre-quantized X_fp8/X_sf_lt)
@@ -488,6 +510,7 @@ private:
     bool paged_kv_enabled_ = false;
     KvPagePool kv_pool_;
     AfUploadRing af_ring_; // [AF:ORDERED_UPLOAD] used by the thread that issues the GPU work [/AF]
+    KvsState kvs_; // [AF:AF_KV_SPLIT] [/AF]
     std::vector<PrefixCheckpoint> global_prefixes_;
     uint64_t af_prefix_epoch_ = 0; // [AF:ADMIT] counts changes of global_prefixes_ [/AF]
     uint64_t af_request_seq_  = 0; // [AF:ADMIT] guarded by queue_mu_ [/AF]

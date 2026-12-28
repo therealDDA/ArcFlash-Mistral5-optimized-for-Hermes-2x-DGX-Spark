@@ -40,10 +40,20 @@ void KvPagePool::allocate(int capacity_pages, int num_slots, int max_seq_len, in
     page_capacity = std::max(1, capacity_pages);
     max_slots     = std::max(1, num_slots);
     table_stride  = (max_seq_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+    // [AF:AF_KV_SPLIT] capacity_pages counts 256 token pages. A bundle of two takes one physical page per layer on each rank.
+    size_t phys_pages = static_cast<size_t>(num_layers) * static_cast<size_t>(page_capacity);
+    int    n_tables   = max_slots;
+    if (split_rank >= 0) {
+        page_capacity = std::max(1, capacity_pages / KVS_WORLD);
+        table_stride  = KVS_WORLD * kvs_bundles(max_seq_len);
+        phys_pages    = static_cast<size_t>(num_layers) * static_cast<size_t>(layer_pages()) + static_cast<size_t>(scratch_pages);
+        n_tables      = 2 * max_slots;
+    }
 
-    size_t kv_bytes    = static_cast<size_t>(num_layers) * static_cast<size_t>(page_capacity) * KV_PAGE_BYTES;
-    size_t idx_bytes   = static_cast<size_t>(num_layers) * static_cast<size_t>(page_capacity) * INDEXER_PAGE_BYTES;
-    size_t table_bytes = static_cast<size_t>(max_slots) * static_cast<size_t>(table_stride) * sizeof(uint32_t);
+    size_t kv_bytes    = phys_pages * KV_PAGE_BYTES;
+    size_t idx_bytes   = phys_pages * INDEXER_PAGE_BYTES;
+    size_t table_bytes = static_cast<size_t>(n_tables) * static_cast<size_t>(table_stride) * sizeof(uint32_t);
+    // [/AF]
 
     NC_CUDA_CHECK(cudaMalloc(&kv_base, kv_bytes));
     NC_CUDA_CHECK(cudaMalloc(&idx_base, idx_bytes));
@@ -121,6 +131,12 @@ void KvPagePool::sync_slot_table(int slot, int from_page, cudaStream_t stream) {
         sp.data() + from_page,
         count * sizeof(uint32_t),
         cudaMemcpyHostToDevice, stream));
+    // [AF:AF_KV_SPLIT]
+    if (split_rank >= 0) {
+        launch_kvs_expand_write_table(slot_bundles_dev(slot), slot_table_dev(slot), from_page, total, split_rank,
+                                      static_cast<uint32_t>(page_capacity), stream);
+    }
+    // [/AF]
 }
 
 // [AF:ORDERED_UPLOAD]
@@ -354,6 +370,7 @@ NemoChonkEngine::~NemoChonkEngine() {
     for (auto& st : slots_) st.free_all();
     slots_.clear();
     kv_pool_.free_all();
+    kvs_release(); // [AF:AF_KV_SPLIT] [/AF]
     weights_.free_all();
     if (lt_handle_) cublasLtDestroy(lt_handle_);
     if (shortcut_ready_ev_) cudaEventDestroy(shortcut_ready_ev_);
@@ -614,10 +631,13 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.moe_x_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_xg_bytes));
     // Round 24 Bet 3: Planar Pre-WHT 10-bit o_grouped uses 1984 B/slot at L=1536 (-106.25 MiB/rank at B=10240)!
     const size_t og10_slot_bytes = (static_cast<size_t>(moe_L >> 7) * 164ULL + 31ULL) & ~31ULL;
-    const size_t moe_og_bytes = fitq2_tp4_og10
+    size_t moe_og_bytes = fitq2_tp4_og10
         ? std::max<size_t>(static_cast<size_t>(B) * cfg.moe_top_k * og10_slot_bytes,
                            32ULL * cfg.moe_top_k * moe_L * 2)
         : (static_cast<size_t>(B) * cfg.moe_top_k * moe_L * 2);
+    // [AF:AF_KV_SPLIT_SCRATCH]
+    if (kvs_.on && kvs_.cfg.scratch == KVS_SCRATCH_MOE) moe_og_bytes = std::max(moe_og_bytes, KVS_MOE_SKIP_BYTES + kvs_scratch_need());
+    // [/AF]
     scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_og_bytes));
     scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
     scratch_.moe_gather_wt     = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
@@ -899,6 +919,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         paged_kv_enabled_ = true;
     }
 
+    if (!kvs_configure(rt)) return false; // [AF:AF_KV_SPLIT] [/AF]
+
     const auto& cfg = weights_.cfg;
     const int tp = rt.tp_world;
     const int n_gdp = cfg.n_gdp_layers();
@@ -977,7 +999,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         std::printf("[state] Paged FP8 KV+Idx Pool (%dL): %d physical pages (%lld tokens, %.2f GiB) | %d concurrent slots (max_seq_len=%d, %.1f MiB GDP/slot) | %d global prefix LRU entries (%.1f MiB)\n",
                     n_smqa_tot,
                     kv_pool_.page_capacity,
-                    static_cast<long long>(kv_pool_.page_capacity) * KV_PAGE_TOKENS,
+                    static_cast<long long>(kv_pool_.page_capacity) * kv_pool_.page_tokens(), // [AF:AF_KV_SPLIT] was KV_PAGE_TOKENS [/AF]
                     kv_pool_.total_bytes / (1024.0 * 1024.0 * 1024.0),
                     actual_slots, rt.max_seq_len,
                     per_slot_gdp / (1024.0 * 1024.0),
@@ -1073,6 +1095,9 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             tp_.rdma_active() && weights_.rt.enable_fused_ar_wide && weights_.rt.enable_coalesced_moe_ar;
         tp4_mtp_graph_enabled_ = env_bool("NC_TP4_MTP_GRAPHS", true) &&
             tp4_trunk_graph_enabled_ && weights_.rt.enable_sharded_lm_head;
+        // [AF:AF_KV_SPLIT] without query parallel decode every step runs in the eager lanes path, which gathers the history
+        if (kvs_.on && kvs_.cfg.decode == 0) tp4_trunk_graph_enabled_ = tp4_mtp_graph_enabled_ = false;
+        // [/AF]
         enable_sharded_moe_up_ = env_bool("NC_SHARD_MOE_UP", true) &&
             tp_.rdma_active() && weights_.rt.enable_fused_ar_wide &&
             ((weights_.cfg.dim % (rt.tp_world * 8)) == 0);
@@ -1149,6 +1174,9 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     }
 
     allocate_scratchpads();
+    // [AF:AF_KV_SPLIT]
+    if (!kvs_attach(reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES, kvs_scratch_need())) return false;
+    // [/AF]
     prepare_prefill_dense_weights();
     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
 
@@ -1823,6 +1851,14 @@ void NemoChonkEngine::run_sparse_mqa_layer(
     uint8_t* kv_cache  = st.smqa_kv_cache  + static_cast<size_t>(cache_layer_idx) * static_cast<size_t>(st.kv_layer_stride_rows) * SPARSE_MQA_FP8_ROW_BYTES;
     uint8_t* idx_cache = st.smqa_idx_cache + static_cast<size_t>(cache_layer_idx) * idx_cache_bytes_for_rows(st.kv_layer_stride_rows);
     const uint32_t* pt = st.smqa_page_table;
+    // [AF:AF_KV_SPLIT] Every kernel below reads and writes through a table that shows own pages in the pool and peer pages in scratch.
+    // The gather has to finish before the first writer (index K): it copies the partly filled last page.
+    const uint32_t* pt_kv = pt;
+    if (kvs_.on) {
+        const KvsLayer kl = kvs_layer(cache_layer_idx, slot_idx, start_pos, T);
+        kv_cache = kl.kv; idx_cache = kl.idx; pt = kl.pt_idx; pt_kv = kl.pt_kv;
+    }
+    // [/AF]
 
     const int dsa_topk = cfg.dsa_topk;
     const int t_short = std::max(0, std::min(T, dsa_topk - start_pos));
@@ -1966,24 +2002,24 @@ void NemoChonkEngine::run_sparse_mqa_layer(
                                      scratch_.smqa_qkv, T, false, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided(
-            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
+            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt_kv);
 
         if (t_short >= 8) {
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-                t_short, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+                t_short, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dsa_ag_done_ev_, 0));
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv + static_cast<size_t>(t_short) * qkv_local,
                 kv_cache,
                 scratch_.idx_topk + static_cast<size_t>(t_short) * dsa_topk,
                 scratch_.smqa_attn_out + static_cast<size_t>(t_short) * q_local,
-                T_long, start_pos + t_short, dsa_topk, main_stream_, pt, n_heads_loc);
+                T_long, start_pos + t_short, dsa_topk, main_stream_, pt_kv, n_heads_loc);
         } else {
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dsa_ag_done_ev_, 0));
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-                T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+                T, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
         }
     } else {
         if (t_short > 0) {
@@ -2034,12 +2070,12 @@ void NemoChonkEngine::run_sparse_mqa_layer(
                                      scratch_.smqa_qkv, T, false, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided(
-            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
+            scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt_kv);
 
         // 3. Online-softmax FP8 Sparse MQA attention (local Q heads, 1 KV head, head_dim=256, NoPE)
         launch_sparse_mqa_fp8_attn(
             scratch_.smqa_qkv, kv_cache, scratch_.idx_topk, scratch_.smqa_attn_out,
-            T, start_pos, dsa_topk, main_stream_, pt, n_heads_loc);
+            T, start_pos, dsa_topk, main_stream_, pt_kv, n_heads_loc);
     }
 
     // 4. Column-sharded output projection wo + TP AllReduce
@@ -2059,6 +2095,7 @@ void NemoChonkEngine::run_sparse_mqa_layer_qp(
     __nv_bfloat16* out_owned,
     int slot_idx)
 {
+    kvs_unsupported("run_sparse_mqa_layer_qp"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const int dsa_h    = cfg.dsa_n_heads;
     const int dsa_kw   = cfg.dsa_kw_dim();
@@ -2215,7 +2252,7 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
         return e ? (std::atoi(e) != 0) : true;
     }();
 
-    if (env_batched_smqa && num_lanes > 1 && num_lanes <= SmqaLaneBatch::MAX_LANES) {
+    if (env_batched_smqa && num_lanes > 1 && num_lanes <= SmqaLaneBatch::MAX_LANES && kvs_lanes_fit(lanes, num_lanes)) { // [AF:AF_KV_SPLIT] fit [/AF]
         SmqaLaneBatch batch{};
         batch.num_lanes  = num_lanes;
         batch.max_rows   = 0;
@@ -2231,6 +2268,10 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
             batch.page_table[l] = st.smqa_page_table;
             if (ln.rows > batch.max_rows) batch.max_rows = ln.rows;
         }
+        // [AF:AF_KV_SPLIT] with the split on: gathers the history, then `batch` serves the index kernels and `batch_kv` the K/V kernels
+        SmqaLaneBatch batch_kv = batch;
+        kvs_lanes(cache_layer_idx, lanes, batch, batch_kv);
+        // [/AF]
         if (need_dsa_q) {
             const int64_t score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[lanes[0].slot_id].max_seq_len;
             launch_dsa_indexer_prep_and_cache_lanes(
@@ -2246,9 +2287,9 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
             launch_dsa_indexer_cache_k_only_lanes(scratch_.idx_k_norm, batch, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided_lanes(
-            scratch_.smqa_qkv, qkv_local, q_local, batch, main_stream_);
+            scratch_.smqa_qkv, qkv_local, q_local, batch_kv, main_stream_);
         launch_sparse_mqa_fp8_attn_lanes(
-            scratch_.smqa_qkv, batch, scratch_.idx_topk,
+            scratch_.smqa_qkv, batch_kv, scratch_.idx_topk,
             scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, n_heads_loc);
     } else {
         for (int l = 0; l < num_lanes; ++l) {
@@ -2257,6 +2298,13 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
             uint8_t* kv_cache  = st.smqa_kv_cache  + static_cast<size_t>(cache_layer_idx) * static_cast<size_t>(st.kv_layer_stride_rows) * SPARSE_MQA_FP8_ROW_BYTES;
             uint8_t* idx_cache = st.smqa_idx_cache + static_cast<size_t>(cache_layer_idx) * idx_cache_bytes_for_rows(st.kv_layer_stride_rows);
             const uint32_t* pt = st.smqa_page_table;
+            // [AF:AF_KV_SPLIT]
+            const uint32_t* pt_kv = pt;
+            if (kvs_.on) {
+                const KvsLayer kl = kvs_layer(cache_layer_idx, ln.slot_id, ln.start_pos, ln.rows);
+                kv_cache = kl.kv; idx_cache = kl.idx; pt = kl.pt_idx; pt_kv = kl.pt_kv;
+            }
+            // [/AF]
 
             if (need_dsa_q && (ln.start_pos + ln.rows > cfg.dsa_topk)) {
                 launch_dsa_indexer_prep_and_cache(
@@ -2281,14 +2329,14 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
 
             launch_sparse_mqa_write_fp8_kv_strided(
                 scratch_.smqa_qkv + static_cast<size_t>(ln.row0) * qkv_local,
-                qkv_local, q_local, kv_cache, ln.rows, ln.start_pos, main_stream_, pt);
+                qkv_local, q_local, kv_cache, ln.rows, ln.start_pos, main_stream_, pt_kv);
 
             launch_sparse_mqa_fp8_attn(
                 scratch_.smqa_qkv + static_cast<size_t>(ln.row0) * qkv_local,
                 kv_cache,
                 scratch_.idx_topk + static_cast<size_t>(ln.row0) * cfg.dsa_topk,
                 scratch_.smqa_attn_out + static_cast<size_t>(ln.row0) * q_local,
-                ln.rows, ln.start_pos, cfg.dsa_topk, main_stream_, pt, n_heads_loc);
+                ln.rows, ln.start_pos, cfg.dsa_topk, main_stream_, pt_kv, n_heads_loc);
         }
     }
 
@@ -3125,6 +3173,10 @@ void NemoChonkEngine::forward_trunk_range(
             (bi + 1 < end_block) && (bi + 1 < n_blocks) &&
             (weights_.blocks[bi + 1].spec.mixer == MixerType::SPARSE_MQA) &&
             ((dense_prefill_mx8_mask_ & 2) == 0);
+        // [AF:AF_KV_SPLIT_PRELAUNCH] All collectives of this block run on rdma_stream_, after the gather. The next block always runs in
+        // this call (bi + 1 < end_block), so a gather is never left over at a cursor yield.
+        if (can_pipe_none_smqa) kvs_prelaunch(weights_.blocks[bi + 1].spec.smqa_idx, slot_idx, st.cur_pos, T);
+        // [/AF]
         const bool mixer_defer = defer_mixer_ar || overlap_prefill_moe || overlap_prefill_rdma ||
                                  can_pipe_dense_in || can_pipe_none_smqa || use_seq_prefill;
         const bool gdp_precomputed  = (precomputed_gdp_block == bi);
@@ -5926,6 +5978,7 @@ void NemoChonkEngine::build_dsa_shared_plan(
 
     const int B = sb.num_lanes;
     if (!env_dsa_shared || !paged_kv_enabled_ || B < 2 || B > SmqaLaneBatch::MAX_LANES) return;
+    if (kvs_.on) return; // [AF:AF_KV_SPLIT] the plan and its kernels work on whole replicated pages [/AF]
 
     bool eligible[SmqaLaneBatch::MAX_LANES] = {};
     int  act_q[SmqaLaneBatch::MAX_LANES]    = {};
@@ -6043,6 +6096,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
     const SmqaLaneBatch* d_smqa_batch,
     const DsaSharedPlan* d_dsa_plan)
 {
+    kvs_unsupported("emit_trunk_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const int n_blocks = static_cast<int>(weights_.blocks.size());
 
@@ -6183,6 +6237,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     int num_lanes, int max_rows, int total_rows, bool long_ctx,
     const SmqaLaneBatch* d_smqa_batch)
 {
+    if (!KVS_QP_DECODE_READY) kvs_unsupported("emit_trunk_dev_kernels_flash_tp"); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const int tp           = weights_.rt.tp_world;
     const int n_blocks     = static_cast<int>(weights_.blocks.size());
@@ -6293,9 +6348,14 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 run_routed_moe_pre_ar_sharded_post(blk.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
+                // [AF:AF_KV_SPLIT] The projection exchange stays open until moe_stream_ has unpacked it, and a channel carries one
+                // collective at a time. The mixer calls kvs_wait_open_collective() before its first exchange on main_stream_.
+                const bool kvs_open = kvs_.on && blk.spec.mixer == MixerType::SPARSE_MQA;
                 run_routed_moe_pre_ar_sharded_finish(
                     blk.moe, total_rows, moe_stream_, skip_f32_cvt_this_blk,
-                    split_ar1 ? dec_unpack_ev_ : nullptr);
+                    (split_ar1 || kvs_open) ? dec_unpack_ev_ : nullptr);
+                if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -6606,6 +6666,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
 void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch, bool use_pca)
 {
+    if (!KVS_QP_DECODE_READY) kvs_unsupported("emit_mtp_dev_kernels_flash_tp"); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
     const auto& smqa = mtp.smqa;
@@ -6668,7 +6729,10 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             run_routed_moe_pre_ar_sharded_post(mtp.moe, scratch_.normed_b, B_d, main_stream_);
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
             NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-            run_routed_moe_pre_ar_sharded_finish(mtp.moe, B_d, moe_stream_);
+            // [AF:AF_KV_SPLIT] as in emit_trunk_dev_kernels_flash_tp
+            run_routed_moe_pre_ar_sharded_finish(mtp.moe, B_d, moe_stream_, false, kvs_.on ? dec_unpack_ev_ : nullptr);
+            if (kvs_.on) kvs_.open_ev = dec_unpack_ev_;
+            // [/AF]
             NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
         } else {
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -9321,6 +9385,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels(
     int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
     const DsaSharedPlan* d_dsa_plan)
 {
+    kvs_unsupported("emit_mtp_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
 
@@ -9653,7 +9718,11 @@ void NemoChonkEngine::forward_trunk_lanes(
                 run_routed_moe_pre_ar_sharded_post(blk.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-                run_routed_moe_pre_ar_sharded_finish(blk.moe, total_rows, moe_stream_);
+                // [AF:AF_KV_SPLIT] the history gather of an SMQA layer waits until this exchange is closed
+                const bool kvs_open = kvs_.on && blk.spec.mixer == MixerType::SPARSE_MQA;
+                run_routed_moe_pre_ar_sharded_finish(blk.moe, total_rows, moe_stream_, false, kvs_open ? dec_unpack_ev_ : nullptr);
+                if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -9901,7 +9970,10 @@ void NemoChonkEngine::forward_mtp_lanes(
                 run_routed_moe_pre_ar_sharded_post(mtp.moe, scratch_.normed_b, total_rows, main_stream_);
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-                run_routed_moe_pre_ar_sharded_finish(mtp.moe, total_rows, moe_stream_);
+                // [AF:AF_KV_SPLIT] as in forward_trunk_lanes
+                run_routed_moe_pre_ar_sharded_finish(mtp.moe, total_rows, moe_stream_, false, kvs_.on ? dec_unpack_ev_ : nullptr);
+                if (kvs_.on) kvs_.open_ev = dec_unpack_ev_;
+                // [/AF]
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -10230,6 +10302,7 @@ void NemoChonkEngine::emit_mtp_cache_only_dev_kernels(
     int num_lanes, int max_rows, int total_rows,
     const SmqaLaneBatch* d_smqa_batch)
 {
+    kvs_unsupported("emit_mtp_cache_only_dev_kernels"); // [AF:AF_KV_SPLIT] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
 
@@ -10489,9 +10562,10 @@ void NemoChonkEngine::reset_slot_state(int slot_idx) {
 
 bool NemoChonkEngine::ensure_slot_kv_pages(int slot_idx, int needed_tokens, cudaStream_t stream) {
     if (!paged_kv_enabled_) return true;
-    int needed_pages = (needed_tokens + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+    const int page_tokens = kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] 256, or 512 with the split on [/AF]
+    int needed_pages = (needed_tokens + page_tokens - 1) / page_tokens;
     if (needed_pages <= 0) return true;
-    if (needed_pages > kv_pool_.table_stride) return false;
+    if (needed_pages > kv_pool_.max_slot_pages()) return false; // [AF:AF_KV_SPLIT] was table_stride [/AF]
 
     auto& sp = kv_pool_.slot_pages[slot_idx];
     int old_pages = static_cast<int>(sp.size());
@@ -10516,7 +10590,7 @@ bool NemoChonkEngine::ensure_slot_kv_pages(int slot_idx, int needed_tokens, cuda
 
 void NemoChonkEngine::cow_slot_last_page_if_shared(int slot_idx, int cur_pos, cudaStream_t stream) {
     if (!paged_kv_enabled_ || cur_pos <= 0) return;
-    int last_lp = (cur_pos - 1) / KV_PAGE_TOKENS;
+    int last_lp = (cur_pos - 1) / kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] was KV_PAGE_TOKENS [/AF]
     auto& sp = kv_pool_.slot_pages[slot_idx];
     if (last_lp < 0 || last_lp >= static_cast<int>(sp.size())) return;
     uint32_t old_phys = sp[last_lp];
@@ -10530,7 +10604,7 @@ void NemoChonkEngine::cow_slot_last_page_if_shared(int slot_idx, int cur_pos, cu
     }
     uint32_t new_phys = kv_pool_.alloc_page();
     if (new_phys == UINT32_MAX) return;
-    launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.page_capacity,
+    launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.layer_pages(), // [AF:AF_KV_SPLIT] was page_capacity [/AF]
                             old_phys, new_phys, stream, kv_pool_.num_layers);
     if (tp_.active() && tp_.is_master()) {
         TpCmdHeader hdr{};
@@ -10557,7 +10631,8 @@ void NemoChonkEngine::publish_global_prefix(
 {
     if (!paged_kv_enabled_ || global_prefixes_.empty() || toks.empty()) return;
     int len = static_cast<int>(toks.size());
-    int need_pages = (len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+    const int page_tokens = kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] [/AF]
+    int need_pages = (len + page_tokens - 1) / page_tokens;
     const auto& sp = kv_pool_.slot_pages[slot_idx];
     if (static_cast<int>(sp.size()) < need_pages) return;
 
@@ -11990,10 +12065,18 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.kv_used_tokens          = kv_used_tokens_.load(std::memory_order_relaxed);
     m.kv_paged                = paged_kv_enabled_;
     m.kv_total_pages          = paged_kv_enabled_ ? kv_pool_.page_capacity : 0;
-    m.kv_used_pages           = paged_kv_enabled_ ? static_cast<int>(m.kv_used_tokens / KV_PAGE_TOKENS) : 0;
+    m.kv_used_pages           = paged_kv_enabled_ ? static_cast<int>(m.kv_used_tokens / kv_pool_.page_tokens()) : 0; // [AF:AF_KV_SPLIT] page_tokens() here and below [/AF]
     m.kv_capacity_tokens      = paged_kv_enabled_
-        ? (static_cast<int64_t>(kv_pool_.page_capacity) * KV_PAGE_TOKENS)
+        ? (static_cast<int64_t>(kv_pool_.page_capacity) * kv_pool_.page_tokens())
         : (static_cast<int64_t>(m.max_slots) * m.max_seq_len);
+    // [AF:AF_KV_SPLIT]
+    m.kv_page_tokens          = kv_pool_.page_tokens();
+    m.kv_split                = kvs_.on ? kvs_.cfg.split : 0;
+    m.kvs_gathers             = kvs_.gathers.load(std::memory_order_relaxed);
+    m.kvs_gathers_ahead       = kvs_.gathers_ahead.load(std::memory_order_relaxed);
+    m.kvs_messages            = kvs_.messages.load(std::memory_order_relaxed);
+    m.kvs_bundles             = kvs_.bundles.load(std::memory_order_relaxed);
+    // [/AF]
     m.prompt_tokens_total     = prompt_tokens_total_.load(std::memory_order_relaxed);
     m.cached_tokens_total     = cached_tokens_total_.load(std::memory_order_relaxed);
     m.generation_tokens_total = generation_tokens_total_.load(std::memory_order_relaxed);
@@ -12159,7 +12242,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
     auto update_kv_gauge = [&]() {
         if (paged_kv_enabled_) {
-            int64_t used = static_cast<int64_t>(kv_pool_.used_page_count()) * KV_PAGE_TOKENS;
+            int64_t used = static_cast<int64_t>(kv_pool_.used_page_count()) * kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] was KV_PAGE_TOKENS [/AF]
             kv_used_tokens_.store(used, std::memory_order_relaxed);
             return;
         }
@@ -12517,7 +12600,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     int n_act_now = 0;
                     for (int s = 0; s < num_slots; ++s) if (active[s]) n_act_now++;
                     int front_len = static_cast<int>(pending_queue_.front().prompt_ids.size());
-                    int min_pages = std::min(16, (front_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS + 2);
+                    const int page_tokens = kv_pool_.page_tokens(); // [AF:AF_KV_SPLIT] [/AF]
+                    int min_pages = std::min(16, (front_len + page_tokens - 1) / page_tokens + 2);
                     if (n_act_now > 0) {
                         while (kv_pool_.free_page_count() < min_pages) {
                             if (!evict_one_global_prefix()) break;
@@ -16091,7 +16175,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
             case TpOp::KV_COPY_PAGE: {
                 uint32_t old_phys = static_cast<uint32_t>(hdr.a);
                 uint32_t new_phys = static_cast<uint32_t>(hdr.b);
-                launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.page_capacity,
+                launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.layer_pages(), // [AF:AF_KV_SPLIT] was page_capacity [/AF]
                                         old_phys, new_phys, main_stream_, kv_pool_.num_layers);
                 break;
             }
