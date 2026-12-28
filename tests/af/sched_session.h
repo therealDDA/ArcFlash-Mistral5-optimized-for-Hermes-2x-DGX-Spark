@@ -635,7 +635,7 @@ static void disk_queue() {
     for (int i = 0; i < 8; ++i) { had.push_back(static_cast<int>(t[i].prompt.size())); t[i].next(2850 + i, 100); }
     std::atomic<bool> slow{false};
     toy_on_disk = [&](bool write, int r, const std::string& path) {
-        if (slow && !write && r == 0 && path.find("/ckpt/") != std::string::npos) usleep(40000);
+        if (slow && !write && r == 0 && path.find("/ckpt/") != std::string::npos) usleep(20000);
         if (slow && write && r == 0 && path.find("MANIFEST") != std::string::npos) usleep(60000);
         return 0;
     };
