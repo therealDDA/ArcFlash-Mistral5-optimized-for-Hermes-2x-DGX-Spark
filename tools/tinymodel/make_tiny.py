@@ -19,8 +19,8 @@ D, L = 5632, 1536
 UNIT = {28: 0.14546477794647217, 40: 0.033017490059137344, 48: 0.03549775481224060}
 PRESETS = {
     # pattern (M GDP, * sparse MQA, - dense FFN, E MoE; a mixer followed by a mixer has no FFN), routed expert width per MoE block, dense width
-    "small":  ("M-M*EMEM-", [1920, 1792], 4096),
-    "medium": ("M-M*EMEMEM*EMEM-", [1920, 7168, 1792, 3328, 1792], 4096),
+    "small":  ("M-M*EMEM-", [1920, 1792], 5632),
+    "medium": ("M-M*EMEMEM*EMEM-", [1920, 7168, 1792, 3328, 1792], 5632),
     "wide":   ("M-M*EMEM-", [7168, 7168], 22528),
 }
 
@@ -169,6 +169,8 @@ def main():
     dense, V, E = a.dense_hidden or dense, a.vocab, a.experts
     if V % 1024 or E % 8 or E < 16 or dense % 256 or any(h % 128 or not 256 <= h <= 7168 for h in widths):
         sys.exit("vocab must be a multiple of 1024, experts a multiple of 8 and at least 16, dense width of 256, expert widths of 128")
+    if dense < 5632:                                    # TP=2 uses the fused dense path from 22 tiles per rank on, the other one has a
+        sys.exit("dense width must be at least 5632")   # buffer of 1,024 rows and overflows with a full prefill chunk
     rng = np.random.Generator(np.random.PCG64(a.seed))
     os.makedirs(a.out, exist_ok=True)
     w, blocks = Writer(), parse_pattern(pat)

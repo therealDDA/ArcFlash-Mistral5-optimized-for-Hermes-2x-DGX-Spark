@@ -84,4 +84,6 @@ A knob in the SAME_BITS class must give identical rows. For the other classes re
 - The interleaving of concurrent requests follows host time. In `streams` the batches can differ between two identical runs. Rows are
   still matched by prefix.
 - cuBLAS is a plain f32 GEMM and `tanh`, `exp` and friends are more accurate than on hardware, see `tools/gpuemu/README.md`.
+- The dense width must be at least 5,632. Below that TP=2 leaves the fused dense path, and the other path overflows a buffer of 1,024 rows
+  with a full prefill chunk. The real width is 22,528.
 - Random weights exercise the arithmetic, not the quality. A lossy knob needs a real model.
