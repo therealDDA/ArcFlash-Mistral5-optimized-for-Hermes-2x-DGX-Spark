@@ -1,6 +1,10 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_config.h"
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
+#include "af_cpu.h"
+#include "af_knobs.h"
+#include "af_peer.h"
 #include "nc_weights.h"
 
 #include <atomic>
@@ -140,6 +144,7 @@ bool extract_json_images(const std::string& line, nc_shm_ring_t* shm_ring, std::
 }
 
 bool send_all(int fd, const std::string& s) {
+    if (nc::af_peer_failed()) return false; // [AF:AF_PEER_WATCH] blocking writer (off by default): no results of a lost run
     size_t sent = 0;
     while (sent < s.size()) {
         ssize_t n = send(fd, s.data() + sent, s.size() - sent, MSG_NOSIGNAL);
@@ -206,6 +211,7 @@ public:
         c->buf.reserve(4096);
         {
             std::lock_guard<std::mutex> lk(map_mu_);
+            if (failed_) c->dead.store(true, std::memory_order_release); // [AF:AF_PEER_WATCH]
             conns_[fd] = c;
             pending_add_.push_back(c);
         }
@@ -216,9 +222,11 @@ public:
     bool enqueue(const std::shared_ptr<Conn>& c, const char* data, size_t len, bool is_eof) {
         if (!c || c->dead.load(std::memory_order_acquire)) return false;
         bool need_wake = false;
+        int  fd;                               // [AF:AF_PEER_WATCH] read under c->mu: close_conn() writes it
         {
             std::lock_guard<std::mutex> lk(c->mu);
             if (c->dead.load(std::memory_order_relaxed)) return false;
+            fd = c->fd;
             size_t queued = c->buf.size() - c->off;
             if (!is_eof && queued + len > MAX_QUEUE_BYTES) {
                 c->dead.store(true, std::memory_order_release);
@@ -237,14 +245,47 @@ public:
         if (need_wake) {
             {
                 std::lock_guard<std::mutex> lk(map_mu_);
-                dirty_fds_.push_back(c->fd);
+                dirty_fds_.push_back(fd);
             }
             wake();
         }
         return !c->dead.load(std::memory_order_acquire);
     }
 
+    // [AF:AF_PEER_WATCH] The other rank is lost. Every open request gets one last line, and enqueue() refuses all further
+    // tokens because the connection counts as dead: the GPU is about to produce meaningless ones. A finished answer that is
+    // still in the buffer goes out as it is, because this process ends before the writer thread may get to it.
+    void fail_all(const std::string& line) {
+        std::vector<std::shared_ptr<Conn>> open;
+        {
+            std::lock_guard<std::mutex> lk(map_mu_);
+            failed_ = true;
+            for (auto& kv : conns_) open.push_back(kv.second);
+        }
+        for (auto& c : open) {
+            std::lock_guard<std::mutex> lk(c->mu);
+            if (c->fd < 0 || c->dead.load(std::memory_order_acquire)) continue;
+            if (!c->eof_after_flush) {
+                c->dead.store(true, std::memory_order_release);
+                c->buf.append(line);
+            }
+            while (c->off < c->buf.size()) {
+                const ssize_t n = send(c->fd, c->buf.data() + c->off, c->buf.size() - c->off, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (n <= 0) break;
+                c->off += static_cast<size_t>(n);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(map_mu_);
+            for (auto& kv : conns_) dirty_fds_.push_back(kv.first); // the writer thread closes them, so clients stop waiting
+        }
+        wake();
+    }
+    // [/AF]
+
 private:
+    bool failed_ = false; // [AF:AF_PEER_WATCH] guarded by map_mu_
+
     void wake() {
         if (wake_fd_ >= 0) {
             uint64_t one = 1;
@@ -262,6 +303,7 @@ private:
             if (it != conns_.end() && it->second == c) conns_.erase(it);
         }
         if (c) {
+            std::lock_guard<std::mutex> lk(c->mu); // [AF:AF_PEER_WATCH] fail_all() sends from another thread
             c->dead.store(true, std::memory_order_release);
             if (c->registered) {
                 epoll_ctl(ep_fd_, EPOLL_CTL_DEL, fd, nullptr);
@@ -425,6 +467,11 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     }();
     AsyncIpcWriter async_writer;
     const bool use_async = env_async_ipc && async_writer.ok();
+    // [AF:AF_PEER_WATCH]
+    const nc::OnPeerFailure on_peer_failure([&async_writer](const std::string&) {
+        async_writer.fail_all("{\"error\":\"the engine lost its other rank and has to be started again\"}\n");
+    });
+    // [/AF]
     std::printf("[daemon] IPC writer mode: %s\n", use_async ? "nonblocking epoll async" : "legacy blocking");
     std::fflush(stdout);
 
@@ -673,6 +720,14 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 1;
     }
+
+    // [AF:AF_RDMA_CPU_FENCE] before the first thread exists, because threads inherit the mask of their creator
+    if (rt.tp_world > 1 && af(AF_RDMA_CPU_FENCE) != 0) {
+        const int cpu = nc::af_proxy_cpu();
+        const bool ok = nc::af_cpu_fence(cpu);
+        std::printf("[af] %s %s for the RDMA proxy.\n", ok ? "Reserved" : "Could not reserve", nc::af_describe_cpu(cpu).c_str());
+    }
+    // [/AF]
 
     sp.greedy = (sp.temperature <= 1e-6f);
 

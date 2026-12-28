@@ -51,6 +51,15 @@ AF_KNOB(AF_MTP_CATCHUP_NOBCAST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2: the MTP c
 AF_KNOB(AF_NODE_PRIO_TP2, GRAPH, SAME_BITS, 0, 0, 0, 1, "TP=2: low graph node priority for MoE W1/W2 kernels in trunk graphs with 9 to 16 rows")
 AF_KNOB(AF_GRAPH_CANON, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: one set of trunk graphs for every lane count of the multi lane graph")
 AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: capture the multi lane graphs while the engine is idle")
+// --- rdma ---
+AF_KNOB(AF_PEER_WATCH, BOOT, FIX, 0, 1, 0, 1, "end this rank in bounded time (exit code 75) when the other rank dies, hangs up or its link fails; 0 = spin forever as upstream")
+AF_KNOB(AF_PEER_EXIT_MS, BOOT, FIX, 0, 3000, 0, 60000, "longest time between a detected peer failure and the end of this process; 0 = leave as soon as the GPU is released, no deadline")
+AF_KNOB(AF_RDMA_SILENT_MS, BOOT, FIX, 0, 30000, 0, 3600000, "a collective waits and the RDMA proxy of the peer answers no probe for this long: peer lost; 0 = never")
+AF_KNOB(AF_RDMA_STALL_MS, BOOT, FIX, 0, 180000, 0, 3600000, "a collective waits this long although the proxy of the peer still answers: peer lost; 0 = never. Counts from the first collective of the peer after start-up. Also the longest shutdown after the peer has left")
+AF_KNOB(AF_RDMA_SELFTEST_MS, BOOT, FIX, 0, 20000, 0, 3600000, "longest wait for one collective, or for the next one, during the start-up self tests, then fall back to NCCL; 0 = use AF_RDMA_STALL_MS")
+AF_KNOB(AF_RDMA_SELFTEST_DSA2, BOOT, FIX, 0, 1, 0, 1, "run the DSA top-k all-gather self test at TP=2 as well (upstream: TP=4 only)")
+AF_KNOB(AF_RDMA_MLOCK, BOOT, FIX, 0, 1, 0, 1, "lock the code and data pages that the RDMA proxy thread runs on")
+AF_KNOB(AF_RDMA_CPU_FENCE, BOOT, SAME_BITS, 0, 0, 0, 1, "keep all other engine threads off the CPU of the RDMA proxy (NC_RDMA_PROXY_CPU)")
 
 #undef AF_KNOB
 #undef AF_SKNOB

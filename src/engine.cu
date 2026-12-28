@@ -1,6 +1,7 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
 #include "nc_kernels.cuh"
+#include "af_peer.h"
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
 #include "af_knobs.h"
@@ -287,6 +288,7 @@ void SequenceState::free_all() {
 
 NemoChonkEngine::~NemoChonkEngine() {
     if (tp_.active() && tp_.is_master()) {
+        PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH] the workers hang up as soon as they have read this
         TpCmdHeader hdr{};
         hdr.op = static_cast<uint32_t>(TpOp::SHUTDOWN);
         tp_.send_cmd(hdr);
@@ -15571,6 +15573,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
         }
         TpOp op = static_cast<TpOp>(hdr.op);
         if (op == TpOp::SHUTDOWN) {
+            PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH] rank 0 hangs up next
             std::printf("[tp] Worker rank %d received SHUTDOWN.\n", tp_.rank());
             break;
         }

@@ -66,7 +66,7 @@ CUstream_st* st(cudaStream_t s) {
 void finish(const std::shared_ptr<Op>& op);
 void exec_sync(const std::shared_ptr<Op>& op) {              // state is RUNNING
     op->t0 = now_ns();
-    if (op->grid) grid_run(op->grid); else if (op->fn) { foot_set_current(foot_of(op->ord)); op->fn(); foot_set_current(nullptr); }
+    if (op->grid) grid_run(op->grid); else if (op->fn) { foot_set_current(foot_of(op->ord)); op->fn(); op->fn = nullptr; foot_set_current(nullptr); }   // its code may be unloaded once the op is done (dlclose of NCCL)
     finish(op);
 }
 void start_async_locked(const std::shared_ptr<Op>& op);
