@@ -179,6 +179,8 @@ def main():
     elif a == "ps":
         if "-aq" in argv:
             print("\n".join(names()))
+        elif opt("--format") == "{{.Names}}":
+            print("\n".join(n for n in names() if "-a" in argv or load(n)["State"]["Running"]))
         else:
             print("\n".join(f"{n} | {load(n)['State']['Status']}" for n in names()))
     elif a == "image":

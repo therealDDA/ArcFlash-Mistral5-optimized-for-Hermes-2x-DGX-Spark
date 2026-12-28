@@ -17,6 +17,8 @@
 #
 # Settings: arcflash/config.sh lists all of them. Precedence: command line > environment > arcflash/local.sh > preset > default.
 #
+# arcflash/swap.sh runs --check with ARCFLASH_SWAP_FROM="container...": these containers, their port and their memory count as gone.
+#
 # Exit codes: 0 done, 1 dry run or check found a problem, 2 settings or checks failed and nothing was touched, 3 another start or stop
 # runs, 4 a GPU container of another recipe runs, 5 old pair, memory or stop problem, 6 the engine did not start, 7 HTTP did not start,
 # 8 up, but the smoke test failed.
@@ -275,13 +277,16 @@ af_check_builds() {
 af_same_image() { [[ -n "${n1[image]:-}" && ( "${n0[image]}" == "${n1[image]}" || "${n0[layers]}" == "${n1[layers]}" ) ]]; }
 
 # A pair of ours that is running now is replaced by the start. Anything else that holds the GPU, a port or the name is not touched.
+af_leaving() { [[ "$af_mode" == check && -n "${ARCFLASH_SWAP_FROM:-}" && ( -z "$1" || " $ARCFLASH_SWAP_FROM " == *" $1 "* ) ]]; }
 af_check_occupied() {
   [[ "$af_offline" != 1 ]] || return 0
   local r c p mine=0
   for r in 0 1; do
     local -n n="n$r" f="foreign$r"
     for c in "${f[@]}"; do
-      if [[ "$AF_ALLOW_FOREIGN" == 1 ]]; then
+      if af_leaving "$c"; then
+        af_check INFO "rank $r" "container $c is running, the swap stops it first"
+      elif [[ "$AF_ALLOW_FOREIGN" == 1 ]]; then
         af_check WARN "rank $r" "GPU container $c of another recipe is running (AF_ALLOW_FOREIGN=1)"
       else
         af_check FAIL "rank $r" "foreign GPU container $c is running. Stop it with its own tools, ArcFlash never does"
@@ -297,6 +302,7 @@ af_check_occupied() {
   done
   for p in "${ports0[@]}"; do
     if [[ "$mine" == 1 && ( "$p" != "$AF_PORT" || "$(af_pair_get http_port)" == "$AF_PORT" ) ]]; then continue; fi
+    if [[ "$p" == "$AF_PORT" ]] && af_leaving ""; then af_check INFO ports "port $p is in use by the model that leaves"; continue; fi
     af_check FAIL ports "port $p on this machine is in use"
   done
 }
@@ -321,6 +327,11 @@ af_check_memory() {
   [[ "${n0[ours]:-}${n1[ours]:-}" != *true* && ${#foreign0[@]} -eq 0 && ${#foreign1[@]} -eq 0 ]] || busy=1
   idle="${a:-0},${b:-0}"
   [[ -z "$busy" ]] || idle=0,0
+  if [[ -n "$busy" ]] && af_leaving ""; then        # what a stopped engine leaves behind: what the last start found, else all but 3 GiB
+    idle="$(af_json "$af_calib_file" 'print("%s,%s" % tuple(list(d.values())[-1]["before_gib"]))')"
+    idle="${idle:-$(awk -v a="${n0[mem_total]:-0}" -v b="${n1[mem_total]:-0}" 'BEGIN {printf "%.1f,%.1f", (a > 8 ? a - 3 : 0), (b > 8 ? b - 3 : 0)}')}"
+    af_check INFO memory "expected free memory after the other model has stopped: ${idle/,/ and } GiB (assumed, measured again before the start)"
+  fi
   [[ -n "$af_pca" ]] || extra=(--no-sidecar)
   extra+=(--calib "$af_calib_file" --key "$af_engine_id/$AF_PROFILE")
   echo
@@ -333,7 +344,7 @@ af_check_memory() {
       af_check "$([[ "$AF_MEM_CHECK" == 1 ]] && echo FAIL || echo WARN)" memory "$line"
     done < <(af_json "$af_tmp/mem.json" 'for e in d["refused"]: print(e)')
   elif (( rc != 0 )); then
-    af_check WARN memory "no memory plan"
+    af_check "$(if af_leaving ""; then echo FAIL; else echo WARN; fi)" memory "no memory plan"
   elif [[ "$af_offline" == 1 ]]; then
     af_check SKIP memory "free memory unknown"
   elif [[ -n "$busy" ]]; then

@@ -30,5 +30,29 @@ AF_PROFILE=turbo
 #AF_POOL_TOKENS=4194304
 #AF_PREFIX_ENTRIES=16
 
+# Clients have to ask for AF_MODEL_NAME. 0 answers a request for any model name, as upstream does.
+#AF_MODEL_CHECK=0
+
 # A python with numpy, pillow and mistral-common for the HTTP server. Default: .venv in this folder, then python3.
 #AF_PYTHON=$HOME/venv/bin/python
+
+# --- a second model on the same port ----------------------------------------------------------------------------------
+# arcflash/swap.sh NAME stops one model and starts the other, on this address and port. Clients only change the model name.
+# The values are an example for a DeepSeek recipe on TensorFold. Every one of them has to be CONFIRMED ON THE MACHINE, see the first block of
+# guide/CLUSTER_DAY.md. Commands run on this machine without a terminal, so sudo must not ask for a password.
+#AF_OTHER_NAME=deepseek
+#AF_OTHER_MODEL_ID=DeepSeek-V4.1-Flash-1214
+#AF_OTHER_HEALTH=http://127.0.0.1:8888/health
+#AF_OTHER_START='sudo -n spark-model deepseek'
+#AF_OTHER_STOP='cd ~/dsv41-stage3-recipe && ./stop.sh'
+#AF_OTHER_CONTAINERS='dsv41-1017-exl3-tf dsv41-vision'
+
+# Everything it needs to start: the start script and the folders with its weights, on this machine and on rank 1.
+#AF_OTHER_FILES="$HOME/dsv41-stage3-recipe/start.sh:$HOME/models/DeepSeek-V4.1-Flash-1214"
+#AF_OTHER_WORKER_FILES="$HOME/models/DeepSeek-V4.1-Flash-1214"
+
+# If a unit, a timer or a watchdog starts it: how to pause that until the next boot (stop, never disable), and how to resume it. If the unit
+# itself runs the model, starting the unit is AF_OTHER_START and AF_OTHER_RELEASE stays empty.
+#AF_OTHER_HOLD='systemctl --user stop dsv41-tensorfold.service'
+#AF_OTHER_RELEASE=
+#AF_OTHER_TIMEOUT=1200

@@ -31,7 +31,10 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
-        self.reply(200, {"status": "ok", "vision": True})
+        if self.path == "/v1/models":
+            return self.reply(200, {"data": [{"id": sys.argv[sys.argv.index("--model-name") + 1]}]})
+        busy = os.path.join(STATE, "http_busy")
+        self.reply(200, {"status": "ok", "vision": True, "active_sessions": int(open(busy).read()) if os.path.exists(busy) else 0, "pending_requests": 0})
 
     def do_POST(self):
         if os.environ.get("API_KEY") and self.headers.get("Authorization") != "Bearer " + os.environ["API_KEY"]:
@@ -45,6 +48,8 @@ class H(BaseHTTPRequestHandler):
         out = "Red" if not isinstance(c, str) else "QUARTZ-7319" if "code word" in text else "OK, 2 3 5 7"
         if os.path.exists(os.path.join(STATE, "bad_answers")):
             out = "gibberish"
+        if os.path.exists(os.path.join(STATE, "empty_answers")):
+            out = ""
         self.reply(200, {"choices": [{"message": {"content": out}}], "usage": {"prompt_tokens": n, "completion_tokens": 3,
                                                                               "prompt_tokens_details": {"cached_tokens": cached}}})
 

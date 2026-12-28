@@ -14,10 +14,10 @@ fail=0
 for f in "${files[@]}"; do
   f="${f%.py}"; f="${f%.py}.py"
   echo "== $f"
-  if [[ "$f" == test_launcher.py ]] && python3 -c 'import pytest' 2>/dev/null; then
+  if [[ "$f" == test_launcher.py || "$f" == test_swap.py ]] && python3 -c 'import pytest' 2>/dev/null; then
     # Slow because of many processes: split over four workers.
     names="$(python3 -m pytest -p no:cacheprovider --collect-only -q "$f" 2>/dev/null | grep '::')"
-    printf '%s\n' "$names" | xargs -P "${TEST_JOBS:-4}" -n 6 python3 -m pytest -p no:cacheprovider -q || fail=1
+    printf '%s\n' "$names" | xargs -P "${TEST_JOBS:-4}" -n 4 python3 -m pytest -p no:cacheprovider -q || fail=1
   else
     python3 -m unittest -q "${f%.py}" || fail=1
   fi
