@@ -1,7 +1,11 @@
 // GPU tests for the ArcFlash routed expert kernels (AF_MOE_M128, AF_MOE_EPI_FAST, AF_MOE_CHUNK_BOUND, AF_MOE_CHASE, AF_LMHEAD_M32).
 // Every case runs the upstream path first and requires the same bytes from the knob under test.
 //
-//   moe [suite...]   suites: tiles full lowt nan range lmhead chase chasefull (default: these), big, deadlock
+//   moe [-r N] [-c N] [-t ROWS] [suite...]   -r runs the list N times with other random data, -c cases of fuzz, -t rows of skew
+//   suites: tiles full lowt nan range lmhead chase chasefull graph mix streams fuzz (default: these), skew, big, deadlock
+//
+// On a GPU: make TARGET=spark build/gpu_moe && ./build/gpu_moe, then `gpu_moe -r 200 chase streams mix` for the fences of
+// AF_MOE_CHASE: the emulator checks them against the memory model it implements, not against the chip.
 //
 // deadlock starts the chained launch with lag == ring on purpose and must hang on the emulator with EMU_RESIDENCY of 4 or less.
 
@@ -12,10 +16,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -48,9 +55,11 @@ template <class T> std::vector<T> host(const T* p, size_t n) {
     return v;
 }
 
+unsigned g_round = 0;                          // -r
+int g_repeat = 1, g_cases = 24, g_rows = 263;  // -r, -c, -t
 struct Rng {
     std::mt19937 g;
-    explicit Rng(unsigned s) : g(s) {}
+    explicit Rng(unsigned s) : g(s + 1000 * g_round) {}
     std::vector<uint32_t> words(size_t n) { std::vector<uint32_t> v(n); for (auto& x : v) x = g(); return v; }
     std::vector<float> floats(size_t n, float lo, float hi) {
         std::uniform_real_distribution<float> u(lo, hi);
@@ -61,18 +70,14 @@ struct Rng {
 };
 
 struct Knobs { int m128 = 0, w1 = -1, w2 = -1, min_t = 17, epi = 0, bound = 0, chase = 0, lag = 4, ring = 8; std::string name; };
+const Knobs kOffKnobs{};
 void set_knobs(const Knobs& k) {
-    af_set(AfKnob::AF_MOE_M128, k.m128);
-    af_set(AfKnob::AF_MOE_M128_W1, k.w1);
-    af_set(AfKnob::AF_MOE_M128_W2, k.w2);
-    af_set(AfKnob::AF_MOE_M128_MIN_T, k.min_t);
-    af_set(AfKnob::AF_MOE_EPI_FAST, k.epi);
-    af_set(AfKnob::AF_MOE_CHUNK_BOUND, k.bound);
-    af_set(AfKnob::AF_MOE_CHASE, k.chase);
-    af_set(AfKnob::AF_MOE_CHASE_LAG, k.lag);
-    af_set(AfKnob::AF_MOE_CHASE_RING, k.ring);
+    const bool ok = af_set(AfKnob::AF_MOE_M128, k.m128) && af_set(AfKnob::AF_MOE_M128_W1, k.w1) && af_set(AfKnob::AF_MOE_M128_W2, k.w2) &&
+                    af_set(AfKnob::AF_MOE_M128_MIN_T, k.min_t) && af_set(AfKnob::AF_MOE_EPI_FAST, k.epi) && af_set(AfKnob::AF_MOE_CHUNK_BOUND, k.bound) &&
+                    af_set(AfKnob::AF_MOE_CHASE, k.chase) && af_set(AfKnob::AF_MOE_CHASE_LAG, k.lag) && af_set(AfKnob::AF_MOE_CHASE_RING, k.ring);
+    if (!ok) { std::printf("knob value out of range in %s\n", k.name.c_str()); std::exit(2); }   // a rejected value would test something else
 }
-const Knobs kOff{};
+const Knobs& kOff = kOffKnobs;
 Knobs knobs(const std::string& name, int m128, int w1 = -1, int w2 = -1, int epi = 0, int bound = 0) {
     Knobs k;
     k.name = name; k.m128 = m128; k.w1 = w1; k.w2 = w2; k.epi = epi; k.bound = bound;
@@ -111,7 +116,7 @@ std::vector<int32_t> ids_from_counts(Rng& r, std::vector<int> counts, int& T) {
     return ids;
 }
 
-struct Result { std::vector<uint8_t> inter, og10, latent; };   // inter and og10 in token order: independent of the slot order race
+struct Result { std::vector<uint8_t> inter, scale, og10, latent; };   // all in token order: independent of the slot order race
 struct Moe {
     int T, H, L, S;
     cudaStream_t stream = nullptr;
@@ -148,20 +153,52 @@ struct Moe {
                         static_cast<void*>(ids), static_cast<void*>(gidx), static_cast<void*>(wts), static_cast<void*>(acc), static_cast<void*>(gwt)}) cudaFree(p);
         // the stream stays: workspaces are bound to stream handles for the life of the process
     }
-    Result run(const Experts& e, const Knobs& k, float clamp, bool defer) {
-        set_knobs(k);
+    void clear() {
         NC_CUDA_CHECK(cudaMemset(inter, 0x5A, static_cast<size_t>(S) * H));
         NC_CUDA_CHECK(cudaMemset(og, 0x5A, static_cast<size_t>(S) * slot_b));
+        NC_CUDA_CHECK(cudaMemset(out, 0x5A, static_cast<size_t>(T) * L * 2));
+    }
+    void launch(const Experts& e, float clamp, bool defer) {
         bool deferred = false;
         launch_moe_fitq2_latent(x, ids, wts, e.w, inter, acc, out, T, clamp, stream, xg, og, gidx, gwt, false, defer ? &deferred : nullptr);
         if (deferred) launch_moe_fitq2_reduce_og10(og, reinterpret_cast<int32_t*>(xg), ids, e.w, out, T, 32, stream);
+    }
+    // graph > 0: captured once, then launched that many times with the outputs cleared in between
+    Result run(const Experts& e, const Knobs& k, float clamp, bool defer, int graph = 0) {
+        set_knobs(k);
+        clear();
+        if (graph > 0) {
+            cudaGraph_t cap = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            launch(e, clamp, defer);
+            NC_CUDA_CHECK(cudaStreamEndCapture(stream, &cap));
+            NC_CUDA_CHECK(cudaGraphInstantiate(&exec, cap, 0));
+            set_knobs(kOffKnobs);                       // the graph must not look at the knobs any more
+            for (int i = 0; i < graph; ++i) {
+                clear();
+                NC_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            NC_CUDA_CHECK(cudaGraphExecDestroy(exec));
+            NC_CUDA_CHECK(cudaGraphDestroy(cap));
+        } else {
+            launch(e, clamp, defer);
+        }
+        return collect();
+    }
+    Result collect() {
         NC_CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto slot = host(reinterpret_cast<int32_t*>(xg), S);
         const auto hi = host(reinterpret_cast<uint8_t*>(inter), static_cast<size_t>(S) * H);
         const auto ho = host(reinterpret_cast<uint8_t*>(og), static_cast<size_t>(S) * slot_b);
+        const size_t sc_b = static_cast<size_t>(H >> 7) * sizeof(float);
+        std::vector<uint8_t> hs;
+        if (T > 16) hs = host(reinterpret_cast<const uint8_t*>(af_moe_inter_scale(stream)), static_cast<size_t>(S) * sc_b);
         Result r;
-        r.inter.resize(hi.size()); r.og10.resize(static_cast<size_t>(S) * used_b);
-        for (int i = 0; i < S; ++i) {
+        r.inter.resize(hi.size()); r.og10.resize(static_cast<size_t>(S) * used_b); r.scale.resize(hs.size());
+        if (T > 16) for (int i = 0; i < S; ++i) {          // smaller batches add up in f32 and leave no slot table
+            std::memcpy(&r.scale[i * sc_b], &hs[slot[i] * sc_b], sc_b);
             std::memcpy(&r.inter[static_cast<size_t>(i) * H], &hi[static_cast<size_t>(slot[i]) * H], H);
             std::memcpy(&r.og10[i * used_b], &ho[slot[i] * slot_b], used_b);
         }
@@ -183,7 +220,15 @@ cudaStream_t shared_stream() {   // one stream for all cases, so that they share
     return s;
 }
 
-void compare(const std::string& name, Moe& m, const Experts& e, const std::vector<Knobs>& ks, float clamp = 6.0f) {
+// The chained launch leaves only ring content in the W1 buffers, so only the outputs are compared.
+bool same(const Result& ref, const Result& got, bool chained, std::string& detail) {
+    const size_t d0 = chained ? 0 : differ(ref.inter, got.inter), d1 = chained ? 0 : differ(ref.scale, got.scale);
+    const size_t d2 = differ(ref.og10, got.og10), d3 = differ(ref.latent, got.latent);
+    detail = "differ int8 " + std::to_string(d0) + " scale " + std::to_string(d1) + " og10 " + std::to_string(d2) + " latent " + std::to_string(d3);
+    return d0 + d1 + d2 + d3 == 0;
+}
+
+void compare(const std::string& name, Moe& m, const Experts& e, const std::vector<Knobs>& ks, float clamp = 6.0f, int graph = 0) {
     m.stream = shared_stream();
     const Result ref = m.run(e, kOff, clamp, false);
     size_t nz = 0;
@@ -191,18 +236,18 @@ void compare(const std::string& name, Moe& m, const Experts& e, const std::vecto
     check(name + " reference is not trivial", nz > ref.inter.size() / 4);
     int i = 0;
     for (const auto& k : ks) {
-        const Result got = m.run(e, k, clamp, (i++ & 1) != 0);
+        const Result got = m.run(e, k, clamp, (i++ & 1) != 0, graph);
+        std::string detail;
+        const bool ok = same(ref, got, k.chase != 0, detail);
         if (k.chase != 0) {
             // W1 output beyond the ring would mean that the separate launches ran
             const auto rest = host(reinterpret_cast<uint8_t*>(m.inter), static_cast<size_t>(m.S) * m.H);
             size_t touched = 0;
             for (size_t j = static_cast<size_t>(k.ring) * 128 * m.H; j < rest.size(); ++j) touched += rest[j] != 0x5A;
-            const size_t d2 = differ(ref.og10, got.og10), d3 = differ(ref.latent, got.latent);
-            check(name + " " + k.name, d2 + d3 + touched == 0, "differ og10 " + std::to_string(d2) + " latent " + std::to_string(d3) + " outside the ring " + std::to_string(touched));
+            check(name + " " + k.name, ok && touched == 0, detail + " outside the ring " + std::to_string(touched));
             continue;
         }
-        const size_t d1 = differ(ref.inter, got.inter), d2 = differ(ref.og10, got.og10), d3 = differ(ref.latent, got.latent);
-        check(name + " " + k.name, d1 + d2 + d3 == 0, "differ int8 " + std::to_string(d1) + " og10 " + std::to_string(d2) + " latent " + std::to_string(d3));
+        check(name + " " + k.name, ok, detail);
     }
     set_knobs(kOff);
 }
@@ -447,6 +492,145 @@ void suite_chasefull() {
     compare("H3584 L1536 T" + std::to_string(T), m, e, {chase(2, 8, 1, 3), chase(1, 1, 2, 4)}, 16.0f);
 }
 
+// Every path captured into a CUDA graph and launched twice, against the eager upstream path.
+void suite_graph() {
+    Rng r(21);
+    for (const auto& s : {std::pair<int, int>{256, 256}, {384, 128}}) {
+        int T;
+        const auto ids = ids_from_counts(r, skewed_counts(r, 16, 260), T);
+        Experts e(r, 16, s.first, s.second);
+        Moe m(r, ids, T, s.first, s.second);
+        std::vector<Knobs> ks = {knobs("off", 0), kAll[0], kAll[1], kAll[5], kAll[6], chase(2, 3, 4, 8), chase(1, 1, 1, 2)};
+        compare("graph H" + std::to_string(s.first) + " T" + std::to_string(T), m, e, ks, 6.0f, 2);
+    }
+    // the decode range: 17 to 32 rows, where the engine captures
+    Experts e(r, 64, 256, 256);
+    for (int T : {17, 32}) {
+        std::vector<int32_t> ids;
+        for (int t = 0; t < T; ++t) for (int i = 0; i < 10; ++i) ids.push_back(static_cast<int32_t>((t * t + i * 6) % 64));
+        Moe m(r, ids, T, 256, 256);
+        compare("graph T" + std::to_string(T), m, e, {knobs("bound", 0, -1, -1, 0, 1), kAll[4], kAll[5], kAll[1]}, 6.0f, 2);
+    }
+}
+
+// Batches of all sizes one after the other on one stream: the queue state of the chained launch lives in a buffer of the decode path.
+void suite_mix() {
+    Rng r(22);
+    const int H = 256, L = 256, E = 16;
+    Experts e(r, E, H, L);
+    struct Step { int T; Knobs k; bool wait; };
+    const Knobs c1 = chase(2, 2, 4, 8), c2 = chase(1, 1, 2, 5);
+    const std::vector<Step> steps = {{211, c1, false}, {8, c1, false}, {1, c1, false}, {211, c2, false}, {16, c1, true}, {17, kAll[5], false},
+                                     {16, kAll[6], false}, {211, c1, false}, {33, kAll[1], false}, {5, c2, false}, {211, c2, false}, {12, kOff, true}};
+    std::vector<std::unique_ptr<Moe>> ms;
+    std::vector<Result> ref;
+    for (const Step& s : steps) {
+        std::vector<int32_t> ids;
+        for (int t = 0; t < s.T; ++t) for (int i = 0; i < 10; ++i) ids.push_back(static_cast<int32_t>((t * 3 + i + (i > 5 ? r.g() % 3 : 0)) % E));
+        for (int t = 0; t < s.T; ++t) { std::set<int32_t> u; for (int i = 0; i < 10; ++i) { auto& v = ids[t * 10 + i]; while (!u.insert(v).second) v = (v + 1) % E; } }
+        ms.push_back(std::make_unique<Moe>(r, ids, s.T, H, L));
+        ms.back()->stream = shared_stream();
+        ref.push_back(ms.back()->run(e, kOff, 6.0f, false));
+        ms.back()->clear();
+    }
+    for (size_t i = 0; i < steps.size(); ++i) {        // no host wait between the launches except where asked
+        set_knobs(steps[i].k);
+        ms[i]->launch(e, 6.0f, (i & 1) != 0);
+        if (steps[i].wait) NC_CUDA_CHECK(cudaStreamSynchronize(shared_stream()));
+    }
+    NC_CUDA_CHECK(cudaStreamSynchronize(shared_stream()));
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const auto got = host(ms[i]->out, static_cast<size_t>(steps[i].T) * L);
+        std::vector<__nv_bfloat16> want(got.size());
+        std::memcpy(want.data(), ref[i].latent.data(), got.size() * 2);
+        float top = 0.0f;
+        for (auto v : want) top = std::max(top, std::fabs(__bfloat162float(v)));
+        // Up to 16 rows upstream adds the ten experts of a token with atomicAdd in f32, so the last bit depends on the block order.
+        // The tolerance covers that sum and one BF16 rounding step, and only there.
+        size_t bad = 0;
+        for (size_t j = 0; j < got.size(); ++j) {
+            const float a = __bfloat162float(got[j]), b = __bfloat162float(want[j]);
+            bad += steps[i].T > 16 ? std::memcmp(&got[j], &want[j], 2) != 0 : !(std::fabs(a - b) <= 0.008f * std::fabs(b) + 2e-6f * top);
+        }
+        check("mix step " + std::to_string(i) + " T" + std::to_string(steps[i].T) + " " + steps[i].k.name, bad == 0 && top > 0.0f, std::to_string(bad) + " differ");
+    }
+    set_knobs(kOff);
+}
+
+// Two streams at the same time, each with its own workspace.
+void suite_streams() {
+    Rng r(23);
+    const int H = 256, L = 256, E = 24;
+    Experts e(r, E, H, L);
+    static cudaStream_t second = [] { cudaStream_t t; NC_CUDA_CHECK(cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking)); return t; }();
+    int T[2];
+    std::unique_ptr<Moe> m[2];
+    Result ref[2];
+    for (int i = 0; i < 2; ++i) {
+        const auto ids = ids_from_counts(r, skewed_counts(r, E, 300), T[i]);
+        m[i] = std::make_unique<Moe>(r, ids, T[i], H, L);
+        m[i]->stream = i ? second : shared_stream();
+        ref[i] = m[i]->run(e, kOff, 6.0f, false);
+    }
+    const Knobs pairs[][2] = {{chase(2, 2, 4, 8), chase(1, 1, 3, 4)}, {chase(2, 1024, 7, 8), kAll[1]}, {kAll[0], kAll[4]}};
+    for (const auto& p : pairs) {
+        for (int i = 0; i < 2; ++i) m[i]->clear();
+        for (int i = 0; i < 2; ++i) { set_knobs(p[i]); m[i]->launch(e, 6.0f, i != 0); }
+        for (int i = 0; i < 2; ++i) {
+            std::string detail;
+            const bool ok = same(ref[i], m[i]->collect(), p[i].chase != 0, detail);
+            check("two streams, " + p[i].name + " beside " + p[1 - i].name, ok, detail);
+        }
+    }
+    set_knobs(kOff);
+}
+
+// Random shapes, routing, batch sizes and knob values.
+void suite_fuzz() {
+    Rng r(24);
+    for (int n = 0; n < g_cases; ++n) {
+        auto pick = [&](int lo, int hi) { return lo + static_cast<int>(r.g() % static_cast<unsigned>(hi - lo + 1)); };
+        const int H = 128 * pick(1, 8), L = 128 * pick(1, 5), E = pick(10, 40), T = pick(17, 260);
+        std::vector<double> p(E);
+        std::normal_distribution<double> nd(0.0, 0.3 + 0.4 * (n % 5));
+        for (auto& v : p) v = std::exp(nd(r.g));
+        std::vector<int32_t> ids;
+        for (int t = 0; t < T; ++t) {                  // ten different experts per row, as the router gives them
+            auto q = p;
+            for (int i = 0; i < 10; ++i) { std::discrete_distribution<int> d(q.begin(), q.end()); const int x = d(r.g); q[x] = 0.0; ids.push_back(x); }
+        }
+        Experts e(r, E, H, L);
+        Moe m(r, ids, T, H, L, n % 6 == 5);
+        std::vector<Knobs> ks;
+        for (int v = 0; v < 3; ++v) {
+            const int ring = pick(1, std::min(16, T * 10 / 128 > 0 ? T * 10 / 128 : 1));
+            Knobs k = (v == 2 && T * 10 >= 128) ? chase(pick(1, 2), pick(0, 2) == 0 ? 1024 : pick(1, 9), pick(0, ring - 1), ring) : knobs("", pick(0, 2), pick(-1, 2), pick(-1, 2), pick(0, 1));
+            k.bound = pick(0, 1);
+            if (k.name.empty()) k.name = "m128 " + std::to_string(k.m128) + " w1 " + std::to_string(k.w1) + " w2 " + std::to_string(k.w2) + " epi " + std::to_string(k.epi);
+            k.name += " bound " + std::to_string(k.bound);
+            ks.push_back(k);
+        }
+        set_fitq_moe_m64_l2_mode(pick(0, 3));
+        compare("fuzz " + std::to_string(n) + " H" + std::to_string(H) + " L" + std::to_string(L) + " E" + std::to_string(E) + " T" + std::to_string(T), m, e, ks, 2.0f + n);
+    }
+    set_fitq_moe_m64_l2_mode(1);
+}
+
+// The real matrix shape with routing as skewed as in a prompt: one expert with hundreds of rows, many with a few, and the default ring.
+void suite_skew() {
+    Rng r(25);
+    const int E = 24, T = g_rows;
+    std::vector<double> p(E);
+    std::normal_distribution<double> nd(0.0, 1.5);
+    for (auto& v : p) v = std::exp(nd(r.g));
+    std::discrete_distribution<int> d(p.begin(), p.end());
+    std::vector<int32_t> ids(static_cast<size_t>(T) * 10);
+    for (auto& i : ids) i = d(r.g);
+    Experts e(r, E, 3584, 1536);
+    Moe m(r, ids, T, 3584, 1536);
+    compare("H3584 L1536 T" + std::to_string(T), m, e, {kAll[0], kAll[1], kAll[4], chase(2, 8, 4, 8)}, 16.0f);
+}
+
 void suite_deadlock() {
     Rng r(20);
     const int H = 1024, L = 256, E = 24;
@@ -517,16 +701,24 @@ int main(int argc, char** argv) {
     struct Suite { const char* name; void (*fn)(); bool by_default; };
     const Suite suites[] = {{"tiles", suite_tiles, true}, {"full", suite_full, true}, {"lowt", suite_lowt, true}, {"nan", suite_nan, true},
                             {"range", suite_range, true}, {"lmhead", suite_lmhead, true}, {"chase", suite_chase, true},
-                            {"chasefull", suite_chasefull, true}, {"big", suite_big, false}, {"deadlock", suite_deadlock, false}};
-    bool big = false;
-    for (int i = 1; i < argc; ++i) big |= std::strcmp(argv[i], "big") == 0;
-    if (big) set_fitq_ws_max_rows(32768);
+                            {"chasefull", suite_chasefull, true}, {"graph", suite_graph, true}, {"mix", suite_mix, true}, {"streams", suite_streams, true},
+                            {"fuzz", suite_fuzz, true}, {"skew", suite_skew, false}, {"big", suite_big, false}, {"deadlock", suite_deadlock, false}};
+    std::vector<std::string> names;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        int* opt = a == "-r" ? &g_repeat : a == "-c" ? &g_cases : a == "-t" ? &g_rows : nullptr;
+        if (opt != nullptr && i + 1 < argc) { *opt = std::max(1, std::atoi(argv[++i])); continue; }
+        if (std::none_of(std::begin(suites), std::end(suites), [&](const Suite& s) { return a == s.name; })) { std::printf("unknown suite %s\n", a.c_str()); return 2; }
+        names.push_back(a);
+    }
+    if (std::count(names.begin(), names.end(), "big")) set_fitq_ws_max_rows(32768);
+    if (std::count(names.begin(), names.end(), "skew")) set_fitq_ws_max_rows(g_rows);
     set_fitq_moe_m64(true);
     set_fitq_moe_og10(true);
     set_fitq_moe_m64_l2_mode(1);
-    for (const auto& s : suites) {
-        bool run = argc < 2 && s.by_default;
-        for (int i = 1; i < argc; ++i) run |= std::strcmp(argv[i], s.name) == 0;
+    for (; g_round < static_cast<unsigned>(g_repeat); ++g_round) for (const auto& s : suites) {
+        bool run = names.empty() && s.by_default;
+        for (const auto& n : names) run |= n == s.name;
         if (!run) continue;
         std::printf("%s\n", s.name);
         s.fn();
