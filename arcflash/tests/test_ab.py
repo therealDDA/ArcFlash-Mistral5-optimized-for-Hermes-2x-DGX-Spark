@@ -334,12 +334,21 @@ class FakePair(ab.Pair):
         pair = self
 
         class S(metrics.Sampler):
+            cooling = False
+
+            def hottest(self):
+                self.cooling = True
+                try:
+                    return super().hottest()
+                finally:
+                    self.cooling = False
+
             def between(self, t0, t1):
-                if t1 - t0 >= 9.9 and time.time() - t1 < 1:      # hottest()
+                if self.cooling:                    # one call of this is one visit, however long that takes on a busy machine
                     return []
                 pair.lines["n"] = pair.lines.get("n", 0) + 1
                 line = pair.lines.get(pair.lines["n"], "{} 8388608 61 2400 97 81 0x0 1")
-                return [metrics.parse(line.format(r), t0) for r in (0, 1)]
+                return [metrics.parse(line.format(r), t) for r in (0, 1) for t in (t0, t1)]
         return S(None)
 
     def guard_lines(self):
