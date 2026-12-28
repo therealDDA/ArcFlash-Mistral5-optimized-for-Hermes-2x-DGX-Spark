@@ -1,0 +1,10 @@
+{
+ "name": "starts",
+ "about": "how fast several short prompts get their first token while others write, with the prefill share of upstream's cursor",
+ "profile": "turbo",
+ "suites": ["decode c4x2 c8x2", "mixed 65536x1"],
+ "arms": {
+  "q125": {"env": {"NC_PREFILL_QUANTUM_MS": 125, "NC_ADMISSION_CREDIT_PCT": 80}, "touches": ["decode/c4", "decode/c8", "mixed/*"], "about": "slices of up to 125 ms, prefill may take 80 % of the time"},
+  "q250": {"env": {"NC_PREFILL_QUANTUM_MS": 250, "NC_ADMISSION_CREDIT_PCT": 80, "NC_PREFILL_MIXED_CHUNK": 2048}, "touches": ["decode/c4", "decode/c8", "mixed/*"], "about": "the values from upstream's issue 50"}
+ }
+}
