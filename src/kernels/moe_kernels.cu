@@ -1,4 +1,6 @@
+// Modified for ArcFlash (2026), see NOTICE.
 #include "nc_kernels.cuh"
+#include "af_strict_sums.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -4936,6 +4938,10 @@ void launch_sigmoid_bias_topk(
         logits, router_bias, topk_ids, topk_weights, T, num_experts, top_k, routed_scale, bias_in_logit_space);
 }
 
+// [AF:AF_STRICT_SUMS] defined behind its caller, so that the kernels keep the order in which they are instantiated
+static void launch_moe_w2_dedup_by_slot(const __nv_bfloat16* inter, const uint32_t* act_mask, const int32_t* gtok, const float* gwt,
+                                        const MoeRoutedWeights& experts, float* out_accum_f32, int T, int top_k, cudaStream_t stream); // [/AF]
+
 void launch_moe_mxfp4_latent(
     const __nv_bfloat16* x_latent,
     const int32_t* topk_ids,
@@ -5066,6 +5072,9 @@ void launch_moe_mxfp4_latent(
         }
 
         // 3. Deduplicated W2 + weighted FP32 atomicAdd:
+        if (use_kmajor && af_strict()) { // [AF:AF_STRICT_SUMS]
+            launch_moe_w2_dedup_by_slot(inter_scratch, act_mask, gtok, gwt, experts, out_accum_f32, T, TOP_K, stream);
+        } else // [/AF]
         if (use_kmajor && is_flash_1536_1792 && env_v7_w2_direct != 0) {
             const int32_t* w2_nu   = want_v7_t4 ? g_dedup.d_num_t4  : g_dedup.d_num_uniq;
             const int32_t* w2_ids  = want_v7_t4 ? g_dedup.d_t4_ids  : g_dedup.d_ids;
@@ -5525,11 +5534,20 @@ void launch_moe_mxfp4_latent(
     if (use_kmajor_t1) {
         const int num_stripes = experts.latent_dim >> 8; // 3 on Nano (768), 6 on Flash (1536)
         const int split_k = 8; // 10 experts * 3 stripes * 8 = 240 CTAs -> saturates GB10 & RTX!
+        // [AF:AF_STRICT_SUMS] with top_k = 1 every slot is a row of its own
+        if (af_strict()) {
+            const AfStrictSlots slots = af_strict_slots(total_slots, experts.latent_dim, stream);
+            moe_w2_kmajor_sparse_t1_kernel<256><<<dim3(num_stripes * 2, total_slots), 256, 0, stream>>>(
+                inter_scratch, act_mask_t1, topk_ids, topk_weights, experts.w2_kmajor, slots.out,
+                1, experts.hidden_dim, experts.latent_dim, 2);
+            af_strict_reduce_slots(slots, nullptr, total_slots, TOP_K, out_accum_f32, T, experts.latent_dim, stream);
+        } else { // [/AF]
         dim3 grid_w2(num_stripes * split_k, total_slots);
         moe_w2_kmajor_sparse_t1_kernel<256><<<grid_w2, 256, 0, stream>>>(
             inter_scratch, act_mask_t1, topk_ids, topk_weights,
             experts.w2_kmajor, out_accum_f32,
             TOP_K, experts.hidden_dim, experts.latent_dim, split_k);
+        } // [AF:AF_STRICT_SUMS] [/AF]
     } else {
         constexpr int WARPS_W2 = 4; // 4 output rows per block -> 192 blocks along N=768
         dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
@@ -5542,6 +5560,18 @@ void launch_moe_mxfp4_latent(
     int blocks = static_cast<int>((out_numel + 255) / 256);
     f32_to_bf16_kernel<<<blocks, 256, 0, stream>>>(out_accum_f32, out_latent, out_numel);
 }
+
+// [AF:AF_STRICT_SUMS] one output row per slot and two halves of K at most, then the rows of a token are added in the order of the list
+static void launch_moe_w2_dedup_by_slot(const __nv_bfloat16* inter, const uint32_t* act_mask, const int32_t* gtok, const float* gwt,
+                                        const MoeRoutedWeights& experts, float* out_accum_f32, int T, int top_k, cudaStream_t stream) {
+    const int S = T * top_k, H = experts.hidden_dim, L = experts.latent_dim;
+    const AfStrictSlots slots = af_strict_slots(S, L, stream);
+    auto* w2 = (T <= 4)  ? &moe_w2_kmajor_sparse_dedup_kernel<4, 256>
+             : (T <= 16) ? &moe_w2_kmajor_sparse_dedup_kernel<16, 256> : &moe_w2_kmajor_sparse_dedup_kernel<32, 256>;
+    w2<<<dim3((L >> 8) * 2, S), 256, 0, stream>>>(
+        inter, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts, slots.id, gwt, experts.w2_kmajor, slots.out, H, L, 2);
+    af_strict_reduce_slots(slots, gtok, S, top_k, out_accum_f32, T, L, stream);
+} // [/AF]
 
 int launch_test_fp4_bf16_lut_parity(cudaStream_t stream) {
     int32_t* d_mm = nullptr;
