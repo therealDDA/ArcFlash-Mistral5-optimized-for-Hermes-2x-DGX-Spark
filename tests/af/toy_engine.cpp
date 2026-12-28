@@ -23,12 +23,14 @@
 #define private public
 #include "nc_engine.h"
 #undef private
+#include "af_multi_decide.h"
 #include "nc_weights.h"
 
 using namespace nc;
 
 ToyCounters toy;
 std::function<void(int, int, int, int)> toy_on_block;
+std::function<bool()> toy_on_idle;
 int toy_slow_us = 0;
 
 extern "C" void gpuemu_set_devices(int n);
@@ -268,7 +270,7 @@ bool TpCommunicator::recv_from_worker(int, void* b, size_t n) {
 namespace {
 struct View {  // everything a queued operation needs, captured when it is enqueued
     int slot = 0, row0 = 0, rows = 0, start = 0, held = 0, cap = 0, rank = 0;
-    bool spec = false;
+    bool spec = false, graph = false;  // graph: the fused graphs write the snapshot ring also for a single row
     uint8_t *conv = nullptr, *ssm = nullptr, *rep = nullptr, *kv = nullptr, *idx = nullptr;
     const uint32_t* pt = nullptr;
     size_t conv_ring = 0, conv_layer = 0, ssm_layer = 0, rep_layer = 0, rep_row = 0, rep_bank = 0, kv_layer = 0, idx_layer = 0;
@@ -327,7 +329,7 @@ void run_block(const View& v, __nv_bfloat16* wide, const BlockSpec& b) {
         const int g = b.gdp_idx;
         uint64_t conv = v.conv_at(v.committed, g), ssm = v.ssm_at(g);
         for (int i = 0; i < v.pending; ++i) ssm = mix(ssm, v.rep_at(v.read_bank, i, g));
-        const bool ring = v.spec && v.rows > 1;
+        const bool ring = v.spec && (v.rows > 1 || v.graph);
         for (int t = 0; t < v.rows; ++t) {
             Row& r = wide_row(wide, v.row0 + t);
             r.x = mix(mix(r.x, conv), mix(ssm, g));
@@ -447,6 +449,7 @@ void NemoChonkEngine::forward_trunk_range(const int* d_tok, int T, int b0, int b
         tp_.send_cmd(h, &pos);
         if (b0 == 0 && !mm) tp_.broadcast_i32(const_cast<int*>(d_tok), T, main_stream_);
         toy.prefill_rows += static_cast<long>(T) * (b1 - b0);
+        if (wide == scratch_.wide_streams && (b0 != 0 || b1 != n)) ++toy.split_chunks;
     }
     const int start = st.cur_pos;
     if (b0 == 0 && d_tok) {
@@ -550,9 +553,22 @@ bool NemoChonkEngine::run_lm_head_argmax(const __nv_bfloat16* h, int T, bool dra
     on_stream(main_stream_, [=] { for (int t = 0; t < T; ++t) { const Row& r = hid_row(h, t + (src == 0 ? off : 0)); out[t] = target(r.x, r.tok); } });
     return true;
 }
-void NemoChonkEngine::run_lm_head_logits(const __nv_bfloat16* h, int T, bool, int, int) {
+void NemoChonkEngine::run_lm_head_logits(const __nv_bfloat16* h, int T, bool, int src, int off) {
     float* l = scratch_.logits_f32;
     const int V = weights_.cfg.vocab_size;
+    // Source 0: every rank reads its own final_hidden, so the rows have to be the same on both
+    if (src == 0) {
+        if (tp_.rank() == 0) {
+            TpCmdHeader c{};
+            c.op = static_cast<uint32_t>(TpOp::RUN_LM_HEAD);
+            c.a = T; c.c = src; c.d = off;
+            tp_.send_cmd(c);
+        }
+        const __nv_bfloat16* fh = scratch_.final_hidden;
+        collective(tp_.rank(), main_stream_, [=] { return hash_rows(fh, off, T); });
+        h = fh + static_cast<size_t>(off) * DIM;
+    }
+    if (tp_.rank() != 0) return;
     on_stream(main_stream_, [=] { for (int t = 0; t < T; ++t) std::memcpy(l + static_cast<size_t>(t) * V, &hid_row(h, t), sizeof(Row)); });
 }
 bool NemoChonkEngine::run_lm_head_draft_dist(int B_d, bool, int, int, int, const DraftLaneDesc*, DraftLaneDesc* d_descs, bool) {
@@ -582,7 +598,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(const SpecLane*, int, int, bo
                                                    const int32_t*, const ParallelVerifyRowDesc*, const ParallelVerifyLaneDesc*) { return false; }
 
 namespace {
-struct FusedLane { View v; int mtp_pos, k_min, k_max; };
+struct FusedLane { View v; int mtp_pos, k_min, k_max; bool plain = false; };
 // The conditional graphs: draft, pick the depth on the GPU, run the trunk, verify. The toy likes deep drafts, so that every row the
 // host allowed is used sooner or later.
 void fused(NemoChonkEngine& e, std::vector<FusedLane> ls, const int32_t* init, int r_cap) {
@@ -602,15 +618,17 @@ void fused(NemoChonkEngine& e, std::vector<FusedLane> ls, const int32_t* init, i
             win[0] = p->d_tokens[b];
             Row h = hid_row(prev[b], 0);
             const uint64_t dice = mix(h.x, 99);
-            int k = (dice % 3 == 0) ? l.k_max : l.k_min + static_cast<int>((dice >> 8) % (l.k_max - l.k_min + 1));
-            k = std::min(k, 1 + left);
+            int k = (dice % 3 == 0 || l.plain) ? l.k_max : l.k_min + static_cast<int>((dice >> 8) % (l.k_max - l.k_min + 1));
+            k = l.plain ? 0 : std::min(k, 1 + left);
             left -= k - 1;
+            if (l.plain) mtp_row(l.v, l.mtp_pos, h, win[0], true);  // the first wave fills the drafter cache of every lane
             for (int d = 0; d < k; ++d) {
                 h = mtp_row(l.v, l.mtp_pos + d, h, win[d], true);
                 win[d + 1] = toy_guess(win[d]);
             }
             l.v.row0 = row;
             l.v.rows = k + 1;
+            l.v.graph = true;
             run_step_rows(l.v, win, p->wide_streams, p->final_hidden);
             verify_rows(p->final_hidden, row, k, win, p->d_pv_accepted + b, p->d_pv_next_tok + b, p->d_pv_sw + b * (B == 1 ? 5 : NemoChonkEngine::Scratchpad::PROP_STRIDE));
             p->d_chosen_k[b] = k;
@@ -657,7 +675,11 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(int B, const int32_t sids
         tp_.send_cmd(h, &w);
     }
     std::vector<FusedLane> ls;
-    for (int b = 0; b < B; ++b) ls.push_back({view_of(*this, sids[b], 0, 0, pos[b], true), c.mtp_base_pos[b], c.k_min[b], c.k_max[b]});
+    for (int b = 0; b < B; ++b) {
+        const bool plain = (c.af_flags & afm::F_ACTIVE) != 0 && (c.af_kind[b] & afm::KIND_MASK) == afm::KIND_PLAIN;
+        ls.push_back({view_of(*this, sids[b], 0, 0, pos[b], true), c.mtp_base_pos[b], c.k_min[b], c.k_max[b], plain});
+        if (plain && tp_.rank() == 0) ++toy.plain_lanes;
+    }
     for (auto& l : ls) l.v.cur = l.v.start;
     fused(*this, ls, init, c.r_cap);
     return true;
@@ -710,12 +732,29 @@ void launch_greedy_verify_from_argmax(const int32_t* arg, int B, const ParallelV
 }
 void set_moe_prefill_allow_persist_l2(bool) {}
 void set_moe_small_uniq_counter(int32_t*) {}
-void run_pixtral_vision_encode(cublasLtHandle_t, const VisionWeights&, const ImageInput& img, __nv_bfloat16* d_out, cudaStream_t s) {
+std::string run_pixtral_vision_encode(cublasLtHandle_t, const VisionWeights&, const ImageInput& img, __nv_bfloat16* d_out, cudaStream_t s) {
     const uint64_t seed = image_seed(img.height, img.width, img.rgb_chw.data(), img.rgb_chw.size());
     const int n = (img.height / 28) * (img.width / 28);
     on_stream(s, [=] { for (int i = 0; i < n; ++i) hid_row(d_out, i) = Row{mix(seed, i), TOY_IMG, 0, 0, 0}; });
+    return "";
 }
 void ModelWeights::free_all() {}
+bool NemoChonkEngine::af_prewarm_step() { return tp_.rank() == 0 && toy_on_idle && toy_on_idle(); }
+// The rows of one call are consecutive positions of one text.
+void af_launch_score(const float* logits, int V, int rows, const int32_t* target, float* nll, int32_t* top, cudaStream_t s) {
+    on_stream(s, [=] {
+        int first = 0;
+        for (int i = 0; i < rows; ++i) {
+            Row r;
+            std::memcpy(&r, logits + static_cast<size_t>(i) * V, sizeof(r));
+            if (i == 0) first = r.pos;
+            ++toy.scored;
+            if (r.kind != 1 || r.pos != first + i) ++toy.score_bad;
+            nll[i] = 1.0f;
+            top[i] = target[i];
+        }
+    });
+}
 
 // =====================================================================================================================
 // start and stop
@@ -796,7 +835,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt_in) {
     cudaMemsetAsync(kv_pool_.idx_base, 0xFF, static_cast<size_t>(n_tot) * kv_pool_.page_capacity * INDEXER_PAGE_BYTES, main_stream_);
     cudaMemsetAsync(kv_pool_.d_page_tables, 0, static_cast<size_t>(rt.max_slots) * kv_pool_.table_stride * 4, main_stream_);
     allocate_scratchpads();
-    cudaStreamSynchronize(main_stream_);
+    cudaDeviceSynchronize();  // also the null stream, on which the page pool clears its tables
     if (rank == 0) {
         g_rank1 = std::make_unique<NemoChonkEngine>();
         std::atomic<bool> up{false};

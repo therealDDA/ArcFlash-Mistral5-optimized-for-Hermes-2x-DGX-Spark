@@ -74,6 +74,8 @@ public:
     std::string submit(Job job, double seconds, const std::function<void()>& wake);
     // Scheduler thread: runs every waiting job.
     void run(const std::function<void(Job&)>& work);
+    // Scheduler thread, when it ends: answers every waiting job and every later one with `reply`. Nobody else would.
+    void close(const std::string& reply);
 
 private:
     enum State { QUEUED, RUNNING, DONE };
@@ -82,6 +84,7 @@ private:
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Entry>> q_;
     std::atomic<int> waiting_{0};
+    std::string closed_;             // reply after close(), empty while the scheduler runs
 };
 
 // Progress of rank 0 for the health reply: counted once per command to the workers. Every prefill chunk, decode step and page

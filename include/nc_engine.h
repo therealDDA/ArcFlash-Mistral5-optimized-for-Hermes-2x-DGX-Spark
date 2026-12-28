@@ -265,11 +265,13 @@ private:
     void free_scratchpads();
     // [AF:AF_KV_SPLIT] defined in src/af/af_kv_split.cu
     bool   kvs_configure(const RuntimeConfig& rt);                  // knobs, rank agreement, refusals. Before the pool is allocated
+    void   kvs_use_caller_scratch();                                // after kvs_configure(), before the pool: kvs_attach() will supply the scratch
     size_t kvs_scratch_need() const;                                // bytes of a caller supplied gather scratch (0 with the split off)
     bool   kvs_attach(void* scratch, size_t scratch_bytes);         // after the scratchpads. The arguments are unused for "own"
     void   kvs_release();
     void   kvs_gather(int layer, const KvsLanes& ln, const int* slots, cudaStream_t stream);
     void   kvs_prelaunch(int layer, int slot, int start, int rows); // gather on rdma_stream_ behind the block before the layer
+    void   kvs_gather_on_rdma_stream(int layer, int slot, int start, int rows); // the same without looking at the knob, see af_kv_split.cuh
     void   kvs_wait_open_collective();
     KvsLayer kvs_layer(int layer, int slot, int start, int rows);   // history ready on main_stream_, returns what the kernels need
     bool   kvs_lanes_fit(const SpecLane* lanes, int num_lanes) const;
@@ -560,6 +562,7 @@ private:
     // [AF:ORDERED_UPLOAD] host to device copy in main_stream_ order. upstream_async picks the upstream call for knob value 0.
     void af_upload(void* d_dst, const void* h_src, size_t bytes, bool upstream_async = true);
     // [/AF]
+    void af_launch_graph(cudaGraphExec_t graph); // [AF:RDMA_ORDER] on main_stream_; its collectives take their turn on the channel [/AF]
 
     DeviceProfile device_;
     TpCommunicator tp_;
@@ -651,7 +654,10 @@ private:
     int dense_prefill_mx8_mask_       = 0;
     int dense_prefill_fuse_mask_      = 0;
     uint32_t prefill_numeric_mode_tag_ = 0;
-    static constexpr uint32_t SEQ_MODE_TAG = 1u << 24;   // [AF:SEQ_TRUNK] set in prefill_numeric_mode_tag_ while the trunk is on
+    // [AF:KNOBS] Bits 21 to 31: the PREFILL_NUM knobs that are on. After init and after every knob change, on both ranks
+    static constexpr int AF_TAG_SHIFT = 32 - AF_PREFILL_TAG_BITS;
+    void af_update_mode_tag() { prefill_numeric_mode_tag_ = (prefill_numeric_mode_tag_ & ((1u << AF_TAG_SHIFT) - 1u)) | (af_prefill_num_bits() << AF_TAG_SHIFT); }
+    // [/AF]
     SeqTrunkWire seq_wire_;
     SeqTrunk     seq_trunk_;                             // [/AF]
 

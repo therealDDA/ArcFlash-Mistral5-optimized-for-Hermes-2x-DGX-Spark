@@ -75,7 +75,7 @@ differs per row, page and expert, a page table that is not the identity, and cou
 | `EMU_STREAMS` | `eager` | every operation completes at submission |
 | | `async` | streams run concurrently on host threads, as on hardware |
 | | `lazy` | nothing runs until the host waits, and then only what the wait needs. Finds missing waits |
-| | `rand` | deferred, executed in a random legal order. Finds missing event dependencies |
+| | `rand` | deferred, executed in a random legal order. Finds missing event dependencies. What is ready also runs when the host has made no call for 20 ms |
 | `EMU_LOCKSTEP` | `full`, `cp`, `off` | see "Warps" below |
 | `EMU_ON_ERROR` | `abort`, `continue` | stop at the first checker error or go on and exit with 97 at the end |
 | `EMU_UNINIT` | `warn`, `error`, `off` | reads of shared memory nobody wrote, and of device memory with `EMU_TRACK_INIT=1` |
@@ -83,6 +83,8 @@ differs per row, page and expert, a page table that is not the identity, and cou
 | `EMU_TRACK_INIT` | 0 | 1: report reads of device memory nobody wrote (slower) |
 | `EMU_RACE` | 0 | report races, 1 as warnings, 2 as errors (slower, and needs up to four times the memory of the buffers that kernels write). See "Races" below |
 | `EMU_WARPS` | `run`, `fair` | `run`: a warp keeps going until it blocks, the most hostile order for code that forgot a `__syncthreads()`. `fair`: warps take turns at every warp level operation, closer to hardware |
+| `EMU_FADD` | `round` | every `atomicAdd` of a float rounds, so the last bit of a sum depends on the order of the blocks, as on hardware |
+| | `exact` | the cell holds the exact sum so far, rounded once. The result is the same in every order. For comparing two runs bit by bit, see below |
 | `EMU_ORDER` | 0 | 1: report work on different streams that touches the same memory without an order in between, 2: also explain every event wait. See "Stream order" below |
 | `EMU_ORDER_TRACE` | | file that receives one JSON line per operation: stream, kernel, waits, ranges read and written (needs `EMU_ORDER`) |
 | `EMU_HANG_SEC` | 120 | report a hang, with the position of each waiting thread, after this time without progress |
@@ -269,6 +271,9 @@ reported by `EMU_RACE` in `flash_r5_hybrid_block_verify`, which passes by defaul
 - `EMU_RACE` keeps one store and one load per word. Of several earlier accesses it compares with the latest, and lanes of one warp that store different
   values into one word with the same instruction are not reported.
 - Global memory accesses are not ordered in lockstep.
+- The `relu2_a8` kernels for 5 bit weights add the activation sums of their blocks with `atomicAdd(float)`, and the older MoE kernels their outputs. With several
+  workers two identical runs therefore differ in the last bit of these sums, and after a few layers of 8 bit rounding by about 1 percent in the hidden state. The GPU
+  has the same freedom. `EMU_FADD=exact` removes it. The sum is then closer to the true value than on hardware, by less than the rounding of the adds.
 - `rand` stream order and random thread order sample the legal schedules. They do not prove anything about the ones not sampled.
 - Caches, cache hints, prefetch, persisting L2 and priorities have no effect.
 - Not supported (hard error): `.func` definitions (inline them), textures and surfaces, dynamic allocation in kernels, add with carry,

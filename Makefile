@@ -1,3 +1,4 @@
+# Modified for ArcFlash (2026), see NOTICE.
 # NemoChonk-Nano-95B-A7B-Preview Custom CUDA 13 Engine
 # Targets both NVIDIA RTX PRO 6000 Blackwell (sm_120a) and DGX Spark GB10 (sm_121a).
 #
@@ -116,21 +117,14 @@ $(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ)
 $(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-# ArcFlash GPU tests: `make TARGET=spark build/gpu_NAME` builds tests/af/NAME.cu, which has its own main(), with all engine objects
-$(BUILD_DIR)/gpu_%.o: tests/af/%.cu | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
-
-$(BUILD_DIR)/gpu_%: $(BUILD_DIR)/gpu_%.o $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ)
-	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
-
 $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
 $(AF_HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp $(patsubst src/af/%.cpp,$(BUILD_DIR)/af_%.cpp.o,$(AF_CPP_SRCS)) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $(filter %.cpp,$^) $(filter %.o,$^) -o $@
 
-# ArcFlash GPU tests with a main() of their own: `make build/af/rdma_fault` builds tests/af/rdma_fault.cu.
-# tools/gpuemu holds fake_mesh.h, which starts two ranks in one process.
+# ArcFlash GPU tests with a main() of their own, linked with all engine objects: `make TARGET=spark build/af/rdma_fault` builds
+# tests/af/rdma_fault.cu. tools/gpuemu holds fake_mesh.h, which starts two ranks in one process.
 $(BUILD_DIR)/af/%: tests/af/%.cu $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ)
 	mkdir -p $(@D)
 	$(NVCC) $(NVCCFLAGS) -Itools/gpuemu -MF $@.d -c $< -o $@.o

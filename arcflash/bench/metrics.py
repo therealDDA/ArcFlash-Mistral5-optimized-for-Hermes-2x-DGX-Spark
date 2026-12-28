@@ -15,6 +15,7 @@ import stats
 # NVML clocks event reasons that say the GPU was held back by heat or by the board. Bit 0 is idle, bit 2 the ordinary power limit.
 THROTTLE = {0x8: "hardware slowdown", 0x20: "software thermal", 0x40: "hardware thermal", 0x80: "power brake"}
 CLOCK_TOLERANCE = 0.03
+GAP = 30                    # seconds without a line of a node: a slow nvidia-smi takes up to 10
 
 
 @dataclass
@@ -70,6 +71,17 @@ class Sampler:
         with self.lock:
             return [s for s in self.samples if t0 <= s.at <= t1]
 
+    def wait(self, seconds: float, since: float = 0) -> list[int]:
+        """Waits until both nodes have sent a line after `since`. Returns the ranks that have not."""
+        end = time.time() + seconds
+        while self.p is not None:
+            with self.lock:
+                missing = {0, 1} - {s.rank for s in self.samples[-200:] if s.at >= since}
+            if not missing or time.time() >= end or self.p.poll() is not None:
+                return sorted(missing)
+            time.sleep(0.05)
+        return []
+
     def hottest(self) -> float | None:
         """The higher of the two latest GPU temperatures, None without recent samples."""
         now = time.time()
@@ -99,6 +111,19 @@ def summary(samples: list) -> dict:
                            "gpu_mhz_p50": stats.median(get("clock", busy)) if get("clock", busy) else None, "gpu_c_max": max(get("temp"), default=None),
                            "watt_p50": stats.median(get("watt", busy)) if get("watt", busy) else None,
                            "throttle": [n for b, n in THROTTLE.items() if bits & b], "processes": max(get("processes"), default=None)}
+    return out
+
+
+def unobserved(samples: list, t0: float, t1: float) -> list[str]:
+    """Nodes that nobody watched, for the whole visit or a part of it"""
+    out = []
+    for r in (0, 1):
+        at = sorted(s.at for s in samples if s.rank == r)
+        gap = max((b - a for a, b in zip([t0, *at], [*at, t1])), default=0)
+        if not at:
+            out.append(f"rank {r} was not observed")
+        elif gap > GAP:
+            out.append(f"rank {r} was not observed for {gap:.0f} s")
     return out
 
 

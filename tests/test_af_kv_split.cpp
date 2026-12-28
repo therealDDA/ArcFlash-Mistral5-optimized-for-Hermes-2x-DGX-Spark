@@ -1,7 +1,9 @@
 // Host test for AF_KV_SPLIT: coordinates, page numbering, rank agreement and startup refusals.
+#include "af_knobs.h"
 #include "af_kv_split.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <random>
 #include <vector>
@@ -123,6 +125,17 @@ static void refusals() {
     refused("AF_KV_SPLIT_SCRATCH", [](KvsConfig& c, KvsFacts&) { c.scratch = -1; });
     if (!KVS_QP_DECODE_READY) refused("AF_KV_SPLIT_DECODE=0", [](KvsConfig& c, KvsFacts&) { c.decode = 1; });
     else refused("NC_DECODE_ATTN_SPLITK", [](KvsConfig& c, KvsFacts& f) { c.decode = 1; f.decode_split_k = false; });
+    // The launcher knows the rules of include/af_knobs.def only, so they have to say the same
+    setenv("AF_KV_SPLIT", "2", 1);
+    for (const char* v : {"0", "1"}) {
+        setenv("AF_KV_SPLIT_DECODE", v, 1);
+        setenv("NC_KV_POOL_PAGES", "16384", 1);
+        CHECK(af_load_env() == 0);
+        const KvsConfig k = kvs_config(1048576, 8, 16384);
+        CHECK(k.split == 2 && k.decode == std::atoi(v) && k.pool_pages == 16384 && k.slots == 8 && k.union_tokens == 1048576 && k.scratch == KVS_SCRATCH_OWN);
+        CHECK(kvs_refusal(k, good_facts()).empty() == af_rule_refusal().empty());
+    }
+    for (const char* n : {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE", "NC_KV_POOL_PAGES"}) unsetenv(n);
     KvsConfig c = good_config();
     CHECK(c.bundles() == 8192 && c.scratch_pages() == 2048);
 }

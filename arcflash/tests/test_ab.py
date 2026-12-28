@@ -508,6 +508,28 @@ class Runs(unittest.TestCase):
         self.assertIn("stopped: the control failed three times", self.text)
         self.assertIn("run --resume", self.text)
 
+    def test_nobody_watches_a_node(self):
+        real, made = FakePair.sampler, []
+
+        def sampler(pair):
+            made.append(real(pair))
+            if len(made) <= blind[0]:                 # rank 1 sends nothing until the measurements are started again
+                old = made[-1].between
+                made[-1].between = lambda t0, t1: [s for s in old(t0, t1) if s.rank == 0]
+            return made[-1]
+        self.swap(FakePair, "sampler", sampler)
+        blind = [1]
+        res = self.go("--suites", "prefill 4096", "exact 100")
+        self.assertEqual((len(made), res.decision("fast")[0]), (2, "KEEP"), self.text)
+        first = res.visits[min(res.visits)]
+        self.assertEqual((first["arm"], first["problems"]), ("base", ["rank 1 was not observed"]))
+        shutil.rmtree(self.out)
+        made.clear()
+        blind = [99]
+        res = self.go("--suites", "prefill 4096", "exact 100", expect=1)
+        self.assertIn("stopped: rank 1 was not observed, so clocks, memory and other programs there are unknown", self.text)
+        self.assertEqual((res.state["failed"], res.state["blocks"]), ({}, []), "no knob is blamed")
+
     def test_disturbed_visits_are_repeated(self):
         FakePair.lines = {2: "{} 8388608 88 2400 97 81 0x20 1", 4: "{} 8388608 61 2400 97 81 0x0 2", 6: "{} 8388608 61 2100 97 81 0x0 1"}
         res = self.go("--suites", "prefill 4096")
@@ -655,6 +677,24 @@ class Runs(unittest.TestCase):
         self.assertNotIn("8192", text.getvalue())
         with contextlib.redirect_stderr(text):
             self.assertEqual(ab.main(["report", self.dir]), 2)
+
+
+class Watching(unittest.TestCase):
+    def test_wait_for_both_nodes(self):
+        line = "echo $r 8388608 61 2400 97 81 0x0 1"
+        for script, want in ((f"r=0; {line}; sleep 0.3; r=1; {line}; sleep 20", []), (f"r=0; {line}; sleep 20", [1]), ("exit 3", [0, 1])):
+            s = metrics.Sampler(["bash", "-c", script])
+            self.addCleanup(s.close)
+            t = time.time()
+            self.assertEqual(s.wait(2), want, script)
+            self.assertLess(time.time() - t, 3)
+        self.assertEqual(metrics.Sampler(None).wait(9), [])
+
+    def test_unobserved(self):
+        at = lambda r, *ts: [metrics.parse(f"{r} 8388608 61 2400 97 81 0x0 1", t) for t in ts]
+        self.assertEqual(metrics.unobserved(at(0, *range(100, 200)) + at(1, *range(101, 200, 9)), 100, 200), [])
+        self.assertEqual(metrics.unobserved(at(0, *range(100, 160)), 100, 200), ["rank 0 was not observed for 41 s", "rank 1 was not observed"])
+        self.assertEqual(metrics.unobserved(at(0, 105) + at(1, 105), 100, 102), [], "a line shortly after a short visit counts")
 
 
 # ----------------------------------------------------------------------------------------------------------------------

@@ -62,11 +62,7 @@ std::string NemoChonkEngine::af_arena_refusal() const {
     if (tp_.world() != 2 || !tp_.rdma_active()) return "it needs two ranks over RDMA";
     if (weights_.lm_head.mode != WeightQuantMode::FITQ2 || c.dim != 5632 || c.num_residual_streams != 3) return "the model is not Flash FITQ2";
     if (B < 2048 || B > 32768 || B % 256 != 0) return "MAX_BATCH must be a multiple of 256 from 2048 to 32768";
-    for (const char* n : {"NC_FITQ2_TP2_SCRATCH_OPT", "NC_FITQ2_WIDE_FFN", "NC_GDP_WY_FUSE_CONV", "NC_PREFILL_RDMA_OVERLAP", "NC_PREFILL_RDMA_WIN2",
-                          "NC_PREFILL_P2B_PIPE", "NC_FITQ2_MOE_OG10", "NC_FITQ2_MOE_M64", "NC_FITQ2_MOE_K128", "NC_FITQ2_MOE_OGROUPED", "NC_MTP_CACHE_ONLY"}) {
-        if (!nc_env_on(n, true)) return std::string(n) + "=0 changes the prefill path";
-    }
-    if (const char* e = std::getenv("NC_DENSE_PREFILL_MX8"); e && (std::atoi(e) & 15) != 0) return "NC_DENSE_PREFILL_MX8 changes the prefill path";
+    if (const std::string n = af_slow_prefill_switch(); !n.empty()) return n + " changes the prefill path";
     const auto rotated = [](const LinearWeight& w) { return w.mode == WeightQuantMode::FITQ2 && w.fitq_rot_out > 1 && (w.N >> 7) >= 22; };
     const bool seq = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
     for (size_t i = 0; i < weights_.blocks.size(); ++i) {
@@ -102,8 +98,9 @@ bool NemoChonkEngine::af_arena_begin() {
     if (canary && mode == 0) std::printf("[af-arena] AF_SCRATCH_CANARY needs AF_SCRATCH_ARENA, ignored.\n");
     af_sa_on_ = mode != 0;
     const bool     vision = af(AF_VISION_ARENA_ALIAS) != 0 && af_vision_work_bytes() != 0;
-    const uint32_t feat   = mode == 0 ? 0 : af_arena_features(mode, af_opt("AF_KV_SPLIT", 0), af_opt("AF_MOE_EARLY", 0) != 0,
-                                                              af_opt("AF_TP2_SEQ_TRUNK", 0) != 0, af_opt("AF_PREFILL_YIELD", 0) != 0, vision);
+    // Poison without the arena: the phases of every feature, but no buffer that exists only inside the arena
+    const uint32_t feat   = af_arena_features(mode == 0 ? 2 : mode, mode == 0 ? 0 : af_opt("AF_KV_SPLIT", 0), af_opt("AF_MOE_EARLY", 0) != 0,
+                                              af_opt("AF_TP2_SEQ_TRUNK", 0) != 0, af_opt("AF_PREFILL_YIELD", 0) != 0, mode != 0 && vision);
     af_sa_.configure(weights_.rt.max_batch_tokens, feat, (af_dbg_ & DBG_CANARY) ? AF_ARENA_GUARD : 0);
     return af_sa_on_;
 }
@@ -130,6 +127,7 @@ void NemoChonkEngine::af_arena_commit(const std::function<void*(size_t)>& alloc)
         }
         if (af_sa_.features() & AF_AR_VIS) af_arena_add(AfBuf::vision_work, af_vision_work_bytes());
         if (!af_sa_.plan(err)) arena_fatal(err);
+        if ((af_sa_.features() & AF_AR_PAUSE) && !af_sa_.clear_of_held(scratch_.cursor_max_t, err)) arena_fatal(err);
         af_sa_.bind(alloc(af_sa_.total()));
 #define AF_ABUF(name, row_bytes, rows, fixed_bytes, feature, flags, help) \
         if (af_sa_.active(AfBuf::name)) scratch_.name = static_cast<decltype(scratch_.name)>(af_sa_.ptr(AfBuf::name));
@@ -172,6 +170,8 @@ AfPhase NemoChonkEngine::af_mixer_phase(bool gdp, bool precomputed, bool before_
 // that phase, checks that the table allows the step, and destroys everything the table calls dead.
 void NemoChonkEngine::af_phase_enter(AfPhase ph, int rows) {
     const int prev = af_dbg_phase_;
+    // Other chunks run beside a held one and are not checked. Its streams must live until it goes on
+    if (prev == static_cast<int>(AfPhase::HOLD) && ph != AfPhase::RES && ph != AfPhase::QR && ph != AfPhase::VISP) return;
     if (rows < AF_ARENA_SMALL_ROWS) { af_dbg_phase_ = -1; return; }  // short chunks run their streams in other orders
     // Phases that continue work which was started ahead of time
     const auto after = [&](AfPhase a, AfPhase b) { return prev == static_cast<int>(a) || prev == static_cast<int>(b); };

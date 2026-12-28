@@ -1,5 +1,6 @@
 #include "af_knobs.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,10 @@ constexpr AfStrKnobInfo kStrInfo[] = {
 #include "af_knobs.def"
     {"", BOOT, "", ""},
 };
+constexpr AfRule kRules[] = {
+#define AF_RULE(when, message) {when, message},
+#include "af_knobs.def"
+};
 constexpr int kCount    = static_cast<int>(AfKnob::COUNT_);
 constexpr int kStrCount = static_cast<int>(AfStrKnob::COUNT_);
 
@@ -38,6 +43,12 @@ constexpr bool ranges_ok() {
     return true;
 }
 static_assert(ranges_ok(), "af_knobs.def: off and default must lie inside [min, max]");
+constexpr int prefill_num_knobs() {
+    int n = 0;
+    for (const auto& i : kInfo) n += i.numerics == PREFILL_NUM;
+    return n;
+}
+static_assert(prefill_num_knobs() <= AF_PREFILL_TAG_BITS, "the numeric mode tag has no bit left for another PREFILL_NUM knob");
 
 std::atomic<int64_t> g_val[kCount];
 std::string          g_str[kStrCount + 1];
@@ -135,6 +146,47 @@ int af_load_env(std::string* report) {
     ensure_loaded();
     std::lock_guard<std::mutex> lk(g_mu);
     return load_locked(report);
+}
+
+const AfRule* af_rules(int& count) {
+    count = static_cast<int>(sizeof(kRules) / sizeof(kRules[0]));
+    return kRules;
+}
+
+bool af_rule_applies(const char* when, std::string* unknown, const AfValueOf& value) {
+    const std::string all = when;
+    for (size_t at = 0; at < all.size();) {
+        const size_t end = std::min(all.find(' ', at), all.size()), eq = all.find('=', at);
+        if (eq >= end) { if (unknown) *unknown = all.substr(at, end - at); return false; }
+        const bool        differs = eq > at && all[eq - 1] == '!';
+        const std::string name    = all.substr(at, eq - at - (differs ? 1 : 0)), want = all.substr(eq + 1, end - eq - 1);
+        bool same = false, known = false;
+        if (const int id = af_find(name); id >= 0) {
+            int64_t v = 0;
+            known = parse_i64(want.c_str(), v);
+            same  = known && (value ? value(static_cast<AfKnob>(id)) : af_get(static_cast<AfKnob>(id))) == v;
+        }
+        for (int i = 0; i < kStrCount && !known; ++i) {
+            if (name == kStrInfo[i].name) { known = true; same = af_get_str(static_cast<AfStrKnob>(i)) == want; }
+        }
+        if (!known) { if (unknown) *unknown = name; return false; }
+        if (same == differs) return false;
+        at = end + 1;
+    }
+    return true;
+}
+
+std::string af_rule_refusal(const AfValueOf& value) {
+    for (const AfRule& r : kRules) if (af_rule_applies(r.when, nullptr, value)) return r.message;
+    return {};
+}
+
+uint32_t af_prefill_num_bits() {
+    uint32_t bits = 0;
+    for (int i = 0, n = 0; i < kCount; ++i) {
+        if (kInfo[i].numerics == PREFILL_NUM) bits |= (af_get(static_cast<AfKnob>(i)) != kInfo[i].off ? 1u : 0u) << n++;
+    }
+    return bits;
 }
 
 std::string af_dump(bool only_changed) {

@@ -52,8 +52,8 @@ class Resolve(unittest.TestCase):
     def test_knobs_that_can_change_tokens_are_named(self):
         """No preset turns one on silently. The launcher prints the note at every start."""
         p = self.clean(cli={"AF_MOE_M128": "2", "AF_AR_TRAIN": "4"})
-        self.assertEqual(p["can_change"], ["AF_KV_SPLIT=2 (DECODE_NUM)", "AF_MOE_M128=2 (PREFILL_NUM)"])
-        self.assertIn("can change tokens: AF_KV_SPLIT=2 (DECODE_NUM), preset, AF_MOE_M128=2 (PREFILL_NUM), cli", p["notes"])
+        self.assertEqual(p["can_change"], ["AF_KV_SPLIT=2 (DECODE_NUM)", "AF_KV_SPLIT_DECODE=0 (DECODE_NUM)", "AF_MOE_M128=2 (PREFILL_NUM)"])
+        self.assertIn("can change tokens: AF_KV_SPLIT=2 (DECODE_NUM), preset, AF_KV_SPLIT_DECODE=0 (DECODE_NUM), preset, AF_MOE_M128=2 (PREFILL_NUM), cli", p["notes"])
         for profile in ("sprint", "upstream"):
             p = self.clean(cli={"AF_PROFILE": profile})
             self.assertEqual((p["can_change"], [n for n in p["notes"] if "tokens:" in n]), ([], []), profile)
@@ -98,7 +98,11 @@ class Resolve(unittest.TestCase):
     def test_combination_rules(self):
         more = KNOBS + "\n".join(f'AF_KNOB({n}, BOOT, SAME_BITS, 0, 0, 0, 1, "x")' for n in
                                  ("AF_SCRATCH_ARENA", "AF_TP2_SEQ_TRUNK", "AF_VISION_ARENA_ALIAS", "AF_SESSION_DISK", "AF_KV_TXN")) + \
-            '\nAF_SKNOB(AF_SESSION_DIR, BOOT, "", "folder")\n'
+            """
+AF_SKNOB(AF_SESSION_DIR, BOOT, "", "folder")
+AF_RULE("AF_VISION_ARENA_ALIAS!=0 AF_SCRATCH_ARENA=0", "AF_VISION_ARENA_ALIAS=1 needs AF_SCRATCH_ARENA=1")
+AF_RULE("AF_SESSION_DISK!=0 AF_KV_TXN=0", "AF_SESSION_DISK=1 needs the fixes")
+"""
         reg = C.parse_registry(more)
         p = self.clean(reg=reg, cli={"AF_SCRATCH_ARENA": "1", "AF_TP2_SEQ_TRUNK": "1"})
         self.assertTrue(any("AF_SCRATCH_CANARY=1" in w for w in p["warnings"]))
@@ -106,6 +110,25 @@ class Resolve(unittest.TestCase):
         self.errors("needs the fixes", reg=reg, cli={"AF_SESSION_DISK": "1"})
         p = self.clean(reg=reg, cli={"AF_SESSION_DISK": "1", "AF_KV_TXN": "1"})
         self.assertIn(("AF_SESSION_DIR", "/sessions"), C.rank_env(p, 1, LINKS))
+        self.clean(reg=reg, cli={"AF_VISION_ARENA_ALIAS": "1", "AF_SCRATCH_ARENA": "1"})
+        self.errors("not part of this build", cli={"AF_KV_SPLIT_DECODE": "1"})
+        self.clean(cli={"AF_PROFILE": "sprint", "AF_KV_SPLIT_DECODE": "1"})
+        for line, why in (('AF_RULE("AF_NOPE=1", "x")', "not declared"), ('AF_RULE("AF_KV_SPLIT", "x")', "cannot read the condition"),
+                          ('AF_RULE("AF_KV_SPLIT=x", "x")', "cannot read the integer"), ("AF_RULE(AF_KV_SPLIT=1)", "cannot parse")):
+            with self.assertRaisesRegex(C.ConfigError, why):
+                C.parse_registry(KNOBS + line)
+
+    def test_yield_beside_the_sequence_trunk(self):
+        reg = C.parse_registry(KNOBS + "".join(f'\nAF_KNOB({n}, BOOT, PREFILL_NUM, 0, 0, 0, 64, "x")' for n in ("AF_TP2_SEQ_TRUNK", "AF_PREFILL_YIELD")))
+        said = lambda **c: any("AF_PREFILL_YIELD has no effect" in w for w in plan(reg=reg, cli=c)["warnings"])
+        self.assertEqual((said(AF_PREFILL_YIELD="4"), said(AF_TP2_SEQ_TRUNK="1"), said(AF_PREFILL_YIELD="4", AF_TP2_SEQ_TRUNK="1")), (False, False, True))
+
+    def test_graph_knobs_without_graphs(self):
+        reg = C.parse_registry(KNOBS + 'AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "x")')
+        idle = [w for w in plan(reg=reg, cli={"AF_GRAPH_PREWARM": "1"})["warnings"] if "without graphs" in w]
+        self.assertEqual(len(idle), 1)
+        self.assertTrue(idle[0].endswith("no effect: AF_GRAPH_PREWARM"))
+        self.assertFalse(any("without graphs" in w for w in plan(reg=reg, cli={"AF_PROFILE": "sprint", "AF_GRAPH_PREWARM": "1"})["warnings"]))
 
 
 class Presets(unittest.TestCase):
@@ -135,7 +158,7 @@ class Presets(unittest.TestCase):
         """Only capacity and fixes may differ from upstream until a knob has a hardware result."""
         for name in ("sprint", "turbo", "agents", "quality"):
             knobs = {n for n in C.load_preset(PRESETS, name).values if n.startswith("AF_") and n not in C.LAUNCH}
-            self.assertLessEqual(knobs, {"AF_KV_SPLIT"}, name)
+            self.assertLessEqual(knobs, {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE"}, name)
 
     def test_max_is_labelled(self):
         p = plan(cli={"AF_PROFILE": "max"})
@@ -153,6 +176,7 @@ class Presets(unittest.TestCase):
         old = C.parse_registry('AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "x")')
         p = plan(reg=old)
         self.assertEqual(p["errors"], ["preset turbo needs AF_KV_SPLIT, which this engine does not have"])
+        self.assertEqual(p["skipped"], ["AF_KV_SPLIT_DECODE"])
         p = plan(reg=old, cli={"AF_PROFILE": "sprint"})
         self.assertEqual((p["errors"], p["skipped"]), ([], ["AF_KV_SPLIT"]))
         self.assertEqual(plan(reg={}, cli={"AF_PROFILE": "upstream"})["errors"], [])
@@ -192,7 +216,7 @@ class Environment(unittest.TestCase):
     def test_defaults_are_not_sent(self):
         env = dict(C.rank_env(plan(), 0, LINKS))
         self.assertNotIn("AF_AR_TRAIN", env)
-        self.assertEqual({k for k in env if k.startswith("AF_")} - set(C.SUPPORT_KNOBS), {"AF_KV_SPLIT"})
+        self.assertEqual({k for k in env if k.startswith("AF_")} - set(C.SUPPORT_KNOBS), {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE"})
 
     def test_support_knobs(self):
         reg = C.parse_registry(KNOBS + 'AF_KNOB(AF_HEALTH, BOOT, SAME_BITS, 0, 0, 0, 1, "x")\n')

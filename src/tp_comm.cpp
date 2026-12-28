@@ -338,11 +338,12 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
         }
     }
 
+    // [AF:PAIR_CHECK] before the peer watch: a failed check ends both ranks, and the watch would end this one before its report
+    if (!af_pair_check(tp_rank_, tp_rank_ == 0 ? worker_fds_ : std::vector<int>{master_fd_})) return false; // [/AF]
     if (!start_peer_watch()) return false; // [AF:AF_PEER_WATCH]
 
     std::printf("[tp] Rank %d/%d initializing NCCL communicator...\n", tp_rank_, tp_world_);
     std::fflush(stdout);
-    if (!af_pair_check(tp_rank_, tp_rank_ == 0 ? worker_fds_ : std::vector<int>{master_fd_})) return false; // [AF:PAIR_CHECK] [/AF]
     NcclResult nr = g_nccl.comm_init_rank(&nccl_comm_, tp_world_, uid, tp_rank_);
     if (nr != NCCL_SUCCESS) {
         std::fprintf(stderr, "[tp] ncclCommInitRank failed on rank %d: %s\n",

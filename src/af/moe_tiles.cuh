@@ -106,7 +106,8 @@ __device__ __forceinline__ void run_k_loop(
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int k_tiles = K >> 4, n_kb = K >> 7;
 
-    // Rows cnt .. ceil16(cnt) - 1 are multiplied but never loaded, so they must be zero in every stage. Rows above are not read.
+    // Rows cnt .. ceil16(cnt) - 1 are multiplied but never loaded, and their products are dropped. They are cleared in every stage so
+    // that nothing reads shared memory that nobody wrote. Rows above are not read.
     if (tid < M) {
         if constexpr (W1) pipe.tok[tid] = (tid < cnt) ? gather_tok[start + tid] * k_tiles : 0;
         #pragma unroll

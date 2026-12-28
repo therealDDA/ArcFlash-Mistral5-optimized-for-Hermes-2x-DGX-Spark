@@ -379,6 +379,7 @@ __global__ void bug_diverge2(uint32_t* o) {        // the translator relies on t
 __global__ void bug_deadlock(uint32_t* o) { if (threadIdx.x < 16) __syncthreads(); else __syncwarp(~0u); o[threadIdx.x] = 1; }
 __global__ void ok_fill(uint32_t* o, uint32_t v) { o[blockIdx.x * blockDim.x + threadIdx.x] = v; }
 __global__ void ok_copy(const uint32_t* a, uint32_t* o) { int i = blockIdx.x * blockDim.x + threadIdx.x; o[i] = a[i]; }
+__global__ void ok_fadd(float* o, const float* v) { int k = blockIdx.x * 32 + threadIdx.x; atomicAdd(&o[k * 7 & 7], v[k]); }
 __global__ void ok_dyn(uint32_t* o) { extern __shared__ uint32_t s[]; s[threadIdx.x] = 1; __syncthreads(); o[threadIdx.x] = s[threadIdx.x]; }
 
 static void order_case(bool wait, bool sync) {
@@ -389,6 +390,11 @@ static void order_case(bool wait, bool sync) {
     ok_copy<<<8, 32, 0, b>>>(x, y);
 }
 
+static int fadd_case() {                            // 2 launches of 64 blocks: is each sum the exact one, rounded once?
+    std::vector<float> h(8, 0.37f), r(8), v(2048); for (int i = 0; i < 2048; i++) v[i] = (float)((i * 7919 % 4093 - 2000) * (i % 5 ? 1.7e-3 : 3.1e-9)); float *d = up(h), *x = up(v); int bad = 0;
+    for (int n = 0; n < 2; n++) { ok_fadd<<<64, 32>>>(d, x); std::vector<long double> e(h.begin(), h.end()); for (int i = 0; i < 2048; i++) e[i * 7 & 7] += v[i]; for (int i = 0; i < 8; i++) h[i] = (float)e[i]; }
+    CK(cudaMemcpy(r.data(), d, 32, cudaMemcpyDeviceToHost)); for (int i = 0; i < 8; i++) bad += r[i] != h[i]; std::printf(bad ? "%d sums rounded in between\n" : "all sums exact\n", bad); return 97;
+}
 struct Case { const char* name; const char* env; const char* expect; std::function<int()> run; };
 static std::vector<Case> cases() {
     auto buf = [] { return up(std::vector<uint32_t>(256, 0)); };
@@ -430,13 +436,20 @@ static std::vector<Case> cases() {
         {"no false alarm with the event wait", "EMU_STREAMS=lazy", "fresh", [=] {
              cudaStream_t a, b; CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking)); cudaEvent_t e; CK(cudaEventCreate(&e)); auto *x = buf(), *y = buf(); CK(cudaDeviceSynchronize()); ok_fill<<<8, 32, 0, a>>>(x, 7); CK(cudaEventRecord(e, a)); CK(cudaStreamWaitEvent(b, e, 0)); ok_copy<<<8, 32, 0, b>>>(x, y);
              uint32_t v; CK(cudaMemcpyAsync(&v, y, 4, cudaMemcpyDeviceToHost, b)); CK(cudaStreamSynchronize(b)); if (v == 7) { std::fprintf(stderr, "fresh\n"); return 97; } return 0; }},
+        {"streams go on while the host makes no calls", "EMU_STREAMS=rand", "all arrived", [=] {
+             uint32_t* h; CK(cudaMallocHost(&h, 8 * 128)); memset(h, 0, 8 * 128); volatile uint32_t* v = h; for (int i = 0; i < 8; i++) { cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)); ok_fill<<<1, 32, 0, s>>>(h + 32 * i, 7); }
+             int left = 256; for (int n = 0; n < 300 && left; n++) { usleep(10000); left = 0; for (int i = 0; i < 256; i++) left += v[i] != 7; } std::printf(left ? "%d missing\n" : "all arrived\n", left); std::fflush(stdout); if (left) _exit(0); return 97; }},
         // EMU_ORDER: order(wait) fills a buffer on stream a and reads it on stream b, with or without the event in between
-        {"missing event wait, order checker", "EMU_ORDER=1", "no order between ok_fill", [=] { order_case(false, false); return 0; }},
+        {"missing event wait, order checker", "EMU_ORDER=1 EMU_STREAMS=eager", "no order between ok_fill", [=] { order_case(false, false); return 0; }},
         {"order checker accepts the event wait", "EMU_ORDER=1", " 0 unordered pairs", [=] { order_case(true, false); return 97; }},
         {"order checker accepts host synchronisation", "EMU_ORDER=1", " 0 unordered pairs", [=] { order_case(false, true); return 97; }},
         {"order checker, host waits for one stream while the other is still pending", "EMU_ORDER=1 EMU_STREAMS=lazy", "no order between ok_fill", [=] {
              cudaStream_t s[3]; auto *x = buf(), *y = buf(), *z = buf(); CK(cudaDeviceSynchronize()); for (auto& t : s) CK(cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking));
              ok_fill<<<1, 32, 0, s[0]>>>(x, 7); ok_copy<<<1, 32, 0, s[1]>>>(x, y); ok_fill<<<1, 32, 0, s[2]>>>(z, 1); CK(cudaStreamSynchronize(s[0])); CK(cudaStreamSynchronize(s[2])); return 0; }},
+        {"float sums, every add rounds", "", "sums rounded in between", [=] { return fadd_case(); }},
+        {"float sums do not depend on the order", "EMU_FADD=exact", "all sums exact", [=] { return fadd_case(); }},
+        {"float sums do not depend on the order, reversed", "EMU_FADD=exact EMU_CTA_ORDER=rev EMU_THREAD_ORDER=rev", "all sums exact", [=] { return fadd_case(); }},
+        {"float sums do not depend on the order, random", "EMU_FADD=exact EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand", "all sums exact", [=] { return fadd_case(); }},
         {"order checker explains the event wait", "EMU_ORDER=2", "1 of 1 needed", [=] { order_case(true, false); return 97; }},
         {"disjoint halves need no order", "EMU_ORDER=1", " 0 unordered pairs", [=] {
              cudaStream_t s[2]; auto* x = buf(); CK(cudaDeviceSynchronize()); for (int i = 0; i < 2; i++) { CK(cudaStreamCreateWithFlags(&s[i], cudaStreamNonBlocking)); ok_fill<<<4, 32, 0, s[i]>>>(x + 128 * i, 7); } return 97; }},

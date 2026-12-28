@@ -3,11 +3,13 @@
 #include "af_kv_split.cuh"
 #include "af_kvs_rdma.cuh"
 #include "af_knobs.h"
+#include "af_rdma_order.h"
 #include "nc_engine.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 
 namespace nc {
 
@@ -169,6 +171,9 @@ void launch_kvs_expand_write_table(const uint32_t* r_table, uint32_t* w_table, i
 }
 
 int launch_kvs_history_gather(const RdmaDevChannel& ch, const KvsDevice& d, int layer, const KvsLanes& lanes, cudaStream_t stream) {
+    // The first chunk of a prompt has no history. Nothing is sent then, so main_stream_ must not wait for a collective of another stream
+    std::optional<RdmaUse> use;
+    if (lanes.bundles > 0) use.emplace(ch, "kvs_history_gather", stream);
     af_kvs_union_table_kernel<<<lanes.n, 256, 0, stream>>>(
         lanes, d.u_kv, d.u_idx, d.table_stride, d.kv_view, d.idx_view, static_cast<uint32_t>(layer) * static_cast<uint32_t>(d.layer_pages()),
         static_cast<uint32_t>(d.capacity), d.rank, d.list_src, d.list_dst);
@@ -236,20 +241,8 @@ void kvs_stop_on_error(const KvsDevice& d) {
 bool NemoChonkEngine::kvs_configure(const RuntimeConfig& rt) {
     const auto& cfg = weights_.cfg;
     KvsWire mine;
-    KvsConfig& c = mine.cfg;
-    c.split      = static_cast<int32_t>(af(AF_KV_SPLIT));
-    c.decode     = static_cast<int32_t>(af(AF_KV_SPLIT_DECODE));
-    c.prelaunch  = static_cast<int32_t>(af(AF_KV_SPLIT_PRELAUNCH));
-    c.check      = static_cast<int32_t>(af(AF_KV_SPLIT_CHECK));
-    const std::string where = af_str(AF_KV_SPLIT_SCRATCH);
-    c.scratch      = where == "own" ? KVS_SCRATCH_OWN : where == "moe" ? KVS_SCRATCH_MOE : -1;
-    const int64_t ut = af(AF_KV_SPLIT_UNION_TOKENS);
-    c.union_tokens = ut > 0 ? static_cast<int32_t>(ut) : rt.max_seq_len;
-    c.pool_pages   = std::max(0, kvs_env("NC_KV_POOL_PAGES", 0));
-    c.slots        = std::max(1, std::min(32, rt.max_slots));
-    c.max_seq_len  = rt.max_seq_len;
-    c.max_batch    = rt.max_batch_tokens;
-    c.batched      = kvs_env("NC_USE_BATCHED_SMQA", 1) != 0 ? 1 : 0;
+    mine.cfg = kvs_config(rt.max_seq_len, rt.max_slots, rt.max_batch_tokens);
+    const KvsConfig& c = mine.cfg;
 
     // Always exchanged between two ranks, also with the split off: a knob that did not reach the worker must not go unnoticed.
     if (tp_.active() && tp_.world() == KVS_WORLD) {
@@ -288,9 +281,16 @@ bool NemoChonkEngine::kvs_configure(const RuntimeConfig& rt) {
 
     kvs_.on  = true;
     kvs_.cfg = c;
+    rdma_order_require(tp_.rdma_dev());   // the gather and the collectives of the prefill trunks run on different streams
     kv_pool_.split_rank    = tp_.rank();
     kv_pool_.scratch_pages = c.scratch == KVS_SCRATCH_OWN ? c.scratch_pages() : 0;
     return true;
+}
+
+void NemoChonkEngine::kvs_use_caller_scratch() {
+    if (!kvs_.on) return;
+    kvs_.cfg.scratch = KVS_SCRATCH_BOUND;
+    kv_pool_.scratch_pages = 0;
 }
 
 size_t NemoChonkEngine::kvs_scratch_need() const {
@@ -381,7 +381,11 @@ void NemoChonkEngine::kvs_gather(int layer, const KvsLanes& ln, const int* slots
 }
 
 void NemoChonkEngine::kvs_prelaunch(int layer, int slot, int start, int rows) {
-    if (!kvs_.on || !kvs_.cfg.prelaunch || rdma_stream_ == nullptr || start <= 0) return;
+    if (kvs_.on && kvs_.cfg.prelaunch) kvs_gather_on_rdma_stream(layer, slot, start, rows);
+}
+
+void NemoChonkEngine::kvs_gather_on_rdma_stream(int layer, int slot, int start, int rows) {
+    if (!kvs_.on || rdma_stream_ == nullptr || start <= 0) return;
     if (kvs_.ready_layer >= 0) kvs_fatal(tp_.rank(), "a gather was started twice (layer, slot)", kvs_.ready_layer, kvs_.ready_slot);
     KvsLanes ln;
     ln.add(kv_pool_.slot_bundles_dev(slot), start, rows);
