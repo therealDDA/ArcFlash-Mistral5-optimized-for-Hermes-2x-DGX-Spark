@@ -612,14 +612,30 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
     def test_start_after_both_ranks_crashed(self):
         """The HTTP server outlives its engine. Its port belongs to the pair that the next start replaces."""
         lab = self.lab
+
+        def runs(pid):          # a process that ended can stay as a zombie, then it has no command line
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    return bool(f.read())
+            except OSError:
+                return False
         self.ok(lab.start("--no-smoke"))
         first = json.load(open(f"{lab.state}/http"))["pid"]
         self.ends(0, 1)
         self.ends(1, 1)
-        os.kill(first, 0)
+        self.assertTrue(runs(first))
+        write(f"{lab.state}/node0/ports", f"{lab.http_port}\n")        # what ss sees: the server still listens
         self.ok(lab.start("--no-smoke"))
-        self.assertRegex(lab.out, r"INFO +ports +the HTTP server of an earlier start still has port \d+")
-        self.assertNotEqual(json.load(open(f"{lab.state}/http"))["pid"], first)
+        self.assertRegex(lab.out, rf"INFO +ports +the HTTP server of an earlier start still has port {lab.http_port} ")
+        second = json.load(open(f"{lab.state}/http"))["pid"]
+        self.assertNotEqual(second, first)
+        self.assertFalse(runs(first))
+        # the same crash, but now somebody else listens there
+        self.ends(0, 1)
+        self.ends(1, 1)
+        os.kill(second, 9)
+        self.ok(lab.start("--no-smoke"), 2)
+        self.assertRegex(lab.out, rf"FAIL +ports +port {lab.http_port} on this machine is in use")
 
     def test_a_rank_that_lost_the_other_one(self):
         """Exit code 75 (AF_EXIT_PEER_LOST): both ranks are started again, and the messages say which one failed first."""
