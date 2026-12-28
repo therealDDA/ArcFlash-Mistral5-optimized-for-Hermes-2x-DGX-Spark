@@ -27,6 +27,8 @@ os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
 from tekken_tokenizer import TekkenTokenizer, new_call_id, split_reasoning_and_tools, split_think_prefix
 
+NO_TOKENIZER = 78       # [AF:TOKENIZER_CHECK] exit code of a worker that refuses to start (EX_CONFIG) [/AF]
+
 
 class ShmImageRingClient:
     """Process-shared 3-slot FP32 POSIX SHM Image Ring client (backed by build/libnc_shm.so)."""
@@ -2143,6 +2145,12 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
         while not stopping:
             for i, p in enumerate(procs):
                 rc = p.poll()
+                # [AF:TOKENIZER_CHECK] a new one would refuse as well. The other workers go on, and without any of them this process ends too
+                if rc == NO_TOKENIZER:
+                    if all(q.poll() == NO_TOKENIZER for q in procs):
+                        sys.exit(NO_TOKENIZER)
+                    continue
+                # [/AF]
                 if rc is not None and not stopping:
                     print(f"[http-master] Worker {i} (pid={p.pid}) exited rc={rc}; respawning...", flush=True)
                     env = os.environ.copy()
@@ -2202,6 +2210,12 @@ def main() -> None:
         return
 
     tok = TekkenTokenizer(args.model_dir)
+    # [AF:TOKENIZER_CHECK] the replacement writes other prompts, without tools, reasoning effort and earlier reasoning. Nothing fails then, the answers only get worse
+    if tok._mc_tok is None and os.environ.get("NC_ALLOW_FALLBACK_TOKENIZER", "0") != "1":
+        print(f"[http] ERROR: the official tokenizer of {args.model_dir} did not load (see above). Install 'mistral-common[opencv]>=1.13.1', or set "
+              "NC_ALLOW_FALLBACK_TOKENIZER=1 to serve with the simple replacement, which gives worse answers", file=sys.stderr, flush=True)
+        sys.exit(NO_TOKENIZER)
+    # [/AF]
     client = EngineClient(args.socket)
     shm_ring = ShmImageRingClient(args.socket)
     wid = os.environ.get("NC_HTTP_WORKER_ID", "0")

@@ -20,7 +20,7 @@ def read(path):
 
 def shell_files():
     out = [f"{REPO}/start-arcflash.sh", f"{REPO}/stop-arcflash.sh"] + glob.glob(f"{ROOT}/**/*.sh", recursive=True) + glob.glob(f"{ROOT}/*.example")
-    for p in glob.glob(f"{HERE}/fakes/*"):
+    for p in filter(os.path.isfile, glob.glob(f"{HERE}/fakes/*")):
         if re.match(r"#!.*\b(ba)?sh\b", read(p)):
             out.append(p)
     return sorted(out)
