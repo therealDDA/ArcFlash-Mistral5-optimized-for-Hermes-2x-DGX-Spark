@@ -58,6 +58,7 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.vis_compact = get("compact", 0) != 0;
     s.vis_alias = get("alias", 0) != 0;
     s.vis_streamed = get("streamed", 0) != 0;
+    s.session_mib = get("sessions", 0);
     s.debt_mib = get("debt", 0);
     return s;
 }

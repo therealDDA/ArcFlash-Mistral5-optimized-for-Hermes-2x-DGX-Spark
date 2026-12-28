@@ -113,6 +113,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     s.vis_alias     = s.arena != 0 && af(AF_VISION_ARENA_ALIAS) != 0;
     s.vis_streamed  = af_str(AF_VISION_RESIDENCY) != "resident" && af(AF_VISION_STATUS) != 0;
     s.debt_mib      = af(AF_MEM_DEBT_MIB);
+    s.session_mib   = af(AF_SESSION_DISK) != 0 ? af(AF_SESSION_STAGING_MIB) : 0;
     return s;
 }
 
@@ -178,6 +179,7 @@ AfMemItems af_mem_late(const AfMemSetup& s) {
                                                                        : af_vision_upstream_bytes(AF_VIS_MAX_SIDE, AF_VIS_MAX_SIDE));
         if (s.vis_streamed) it.emplace_back("vision_stream", AF_VIS_STAGES * AF_VIS_STAGE_BYTES + (s.vis_alias ? 0 : slots));
     }
+    if (s.session_mib > 0) it.emplace_back("sessions", static_cast<uint64_t>(std::min<int64_t>(1024, std::max<int64_t>(32, s.session_mib))) / 16 * 16 * MiB);  // whole buffers of 8 MiB, two lanes
     it.emplace_back("debt_mib", static_cast<uint64_t>(std::max<int64_t>(0, s.debt_mib)) * MiB);
     return it;
 }
