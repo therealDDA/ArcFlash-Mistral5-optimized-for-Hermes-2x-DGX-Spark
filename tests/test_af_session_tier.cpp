@@ -657,6 +657,15 @@ static void refusals() {
         CHECK(p.d->compute(prompt(1, 50)) >= 0);
         p.verify();
     }
+    {   // Without pinned memory the caller hears at once that nothing will come
+        Pair p(1);
+        RigGpu::no_memory = true;
+        p.start();
+        RigGpu::no_memory = false;
+        CHECK(!p.d->wait_ready(1000) && p.d->off == 1);
+        CHECK(p.d->compute(prompt(1, 50)) >= 0);
+        p.verify();
+    }
     // Strangers that connect first are ignored
     int port;
     const int fd = listen_local(port);

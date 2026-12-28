@@ -110,7 +110,8 @@ public:
         return v.data() + static_cast<size_t>(entry) * n;
     }
 
-    uint8_t* alloc_host(size_t n) override { void* p = nullptr; if (posix_memalign(&p, SESS_BLOCK, n)) return nullptr; host_ = p; std::memset(p, 0xEE, n); return static_cast<uint8_t*>(p); }
+    static inline bool no_memory = false;
+    uint8_t* alloc_host(size_t n) override { void* p = nullptr; if (no_memory || posix_memalign(&p, SESS_BLOCK, n)) return nullptr; host_ = p; std::memset(p, 0xEE, n); return static_cast<uint8_t*>(p); }
     void mark(int t) override { main.record(ready[t]); }
     void join(Lane l) override { lane[l].record(tail[l]); main.wait_for(tail[l]); }
     void begin(Lane l, int t) override { if (!ignore_ready) lane[l].wait_for(ready[t]); }

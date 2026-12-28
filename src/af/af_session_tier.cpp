@@ -166,7 +166,7 @@ void SessionTier::start() {
     const int n = static_cast<int>(std::max<size_t>(2, std::min<size_t>(TIER_BUFFERS, cfg_.staging / 2 / size)));
     pages_per_buf_ = std::min<size_t>(SESS_SEG_PAGES, size / stride);
     uint8_t* mem = gpu_.alloc_host(2 * static_cast<size_t>(n) * size);
-    if (mem == nullptr) { say("off: no pinned memory"); off_ = true; return; }
+    if (mem == nullptr) return turn_off("no pinned memory");
     for (int l = 0; l < 2; ++l) {
         buf_[l].base = mem + static_cast<size_t>(l * n) * size;
         buf_[l].size = size;
