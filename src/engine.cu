@@ -1132,6 +1132,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         ((static_cast<uint32_t>(weights_.rt.gdp_quant) & 0x7u) << 12) |
         ((static_cast<uint32_t>(weights_.rt.trunk_quant) & 0x7u) << 15) |
         ((static_cast<uint32_t>(weights_.rt.lm_head_quant) & 0x7u) << 18));
+    af_update_mode_tag(); // [AF:KNOBS] [/AF]
 
     if (is_flash_tp) {
         weights_.rt.enable_rdma_mesh        = tp_.rdma_active();
@@ -14383,7 +14384,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
             // [AF:PREFILL_YIELD]
-            } else if (af(AF_PREFILL_YIELD) > 0 && !af_wide.active && cur_len > cursor_cap_max) {
+            } else if (!af_wide.active && idle_chunk_path(cur_len, cursor_cap_max, seq_takes_chunk(cur_len, true, false, scratch_.wide_streams,
+                                                          scratch_.final_hidden), af(AF_PREFILL_YIELD)) == IdleChunk::SPLIT) {
                 af_upload(scratch_.d_tokens, sess.req.prompt_ids.data() + pos, cur_len * sizeof(int), /*upstream_async=*/false);
                 af_wide.active    = true;
                 af_wide.next_last = next_chunk_is_last;
@@ -14829,7 +14831,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     const int room = held_page_headroom(static_cast<int>(kv_pool_.slot_pages[dec_slots[b]].size()),
                                                         kv_pool_.page_tokens(), pos_before[b]);
                     depth_in[b].kv_headroom = std::min(depth_in[b].kv_headroom, room);
-                    if (used_k[b] < 1) can_v7_fused_multi = false;
+                    // A plain lane never drafts (AF_MULTI_K0) and needs the pages of its one row only, which it has
+                    if (used_k[b] < 1 && af_lane_kind(b) < 0) can_v7_fused_multi = false;
                 }
             }
             // [/AF]

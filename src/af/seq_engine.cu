@@ -90,9 +90,9 @@ bool NemoChonkEngine::seq_attach() {
     if (seq_wire_.usable == 0) return refuse("AF_TP2_SEQ_TRUNK=1 does not fit this model, build or configuration, set it to 0");
 
     seq_trunk_.init(weights_, b, seq_wire_.stripe_pairs, seq_wire_.unit_stripes);
-    prefill_numeric_mode_tag_ |= SEQ_MODE_TAG;
     std::printf("[seq-trunk] Two-rank sequence-parallel prefill on for chunks of %d to %d rows (stripes of %d rows, units of %d stripes).\n",
                 SEQ_MIN_ROWS, b.max_batch, seq_wire_.stripe_pairs * SEQ_PAIR_ROWS, seq_wire_.unit_stripes);
+    if (af(AF_PREFILL_YIELD) > 0) std::printf("[seq-trunk] AF_PREFILL_YIELD has no effect: this trunk runs every idle chunk whole (idle_chunk_path in include/af_sched_policy.h).\n");
     std::fflush(stdout);
     return true;
 }
