@@ -3,7 +3,7 @@
 [[ -z "${af_cmd_loaded:-}" ]] || return 0
 af_cmd_loaded=1
 
-declare -a R0_CMD=() R1_CMD=() HTTP_CMD=()
+declare -a R0_CMD=() R1_CMD=() HTTP_CMD=() HTTP_SET=()
 af_digest=""
 
 # Inputs: the resolved settings, af_plan, af_links (JSON), af_engine_dir/_id/_sha, af_worker_home, af_weights (local|nfs), af_pca
@@ -40,6 +40,8 @@ af_build_cmds() {
   HTTP_CMD=("$af_python" "$af_state/app/server/http_server.py" --socket "$af_sock" --model-dir "$AF_MODEL_DIR"
             --model-name "$AF_MODEL_NAME" --host "$AF_HOST" --port "$AF_PORT" --workers "$AF_HTTP_WORKERS")
   if [[ "$AF_MODEL_CHECK" == 1 && "$(af_json "$af_plan" 'print(int(d["neutral"]))')" == 0 ]]; then HTTP_CMD+=(--strict-model); fi
+  # Variables of the HTTP server that this start sets by itself, http_set of the plan
+  af_read_array HTTP_SET af_py "$af_dir/lib/af_config.py" http-set --plan "$af_plan"
 }
 
 # A path below this user's home, seen from the worker, whose home can be elsewhere.
@@ -57,5 +59,5 @@ af_sessions_on() {
 af_show_cmds() {
   printf '\n[rank 1 on %s]\n%s\n' "${AF_WORKER:-<WORKER>}" "$(af_quote "${R1_CMD[@]}")"
   printf '\n[rank 0 on this machine]\n%s\n' "$(af_quote "${R0_CMD[@]}")"
-  printf '\n[http on this machine]\n%s\n\n' "$(af_quote "${HTTP_CMD[@]}")"
+  printf '\n[http on this machine]\n%s\n\n' "$(af_quote "${HTTP_SET[@]}" "${HTTP_CMD[@]}")"
 }

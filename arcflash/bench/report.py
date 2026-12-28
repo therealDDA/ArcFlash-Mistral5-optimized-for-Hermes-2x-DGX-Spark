@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 
 import stats
@@ -23,15 +24,67 @@ def mid(rec) -> float:
     return (rec["t0"] + rec["t1"]) / 2
 
 
-def medians(rec: dict) -> dict:
-    """{(case, metric): median over the repetitions}, kept in the record because every table asks for it many times"""
+def counts(rec: dict) -> dict:
+    """{(case, metric): the values that count, one per repetition}. Kept in the record because every table asks for them many times"""
     if "_medians" not in rec:
-        out: dict = {}
+        got, reps = {}, {}
         for r in rec["runs"]:
+            reps[r["case"]] = reps.get(r["case"], 0) + 1
+            left = suites.COMMON_RATE if r["case"].startswith("decode/") and r["metrics"] and suites.apart(r) else ()
             for k, v in r["metrics"].items():
-                out.setdefault((r["case"], k), []).append(v)
-        rec["_medians"] = {k: stats.median(v) for k, v in out.items()}
+                if k not in left and math.isfinite(v):
+                    got.setdefault((r["case"], k), []).append(v)
+        rec["_values"] = got
+        rec["_medians"] = {k: stats.median(v) for k, v in got.items() if len(v) == reps[k[0]]}
+    return rec["_values"]
+
+
+def medians(rec: dict) -> dict:
+    """{(case, metric): median over the repetitions}. Only what every repetition has: a number from the good ones alone would hide the others"""
+    counts(rec)
     return rec["_medians"]
+
+
+def ran(recs: list, case: str) -> list:
+    """The visits that have this case"""
+    return [r for r in recs if any(x["case"] == case for x in r["runs"])]
+
+
+def usable(recs: list, case: str, metric: str) -> int:
+    """The repetitions whose number counts"""
+    return sum(len(counts(r).get((case, metric), [])) for r in recs)
+
+
+def absent(recs: list, case: str, metric: str, sides=()) -> str:
+    """Why these visits have no number of this kind that can be used, or nothing. sides: those of the control and those of the arm, to say which of them lack it"""
+    each = lambda count: f": {count(sides[0])} of the control, {count(sides[1])} of the arm" if sides else ""
+    if len(have := ran(recs, case)) < len(recs):
+        return f"the case ran only in {len(have)} of {len(recs)} visits" + each(lambda some: len(ran(some, case)))
+    k, n = usable(recs, case, metric), sum(x["case"] == case for r in recs for x in r["runs"])
+    if k == n:
+        return ""
+    good = f"only in {k} of {n} repetitions" + each(lambda some: usable(some, case, metric)) if k else ""
+    if case.startswith("decode/") and metric in suites.COMMON_RATE:
+        return f"all clients wrote together for long enough {good or 'in no repetition'}"
+    return f"recorded {good}" if good else "not recorded"
+
+
+def label(case: str, metric: str) -> str:
+    """The name of a number. The metric is left out where a verdict has only one"""
+    return case if len(suites.MAIN[case.split("/")[0]]) == 1 else f"{case} {metric}"
+
+
+def named(lost: dict) -> str:
+    """{(case, metric): why} in words, one entry per reason"""
+    out: dict = {}
+    for k, why in lost.items():
+        out.setdefault(why, []).append(label(*k))
+    return "; ".join(f"{', '.join(v)} ({why})" for why, v in out.items())
+
+
+def main_metrics(recs: list) -> list:
+    """[(case, metric)] of the numbers that make a verdict, for every case that any of these visits ran"""
+    return [(c, m) for c in dict.fromkeys(r["case"] for rec in recs for r in rec["runs"]) for m, _ in suites.MAIN.get(c.split("/")[0], [])]
 
 
 def talk(r: dict) -> str:
@@ -308,44 +361,51 @@ class Result:
 
     @staticmethod
     def points(use: list, case: str, metric: str, better: str) -> list | None:
-        """The blocks as numbers for stats.combine. None when a visit has no value for it"""
-        def pt(r):
-            v = medians(r).get((case, metric), 0)
-            return (mid(r), stats.log_better(v, better)) if v > 0 else None
-        out = [(pt(x), [pt(r) for r in rs], pt(y)) for x, rs, y in use]
+        """The blocks as numbers for stats.combine. None when a visit has no value for it or a control has 0. An arm that falls to 0 is infinitely worse"""
+        def pt(r, control=True):
+            v = medians(r).get((case, metric))
+            if v is None or v <= 0 and (control or better == "lower"):
+                return None
+            return mid(r), stats.log_better(v, better) if v > 0 else -math.inf
+        out = [(pt(x), [pt(r, False) for r in rs], pt(y)) for x, rs, y in use]
         return None if any(p is None for x, rs, y in out for p in (x, *rs, y)) else out
 
     def noise(self, arm: str, case: str, metric: str, better: str) -> float:
         """How much two visits with equal settings differ in this run. Visits after a restart vary more, so the two kinds are kept apart."""
         kind = self.run["arms"][arm]["runtime"]
         every = [p for b in self.blocks_of([a for a, d in self.run["arms"].items() if d["runtime"] == kind]) if (p := self.points([b], case, metric, better))]
-        return stats.typical([b for p in every for b in p])
+        return stats.typical([b for p in every for b in p if all(math.isfinite(v) for _, v in b[1])])
+
+    def compared(self, arm: str, every=False) -> tuple[dict, dict]:
+        """({(case, metric): (control value, arm value, Effect)}, {(case, metric): why there is none}). Together these are all cases of all visits of the arm
+        and its controls, so that nothing is left out without a word."""
+        use = self.blocks_of([arm])
+        sides = [list({r["id"]: r for r in some}.values()) for some in ([r for x, _, y in use for r in (x, y)], [r for _, rs, _ in use for r in rs])]     # neighbouring blocks share a control
+        visits, out, lost = sorted(sides[0] + sides[1], key=lambda r: r["id"]), {}, {}
+        for case, metric in main_metrics(visits) + ([(c, m) for c in dict.fromkeys(c for c, _ in main_metrics(visits)) for m, _ in suites.MORE[c.split("/")[0]]] if every else []):
+            better = dict(suites.MAIN[case.split("/")[0]] + suites.MORE[case.split("/")[0]])[metric]
+            if why := absent(visits, case, metric, sides):
+                lost[(case, metric)] = why
+            elif (points := self.points(use, case, metric, better)) is None:
+                lost[(case, metric)] = "a value of 0 cannot be compared"
+            else:
+                c = [medians(r)[(case, metric)] for b in use for r in (b[0], b[2])]
+                m = [medians(r)[(case, metric)] for b in use for r in b[1]]
+                out[(case, metric)] = (sum(c) / len(c), sum(m) / len(m), stats.combine(points, self.noise(arm, case, metric, better)))
+        return out, lost
 
     def effects(self, arm: str, every=False) -> dict:
         """{(case, metric): (control value, arm value, Effect)}"""
-        use = self.blocks_of([arm])
-        out = {}
-        if not use:
-            return out
-        names = medians(use[0][0])
-        for (case, metric) in names:
-            suite = case.split("/")[0]
-            better = dict(suites.MAIN[suite] + (suites.MORE[suite] if every else [])).get(metric)
-            if better is None:
-                continue
-            get = lambda r: medians(r)[(case, metric)]
-            if (points := self.points(use, case, metric, better)) is None:
-                continue
-            e = stats.combine(points, self.noise(arm, case, metric, better))
-            c = [get(r) for b in use for r in (b[0], b[2])]
-            m = [get(r) for b in use for r in b[1]]
-            out[(case, metric)] = (sum(c) / len(c), sum(m) / len(m), e)
-        return out
+        return self.compared(arm, every)[0]
+
+    def skipped(self, arm: str, every=False) -> dict:
+        """{(case, metric): why it was not compared}"""
+        return self.compared(arm, every)[1]
 
     def verdicts(self, arm: str) -> dict:
         eff = self.effects(arm)
         touch = self.run["arms"][arm]["touches"]
-        yes = {k: v[2] for k, v in eff.items() if suites.matches(k[0], touch)}
+        yes = {k: v[2] for k, v in eff.items() if suites.matches(k[0], touch, k[1])}
         no = {k: v[2] for k, v in eff.items() if k not in yes}
         out = stats.shown(yes, no)
         out.update({k: "moved, not touched" if e.verdict in ("WIN", "LOSS") else "not touched" for k, e in no.items()})
@@ -386,11 +446,25 @@ class Result:
         why = self.unclear(arm)
         if not mine[0]["before"]:
             return ("OPEN", why) if why else ("PASSED", "only checks were asked for" + self.cured(arm))
+        word, said = self.weigh(arm, why)
+        lost, touch = self.skipped(arm), self.run["arms"][arm]["touches"]
+        acts = lambda pairs: {c for c, m in pairs if not touch or suites.matches(c, touch, m)}
+        seen = acts(self.effects(arm))
+        blind = [c for c in dict.fromkeys(c for c, _ in lost) if c in acts(lost) - seen]
+        if not seen and not ("memory" in touch and self.memory(arm)):
+            if word != "OPEN":
+                word, said = "OPEN", f"nothing can be judged, {'no number of the cases it changes is usable' if blind else 'no case ran that it changes'}"
+        elif blind and word in ("KEEP", "NO GAIN", "SAME"):
+            word, said = "OPEN", f"{said}, but {', '.join(blind)} cannot be judged"
+        return word, said + (f". Not judged: {named(lost)}" if lost else "")
+
+    def weigh(self, arm: str, why: str) -> tuple[str, str]:
+        """judge() for the numbers of speed and memory that can be compared. why: what the checks could not show"""
         eff, ver = self.effects(arm), self.verdicts(arm)
-        say = lambda v: [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {eff[(c, m)][2].percent:+.1f}%" for (c, m), x in ver.items() if x == v]
+        say = lambda v: [f"{label(*k)} {eff[k][2].percent:+.1f}%" for k, x in ver.items() if x == v]
         win, loss = say("WIN"), say("LOSS")
         unclear = [(k, eff[k][2]) for k, x in ver.items() if x == "NOISY"]
-        noisy = [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {e.percent:+.1f}% where only more than {e.limit_percent:.1f}% counts" for (c, m), e in unclear]
+        noisy = [f"{label(*k)} {e.percent:+.1f}% where only more than {e.limit_percent:.1f}% counts" for k, e in unclear]
         if "memory" in self.run["arms"][arm]["touches"] and (mem := self.memory(arm)):
             d = [b - a for a, b in mem]
             text = f"free memory {d[0]:+.2f} / {d[1]:+.2f} GiB"
@@ -471,18 +545,19 @@ def table(res: Result, every=False) -> str:
     out.append("")
     out.append(grid([["arm", "result", "why"], *([a, *decided[a]] for a in run["arms"])]))
     for arm, d in run["arms"].items():
-        eff, ver = res.effects(arm, every), res.verdicts(arm)
-        x, nd, sc, ag, tk, mem = res.exact(arm), res.needles(arm), res.score(arm), res.agree(arm), res.talks(arm), res.memory(arm) if eff else None
-        if not (eff or x or nd or sc or ag or tk):
+        (eff, lost), ver = res.compared(arm, every), res.verdicts(arm)
+        x, nd, sc, ag, tk, mem = res.exact(arm), res.needles(arm), res.score(arm), res.agree(arm), res.talks(arm), res.memory(arm) if eff or lost else None
+        if not (eff or lost or x or nd or sc or ag or tk):
             continue
         out += ["", f"{arm}: {' '.join(f'{k}={v}' for k, v in d['env'].items())}{'' if not d['base_env'] else ', control with ' + ' '.join(f'{k}={v}' for k, v in d['base_env'].items())}"
                     f"  ({'one start' if d['runtime'] else 'restarts'})"]
         if d.get("changes"):
             out.append("  can change tokens: " + ", ".join(d["changes"]))
-        if eff:
+        if eff or lost:
             rows = [["case", "metric", "control", "arm", "change", "controls differ", "counts above", "verdict"]]
             for (c, m), (a, b, e) in eff.items():
                 rows.append([c, m, fmt(a), fmt(b), f"{e.percent:+.1f}%", f"{e.spread_percent:.1f}%", f"{e.limit_percent:.1f}%", ver.get((c, m), "")])
+            rows += [[c, m, *["-"] * 5, f"not judged, {why}"] for (c, m), why in lost.items()]
             out.append(grid(rows))
         if x:
             t = f"  exact: {x['equal']} of {x['stable']} compared cases have the control's tokens"
@@ -502,10 +577,12 @@ def table(res: Result, every=False) -> str:
         if any(r.get("smoke_failed") for r in res.visits.values() if r["arm"] == arm):
             out.append("  NOTE: the smoke test of the launcher failed")
     if len(good) > 1:
-        keys = [k for k in medians(good[0]) if dict(suites.MAIN[k[0].split("/")[0]]).get(k[1])]
-        same = [r for r in good if all(k in medians(r) for k in keys)]
-        drift = [(k, max(medians(r)[k] for r in same) / min(medians(r)[k] for r in same) - 1) for k in keys if min(medians(r)[k] for r in same) > 0]
-        out += ["", f"control over all {len(same)} visits: " + ", ".join(f"{c} {100 * d:.1f}%" for (c, _), d in drift) + " between the slowest and the fastest"]
+        drift = []
+        for k in main_metrics(good):
+            v = [x for r in good if (x := medians(r).get(k, 0)) > 0]
+            n = len(ran(good, k[0]))
+            drift.append(f"{label(*k)} " + (f"{100 * (max(v) / min(v) - 1):.1f}%" if len(v) > 1 else "not comparable") + (f" ({len(v)} of {n} visits)" if len(v) < n else ""))
+        out += ["", f"control over all {len(good)} visits: " + ", ".join(drift) + " between the slowest and the fastest"]
     word = "DROP" if run.get("ablation") else "KEEP"
     keep = {k: v for a, (d, _) in decided.items() if d == word for k, v in run["arms"][a]["env"].items()}
     if keep:
@@ -526,7 +603,8 @@ def solo(res: Result) -> str:
     out = [f"{run['matrix']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}", "one visit, no control: the numbers say nothing about a gain",
            "knobs that can change tokens: " + (", ".join(run.get("control_changes") or []) or "none is on"), ""]
     for rec in res.visits.values():
-        rows = [["case", "metric", "value"], *([c, m, fmt(v)] for (c, m), v in medians(rec).items())]
+        rows = [["case", "metric", "value"], *([c, m, fmt(v)] for (c, m), v in medians(rec).items()),
+                *([c, m, f"not counted, {why}"] for c, m in main_metrics([rec]) if (why := absent([rec], c, m)))]
         if len(rows) > 1:
             out.append(grid(rows))
         out += [f"  {r['case']}: {r['found']} of {r['of']} codes" for r in rec["runs"] if "found" in r]
@@ -544,30 +622,38 @@ def compare(a: Result, b: Result) -> str:
     out = [f"A  {a.folder}  {a.run['matrix']}  engine {a.run['engine']}  {a.run['started']}", f"B  {b.folder}  {b.run['matrix']}  engine {b.run['engine']}  {b.run['started']}",
            "two separate sessions, no common control: differences below about 3% mean nothing", ""]
 
-    def values(res, arm):
-        d: dict = {}
-        shas: dict = {}
-        for r in res.visits.values():
-            if r["arm"] == arm and r["kind"] == "speed" and "failed" not in r and not r["problems"]:
-                for k, v in medians(r).items():
-                    d.setdefault(k, []).append(v)
-                for x in r["runs"]:
-                    shas.setdefault(x["case"], set()).add(x["prompt_sha256"])
-        return d, shas
+    def visits(res, arm):
+        return [r for r in res.visits.values() if r["arm"] == arm and r["kind"] == "speed" and "failed" not in r and not r["problems"]]
+
+    def sent(recs, case):
+        return {x["prompt_sha256"] for r in recs for x in r["runs"] if x["case"] == case}
     arms = [BASE, *(x for x in a.run["arms"] if x in b.run["arms"])]
     for arm in arms:
-        (x, sx), (y, sy) = values(a, arm), values(b, arm)
+        both = [visits(a, arm), visits(b, arm)]
         rows = [["case", "metric", "A", "B", "B against A", ""]]
-        for k in x:
-            if k in y and dict(suites.MAIN[k[0].split("/")[0]]).get(k[1]):
-                p, q = stats.median(x[k]), stats.median(y[k])
-                rows.append([*k, fmt(p), fmt(q), f"{100 * (q / p - 1):+.1f}%", "" if sx[k[0]] == sy[k[0]] else "other prompts"])
+        for k in main_metrics(both[0] + both[1]):
+            got, notes = [], []
+            for name, recs in zip("AB", both):
+                recs = ran(recs, k[0])
+                v = [medians(r)[k] for r in recs if k in medians(r)]
+                got.append(stats.median(v) if v else None)
+                if not recs:
+                    notes.append(f"not in {name}")
+                elif why := absent(recs, *k):
+                    notes.append(f"{name}: {why}")
+            p, q = got
+            if None not in got and sent(both[0], k[0]) != sent(both[1], k[0]):
+                notes.append("other prompts")
+            rows.append([*k, *("-" if v is None else fmt(v) for v in got), "-" if None in got or not p else f"{100 * (q / p - 1):+.1f}%", ", ".join(notes)])
         if len(rows) > 1:
             out += [arm, grid(rows), ""]
+    if len(out) == 4:
+        out += ["no case in common", ""]
+    for name, x, y in (("A", a, b), ("B", b, a)):
+        if only := [k for k in x.run["arms"] if k not in y.run["arms"]]:
+            out.append(f"only in {name}: {', '.join(only)}")
     for name, r in (("A", a), ("B", b)):
         s = next((v for v in r.visits.values() if v["arm"] == BASE and v.get("settings")), None)
         if s:
             out.append(f"settings {name}: " + " ".join(f"{k}={v}" for k, v in {**s["settings"], **s["knobs"]}.items() if k not in ("AF_WORKER", "AF_MODEL_DIR", "AF_WORKER_MODEL_DIR")))
-    if len(out) < 7:
-        out.append("no case in common")
     return "\n".join(out)

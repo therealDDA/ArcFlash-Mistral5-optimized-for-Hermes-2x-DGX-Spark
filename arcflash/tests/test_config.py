@@ -221,6 +221,18 @@ class Presets(unittest.TestCase):
         self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"]), ([], "4194304"))
         self.assertTrue(plan(cli={"AF_NEUTRAL": "1"}, local={"AF_POOL_TOKENS": "4194304"})["errors"], "the user's own value is not replaced")
 
+    def test_what_the_http_server_gets(self):
+        """Neutral implies upstream's prompts and says so, whoever turned it on. The owner's own value stands, whatever it is"""
+        for kw, want in (({}, {}), ({"cli": {"AF_NEUTRAL": "1"}}, {"NC_DROP_OLD_REASONING": "1"}), ({"cli": {"AF_PROFILE": "upstream"}}, {"NC_DROP_OLD_REASONING": "1"}),
+                         ({"cli": {"AF_PROFILE": "upstream"}, "local": {"NC_DROP_OLD_REASONING": "0"}}, {}), ({"env": {"NC_DROP_OLD_REASONING": "1"}}, {})):
+            p = plan(**kw)
+            self.assertEqual((p["errors"], p["http_set"]), ([], want), kw)
+            self.assertEqual(sum("sets NC_DROP_OLD_REASONING=1" in n for n in p["notes"]), len(want), kw)
+        p = plan(env={"NC_DROP_OLD_REASONING": "true", "NC_ALLOW_FALLBACK_TOKENIZER": "1", "NC_API_KEY": "secret"})
+        self.assertEqual(p["http"], dict.fromkeys(("NC_DROP_OLD_REASONING", "NC_ALLOW_FALLBACK_TOKENIZER", "NC_API_KEY"), "env"))
+        self.assertIn("NC_DROP_OLD_REASONING='true' does nothing, only 1 turns it on", p["warnings"])
+        self.assertFalse([w for w in p["warnings"] if "FALLBACK" in w or "secret" in w])
+
     def test_preset_files_are_data(self):
         with tempfile.TemporaryDirectory() as d:
             for name, text, why in (("a", "@include a", "includes itself"), ("b", "AF_SLOTS=$(id)", None), ("c", "touch x", "expected NAME=value"),

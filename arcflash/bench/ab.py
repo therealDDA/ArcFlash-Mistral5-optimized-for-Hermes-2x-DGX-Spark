@@ -25,6 +25,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -206,7 +207,7 @@ def group_key(arm) -> str:
 
 def width(c: suites.Case) -> int:
     """How many clients a case has at once, for the warm-up."""
-    return {"decode": lambda: int(c.name.split("/c")[1].split("@")[0]), "fanout": lambda: int(c.name.split("/")[1]), "mixed": lambda: 3, "crosstalk": lambda: 8}.get(c.suite, lambda: 1)()
+    return {"decode": lambda: int(re.match(r"decode/c(\d+)", c.name)[1]), "burst": lambda: suites.RUNNING + int(c.name.split("/")[1]), "fanout": lambda: int(c.name.split("/")[1]), "mixed": lambda: 3, "crosstalk": lambda: 8}.get(c.suite, lambda: 1)()
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -431,8 +432,8 @@ class Runner:
     def progress(self, r):
         m = r["metrics"]
         if m:
-            k, v = next(iter(m.items()))
-            self.say(f"    {r['case']:<16} {k} {v:,.1f}")
+            why = suites.apart(r) if r["suite"] == "decode" else ""
+            self.say(f"    {r['case']:<16} " + "  ".join(f"{k} {m[k]:,.1f}" if k in m else f"{k} -" for k, _ in suites.MAIN[r["suite"]]) + (f"  (tok_s does not count, {why})" if why else ""))
         elif "found" in r:
             self.say(f"    {r['case']:<16} {r['found']} of {r['of']} codes")
         elif r["suite"] in ("crosstalk", "paused"):
@@ -881,6 +882,8 @@ def main(argv=None, pair_class=Pair) -> int:
     except Give as e:
         print(f"ab.py: {e}", file=sys.stderr)
         return 1
+    finally:
+        suites.stand_for(suites.NAMES)      # --resume can have changed it
 
 
 def one_preset(a, pair_class) -> tuple:
@@ -975,6 +978,7 @@ def plan_or_run(a, ap, pair_class) -> int:
             raise mx.MatrixError(f"--resume goes on with the options of the first start, only --budget can be new, not {new[0].replace('_', '-')}")
         for k, v in saved["args"].items():
             setattr(a, k, v)
+        suites.stand_for(saved.get("names") or suites.OLDER)      # the cases of the first start, whatever is the default by now
         if not any(kv.startswith("AF_ENGINE=") for kv in a.set or []):      # a newer build must not end the run
             a.set = [*(a.set or []), f"AF_ENGINE={saved['engine']}"]
         out = os.path.abspath(a.resume)
@@ -1024,7 +1028,7 @@ def plan_or_run(a, ap, pair_class) -> int:
         shutil.copyfile(mx.find(a.what[0]), os.path.join(out, "matrix.json"))
         keep = ("arms", "suites", "blocks", "set", "restarts", "skip_missing", "cool")
         write_json(os.path.join(out, "run.json"), {"schema": 1, "matrix": m.name, "about": m.about, "profile": m.profile, "env": m.env, "ablation": bool(m.covers), "engine": engine, "started": now_iso(),
-                   "args": {k: getattr(a, k) for k in keep}, "blocks": m.blocks,
+                   "args": {k: getattr(a, k) for k in keep}, "names": suites.NAMES, "blocks": m.blocks,
                    "arms": {x.name: {"env": x.env, "base_env": x.base_env, "touches": x.touches, "about": x.about, "same_bits": x.same_bits, "runtime": x.runtime,
                                     "changes": x.changes, "classes": x.classes, "untested": [] if m.covers else x.untested(), "group": group_key(x),
                                     "missing": x.missing} for x in (m.arms if m.strict else arms)},

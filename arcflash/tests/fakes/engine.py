@@ -22,6 +22,8 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   by_start  1e-9: likelihoods that differ by this from one start to the next
   rounded   likelihoods without "digits", as older engines
   deaf      code words are not repeated                                 no_vision  true or "AF_X": requests with pictures are refused
+  hold      [[3, 512, 32, 5]]: when three replies of 512 tokens run and have 32, they stand still until five other requests wait, for 5 real
+            seconds at most. Without it a slow client comes too late, because the replies cost no real time
   no_disk   true: no session files in spite of AF_SESSION_DISK=1
   disk      {"write": 0.05 real seconds for one file, "trust": true reads damaged files and answers from them, "leftovers": true keeps half written files,
              "stop": 143 ends with this code before everything is written, "silent": true reports no damage}
@@ -497,6 +499,9 @@ class Engine:
                         j["done"].set()
                     self.jobs.clear()
                     continue
+                for replies, tokens, at, more in SIM.get("hold", []):
+                    if [r["max"] for r in self.lanes] == [tokens] * replies and min(r["n"] for r in self.lanes) == at:
+                        self.lock.wait_for(lambda: len(self.pending) >= more, 5)
                 r = self.admit() if self.pending and len(self.lanes) < self.slots else None
             if r is None:
                 self.step()
