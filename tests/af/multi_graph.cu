@@ -158,7 +158,7 @@ static Tables make_tables() {
     return t;
 }
 struct LaneSpec { int kind; float temp, minp; };
-struct Case { const char* name; std::vector<LaneSpec> lanes; int32_t flags; int captured; };
+struct Case { const char* name; std::vector<LaneSpec> lanes; int32_t flags; int captured; float rho = 0.1f; };    // rho 0: every lane drafts as deep as the rows allow
 
 static std::vector<double> probs(const float* z, float T, float mp) {
     double g = -1e300; for (int v = 0; v < V; ++v) g = std::max(g, static_cast<double>(z[v]));
@@ -176,7 +176,7 @@ static void run_case(const Case& c, int trials) {
     const Tables t = make_tables();
     std::vector<int32_t> depth[2];
     std::vector<std::vector<std::array<int, 3>>> out(B);
-    long bad_host = 0, bad_desc = 0, bad_greedy = 0, zero = 0, deep = 0, copies = 0;
+    long bad_host = 0, bad_desc = 0, bad_greedy = 0, zero = 0, deep = 0, copies = 0, full = 0;
     run_ranks(2, [&](int rank, int world, RdmaMesh& mesh, cudaStream_t s) {
         Rank k(rank, world, mesh, s, VL, 4096);
         CU(cudaMemcpy(k.tab, &t, sizeof t, cudaMemcpyHostToDevice));
@@ -184,7 +184,7 @@ static void run_case(const Case& c, int trials) {
         auto U = [&](float a, float b) { return std::uniform_real_distribution<float>(a, b)(g); };
         for (int tr = 0; tr < trials; ++tr) {
             FusedMultiSpecCfg f{};
-            f.B = B; f.r_cap = 4 * B; f.is_master = rank == 0; f.rho = 0.1f;
+            f.B = B; f.r_cap = 4 * B; f.is_master = rank == 0; f.rho = c.rho;
             f.cost_k2_ms = U(1.0f, 4.0f); f.cost_k3_ms = U(1.0f, 3.0f); f.cost_k4_ms = U(0.2f, 2.0f); f.q_k4_thresh = 0.35f;
             f.cliff_16_ms = B >= 5 ? U(0.0f, 4.0f) : 0.0f; f.af_cost_k1_ms = U(1.0f, 5.0f);
             f.af_flags = c.flags; f.af_lanes = c.captured;
@@ -230,6 +230,7 @@ static void run_case(const Case& c, int trials) {
             }
             bad_desc += sb[0].total_rows != R || sb[0].max_rows != mx;
             if (rank != 0) continue;
+            full += R == 4 * B;
             const auto acc = down(k.acc, B), nxt = down(k.nxt, B), wn = down(k.win, B * 8);
             for (int b = 0; b < B; ++b) {
                 const LaneSpec& L = c.lanes[b];
@@ -247,6 +248,8 @@ static void run_case(const Case& c, int trials) {
     check(bad_host == 0, nm("depths equal the host build of the policy"), static_cast<double>(bad_host));
     check(bad_desc == 0, nm("trunk descriptors"), static_cast<double>(bad_desc));
     check(bad_greedy == 0, nm("greedy lanes follow the argmax"), static_cast<double>(bad_greedy));
+    const bool all_mtp = std::all_of(c.lanes.begin(), c.lanes.end(), [](const LaneSpec& l) { return l.kind == afm::KIND_MTP; });
+    if (c.rho == 0.0f && all_mtp) check(full == trials, nm("every step fills the row cap"), static_cast<double>(full));
     double pmin = 1.0; int tests = 0;
     for (int b = 0; b < B; ++b) {
         if (out[b].empty()) continue;
@@ -311,6 +314,8 @@ int main(int argc, char** argv) {
         {"3 lanes in a graph for 8, copy and greedy", {S, C, G}, F_ACTIVE | F_CANON, 8},
         {"8 lanes of all kinds, K0", {S, C, G, N, S, GC, GN, S}, F_ACTIVE | F_K0 | F_CONF_CAP | F_B8, 0},
         {"5 sampled lanes, cliff gate", {S, S, S, S, S}, F_ACTIVE | F_B8, 0},
+        {"8 sampled lanes, 32 rows", {S, S, S, S, S, S, S, S}, F_ACTIVE | F_B8, 0, 0.0f},
+        {"7 lanes, 28 rows, shared graph for 8", {S, S, GC, S, C, S, S}, F_ACTIVE | F_B8 | F_K0 | F_CANON, 8, 0.0f},
     };
     if (only < 0) {
         test_pairs(8, 0, 16384, true);

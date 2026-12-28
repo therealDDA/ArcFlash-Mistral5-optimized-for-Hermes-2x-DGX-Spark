@@ -1813,7 +1813,8 @@ __global__ void pca_finalize_sparse_draft_kernel(
     double*  __restrict__ arena_sampled_q,        // [max_prop]
     uint32_t* __restrict__ arena_bitsets,         // [max_prop, 8192]
     int32_t* __restrict__ d_verify_window,
-    DraftRowStats* __restrict__ out_stats)
+    DraftRowStats* __restrict__ out_stats,
+    const bool af_sync)
 {
     int b = blockIdx.x;
     DraftLaneDesc d = descs[b];
@@ -1902,6 +1903,7 @@ __global__ void pca_finalize_sparse_draft_kernel(
 
     double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
     int32_t cnt  = (s_cnt < SPARSE_DRAFT_MAX_K) ? s_cnt : SPARSE_DRAFT_MAX_K;
+    if (af_sync) __syncthreads();   // [AF:AF_DRAFT_SYNC_FIX] warp 0 reuses s_dval[0] below, the other warps must have read it [/AF]
 
     // 3. Normalize probs to exact FP64 probabilities AND run Philox exponential race (purpose=1)!
     double best_key = 1e300;
@@ -2101,7 +2103,8 @@ __global__ void dense_draft_finalize_kernel(
     int32_t* __restrict__ arena_counts,
     double*  __restrict__ arena_sampled_q,
     uint32_t* __restrict__ arena_bitsets,
-    int32_t* __restrict__ d_verify_window)
+    int32_t* __restrict__ d_verify_window,
+    const bool af_sync)
 {
     int b   = blockIdx.x;
     int tid = threadIdx.x;
@@ -2167,6 +2170,7 @@ __global__ void dense_draft_finalize_kernel(
     }
     __syncthreads();
     double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
+    if (af_sync) __syncthreads();   // [AF:AF_DRAFT_SYNC_FIX] warp 0 reuses s_dval[0] below, the other warps must have read it [/AF]
 
     double best_key = 1e300;
     int32_t best_id = s_argmax;
@@ -3033,7 +3037,7 @@ void launch_pca_draft_batched(
         // Stage 4: Finalize sparse (id, q) + 32 KiB bitset + Philox draft sample (+ optional DraftRowStats)!
         pca_finalize_sparse_draft_kernel<<<bc, 256, 0, stream>>>(
             ids_sub, logits_sub, eff_K, dd_sub,
-            arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window, stats_sub);
+            arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window, stats_sub, af(AF_DRAFT_SYNC_FIX) != 0);
     }
 }
 
@@ -3055,7 +3059,7 @@ void launch_dense_logits_to_sparse_draft(
         arena.ids, arena.probs, arena.counts);
     dense_draft_finalize_kernel<<<B_d, 256, 0, stream>>>(
         d_draft_descs, pv_scratch.tile_max, pv_scratch.tile_argmax,
-        arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window);
+        arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window, af(AF_DRAFT_SYNC_FIX) != 0);
 }
 
 void launch_parallel_block_verify(
