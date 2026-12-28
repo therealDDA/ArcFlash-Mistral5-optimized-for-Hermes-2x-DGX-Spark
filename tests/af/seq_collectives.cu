@@ -1,6 +1,7 @@
 // Owned-row collectives of src/kernels/rdma_collectives.cu on two (and four) emulated ranks against the full-row path.
 //
-//   tools/gpuemu/run.sh -t tests/af/seq_collectives.cu -- [--world 2,4] [--seed N] [--fuzz N] [--wide]
+//   tools/gpuemu/run.sh -t tests/af/seq_collectives.cu -- [--world 2,4] [--seed N] [--fuzz N] [--wide] [--only T,T,...]
+//   --only: the owned-row collectives for these chunk lengths, nothing else
 //
 // Reference: every rank reduces all rows (launch_rdma_allreduce_bf16_rs_ag), then runs the single-GPU wide write, RMSNorm
 // and A8 quantiser on all rows, which is what the two-rank trunk does today. Checked for every chunk length:
@@ -17,6 +18,7 @@ using namespace seqtest;
 static int  g_fuzz = 24;
 static int  g_seed = 1;
 static bool g_wide = false;
+static std::vector<int> g_only;
 static Err  g_vec4;
 static size_t g_rows = 0, g_a8rows = 0;
 
@@ -212,6 +214,7 @@ static void kv_case(int rank, int world, RdmaMesh& mesh, cudaStream_t s, int T, 
 }
 
 static void rank_main(int rank, int world, RdmaMesh& mesh, cudaStream_t s) {
+    if (!g_only.empty()) { for (int T : g_only) one_case(rank, world, mesh, s, T, 512, T & 1); set_rdma_wide_vec4_opt(false); return; }
     const int M = 128 * world;
     std::vector<Geo> cs;
     // Every tail shape around the macro and pair boundaries, on a narrow model so that the emulator stays quick.
@@ -237,6 +240,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed" && i + 1 < argc) g_seed = std::atoi(argv[++i]);
         else if (a == "--fuzz" && i + 1 < argc) g_fuzz = std::atoi(argv[++i]);
         else if (a == "--wide") g_wide = true;
+        else if (a == "--only" && i + 1 < argc) { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) g_only.push_back(std::atoi(t)); }
         else { std::printf("unknown option %s\n", a.c_str()); return 2; }
     }
     for (int w : worlds) { std::printf("%d ranks\n", w); std::fflush(stdout); run_ranks(w, rank_main); }
