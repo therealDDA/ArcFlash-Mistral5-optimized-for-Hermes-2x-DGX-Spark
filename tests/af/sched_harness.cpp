@@ -913,26 +913,20 @@ static void share_long_prompt() {
     CHECK(b.e->af_short_rounds_ == 0, "%ld rounds with the larger share", b.e->af_short_rounds_);
 }
 
-// A short prompt that cannot get its pages beside a reply gets no larger share.
+// The pool has room for two of three prompts that were admitted together. While the third one waits for pages the share stays as it was, and
+// it is larger only while the second and later the third prompt are read.
 static void share_no_pages() {
-    Bench b(2);
-    Ask old, late;
-    old.prompt = text(2320, 2000);
-    old.max_tokens = 40;
-    old.stop = {-1};
-    late.prompt = text(2321, 1500);
-    std::shared_ptr<Reply> r;
-    old.hook = [&] { r = b.submit(late); };
-    old.hook_at = 2;
+    Bench b(4);
+    auto asks = shorts(2320, 3, 250, 769);      // four pages each, their replies included
+    asks[2].prompt = text(2323, 2000);
+    const auto rs = submit_all(b, asks);
     b.start();
-    auto r0 = b.submit(old);
-    b.wait({r0});
-    b.wait({r});
+    b.wait(rs);
     b.finish();
-    b.expect(old, *r0);
-    b.expect(late, *r);
-    CHECK(r->t_first > r0->t_done, "there was room for both");
-    CHECK(b.e->af_short_rounds_ == 0, "%ld rounds with the larger share", b.e->af_short_rounds_);
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("two prompts and one without pages", rs);
+    CHECK(rs[2]->s_first - rs[1]->s_first >= 20, "there was room for all three");
+    CHECK(b.e->af_short_rounds_ > 0 && b.e->af_short_rounds_ <= 12, "%ld rounds with the larger share", b.e->af_short_rounds_);
 }
 
 // Two bursts while a long prompt is read, so the engine is never empty. The replies of the first one get one or two steps, which is less
