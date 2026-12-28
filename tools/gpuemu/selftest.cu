@@ -363,6 +363,14 @@ __global__ void flag_kernel(uint32_t* p, int fence, int acq) {      // CTA 0 wri
     if (blockIdx.x == 0) { p[t] = t + 1; __syncthreads(); if (t == 0) { if (fence) asm volatile("fence.acq_rel.sys;" ::: "memory"); asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(f), "l"(1ull) : "memory"); } }
     else { if (t == 0) { unsigned long long v; do { if (acq) asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(f) : "memory"); else asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(f) : "memory"); } while (v != 1ull); } __syncthreads(); p[64 + t] = p[t]; }
 }
+__global__ void cv_kernel(uint32_t* p) {      // CTA 1 fetches the data itself with .cv, as the RDMA kernels do: those loads are no flags, also when the data was stored with .volatile
+    unsigned long long* f = (unsigned long long*)(p + 128); int t = threadIdx.x;
+    if (blockIdx.x == 0) { if (t == 0) *(volatile uint32_t*)p = 1; else p[t] = t + 1; __syncthreads(); if (t == 0) { asm volatile("fence.acq_rel.sys;" ::: "memory"); asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(f), "l"(1ull) : "memory"); } }
+    else {
+        if (t == 0) { unsigned long long v; do { asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(f) : "memory"); } while (v != 1ull); } __syncthreads();
+        uint32_t v0, v1; asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v0) : "l"(p) : "memory"); asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v1) : "l"(p + 1 + t % 31) : "memory"); p[64 + t] = v0 + v1;
+    }
+}
 __global__ void bug_spin(volatile uint32_t* f) { while (*f == 0) {} }
 __global__ void bug_diverge2(uint32_t* o) {        // the translator relies on this being an error: lanes that wait at different barriers would be in different regions
     __shared__ uint32_t s[32]; int t = threadIdx.x; s[t] = t; __syncwarp();
@@ -407,6 +415,7 @@ static std::vector<Case> cases() {
         {"flag raised without a fence", "EMU_RACE=2", "no fence or .release covers", [=] { flag_kernel<<<2, 32>>>(buf(), 0, 1); return 97; }},
         {"flag polled without an acquire", "EMU_RACE=2", "polled without .acquire", [=] { flag_kernel<<<2, 32>>>(buf(), 1, 0); return 97; }},
         {"flag with fence and acquire", "EMU_RACE=2", "clean", [=] { flag_kernel<<<2, 32>>>(buf(), 1, 1); CK(cudaDeviceSynchronize()); std::printf("clean\n"); std::fflush(stdout); return 97; }},
+        {"data fetched with .cv behind an acquire", "EMU_RACE=2", "clean", [=] { cv_kernel<<<2, 32>>>(buf()); CK(cudaDeviceSynchronize()); std::printf("clean\n"); std::fflush(stdout); return 97; }},
         {"two barriers in the two branches of one warp", "", "warp divergence at a barrier", [=] { bug_diverge2<<<1, 32>>>(up([] { std::vector<uint32_t> v(32); for (int i = 0; i < 32; i++) v[i] = i; return v; }())); return 0; }},
         {"half a warp at a barrier, half at a syncwarp", "", "deadlock", [=] { bug_deadlock<<<1, 32>>>(buf()); return 0; }},
         {"endless poll", "EMU_HANG_SEC=2", "no progress", [=] { bug_spin<<<1, 32>>>(buf()); return 0; }},
