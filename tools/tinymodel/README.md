@@ -97,6 +97,10 @@ A knob in the SAME_BITS class must give identical rows. For the other classes re
   the emulator's default order. The draft probabilities are then wrong and sampled drafts practically never accepted (0 of 50 against 23 of 47). In the
   reversed order warp 0 comes last, which does no harm. `EMU_WARPS=fair` accepts the same number, but the emulation took about 1.6 times as long. With
   `AF_DRAFT_SYNC_FIX=1` the race is gone and any thread order may be used. With `AF_NEUTRAL=1` alone a random order can change the drafts.
+- `AF_STRICT_SUMS=1` is the way to equal bits without that emulator option, and the only one on hardware: the engine then adds floats, orders DSA lists and
+  shares time between prefill and decoding in a fixed way (`include/af_strict_sums.cuh`). Test it with `EMU_FADD=round`, because the exact sums hide what it is for.
+  Both runs must print `Direct ConnectX-7 Full-Mesh RDMA ACTIVE`: when many kernels have to be translated first, the RDMA self test runs into its time limit
+  and the engine falls back to NCCL, which adds in another order. Translate first (`build`) and give the test more time (`AF_RDMA_SELFTEST_MS=180000`).
 - The same prefix in a chunk or batch of another shape gives other bits, in upstream too, because other kernels run. With INT8 activations and random weights the
   final hidden state then differs by 3 to 4 percent in the median and 14 percent at most (521 prefill rows of one run). A knob that changes shapes on
   purpose moves within that range. More than that is a reason to look closer.

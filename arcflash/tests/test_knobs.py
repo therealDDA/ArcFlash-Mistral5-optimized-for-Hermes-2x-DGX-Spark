@@ -101,6 +101,10 @@ class Registry(unittest.TestCase):
                     with self.subTest(name + " " + n):
                         self.assertIsNone(C.check_knob(self.reg[n], v))
 
+    def test_strict_sums_is_in_no_preset(self):
+        self.assertEqual((self.reg["AF_STRICT_SUMS"].default, self.reg["AF_STRICT_SUMS"].numerics), ("0", "PREFILL_NUM"))
+        self.assertEqual([n for n in C.preset_names(PRESETS) if "AF_STRICT_SUMS" in C.load_preset(PRESETS, n).values], [], "a slow debug switch")
+
 
 class Refusals(unittest.TestCase):
     """The launcher must find every combination that the engine would refuse, because an engine that stops at the start costs minutes."""
