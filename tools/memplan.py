@@ -49,7 +49,7 @@ DEFAULTS = {
     "AF_SHADOW_SYMMETRIC": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
     "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1,
-    "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0,
+    "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0, "AF_SESSION_DISK": 0, "AF_SESSION_STAGING_MIB": 128,
     "NC_PREFILL_BF16_SHADOW": 2, "NC_FITQ2_PCA_U8_SHADOW": 1, "NC_FITQ2_OPTC_SHADOW": 1, "NC_FITQ2_TP2_VISION_RANK1": 1,
     # not settings of the engine, only of the plan
     "PLAN_PCA": 1, "PLAN_VISION": 1, "PLAN_IMAGES": 8, "PLAN_IMAGE_SIDE": 1540, "PLAN_SESSIONS_MIB": 0, "PLAN_MTP_LATENT": "bf16",
@@ -714,9 +714,14 @@ def late_items(cfg, rank):
         it["kv_split_exchange"] = 7 * MiB
     if rank == 0 and cfg["AF_HTTP_WORKERS"] > 0:
         it["http"] = int((HTTP_WORKER_MIB * cfg["AF_HTTP_WORKERS"] + IMAGE_RING_MIB) * MiB)
-    if cfg["PLAN_SESSIONS_MIB"]:
-        it["sessions"] = cfg["PLAN_SESSIONS_MIB"] * MiB
+    if session_staging(cfg) or cfg["PLAN_SESSIONS_MIB"]:
+        it["sessions"] = session_staging(cfg) + cfg["PLAN_SESSIONS_MIB"] * MiB
     return it
+
+
+def session_staging(cfg):
+    """Pinned buffers of the NVMe session tier: SessionTier::start(), two lanes with buffers of 8 MiB."""
+    return min(1024, max(32, cfg["AF_SESSION_STAGING_MIB"])) // 16 * 16 * MiB if cfg["AF_SESSION_DISK"] else 0
 
 
 def image_items(cfg, rank):
@@ -764,8 +769,8 @@ def plan_rank(T, cfg, rank, table, idle_gib, residual_gib, avail_cap=None):
     idle = int(idle_gib * GiB)
     at_admission = idle - sum(early.values()) - rows["residual"]
     debt = 0
-    if cfg["AF_MEM_DEBT"]:                                           # af_mem_late(): the engine knows neither HTTP workers nor sessions
-        known = dict(late, http=int((HTTP_WORKER_MIB * 2 + IMAGE_RING_MIB) * MiB) if rank == 0 else 0, sessions=0)
+    if cfg["AF_MEM_DEBT"]:                                           # af_mem_late(): the engine knows neither HTTP workers nor PLAN_SESSIONS_MIB
+        known = dict(late, http=int((HTTP_WORKER_MIB * 2 + IMAGE_RING_MIB) * MiB) if rank == 0 else 0, sessions=session_staging(cfg))
         debt = sum(known.values()) + sum(image.values()) + cfg["AF_MEM_DEBT_MIB"] * MiB
     budget = at_admission - debt if avail_cap is None else min(at_admission - debt, avail_cap)
     got = admit(budget, shadows, cfg)

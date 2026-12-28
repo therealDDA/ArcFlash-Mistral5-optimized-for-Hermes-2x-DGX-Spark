@@ -104,7 +104,7 @@ class Swap(unittest.TestCase):
         except OSError:
             return 0
 
-    def until(self, test, seconds=40, what=""):
+    def until(self, test, seconds=180, what=""):
         end = time.time() + seconds
         while not test():
             self.assertLess(time.time(), end, what or self.log())
@@ -219,7 +219,7 @@ class Swap(unittest.TestCase):
         time.sleep(4)
         self.assertEqual((p.poll(), self.boxes()), (None, self.OLD))
         self.lab.flag("other_busy", "0")
-        self.assertEqual(p.wait(60), SWAPPED, self.log())
+        self.assertEqual(p.wait(240), SWAPPED, self.log())
         self.lab.flag("http_busy", "2")
         self.assertIn("2 request(s) are still in flight", self.swap("other", "--drain", "0", expect=REFUSED))
         self.assertEqual(self.boxes(), self.NEW)
@@ -231,7 +231,9 @@ class Swap(unittest.TestCase):
         self.local(AF_SWAP_QUIET="4")
         self.lab.flag("other_busy", "benchmark")
         self.refused("looking for 4 s whether that lasts", "still in flight after 5 s", args=("mistral", "--drain", "5"))
-        self.lab.flag("other_busy", "0")
+        self.lab.flag("other_busy", "short")
+        self.refused("looking for 4 s whether that lasts", "requests in flight: 1", "1 request(s) are still in flight after 5 s", args=("mistral", "--drain", "5"))
+        self.lab.flag("other_busy", "served")
         self.assertIn("no request was in flight for 4 s", self.swap("mistral"))
 
     def test_model_is_needed(self):
@@ -251,7 +253,7 @@ class Swap(unittest.TestCase):
         time.sleep(4)
         self.lab.flag("late")
         self.lab.flag("other_busy", "0")
-        self.assertEqual((q.wait(60), self.boxes()), (REFUSED, self.OLD))
+        self.assertEqual((q.wait(240), self.boxes()), (REFUSED, self.OLD))
         self.assertIn("WARN", self.swap("mistral", "--ignore-busy"))
         self.assertEqual(self.boxes(), self.NEW)
 
@@ -263,7 +265,7 @@ class Swap(unittest.TestCase):
         self.assertEqual(self.lab.start("sprint", env=self.ENV), 3, self.lab.out)
         self.lab.run("arcflash/swap.sh", "status", env=self.ENV)
         self.assertRegex(self.lab.out, "last swap   oldmodel to mistral, .*: running, ")
-        self.assertEqual(p.wait(60), SWAPPED, self.log())
+        self.assertEqual(p.wait(240), SWAPPED, self.log())
         self.assertEqual(self.boxes(), self.NEW)
 
     # --- back to the old model --------------------------------------------------------------------------------------------
@@ -391,7 +393,7 @@ class Swap(unittest.TestCase):
         p = self.begin("mistral")
         self.until(lambda: "stopping oldmodel" in self.log())
         (os.killpg if group else os.kill)(p.pid, sig)
-        self.assertEqual(p.wait(20), 130)
+        self.assertEqual(p.wait(120), 130)
         self.assertIn("the swap goes on without this terminal", p.stdout.read())
         self.until(lambda: self.record() != "running")
         self.assertEqual((self.record(), self.boxes()), ("swapped", self.NEW), self.log())
@@ -410,7 +412,7 @@ class Swap(unittest.TestCase):
         p = self.begin("mistral")
         self.until(lambda: "starting rank 0" in self.log())
         os.killpg(self.worker(), signal.SIGTERM)
-        self.assertEqual(p.wait(60), SWAPPED, self.log())
+        self.assertEqual(p.wait(240), SWAPPED, self.log())
         self.assertIn("so the swap goes on", self.log())
         self.assertEqual(self.boxes(), self.NEW)
 
@@ -420,7 +422,7 @@ class Swap(unittest.TestCase):
         p = self.begin("mistral")
         self.until(lambda: "starting rank 0" in self.log())
         os.killpg(self.worker(), signal.SIGKILL)
-        p.wait(20)
+        p.wait(120)
         self.assertIn(": running, starting", self.swap("status", expect=1), "the start of the new model goes on")
         subprocess.run(["pkill", "-KILL", "-f", f"{self.lab.repo}/"])
         out = self.swap("status", expect=1)

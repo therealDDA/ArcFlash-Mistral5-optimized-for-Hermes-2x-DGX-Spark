@@ -28,6 +28,10 @@ int main() {
     rep.clear();
     CHECK(af_load_env(&rep) == 1 && rep.find("not an integer") != std::string::npos);
     unsetenv("AF_LOG_KNOBS");
+    setenv("AF_E2E_TAP", "/tmp/tap", 1);                    // set on rank 0 only, and the ranks compare their digests
+    CHECK(af_load_env() == 0 && af_str(AF_E2E_TAP) == "/tmp/tap" && af_digest() == d0);
+    CHECK(af_dump().find("AF_E2E_TAP=/tmp/tap\n") != std::string::npos);
+    unsetenv("AF_E2E_TAP");
     setenv("AF_NO_SUCH_KNOB", "1", 1);
     rep.clear();
     CHECK(af_load_env(&rep) == 1 && rep.find("AF_NO_SUCH_KNOB") != std::string::npos);

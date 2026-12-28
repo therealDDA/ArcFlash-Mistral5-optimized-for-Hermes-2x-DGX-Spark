@@ -1,5 +1,6 @@
 #include "af_session_tier.h"
 
+#include "af_cpu.h"
 #include "af_crc32c.h"
 #include "af_knobs.h"
 
@@ -31,8 +32,8 @@ using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t MSG_MAGIC = 0x31544641;  // "AFT1"
 enum Msg : uint32_t {
-    MSG_HELLO = 1,   // 1 -> 0: common text, own text
-    MSG_WELCOME,     // 0 -> 1: "" or a reason, rank 0's own text
+    MSG_HELLO = 1,   // 1 -> 0: common text, digest of the own text, "" or why this rank cannot take part
+    MSG_WELCOME,     // 0 -> 1: "" or a reason, and without one the digest of rank 0's own text
     MSG_INVENTORY,   // 1 -> 0: "" or a reason, what is on disk
     MSG_KEEP,        // 0 -> 1: what may stay
     MSG_READY,       // 1 -> 0: "" or a reason, free bytes
@@ -165,16 +166,21 @@ void SessionTier::start() {
     const int n = static_cast<int>(std::max<size_t>(2, std::min<size_t>(TIER_BUFFERS, cfg_.staging / 2 / size)));
     pages_per_buf_ = std::min<size_t>(SESS_SEG_PAGES, size / stride);
     uint8_t* mem = gpu_.alloc_host(2 * static_cast<size_t>(n) * size);
-    if (mem == nullptr) { say("off: no pinned memory"); off_ = true; return; }
+    if (mem == nullptr) {
+        if (cfg_.shape.rank == 0) return turn_off("no pinned memory");
+        no_memory_ = true;  // tell rank 0, which would wait for a long time
+        threads_.emplace_back([this] { begin_thread(); run_net(); });
+        return;
+    }
     for (int l = 0; l < 2; ++l) {
         buf_[l].base = mem + static_cast<size_t>(l * n) * size;
         buf_[l].size = size;
         for (int i = n - 1; i >= 0; --i) buf_[l].free.push_back(i);
     }
-    for (int i = 0; i < cfg_.lanes; ++i) io_threads_.emplace_back([this] { lower_priority(); run_io(); });
-    threads_.emplace_back([this] { lower_priority(); run_net(); });
-    threads_.emplace_back([this] { lower_priority(); run_writer(); });
-    threads_.emplace_back([this] { lower_priority(); run_reader(); });
+    for (int i = 0; i < cfg_.lanes; ++i) io_threads_.emplace_back([this] { begin_thread(); run_io(); });
+    threads_.emplace_back([this] { begin_thread(); run_net(); });
+    threads_.emplace_back([this] { begin_thread(); run_writer(); });
+    threads_.emplace_back([this] { begin_thread(); run_reader(); });
 }
 
 void SessionTier::stop() {
@@ -196,13 +202,15 @@ void SessionTier::stop() {
     store_->close();
 }
 
-void SessionTier::lower_priority() {
+void SessionTier::begin_thread() {
+    gpu_.attach();
 #if defined(__linux__)
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
     if (cfg_.cpus.empty()) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     int count = 0;
+    const int proxy = af_proxy_cpu();  // busy with RDMA all the time
     for (const char* p = cfg_.cpus.c_str(); *p != 0;) {
         char* e = nullptr;
         const long a = std::strtol(p, &e, 10);
@@ -210,7 +218,11 @@ void SessionTier::lower_priority() {
         long b = a;
         p = e;
         if (*p == '-') { b = std::strtol(p + 1, &e, 10); if (e == p + 1) { count = 0; break; } p = e; }
-        for (long c = std::max(0L, a); c <= b && c < CPU_SETSIZE; ++c) { CPU_SET(static_cast<int>(c), &set); ++count; }
+        for (long c = std::max(0L, a); c <= b && c < CPU_SETSIZE; ++c) {
+            if (c == proxy) continue;
+            CPU_SET(static_cast<int>(c), &set);
+            ++count;
+        }
         if (*p == ',') ++p;
         else if (*p != 0) { count = 0; break; }
     }
@@ -272,10 +284,11 @@ bool SessionTier::receive(uint32_t& type, uint64_t& job, std::vector<uint8_t>& b
     auto read_n = [&](uint8_t* p, size_t n) {
         while (n > 0) {
             if (stop_ || off_) return false;
+            if (timeout_ms > 0 && Clock::now() > end) return false;  // also for one that sends a byte now and then
             struct pollfd f = {sock_, POLLIN, 0};
             const int r = ::poll(&f, 1, 200);
             if (r < 0 && errno != EINTR) return false;
-            if (r <= 0) { if (timeout_ms > 0 && Clock::now() > end) return false; continue; }
+            if (r <= 0) continue;
             const ssize_t k = ::recv(sock_, p, n, 0);
             if (k < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (k <= 0) return false;
@@ -350,8 +363,9 @@ std::string SessionTier::open_store(const std::string& common, const std::string
 }
 
 std::string SessionTier::bring_up() {
-    std::string common, own;
-    std::string why = cfg_.identity ? cfg_.identity(common, own) : "";
+    std::string common, own, why = no_memory_ ? "no pinned memory" : "";
+    if (why.empty() && cfg_.identity) why = cfg_.identity(common, own);
+    own = text_digest(own);  // the connection is open to anybody who can reach the port, and the text has environment variables in it
     Inventory mine;
     uint32_t type = 0;
     uint64_t job = 0;
@@ -367,6 +381,8 @@ std::string SessionTier::bring_up() {
         if (const int e = store_->keep(mine)) return std::string("cannot write the manifest: ") + std::strerror(-e);
     } else if (cfg_.shape.rank == 0) {
         std::string peer_own;
+        // A client that has left again between poll() and accept() must not make this thread wait
+        ::fcntl(cfg_.listen_fd, F_SETFL, ::fcntl(cfg_.listen_fd, F_GETFL) | O_NONBLOCK);
         for (;;) {
             if (stop_ || Clock::now() > end) return lost;
             struct pollfd f = {cfg_.listen_fd, POLLIN, 0};
@@ -375,6 +391,7 @@ std::string SessionTier::bring_up() {
             if (sock_ < 0) continue;
             tune_socket(sock_);
             ::fcntl(sock_, F_SETFD, FD_CLOEXEC);
+            ::fcntl(sock_, F_SETFL, ::fcntl(sock_, F_GETFL) & ~O_NONBLOCK);  // some systems hand the listener's flag on
             if (receive(type, job, body, 5000) && type == MSG_HELLO) break;
             ::close(sock_);  // not one of us
             sock_ = -1;
@@ -389,7 +406,7 @@ std::string SessionTier::bring_up() {
         if (why.empty()) why = open_store(common, own, peer_own, mine);
         ByteOut o;
         o.str(why);
-        o.str(own);
+        o.str(why.empty() ? own : "");
         if (!send(MSG_WELCOME, 0, o.b) || !why.empty()) return why.empty() ? lost : why;
         if (!receive(type, job, body, cfg_.connect_ms) || type != MSG_INVENTORY) return lost;
         ByteIn inv(body.data(), body.size());
@@ -399,8 +416,10 @@ std::string SessionTier::bring_up() {
         others_ = std::max(others_, inv.pod<uint64_t>());
         if (!inv.ok) return lost;
         mine = vote_inventory(mine, &theirs);
+        Inventory lean = mine;  // rank 1 needs no text
+        for (auto& c : lean.ckpts) { c.tail.clear(); c.spans.clear(); }
         ByteOut k;
-        put_inventory(k, mine);
+        put_inventory(k, lean);
         if (!send(MSG_KEEP, 0, k.b)) return lost;
         if (const int e = store_->keep(mine)) return std::string("cannot write the manifest: ") + std::strerror(-e);
         if (!receive(type, job, body, cfg_.connect_ms) || type != MSG_READY) return lost;
@@ -465,7 +484,7 @@ void SessionTier::run_net() {
     uint64_t job;
     std::vector<uint8_t> body;
     while (!stop_ && receive(type, job, body, 0)) handle(type, job, body);
-    if (!stop_) turn_off("the connection to the other rank is lost");
+    if (!stop_) turn_off("the other rank has stopped or closed the connection");
 }
 
 void SessionTier::handle(uint32_t type, uint64_t id, const std::vector<uint8_t>& body) {
@@ -656,11 +675,13 @@ std::vector<int64_t> SessionTier::resident(const CkptRef& ref, const std::vector
     std::lock_guard<std::mutex> lk(mu_);
     const CkptMeta* c = index_.get(ref);
     if (c == nullptr) return v;
-    for (const auto& r : c->refs) {
+    for (const auto& r : c->refs) {  // the map is in the order of the pages of a segment, and a long prefix has thousands
+        auto it = page_of_.lower_bound({r.seg, r.first});
         for (uint32_t i = 0; i < r.count; ++i) {
-            const auto it = page_of_.find({r.seg, r.first + i});
-            const bool ok = it != page_of_.end() && refcount[it->second] > 0 && home_[it->second].uid == page_uid[it->second];
+            const bool here = it != page_of_.end() && it->first.first == r.seg && it->first.second == r.first + i;
+            const bool ok = here && refcount[it->second] > 0 && home_[it->second].uid == page_uid[it->second];
             v.push_back(ok ? static_cast<int64_t>(it->second) : -1);
+            if (here) ++it;
         }
     }
     return v;
@@ -881,23 +902,24 @@ void SessionTier::do_persist(const JobPtr& j) {
             if (err == TierErr::NONE && !peer_ok) err = j->peer_done ? j->peer_err : TierErr::LINK;
         }
         std::vector<CkptRef> old;
-        std::vector<Key16> unused;
-        if (err == TierErr::NONE) {
-            // A restore may have found one of the segments damaged in the meantime
-            std::lock_guard<std::mutex> lk(mu_);
-            for (const auto& r : p.ckpt.refs) {
-                const bool fresh = std::any_of(p.fresh.begin(), p.fresh.end(), [&](const SegMeta& s) { return s.id == r.seg; });
-                if (!fresh && index_.segment(r.seg) == nullptr) err = TierErr::DAMAGED;
-            }
-        }
+        std::vector<Key16> unused, gone;
+        // A restore may have found one of the shared segments damaged in the meantime. The caller holds mu_.
+        const auto intact = [&] {
+            return std::all_of(p.ckpt.refs.begin(), p.ckpt.refs.end(), [&](const SegRef& r) {
+                return index_.segment(r.seg) != nullptr || std::any_of(p.fresh.begin(), p.fresh.end(), [&](const SegMeta& s) { return s.id == r.seg; });
+            });
+        };
+        if (err == TierErr::NONE) { std::lock_guard<std::mutex> lk(mu_); if (!intact()) err = TierErr::DAMAGED; }
         if (err == TierErr::NONE && store_->commit(p.ckpt.ref) != 0) err = TierErr::IO;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (err == TierErr::NONE && !intact()) err = TierErr::DAMAGED;  // during the commit, which is taken back below
             if (err == TierErr::NONE) {
                 p.ckpt.committed = true;
                 index_.add(p.fresh, p.ckpt);
                 remember_pages(j->what.phys, j->what.uids, p.ckpt.refs);
                 old = index_.superseded(j->keys, j->what.tokens.data(), j->len, j->what.spans);
+                index_.remove(old, gone);  // under the same lock, or a restore could begin to read one of them
                 ++stats_.writes;
                 stats_.write_bytes += p.ckpt.bytes;
                 for (const auto& s : p.fresh) stats_.write_bytes += s.bytes;
@@ -907,12 +929,7 @@ void SessionTier::do_persist(const JobPtr& j) {
         }
         if (err == TierErr::NONE) {
             update_epoch();
-            if (!old.empty()) {
-                std::vector<Key16> gone;
-                { std::lock_guard<std::mutex> lk(mu_); index_.remove(old, gone); }
-                update_epoch();
-                drop(old, gone);
-            }
+            drop(old, gone);
         } else if (!stop_ && !off_) {
             std::vector<Key16> segs;
             for (const auto& s : p.fresh) segs.push_back(s.id);
@@ -958,7 +975,7 @@ TierErr SessionTier::write_files(const JobPtr& j, CkptMeta& c, std::vector<SegMe
     const SessShape& shape = cfg_.shape;
     const size_t stride = shape.stride();
     std::vector<std::shared_ptr<OutFile>> files;
-    auto stopped = [&] { return stop_ || j->failed(); };
+    auto stopped = [&] { return stop_ || off_ || j->failed(); };
 
     auto open_file = [&](const std::string& name, bool seg, uint64_t bytes) -> std::shared_ptr<OutFile> {
         auto f = std::make_shared<OutFile>(store_->fs());
@@ -1059,6 +1076,7 @@ TierErr SessionTier::write_files(const JobPtr& j, CkptMeta& c, std::vector<SegMe
         else send(MSG_COPIED, j->id, {});
     }
     wait_tasks(*j);
+    if (!gpu_.sound()) j->fail(TierErr::LINK);
 
     bool segs = false;
     for (auto& f : files) {
@@ -1108,7 +1126,7 @@ void SessionTier::do_restore(const JobPtr& j) {
     auto out = std::make_shared<TierRestored>();
     TierErr err = off_ ? TierErr::OFF : read_files(j, *out);
     wait_tasks(*j);
-    { std::lock_guard<std::mutex> lk(j->mu); if (err == TierErr::NONE) err = j->err; }
+    { std::lock_guard<std::mutex> lk(j->mu); if (j->err != TierErr::NONE) err = j->err; }  // the first one says what is wrong
 
     if (cfg_.shape.rank != 0) {
         ByteOut o;
@@ -1138,6 +1156,7 @@ void SessionTier::do_restore(const JobPtr& j) {
         std::sort(victims.begin(), victims.end());
         victims.erase(std::unique(victims.begin(), victims.end()), victims.end());
         index_.remove(victims, gone);
+        for (const auto& s : j->bad_segs) index_.condemn(s);  // one that a checkpoint in the making holds is still there
         bool cancelled;
         { std::lock_guard<std::mutex> l(gate_[TierGpu::READ]); cancelled = j->closed; j->closed = true; }
         if (cancelled) err = TierErr::CANCELLED;
@@ -1164,7 +1183,7 @@ void SessionTier::do_restore(const JobPtr& j) {
 }
 
 TierErr SessionTier::read_files(const JobPtr& j, TierRestored& out) {
-    constexpr auto R = TierGpu::READ;
+    static constexpr auto R = TierGpu::READ;
     const SessShape& shape = cfg_.shape;
     const size_t stride = shape.stride();
     SessFs& fs = store_->fs();
@@ -1172,7 +1191,7 @@ TierErr SessionTier::read_files(const JobPtr& j, TierRestored& out) {
         if (e == TierErr::DAMAGED) { std::lock_guard<std::mutex> lk(mu_); j->bad_ckpt = true; }
         return e;
     };
-    auto stopped = [&] { return stop_ || j->failed(); };
+    auto stopped = [&] { return stop_ || off_ || j->failed(); };
     if (stopped()) return TierErr::CANCELLED;
 
     struct File {

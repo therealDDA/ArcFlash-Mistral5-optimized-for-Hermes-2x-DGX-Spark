@@ -382,6 +382,16 @@ __global__ void ok_copy(const uint32_t* a, uint32_t* o) { int i = blockIdx.x * b
 __global__ void ok_fadd(float* o, const float* v) { int k = blockIdx.x * 32 + threadIdx.x; atomicAdd(&o[k * 7 & 7], v[k]); }
 __global__ void ok_dyn(uint32_t* o) { extern __shared__ uint32_t s[]; s[threadIdx.x] = 1; __syncthreads(); o[threadIdx.x] = s[threadIdx.x]; }
 
+// Blocks take a ticket in arrival order, and later blocks have less to do before it
+__global__ void ok_arrive(uint32_t* cnt, uint32_t* at) {
+    uint32_t x = blockIdx.x; for (uint32_t i = 0; i < 40u * (gridDim.x - blockIdx.x); i++) x = x * 5u + 1u + (x >> 7);
+    if (threadIdx.x == 0) at[blockIdx.x] = atomicAdd(cnt, 1u) + (x == 0x9e3779b9u ? 1000u : 0u);
+}
+static void arrive_case() {
+    cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)); auto *c = up(std::vector<uint32_t>(1, 0)), *at = up(std::vector<uint32_t>(256, 0)); int late = 0;
+    for (int rep = 0; rep < 8; rep++) { uint32_t zero = 0; std::vector<uint32_t> v(256); CK(cudaMemcpy(c, &zero, 4, cudaMemcpyHostToDevice)); ok_arrive<<<256, 32, 0, s>>>(c, at); CK(cudaStreamSynchronize(s)); CK(cudaMemcpy(v.data(), at, 1024, cudaMemcpyDeviceToHost)); for (uint32_t i = 0; i < 256; i++) late += v[i] != i; }
+    std::printf("blocks out of order: %d\n", late); std::fflush(stdout); CK(late ? cudaErrorUnknown : cudaSuccess); std::exit(97);
+}
 static void order_case(bool wait, bool sync) {
     cudaStream_t a, b; CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking)); cudaEvent_t e; CK(cudaEventCreate(&e));
     auto *x = up(std::vector<uint32_t>(256, 0)), *y = up(std::vector<uint32_t>(256, 0)); CK(cudaDeviceSynchronize()); ok_fill<<<8, 32, 0, a>>>(x, 7); CK(cudaEventRecord(e, a));
@@ -450,6 +460,7 @@ static std::vector<Case> cases() {
         {"float sums do not depend on the order", "EMU_FADD=exact", "all sums exact", [=] { return fadd_case(); }},
         {"float sums do not depend on the order, reversed", "EMU_FADD=exact EMU_CTA_ORDER=rev EMU_THREAD_ORDER=rev", "all sums exact", [=] { return fadd_case(); }},
         {"float sums do not depend on the order, random", "EMU_FADD=exact EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand", "all sums exact", [=] { return fadd_case(); }},
+        {"EMU_ONE_BY_ONE keeps the block order", "EMU_ONE_BY_ONE=nothing,ok_arr EMU_WORKERS=4", "blocks out of order: 0\n", [=] { arrive_case(); return 97; }},
         {"order checker explains the event wait", "EMU_ORDER=2", "1 of 1 needed", [=] { order_case(true, false); return 97; }},
         {"disjoint halves need no order", "EMU_ORDER=1", " 0 unordered pairs", [=] {
              cudaStream_t s[2]; auto* x = buf(); CK(cudaDeviceSynchronize()); for (int i = 0; i < 2; i++) { CK(cudaStreamCreateWithFlags(&s[i], cudaStreamNonBlocking)); ok_fill<<<4, 32, 0, s[i]>>>(x + 128 * i, 7); } return 97; }},

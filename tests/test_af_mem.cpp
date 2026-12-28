@@ -3,9 +3,11 @@
 //   test_af_mem --items KEY=VALUE ...          prints "early|late <item> <bytes>"
 //   test_af_mem --weights KEY=VALUE ... < list  reads "<tensor> <bytes> <rows> <count>" lines, prints the resident bytes of text and vision
 #include "af_mem.h"
+#include "af_scratch_arena.h"
 #include "af_vision_plan.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -58,6 +60,7 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.vis_compact = get("compact", 0) != 0;
     s.vis_alias = get("alias", 0) != 0;
     s.vis_streamed = get("streamed", 0) != 0;
+    s.session_mib = get("sessions", 0);
     s.debt_mib = get("debt", 0);
     return s;
 }
@@ -172,6 +175,38 @@ static void test_order() {
     for (const char* bad : {"", "bf16", "bf16,u8", "bf16,u8,u8", "bf16,u8,optc,", "bf16,u8,optc,u8", "bf16, u8,optc", "BF16,u8,optc"}) CHECK(!af_shadow_order(bad, o));
 }
 
+// af_mem_setup() must describe what the engine will do, not what the settings ask for: the engine keeps upstream's buffers for a chunk
+// size the arena does not cover, only rank 1 puts the vision work buffer into the arena, and the loader keeps the tower for an unknown mode.
+static void test_setup() {
+    RuntimeConfig rt;
+    rt.max_batch_tokens = 16384; rt.tp_rank = 1;
+    const auto with = [&](std::vector<std::pair<const char*, const char*>> env, int batch = 16384) {
+        for (const auto& e : env) setenv(e.first, e.second, 1);
+        af_load_env();
+        rt.max_batch_tokens = batch;
+        const AfMemSetup s = af_mem_setup(rt, flash());
+        for (const auto& e : env) unsetenv(e.first);
+        af_load_env();
+        return s;
+    };
+    const AfMemSetup off = with({});
+    CHECK(off.arena == 0 && !off.canary && !off.vis_alias && !off.vis_streamed && off.vision_rank == 1);
+    CHECK(with({{"AF_VISION_RESIDENCY", "cached"}}).vis_streamed && with({{"AF_VISION_RESIDENCY", "stream"}}).vis_streamed);
+    for (const char* bad : {"resident", "Stream", "streamed", "cache", ""}) CHECK(!with({{"AF_VISION_RESIDENCY", bad}}).vis_streamed);
+    CHECK(!with({{"AF_VISION_RESIDENCY", "cached"}, {"AF_VISION_STATUS", "0"}}).vis_streamed);
+    const std::vector<std::pair<const char*, const char*>> all = {{"AF_SCRATCH_ARENA", "1"}, {"AF_SCRATCH_CANARY", "1"}, {"AF_VISION_ARENA_ALIAS", "1"}};
+    for (const int b : {2048, 2304, 8192, 16384, 32768}) { const AfMemSetup s = with(all, b); CHECK(af_arena_rows_ok(b) && s.arena == 1 && s.canary && s.vis_alias); }
+    for (const int b : {0, 256, 1024, 1792, 2100, 16385, 33024, 65536}) {
+        const AfMemSetup s = with(all, b);
+        CHECK(!af_arena_rows_ok(b) && s.arena == 0 && !s.canary && !s.vis_alias);
+    }
+    CHECK(!with({{"AF_VISION_ARENA_ALIAS", "1"}}).vis_alias);
+    auto rank0 = all;
+    rank0.emplace_back("NC_FITQ2_TP2_VISION_RANK1", "0");
+    const AfMemSetup r0 = with(rank0);
+    CHECK(r0.arena == 1 && r0.vision_rank == 0 && !r0.vis_alias);
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "--items") {
@@ -203,6 +238,7 @@ int main(int argc, char** argv) {
     test_slow_prefill();
     test_tensors();
     test_order();
+    test_setup();
     std::printf("af mem: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }

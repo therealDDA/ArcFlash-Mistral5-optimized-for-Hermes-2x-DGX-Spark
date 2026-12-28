@@ -37,7 +37,10 @@ bool NemoChonkEngine::seq_configure(const RuntimeConfig& rt) {
     SeqTrunkWire peer;
     if (!swap_with_peer(tp_, seq_wire_, peer)) return refuse("no settings received from the other rank");
     if (const std::string diff = seq_first_difference(seq_wire_, peer); !diff.empty()) return refuse(diff + " differs between the two ranks");
-    if (const std::string why = seq_batch_refusal(rt.max_batch_tokens, seq_wire_.enabled != 0); !why.empty()) return refuse(why);
+    if (const std::string why = seq_batch_refusal(rt.max_batch_tokens, seq_wire_.enabled != 0); !why.empty()) {
+        if (seq_wire_.enabled != 0) return refuse(why);
+        std::fprintf(stderr, "[seq-trunk] Warning: %s.\n", why.c_str());   // upstream starts with any MAX_BATCH, so the off setting does too
+    }
     return true;
 }
 

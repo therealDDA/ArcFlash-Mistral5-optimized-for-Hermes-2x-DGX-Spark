@@ -28,11 +28,14 @@ class Refused(Exception):
 
 
 class Stream:
+    leave = None                # a client that goes away after this many tokens, 0 = while its prompt is still waiting or being read
+
     def __init__(self, prompt_ids, max_tokens, temperature=0.0, seed=7, **extra):
         self.body = {"prompt_ids": prompt_ids, "max_tokens": max_tokens, "temperature": temperature, "seed": seed, "top_p": 1.0, "min_p": 0.005, **extra}
         self.tokens: list[int] = []
         self.at: list[float] = []
         self.sent = 0.0
+        self.first = self.ended = None      # when the first token and the end arrived, never replaced by when()
         self.done: dict | None = None
         self._sock = None
         self._buf = b""
@@ -45,6 +48,14 @@ class Stream:
     @property
     def ttft_ms(self):
         return (self.at[0] - self.sent) * 1000
+
+    @property
+    def over(self) -> bool:
+        return self.done is not None or self.left
+
+    @property
+    def left(self) -> bool:
+        return self.leave is not None and self.sent > 0 and not self._out and len(self.tokens) >= self.leave
 
     def _open(self, path):
         self._out = json.dumps(self.body, separators=(",", ":")).encode() + b"\n"
@@ -79,10 +90,11 @@ class Stream:
                 continue
             m = json.loads(raw)
             if "token" in m:
+                self.first = self.first or now
                 self.tokens.append(m["token"])
                 self.at.append(self.when(m, now))
             elif m.get("done"):
-                self.done = m
+                self.done, self.ended = m, now
             elif "error" in m:
                 raise Refused(str(m["error"]))
 
@@ -90,6 +102,29 @@ class Stream:
         if self._sock is not None:
             self._sock.close()
             self._sock = None
+
+
+class Command(Stream):
+    """An {"af":...} command that runs beside other streams. `done` is its reply."""
+    def __init__(self, name: str, **fields):
+        super().__init__([], 0)
+        self.name, self.body = name, {"af": name, **fields}
+
+    def _read(self):
+        now = time.perf_counter()
+        try:
+            while b := self._sock.recv(1 << 20):
+                self._buf = self._buf or bytearray()
+                self._buf += b
+                if b.endswith(b"\n"):
+                    m = json.loads(self._buf)
+                    if not m.get("ok"):
+                        raise Refused(f"{self.name}: {m.get('error')}")
+                    self.done, self.ended = m, now
+                    return
+        except BlockingIOError:
+            return
+        raise EngineDown(f"no answer to the command {self.name}")
 
 
 def drive(path: str, streams: list, limit: float, later=(), tick=None):
@@ -105,11 +140,11 @@ def drive(path: str, streams: list, limit: float, later=(), tick=None):
             sel.register(s._sock, selectors.EVENT_READ | selectors.EVENT_WRITE, s)
         for s in streams:
             begin(s)
-        while any(s.done is None for s in every):
+        while any(not s.over for s in every):
             left = end - time.perf_counter()
             if left <= 0:
                 raise EngineStuck(f"no complete reply after {limit:.0f} s, tokens so far: {[len(s.tokens) for s in every]}")
-            for key, mask in sel.select(min(left, 1.0)):
+            for key, mask in sel.select(min(left, 0.05 if waiting else 1.0)):
                 s = key.data
                 try:
                     if mask & selectors.EVENT_WRITE:
@@ -120,7 +155,7 @@ def drive(path: str, streams: list, limit: float, later=(), tick=None):
                         s._read()
                 except (BrokenPipeError, ConnectionError) as e:
                     raise EngineDown(f"connection lost after {len(s.tokens)} tokens: {e}") from e
-                if s.done is not None and s._sock is not None:
+                if s.over and s._sock is not None:
                     sel.unregister(s._sock)
                     s.close()
             if tick:
@@ -128,7 +163,7 @@ def drive(path: str, streams: list, limit: float, later=(), tick=None):
             for item in [w for w in waiting if w[1]()]:
                 waiting.remove(item)
                 begin(item[0])
-            if waiting and all(s.done is not None for s in every if s not in [w[0] for w in waiting]):
+            if waiting and all(s.over for s in every if s not in [w[0] for w in waiting]):
                 raise EngineStuck("a request that should have started in between never did")
     finally:
         sel.close()

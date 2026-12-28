@@ -241,7 +241,8 @@ def test_same_plan_as_the_engine():
              big, big + ["AF_VISION_ARENA_ALIAS=1", "AF_CHUNK=32768"], big + ["AF_VISION_ARENA_ALIAS=1", "AF_VISION_RESIDENCY=stream", "AF_CHUNK=24576"],
              big + ["AF_VISION_RESIDENCY=cached", "AF_SCRATCH_ARENA=2", "AF_SCRATCH_CANARY=1"], big + ["AF_TP2_SEQ_TRUNK=1", "AF_MOE_EARLY=1", "AF_MEM_DEBT_MIB=300"],
              ["PLAN_VISION=0", "AF_SCRATCH_ARENA=1", "AF_PREFILL_YIELD=1", "AF_SLOTS=16", "AF_PREFIX_ENTRIES=40"], ["AF_PF_CURSOR_TP2=1", "AF_TP2_SEQ_TRUNK=1"],
-             big + ["AF_PF_CURSOR_TP2=1", "NC_PREFILL_P2B_PIPE=0"], big + ["NC_FITQ2_MOE_K128=0", "AF_FFN_ROWS_FIX=0"]]
+             big + ["AF_PF_CURSOR_TP2=1", "NC_PREFILL_P2B_PIPE=0"], big + ["NC_FITQ2_MOE_K128=0", "AF_FFN_ROWS_FIX=0"],
+             big + ["AF_SESSION_DISK=1"], ["AF_SESSION_DISK=1", "AF_SESSION_STAGING_MIB=75"], ["AF_SESSION_STAGING_MIB=256"]]
     with tempfile.TemporaryDirectory() as t:
         exe = os.path.join(t, "plan")
         subprocess.run([cxx, "-std=c++17", "-O2", "-I" + os.path.join(ROOT, "include")] + [os.path.join(ROOT, "src/af", f) for f in ("af_scratch_arena.cpp", "af_mem.cpp", "af_knobs.cpp")]
@@ -249,6 +250,7 @@ def test_same_plan_as_the_engine():
         for case in cases:
             cfg = mp.settle(mp.make_config([k.split("=") for k in case], []), [])
             args = [f"{v}={cfg[k]}" for k, v in names.items()] + [f"pages={cfg['AF_POOL_TOKENS'] // 256}", f"streamed={int(mp.streamed(cfg))}"]
+            args += [f"sessions={cfg['AF_SESSION_STAGING_MIB'] if cfg['AF_SESSION_DISK'] else 0}"]
             for r in (0, 1):
                 early, _, _ = mp.early_items(T, cfg, r, table)
                 plan_ = mp.plan_rank(T, dict(cfg, AF_MEM_DEBT=1), r, table, 118.9, 4.3)

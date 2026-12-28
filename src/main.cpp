@@ -618,6 +618,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                            << ",\"kvs_messages_total\":" << m.kvs_messages << ",\"kvs_bundles_total\":" << m.kvs_bundles;
                     }
                     // [/AF]
+                    os << (m.af_session_disk.empty() ? "" : ",") << m.af_session_disk; // [AF:SESSION_DISK] [/AF]
                     os << "}\n";
                     send_all(cli, os.str());
                     close(cli);

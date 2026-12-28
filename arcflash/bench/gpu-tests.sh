@@ -141,6 +141,8 @@ if part af; then
   add k4_rowfix      "$limit" af/k4_rowfix
   add mixed_lanes    "$limit" af/mixed_lanes
   add score          "$limit" af/score
+  add session_pages  "$limit" af/session_pages
+  add strict_sums    "$limit" af/strict_sums
   add trunk_gdp      "$limit" af/trunk gdp
   add vision_mem     "$limit" af/vision_mem
   add moe            "$limit" af/moe

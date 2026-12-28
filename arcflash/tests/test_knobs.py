@@ -101,6 +101,10 @@ class Registry(unittest.TestCase):
                     with self.subTest(name + " " + n):
                         self.assertIsNone(C.check_knob(self.reg[n], v))
 
+    def test_strict_sums_is_in_no_preset(self):
+        self.assertEqual((self.reg["AF_STRICT_SUMS"].default, self.reg["AF_STRICT_SUMS"].numerics), ("0", "PREFILL_NUM"))
+        self.assertEqual([n for n in C.preset_names(PRESETS) if "AF_STRICT_SUMS" in C.load_preset(PRESETS, n).values], [], "a slow debug switch")
+
 
 class Refusals(unittest.TestCase):
     """The launcher must find every combination that the engine would refuse, because an engine that stops at the start costs minutes."""
@@ -129,6 +133,7 @@ class Refusals(unittest.TestCase):
         import matrix as mx
         for path in sorted(glob.glob(os.path.join(os.path.dirname(HERE), "bench/matrix/*.json"))):
             m = mx.load(os.path.basename(path)[:-5], self.reg)
+            m.env = {k: v for k, v in m.env.items() if k not in m.missing}      # a switch that is still on another branch: the run says so and starts nothing
             for name, env in [("base", {})] + [(a.name, {**a.base_env, **a.env}) for a in m.arms]:
                 with self.subTest(m.name + " " + name):
                     p = self.plan({"AF_PROFILE": m.profile, **m.env, **env})

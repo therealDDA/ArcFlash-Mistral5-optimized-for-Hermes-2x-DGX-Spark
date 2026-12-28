@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 D = 5632
 REC = struct.Struct("<IiiiiiQQ")                        # AfTapRecord in include/af_tap.h
 SCENARIOS = ["chat", "sampled", "prefix", "streams", "boundary", "long", "chunks"]     # run by default
-EXTRA = ["cold", "wide", "copy", "yield", "mix8"]
+EXTRA = ["cold", "cold2", "wide", "copy", "yield", "mix8"]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -59,6 +59,8 @@ def scenario(name, p, scale):
         return [[req(base() + p.make(14, 81)[1:] + p.make(15, 1201)[1:], n(4))]]
     if name == "cold":                                  # the same length without a cached prefix
         return [[req(p.make(26, 3300), n(4))]]
+    if name == "cold2":                                 # with --max-batch 2304: chunks of 2,304 and 2,096 rows, both long enough for AF_TP2_SEQ_TRUNK
+        return [[req(p.make(39, 4400), n(4))]]
     if name == "wide":                                  # needs --max-batch 2048: one chunk of 2,048 rows behind a cached prefix (AF_TP2_SEQ_TRUNK)
         a = p.make(27, 260)
         return [[req(a, 2)], [req(a + p.make(28, 2049)[1:], n(4))]]

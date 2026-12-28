@@ -2,7 +2,9 @@
 //   train  events of launch_rdma_allreduce_bf16_rs_ag for AF_AR_TRAIN: rows are final when their event fires, on every path
 //   dsa    AF_DSA_AG_PACK and AF_DSA_AG_STREAM against the upstream 32-bit gather
 //   gdp    AF_GDP_PIPE2 against the upstream prep / scan loop
-//   tools/gpuemu/run.sh -t tests/af/trunk.cu [-- all|train|dsa|gdp [big]]
+//   stripe the kernels AF_AR_TRAIN runs per stripe (wide residual and mixer projection, wide residual and dense FFN) give a row the same bits
+//          whatever other rows are in the call. Upstream's split, the plan of the engine and arbitrary cuts. Needs EMU_FADD=exact on the emulator
+//   tools/gpuemu/run.sh -t tests/af/trunk.cu [-- all|train|dsa|gdp|stripe [big]]
 //   Run it again with EMU_ORDER=1, with EMU_STREAMS=async, lazy or rand, and `train` with NC_RDMA_PIPE_CONT=0.
 #include "af_knobs.h"
 #include "af_trunk.h"
@@ -81,10 +83,10 @@ static void dsa_rank(int rank, int, RdmaMesh& mesh, cudaStream_t rdma) {
             if (sentinel) want[size_t(r) * topk + (r + 9) % topk] = -1;
         }
         auto* all = up(want, rdma);
-        for (int mode = 0; mode < 3; mode++) {                     // 0 upstream, 1 stream, 2 stream and pack
+        for (int mode = 0; mode < 4; mode++) {                     // 0 upstream, 1 stream, 2 stream and pack, 3 the same with rounds of 512 rows, which take two messages
             auto* idx = dev<int32_t>(want.size()); CK(cudaMemsetAsync(idx, 0x77, want.size() * 4, score));
             std::vector<int> off, len; std::vector<DsaSpRound> rounds;
-            build_dsa_sp_plan_tp2(c.rows, rank, mode == 2, off, len, rounds);
+            build_dsa_sp_plan_tp2(c.rows, rank, mode == 3, off, len, rounds);
             for (size_t i = 0; i < rounds.size(); i++) {
                 const DsaSpRound& rd = rounds[i];                  // the order of run_sparse_mqa_layer: score a round, then gather it
                 if (rd.row_len[rank] > 0) CK(cudaMemcpyAsync(idx + size_t(rd.row_off[rank]) * topk, all + size_t(rd.row_off[rank]) * topk, size_t(rd.row_len[rank]) * topk * 4, cudaMemcpyDeviceToDevice, score));
@@ -95,7 +97,7 @@ static void dsa_rank(int rank, int, RdmaMesh& mesh, cudaStream_t rdma) {
             }
             if (mode == 0) { CK(cudaEventRecord(ready, score)); CK(cudaStreamWaitEvent(rdma, ready, 0)); launch_rdma_dsa_topk_allgather(ch, idx, topk, rounds.data(), int(rounds.size()), false, rdma); }
             CK(cudaEventRecord(done, rdma)); CK(cudaStreamWaitEvent(score, done, 0));
-            check(rank, "dsa rows=" + std::to_string(c.rows) + " end=" + std::to_string(c.end) + (mode == 0 ? " upstream" : mode == 1 ? " stream" : " pack " + std::to_string(16 + af_dsa_high_bits(c.end)) + " bits"), differ(want, down(idx, want.size(), score)));
+            check(rank, "dsa rows=" + std::to_string(c.rows) + " end=" + std::to_string(c.end) + (mode == 0 ? " upstream" : mode == 1 ? " stream" : " pack " + std::to_string(16 + af_dsa_high_bits(c.end)) + " bits" + (mode == 3 ? ", 512-row rounds" : "")), differ(want, down(idx, want.size(), score)));
             CK(cudaFree(idx));
         }
         CK(cudaFree(all));
@@ -109,7 +111,7 @@ static void gdp() {
     auto *cw = up(rnd16(CD * 4, 2, 0.3f), s), *A = up(rnd16(NH, 5, 0.3f), s), *dt = up(rnd16(NH, 6, 0.2f), s);
     const auto cs0 = rnd16(CD * 3, 3, 0.3f); std::vector<float> st0(size_t(NH) * 64 * 128); { std::mt19937 g(7); std::normal_distribution<float> d(0, 0.1f); for (auto& x : st0) x = d(g); }
     auto* cs = dev<__nv_bfloat16>(cs0.size()); auto* st = dev<float>(st0.size());
-    std::vector<int> lens = {40, 255, 256, 257, 320, 1000}; if (g_big) lens = {16384};
+    std::vector<int> lens = {40, 255, 256, 257, 320, 700, 1000}; if (g_big) lens = {16384};
     for (int T : lens) {
         // 8 rows more: the upstream prep kernel loads the three rows before the second half of its last chunk even when T ends earlier
         auto *q = up(rnd16(size_t(T + 8) * STRIDE, T, 0.5f), s), *db = up(rnd16(size_t(T) * NH * 4, T + 1, 0.5f), s), *out = dev<__nv_bfloat16>(size_t(T) * NH * 64);
@@ -125,10 +127,59 @@ static void gdp() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+static LinearWeight fitq(FitqCode code, int N, int K, int seed, cudaStream_t s) {
+    std::mt19937 g(seed); LinearWeight W; W.N = N; W.K = K; W.mode = WeightQuantMode::FITQ2; W.fitq_code = code; W.fitq_rot_out = 128;
+    std::vector<uint32_t> st(size_t(N >> 4) * (K >> 4) * fitq_tile_words(code)), a(K >> 5), b(N >> 5); for (auto* v : {&st, &a, &b}) for (auto& x : *v) x = g();
+    std::vector<float> r(N); for (int i = 0; i < N; i++) r[i] = 0.005f + 0.003f * (i % 7);
+    W.data = up(st, s); W.fitq_s_row = up(r, s); W.fitq_sign_in = up(a, s); W.fitq_sign_out = up(b, s);
+    auto* o = reinterpret_cast<uint4*>(dev<uint8_t>(size_t(N) * K)); launch_fitq_expand_optc_s8(W, o, s); W.fitq_optc_shadow = o; return W;
+}
+static void stripe() {
+    constexpr int K = 768, N = 1024, H = 1536, R = 3;                             // N and H large enough for the 256x128 kernels of upstream
+    cudaStream_t s = mkstream();
+    auto ones = [&](int n, float v) { return up(std::vector<__nv_bfloat16>(n, __float2bfloat16(v)), s); };
+    auto logits = [&](int seed) { return up(rnd16(R, seed), s); };
+    auto *w1 = logits(1), *ret1 = logits(2), *w2 = logits(3), *ret2 = logits(4), *rd1 = logits(5), *rd2 = logits(6), *n1 = ones(K, 0.9f), *n2 = ones(K, 1.1f);
+    std::vector<int> lens = {2048, 2303}; if (g_big) lens = {5000, 16384};
+    for (FitqCode code : {FitqCode::FQ5, FitqCode::FQ6}) {
+        LinearWeight Wm = fitq(code, N, K, 11, s), W1 = fitq(FitqCode::FQ5, H, K, 12, s), W2 = fitq(code, K, H, 13, s);
+        for (int T : lens) {
+            const size_t t = T; auto *u1 = up(rnd16(t * K, 21), s), *u2 = up(rnd16(t * K, 22), s), *u3 = up(rnd16(t * K, 23), s); const auto wide0 = rnd16(t * K * R, 24);
+            auto *wide = dev<__nv_bfloat16>(t * K * R), *y = dev<__nv_bfloat16>(t * N), *o2 = dev<__nv_bfloat16>(t * K), *tile = dev<__nv_bfloat16>(t * K);
+            const int split = T >= 3072 ? 1536 : 512; int m0 = 0, m1 = 0; uint32_t* aq; float *asc, *asum;
+            launch_fitq_get_pf_a8_ptrs(s, 5632, split, aq, asc, asum, m0); launch_fitq_get_pf_a8_ptrs(s, 5632, T - split, aq, asc, asum, m1);   // passes of the engine's width
+            std::vector<std::pair<std::string, std::vector<int>>> cuts = {{"upstream", {split, T}}};
+            for (int target : {512, 1024}) { auto p = af_train_plan_tiles(T, split, m0, std::min(1024, split), m1, 1024, target, 512); cuts.push_back({"plan " + std::to_string(target), {p.row_end, p.row_end + p.n}}); }
+            { std::mt19937 g(T); std::vector<int> c; for (int r = 0; r < T;) { r = std::min(T, r + (c.empty() ? 17 : 17 + int(g() % 900))); c.push_back(r); } cuts.push_back({"any", c}); }
+            std::vector<std::vector<__nv_bfloat16>> ref;
+            for (auto& [name, ends] : cuts) for (int what = 0; what < 2; what++) {     // 0: emit_wide_a8_and_mixer, 1: phase A of a dense block
+                put(wide, wide0, s); CK(cudaMemsetAsync(y, 0x55, t * N * 2, s)); CK(cudaMemsetAsync(o2, 0x55, t * K * 2, s)); int r0 = 0;
+                for (int e : ends) {
+                    const size_t o = size_t(r0) * K; const int rows = e - r0; int mb = 0;
+                    if (what == 0) {
+                        launch_fitq_get_pf_a8_ptrs(s, K, rows, aq, asc, asum, mb); if (mb < rows) { std::printf("test case too large for one pass\n"); std::exit(3); }
+                        for (int k = 0; k < rows; k += 1024) launch_fitq_wide_write_dual_read_rmsnorm_a8(wide + (o + size_t(k) * K) * R, u1 + o + size_t(k) * K, w1, ret1, u2 + o + size_t(k) * K, u3 + o + size_t(k) * K, w2, ret2, 0.9f, rd1, n1,
+                            Wm.fitq_sign_in, aq + size_t(k) * (K >> 2), asc + size_t(k) * (K >> 7), code == FitqCode::FQ5 ? asum + k : nullptr, tile, rd2, n2, o2 + o + size_t(k) * K, std::min(1024, rows - k), K, R, 1e-5f, s);
+                        launch_fitq_linear_prequant(aq, asc, code == FitqCode::FQ5 ? asum : nullptr, Wm, Wm.fitq_optc_shadow, y + size_t(r0) * N, rows, false, s);
+                    } else launch_fitq_wide_write_read_rmsnorm_ffn_pair(wide + o * R, u1 + o, w1, ret1, 0.9f, rd1, n1, R, 1e-5f, W1, W2, o2 + o, rows, 16.0f, s, nullptr, 0, true);
+                    r0 = e;
+                }
+                std::vector<std::vector<__nv_bfloat16>> got = {down(wide, t * K * R, s), down(o2, t * K, s)}; if (what == 0) got.push_back(down(y, t * N, s));
+                if (ref.size() < 5 && name == "upstream") { for (auto& g : got) ref.push_back(std::move(g)); continue; }
+                size_t bad = 0; for (size_t i = 0; i < got.size(); i++) bad += differ(ref[what * 3 + i], got[i]);
+                check(0, "stripe T=" + std::to_string(T) + (code == FitqCode::FQ5 ? " 5 bit, " : " 6 bit, ") + (what ? "wide + dense FFN, " : "wide + mixer projection, ") + name + " (" + std::to_string(ends.size()) + " parts)", bad);
+            }
+            for (auto* x : {u1, u2, u3, wide, y, o2, tile}) CK(cudaFree(x));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::string w = argc > 1 ? argv[1] : "all"; if (argc > 2 && std::string(argv[2]) == "big") g_big = true;
-    if (w == "all") w.clear(); else if (w != "gdp" && w != "train" && w != "dsa") { std::printf("unknown section %s\n", w.c_str()); return 2; }
+    if (w == "all") w.clear(); else if (w != "gdp" && w != "train" && w != "dsa" && w != "stripe") { std::printf("unknown section %s\n", w.c_str()); return 2; }
     if (w.empty() || w == "gdp") gdp();
+    if (w.empty() || w == "stripe") stripe();
     if (w.empty() || w == "train") run_ranks(2, train_rank);
     if (w.empty() || w == "dsa") run_ranks(2, dsa_rank);
     std::printf("\n=== %s (%d failures) ===\n", g_fail ? "FAILED" : "ALL PASSED", int(g_fail)); std::fflush(stdout);

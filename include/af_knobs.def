@@ -128,7 +128,7 @@ AF_KNOB(AF_MULTI_K4_ROWFIX, GRAPH, FIX, 0, 1, 0, 1, "capture the fused 2 to 4 la
 AF_KNOB(AF_SESSION_DISK, BOOT, SAME_BITS, 0, 0, 0, 1, "keep stored prefixes on local NVMe too, so that they survive eviction and restarts (needs AF_SESSION_DIR)")
 AF_SKNOB(AF_SESSION_DIR, BOOT, "", "directory for session files on every rank, on a local file system. They contain what users wrote")
 AF_SKNOB(AF_SESSION_KEEP, BOOT, "turn", "which prefixes go to disk: turn = ends of turns and replies, all = every stored prefix")
-AF_SKNOB(AF_SESSION_CPUS, BOOT, "", "CPU list for the session threads, for example 5-9 (empty = any)")
+AF_SKNOB(AF_SESSION_CPUS, BOOT, "", "CPU list for the session threads, for example 0-4,10-14, the small cores of a DGX Spark (empty = any). The RDMA proxy's CPU is left out")
 AF_SKNOB(AF_SESSION_MODEL_TAG, BOOT, "", "free text that separates session files of models which look alike")
 AF_KNOB(AF_SESSION_DISK_GIB, BOOT, SAME_BITS, 64, 64, 1, 16384, "disk space for session files per rank, least recently used ones go first")
 AF_KNOB(AF_SESSION_DISK_FLOOR_GIB, BOOT, SAME_BITS, 8, 8, 0, 16384, "disk space that session files leave free on either rank")
@@ -144,14 +144,16 @@ AF_KNOB(AF_SESSION_LANES, BOOT, SAME_BITS, 4, 4, 1, 32, "threads per rank for se
 AF_KNOB(AF_SESSION_WRITE_MIBS, RUNTIME, SAME_BITS, 0, 0, 0, 100000, "limit for writing session files in MiB/s per rank (0 = none)")
 AF_KNOB(AF_SESSION_FLUSH_MS, RUNTIME, SAME_BITS, 20000, 20000, 0, 600000, "longest time a stop waits for session files that are being written")
 AF_KNOB(AF_SESSION_STRICT_BUILD, BOOT, SAME_BITS, 0, 0, 0, 1, "session files of another build of the engine are not used")
-AF_RULE("AF_SESSION_DISK!=0 AF_ORDERED_UPLOAD=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_ORDERED_UPLOAD is off")
-AF_RULE("AF_SESSION_DISK!=0 AF_KV_TXN=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_KV_TXN is off")
-AF_RULE("AF_SESSION_DISK!=0 AF_TURN_CKPT=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_TURN_CKPT is off")
-AF_RULE("AF_SESSION_DISK!=0 AF_IMG_SHA=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_IMG_SHA is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_ORDERED_UPLOAD=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_ORDERED_UPLOAD is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_KV_TXN=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_KV_TXN is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_COW_STRICT=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_COW_STRICT is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_TURN_CKPT=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_TURN_CKPT is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_IMG_SHA=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_IMG_SHA is off")
+AF_RULE("AF_SESSION_DISK!=0 AF_ADMIT_PAGES=0", "AF_SESSION_DISK=1 needs AF_ADMIT_PAGES, which finds room for the pages that are read")
 AF_KNOB(AF_THINK_COMMIT_FIX, RUNTIME, FIX, 0, 1, 0, 1, "commit only the emitted drafts when the thinking budget closes a reply's reasoning")
 // --- mem ---
 AF_KNOB(AF_SCRATCH_ARENA, BOOT, SAME_BITS, 0, 0, 0, 2, "phase bound scratch buffers share one allocation (include/af_arena.def): 1 = for the features that are on at startup, 2 = also for AF_MOE_EARLY and AF_PREFILL_YIELD switched on later")
-AF_KNOB(AF_SCRATCH_POISON, BOOT, SAME_BITS, 0, 0, 0, 1, "debug, very slow: overwrite every scratch byte that the arena table calls dead at the start of each prefill phase, also without the arena")
+AF_KNOB(AF_SCRATCH_POISON, BOOT, SAME_BITS, 0, 0, 0, 2, "debug, very slow: overwrite every scratch byte that the arena table calls dead at the start of each prefill phase, also without the arena. 2 = also stop when a phase wrote to a buffer that the table does not list for it")
 AF_KNOB(AF_SCRATCH_CANARY, BOOT, SAME_BITS, 0, 0, 0, 1, "debug, slow: 64 KiB of guard bytes behind every arena buffer, checked after each prefill phase")
 AF_KNOB(AF_FITQ_WS_LAZY, BOOT, SAME_BITS, 0, 0, 0, 1, "allocate FITQ2 workspaces for the two streams that use them instead of four sets, 205 MB less at MAX_BATCH=16384, 316 MB at 32768")
 AF_KNOB(AF_MEM_REPORT, BOOT, SAME_BITS, 0, 0, 0, 1, "print one [af-mem] JSON line per rank with the memory of every part, at startup and before request 2, 10 and 100, for memplan.py --compare")
@@ -173,6 +175,9 @@ AF_KNOB(AF_HEALTH, RUNTIME, SAME_BITS, 0, 0, 0, 1, "health reply gets af_progres
 AF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "keep the last 512 commands between the ranks, SIGUSR2 prints them. arcflash/start-arcflash.sh sets it, arcflash/hang-capture.sh reads it")
 AF_KNOB(AF_ALLOW_RUNTIME_KNOBS, BOOT, SAME_BITS, 0, 0, 0, 1, "accept knob changes and clear_prefixes on the local socket while no request is active. For arcflash/bench/ab.py")
 AF_KNOB(AF_SCORE, BOOT, SAME_BITS, 0, 0, 0, 1, "accept the score command on the local socket: negative log likelihood of every prompt token. For arcflash/bench/ab.py")
+// --- strict ---
+AF_KNOB(AF_STRICT_SUMS, GRAPH, PREFILL_NUM, 0, 0, 0, 1, "debug, slow: TP=2 FITQ2 repeats itself bit for bit when the same requests come one at a time. Fixed order for float sums over blocks and for DSA top-k lists, scheduler without a clock")
+AF_RULE("AF_STRICT_SUMS=1 AF_KV_SPLIT=2 AF_KV_SPLIT_DECODE=1", "AF_STRICT_SUMS=1 does not order the lists of query parallel decode. Use AF_KV_SPLIT_DECODE=0 or AF_KV_SPLIT=0")
 
 #undef AF_KNOB
 #undef AF_SKNOB

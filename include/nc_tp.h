@@ -40,6 +40,11 @@ enum class TpOp : uint32_t {
     RUN_FUSED_MULTI_SPEC_FLASH = 22,
     VISION_ENCODE          = 23,
     AF_MTP_CATCHUP         = 40, // [AF:AF_MTP_CATCHUP_NOBCAST]
+    // [AF:SESSION_DISK] a = entry, b = tokens, payload = TierWire (src/af/af_session_disk.cu)
+    AF_TIER_PERSIST        = 64,
+    AF_TIER_RESTORE        = 65,
+    AF_TIER_CANCEL         = 67,
+    // [/AF]
     AF_WIDE_SWAP           = 66, // [AF:PREFILL_YIELD] a = first row, b = rows, c = 1 to bring them back [/AF]
     SHUTDOWN               = 99
 };
@@ -83,6 +88,7 @@ public:
     int world() const { return tp_world_; }
     int rank() const { return tp_rank_; }
     bool is_master() const { return tp_rank_ == 0; }
+    int af_listen_fd() const { return listen_fd_; } // [AF:SESSION_DISK] rank 1 opens a second connection here [/AF]
 
     // GPU collectives (direct ConnectX-7 RDMA full-mesh when active, seamless NCCL fallback)
     void allreduce_bf16_inplace(void* d_buf, size_t count, cudaStream_t stream, bool profile_ar = true);

@@ -1,6 +1,7 @@
 #include "toy_engine.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -16,7 +17,9 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +27,8 @@
 #include "nc_engine.h"
 #undef private
 #include "af_multi_decide.h"
+#include "af_session_disk.h"
+#include "af_session_pages.h"
 #include "nc_weights.h"
 
 using namespace nc;
@@ -31,7 +36,9 @@ using namespace nc;
 ToyCounters toy;
 std::function<void(int, int, int, int)> toy_on_block;
 std::function<bool()> toy_on_idle;
-int toy_slow_us = 0;
+int toy_slow_us = 0, toy_slow_scatter_us = 0;
+std::atomic<int> toy_scatters{0};
+std::function<int(bool, int, const std::string&)> toy_on_disk;
 
 extern "C" void gpuemu_set_devices(int n);
 
@@ -708,6 +715,30 @@ void launch_kv_idx_copy_page(uint8_t* kv, uint8_t* idx, int cap, uint32_t a, uin
         }
     });
 }
+static void copy_pages(uint8_t* kv, uint8_t* idx, int layer_pages, int layers, const uint32_t* phys, int n, uint8_t* buf, size_t stride, bool out, cudaStream_t s) {
+    const std::vector<uint32_t> p(phys, phys + n);
+    if (!out) ++toy_scatters;
+    on_stream(s, [=] {
+        if (!out && toy_slow_scatter_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(toy_slow_scatter_us));
+        for (int i = 0; i < n; ++i) {
+            uint8_t* rec = buf + static_cast<size_t>(i) * stride;
+            for (size_t l = 0; l < static_cast<size_t>(layers); ++l) {
+                uint8_t* a = kv + (l * layer_pages + p[i]) * KV_PAGE_BYTES;
+                uint8_t* b = idx + (l * layer_pages + p[i]) * INDEXER_PAGE_BYTES;
+                std::memcpy(out ? rec : a, out ? a : rec, KV_PAGE_BYTES);
+                rec += KV_PAGE_BYTES;
+                std::memcpy(out ? rec : b, out ? b : rec, INDEXER_PAGE_BYTES);
+                rec += INDEXER_PAGE_BYTES;
+            }
+        }
+    });
+}
+void launch_kv_pages_gather(const uint8_t* kv, const uint8_t* idx, int lp, int layers, const uint32_t* phys, int n, uint8_t* buf, size_t stride, cudaStream_t s) {
+    copy_pages(const_cast<uint8_t*>(kv), const_cast<uint8_t*>(idx), lp, layers, phys, n, buf, stride, true, s);
+}
+void launch_kv_pages_scatter(uint8_t* kv, uint8_t* idx, int lp, int layers, const uint32_t* phys, int n, const uint8_t* buf, size_t stride, cudaStream_t s) {
+    copy_pages(kv, idx, lp, layers, phys, n, const_cast<uint8_t*>(buf), stride, false, s);
+}
 void launch_parallel_sample_one(const float* logits, int, float, float, bool, uint64_t, uint64_t, ParallelVerifyScratch&, int32_t* out,
                                 cudaStream_t s) {
     on_stream(s, [=] { Row r; std::memcpy(&r, logits, sizeof(r)); *out = target(r.x, r.tok); });
@@ -757,6 +788,26 @@ void af_launch_score(const float* logits, int V, int rows, const int32_t* target
 }
 
 // =====================================================================================================================
+// session files with faults: sched.mk makes these two replaceable
+// =====================================================================================================================
+static int disk_fault(bool write, int fd) {
+    if (!toy_on_disk) return 0;
+    char path[1024];
+    const ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), path, sizeof(path));
+    const std::string p(path, n < 0 ? 0 : static_cast<size_t>(n));
+    return toy_on_disk(write, p.find("/rank1/") != std::string::npos ? 1 : 0, p);
+}
+int PosixFs::write(int fd, const void* p, size_t n, uint64_t off) {
+    if (const int e = disk_fault(true, fd)) return -e;
+    return pwrite(fd, p, n, static_cast<off_t>(off)) == static_cast<ssize_t>(n) ? 0 : -EIO;
+}
+int64_t PosixFs::read(int fd, void* p, size_t n, uint64_t off) {
+    if (const int e = disk_fault(false, fd)) return -e;
+    const ssize_t k = pread(fd, p, n, static_cast<off_t>(off));
+    return k < 0 ? -errno : k;
+}
+
+// =====================================================================================================================
 // start and stop
 // =====================================================================================================================
 namespace {
@@ -776,6 +827,16 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt_in) {
     RuntimeConfig rt = rt_in;
     rt.tp_world = 2;
     rt.tp_rank = rank;
+    if (rank == 0) {  // where the session tiers of the ranks meet
+        tp_.listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t n = sizeof(a);
+        if (bind(tp_.listen_fd_, reinterpret_cast<sockaddr*>(&a), n) || listen(tp_.listen_fd_, 4) ||
+            getsockname(tp_.listen_fd_, reinterpret_cast<sockaddr*>(&a), &n)) std::abort();
+        rt.tp_master_port = ntohs(a.sin_port);
+    }
     for (cudaStream_t* s : {&main_stream_, &moe_stream_, &rdma_stream_}) cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
     lk.stream[rank] = main_stream_;
     tp_.tp_world_ = 2;
@@ -846,6 +907,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt_in) {
         });
         while (!up) std::this_thread::yield();
     }
+    af_disk_start();
     return true;
 }
 } // namespace nc

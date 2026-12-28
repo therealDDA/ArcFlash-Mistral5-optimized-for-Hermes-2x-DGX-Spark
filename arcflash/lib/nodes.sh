@@ -73,6 +73,16 @@ af_call() {
   fi
 }
 
+# What the exit code of an engine says, to be put behind the number. 75 is AF_EXIT_PEER_LOST of include/af_peer.h.
+af_exit_note() {
+  case "$1" in
+    75) echo " (it lost the other rank, start both again)" ;;
+    134|139) echo " (it crashed)" ;;
+    137) echo " (it was killed, for lack of memory, by docker kill or because its stop took too long)" ;;
+    143) echo " (the stop signal ended it before it was done)" ;;
+  esac
+}
+
 af_node_name() { if [[ "$1" == 0 ]]; then echo "rank 0 (this machine)"; else echo "rank 1 (${AF_WORKER:-worker})"; fi; }
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -209,14 +219,23 @@ af_recv_engine() {
 # af_free_gib   "<available> <parked>" in GiB
 af_free_gib() { mem_counting | awk '{print $1, $2}'; }
 
-# af_drop_container NAME SECONDS   stops and removes our own container, refuses one without our label (writes)
+# af_drop_container NAME SECONDS [AGO]   stops and removes our own container, refuses one without our label (writes). The last line of the
+# output is the result. Before it: "ended CODE after N s" and what the engine said about its stop since AGO seconds.
 af_drop_container() {
-  local label
-  docker container inspect "$1" >/dev/null 2>&1 || { echo absent; return 0; }
+  local label t0="$SECONDS"
+  if ! docker container inspect "$1" >/dev/null 2>&1; then
+    # Without an answer from Docker nobody knows whether the engine still runs
+    docker version >/dev/null 2>&1 || { echo "Docker does not answer"; return 2; }
+    echo absent
+    return 0
+  fi
   label="$(docker inspect -f '{{index .Config.Labels "arcflash.engine"}}' "$1" 2>/dev/null)"
   [ -n "$label" ] && [ "$label" != "<no value>" ] || { echo "not ours"; return 3; }
   docker stop -t "$2" "$1" >/dev/null 2>&1
+  echo "ended $(docker inspect -f '{{.State.ExitCode}}' "$1" 2>/dev/null) after $((SECONDS - t0)) s"
+  timeout 20 docker logs --since "$((SECONDS - t0 + ${3:-0} + 2))s" "$1" 2>&1 | grep -E '^\[session\]|^\[daemon\] Not stopped' | tail -n 20
   docker rm -f "$1" >/dev/null 2>&1
   if docker container inspect "$1" >/dev/null 2>&1; then echo "still there"; return 1; fi
+  docker version >/dev/null 2>&1 || { echo "Docker does not answer"; return 2; }
   echo removed
 }

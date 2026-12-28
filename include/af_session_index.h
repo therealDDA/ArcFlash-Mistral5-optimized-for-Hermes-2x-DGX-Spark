@@ -23,7 +23,9 @@ public:
     const CkptMeta* find(const std::vector<Key16>& keys, const int32_t* tokens, int n, const std::vector<SessSpan>& spans,
                          int longer_than) const;
     const CkptMeta* get(const CkptRef& ref) const;
-    const SegMeta*  segment(const Key16& id) const;
+    const SegMeta*  segment(const Key16& id) const;  // null for a condemned one
+    // A file of this segment is damaged on one of the ranks. Nothing new may refer to it.
+    void condemn(const Key16& id);
     bool has(const Key16& ckpt_id) const { return by_id_.count(ckpt_id) != 0; }
     // Where a page with this key is stored
     bool page(const Key16& key, SegRef& at) const;
@@ -54,10 +56,11 @@ public:
     std::string check() const;                 // "" or a broken invariant, for tests
 
 private:
-    struct Seg  { SegMeta meta; int refs = 0, held = 0; };
+    struct Seg  { SegMeta meta; int refs = 0, held = 0; bool bad = false; };
     struct Ckpt { CkptMeta meta; int held = 0; uint64_t order = 0; };
     bool matches(const CkptMeta& c, const int32_t* tokens, int n, const std::vector<SessSpan>& spans) const;
     bool drop_if_unused(const Key16& id);
+    void forget_pages(const SegMeta& s);
 
     int page_tokens_;
     std::unordered_map<Key16, Seg, Key16Hash> segs_;

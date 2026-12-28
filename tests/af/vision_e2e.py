@@ -17,7 +17,7 @@ from make_tiny import bf16
 D, H, F, LAYERS = 5632, 2048, 6144, 30
 IMG, IMG_BREAK, IMG_END = 10, 12, 13
 STREAM = "AF_VISION_RESIDENCY=stream"
-ALL = ("AF_SCRATCH_ARENA=1 AF_VISION_ARENA_ALIAS=1 AF_VISION_COMPACT=1 AF_IMG_EMBED_WINDOW=1 AF_FITQ_WS_LAZY=1 AF_SCRATCH_CANARY=1 AF_SCRATCH_POISON=1 "
+ALL = ("AF_SCRATCH_ARENA=1 AF_VISION_ARENA_ALIAS=1 AF_VISION_COMPACT=1 AF_IMG_EMBED_WINDOW=1 AF_FITQ_WS_LAZY=1 AF_SCRATCH_CANARY=1 AF_SCRATCH_POISON=2 "
        "AF_MEM_REPORT=1 AF_MEM_ADMIT=1 AF_MEM_DEBT=1 AF_SHADOW_ORDER=optc,bf16,u8 AF_SHADOW_SYMMETRIC=1 " + STREAM)
 
 
@@ -109,7 +109,8 @@ def wave(ranks, reqs, limit):
 
 def start(a, model, name, knobs):
     env = dict(os.environ, AF_TINY_MODEL="1", NC_RDMA_PROXY_CPU="-1")
-    for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "1800"), ("EMU_ON_ERROR", "continue")):
+    for k, v in (("NC_KV_POOL_PAGES", "160"), ("NC_SPARK_MEM_RESERVE_GIB", "5"), ("NC_PREFIX_GLOBAL_LRU", "8"), ("EMU_HANG_SEC", "1800"), ("EMU_ON_ERROR", "continue"),
+                 ("EMU_FADD", "exact"), ("EMU_THREAD_ORDER", "rev")):  # as in e2e.py: equal engines give equal bits
         env.setdefault(k, v)
     env.update(k.split("=", 1) for k in knobs.split())
     ns = argparse.Namespace(out=os.path.join(a.out, name), bin=a.bin, model=model, max_seq_len=16384, max_batch=a.max_batch, slots=4, mtp=3, no_pca=False)

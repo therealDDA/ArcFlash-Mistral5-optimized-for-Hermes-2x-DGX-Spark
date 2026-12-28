@@ -8,6 +8,7 @@
 // the fix off would prove nothing, so that is an error too.
 #include "toy_engine.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -15,11 +16,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -27,7 +31,9 @@
 
 #define private public
 #include "nc_engine.h"
+#include "af_session_disk.h"
 #undef private
+#include <fcntl.h>
 
 using namespace nc;
 
@@ -53,6 +59,7 @@ struct Ask {
     std::vector<int> prediction;
     int suffix = 0;
     std::function<bool()> cancelled;
+    int token_us = 0;  // the scheduler takes this much longer for each token of the reply
 };
 
 struct Bench {
@@ -67,6 +74,7 @@ struct Bench {
         rt.max_seq_len = max_seq;
         rt.max_batch_tokens = max_batch;
         rt.mtp_steps = 4;
+        if (const char* d = getenv("TOY_MODEL_DIR")) rt.model_dir = d;
         e->init(rt);
     }
     void start() { sched = std::thread([this] { cudaSetDevice(0); e->run_concurrent_scheduler(stop); }); }
@@ -82,7 +90,7 @@ struct Bench {
         q.cancelled = a.cancelled;
         q.think_budget.init(a.think.budget, a.think.open, a.think.close, a.think.inside);
         for (const auto& im : a.images) { ImageInput i; i.height = im.height; i.width = im.width; i.rgb_chw = im.rgb; q.images.push_back(i); }
-        q.on_token = [r](int t) { if (r->toks.empty()) r->t_first = toy.work; r->toks.push_back(t); return true; };
+        q.on_token = [r, us = a.token_us](int t) { if (r->toks.empty()) r->t_first = toy.work; r->toks.push_back(t); if (us) usleep(us); return true; };
         q.on_done = [this, r](const GenerationStats& s) {
             std::lock_guard<std::mutex> l(m);
             r->st = s; r->t_done = toy.work; r->done = true;
@@ -740,6 +748,38 @@ static void yield_beside_seq() {
     CHECK(toy.split_chunks == 0, "%ld groups", toy.split_chunks.load());
 }
 
+// Lengths of the chunks an idle engine cuts a prompt into. No chunk may be needed in addition to the ones of the plan without the knob.
+static std::vector<int> chunks_of(const std::vector<int>& prompt) {
+    Bench b(2, 32768, 4096);
+    std::mutex m;
+    std::vector<int> len;
+    toy_on_block = [&](int, int, int rows, int block) { if (block == 0) { std::lock_guard<std::mutex> l(m); len.push_back(rows); } };
+    Ask a;
+    a.prompt = prompt;
+    a.max_tokens = 1;
+    b.start();
+    auto r = b.submit(a);
+    b.wait({r});
+    b.finish();
+    toy_on_block = nullptr;
+    b.expect(a, *r);
+    std::printf("  %zu tokens:", prompt.size());
+    for (int n : len) std::printf(" %d", n);
+    std::printf("\n");
+    return len;
+}
+static void balanced_chunks() {
+    const auto c = chunks_of(text(2100, 4 * 4096 + 33));
+    CHECK(c.size() == 5 && *std::min_element(c.begin(), c.end()) >= 3000, "short chunk");
+}
+// [INST] after 9000 tokens: the prefill stops behind it, and the part in front of it is spread evenly
+static void balanced_turn() {
+    const auto c = chunks_of(text(2101, 9000) + std::vector<int>{3} + text(2102, 40));
+    CHECK(c.size() == 4 && c[0] + c[1] + c[2] == 9001 && *std::min_element(c.begin(), c.begin() + 3) >= 2500, "chunks up to the turn boundary");
+}
+
+#include "sched_session.h"
+
 static std::vector<Case>& cases() {
     static std::vector<Case> c = {
         {"mixed_load", nullptr, "", "", mixed_load},
@@ -764,11 +804,46 @@ static std::vector<Case>& cases() {
         {"prefill_yield_cancel", nullptr, "AF_PREFILL_YIELD=2", "", prefill_yield_cancel},
         {"prefill_order", "AF_PREFILL_ORDER=0", "AF_PREFILL_ORDER=1", "", prefill_order},
         {"yield_beside_seq", "TOY_SEQ=0", "AF_PREFILL_YIELD=2", "the chunk is cut", yield_beside_seq},
+        {"balanced_chunks", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1", "a full chunk is followed by a short one", balanced_chunks},
+        {"balanced_beside_cursor", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1 AF_PF_CURSOR_TP2=1", "a full chunk is followed by a short one", balanced_chunks},
+        {"balanced_turn", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1", "a short chunk in front of the turn boundary", balanced_turn},
+        {"balanced_turn_cursor", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1 AF_PF_CURSOR_TP2=1", "a short chunk in front of the turn boundary", balanced_turn},
         {"plain_lanes", "AF_MULTI_K0=0", "AF_MULTI_K0=1", "one lane without a draft sends the batch to the eager path", plain_lanes},
         {"admin_at_stop", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_at_stop},
         {"admin_while_parked", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1 AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=16", "", admin_while_parked},
         {"admin_beside_prewarm", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_beside_prewarm},
         {"score_packed", nullptr, "AF_SCORE=1", "", score_packed},
+#define DISK "AF_SESSION_DISK=1 AF_SESSION_DISK_FLOOR_GIB=0 AF_SESSION_DISK_GIB=1 AF_SESSION_STAGING_MIB=32 "
+        {"-disk_first_life", nullptr, DISK, "", disk_first_life},
+        {"disk_restart", "AF_SESSION_DISK=0", DISK, "every conversation starts from zero after a restart", disk_restart},
+        {"disk_idle", nullptr, DISK "AF_SESSION_MIN_GAIN=1", "", disk_idle},
+        {"disk_shared", nullptr, DISK, "", disk_shared},
+        {"-disk_killed_in_prompt", nullptr, DISK, "", disk_killed_in_prompt},
+        {"disk_long_prompt", "AF_SESSION_CKPT_EVERY=0", DISK "AF_SESSION_CKPT_EVERY=4096", "a long prompt starts from zero after a crash", disk_long_prompt},
+        {"disk_damaged_0", nullptr, DISK "TOY_RANK=0", "", disk_damaged},
+        {"disk_damaged_1", nullptr, DISK "TOY_RANK=1", "", disk_damaged},
+        {"disk_hangs_0", "AF_SESSION_RESTORE_MS=60000", DISK "TOY_RANK=0 AF_SESSION_RESTORE_MS=300", "requests wait for a disk that hangs", disk_hangs},
+        {"disk_hangs_1", "AF_SESSION_RESTORE_MS=60000", DISK "TOY_RANK=1 AF_SESSION_RESTORE_MS=300", "requests wait for a disk that hangs", disk_hangs},
+        {"disk_cancel", nullptr, DISK, "", disk_cancel},
+        {"disk_cancel_copy", nullptr, DISK, "", disk_cancel_copy},
+        {"disk_admin_clear", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1", "", disk_admin<false>},
+        {"disk_admin_knob", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1", "", disk_admin<true>},
+        {"disk_write_errors_0", nullptr, DISK "TOY_RANK=0", "", disk_write_errors},
+        {"disk_write_errors_1", nullptr, DISK "TOY_RANK=1", "", disk_write_errors},
+        {"disk_rotation_4", "AF_SESSION_DISK=0", DISK "TOY_CLIENTS=4 NC_KV_POOL_PAGES=60 NC_PREFIX_GLOBAL_LRU=12", "a client that returns starts from zero", disk_rotation},
+        {"disk_rotation_8", "AF_SESSION_DISK=0", DISK "TOY_CLIENTS=8 NC_KV_POOL_PAGES=256 NC_PREFIX_GLOBAL_LRU=12", "a client that returns starts from zero", disk_rotation},
+        {"disk_full_pool", nullptr, DISK "NC_KV_POOL_PAGES=64 AF_SESSION_RESTORE_MS=300", "", disk_full_pool},
+        {"disk_behind_cold", nullptr, DISK "NC_KV_POOL_PAGES=64 AF_SESSION_RESTORE_MS=300", "", disk_behind_cold},
+        {"disk_passed", nullptr, DISK "NC_KV_POOL_PAGES=32 AF_SESSION_RESTORE_MS=2000", "", disk_passed},
+        {"disk_evicted_unwritten", nullptr, DISK "AF_SESSION_MAX_WRITES=1", "", disk_evicted_unwritten},
+        {"-disk_first_eight", nullptr, DISK "NC_PREFIX_GLOBAL_LRU=24", "", disk_first_eight},
+        {"disk_eight_slots", nullptr, DISK "NC_KV_POOL_PAGES=64 AF_SESSION_RESTORE_MS=300 NC_PREFIX_GLOBAL_LRU=24", "", disk_eight_slots},
+        {"disk_queue", nullptr, DISK "NC_KV_POOL_PAGES=256 AF_SESSION_RESTORE_MS=600 NC_PREFIX_GLOBAL_LRU=24", "", disk_queue},
+        {"disk_mixed_load", nullptr, DISK "AF_SESSION_KEEP=all AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=80 AF_PARK=1 AF_ADMIT_OUT=16", "", mixed_load},
+        {"disk_soak_1", nullptr, DISK "AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=64 AF_PARK=1 AF_ADMIT_OUT=32 TOY_SEED=1", "", disk_soak},
+        {"disk_soak_2", nullptr, DISK "AF_SESSION_KEEP=all AF_SESSION_DEDUP=2 AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 NC_KV_POOL_PAGES=48 NC_PREFIX_GLOBAL_LRU=12 TOY_SEED=2", "", disk_soak},
+        {"disk_soak_3", nullptr, DISK "AF_SESSION_DISK_MIN=300 AF_SESSION_MIN_GAIN=300 AF_SESSION_RESTORE_MS=300 NC_KV_POOL_PAGES=80 NC_PREFIX_GLOBAL_LRU=16 AF_PARK=1 AF_ADMIT_OUT=16 AF_ADMIT_BYPASS=2 TOY_SLOTS=8 TOY_CLIENTS=14 TOY_SEED=3", "", disk_soak},
+#undef DISK
     };
     return c;
 }
@@ -815,8 +890,21 @@ int main(int argc, char** argv) {
         int fd[2];
         if (pipe(fd)) std::abort();
         std::fflush(stdout);
+        // Session files go to the container's own disk, a new directory for each run
+        char dir[] = "/tmp/af_sched.XXXXXX";
+        const bool disk = std::strstr(c.env, "AF_SESSION_DISK=1") != nullptr;
+        if (disk) {
+            if (!mkdtemp(dir)) std::abort();
+            mkdir((std::string(dir) + "/files").c_str(), 0700);
+            mkdir((std::string(dir) + "/model").c_str(), 0700);
+            std::ofstream(std::string(dir) + "/model/params.json") << "{}";
+        }
         const pid_t pid = fork();
         if (pid == 0) {
+            if (disk) {
+                setenv("AF_SESSION_DIR", (std::string(dir) + "/files").c_str(), 1);
+                setenv("TOY_MODEL_DIR", (std::string(dir) + "/model").c_str(), 1);
+            }
             dup2(fd[1], 1); dup2(fd[1], 2);
             close(fd[0]); close(fd[1]);
             setenv("EMU_STREAMS", streams, 1);
@@ -834,9 +922,11 @@ int main(int argc, char** argv) {
         close(fd[0]);
         int st = 0;
         waitpid(pid, &st, 0);
+        if (disk) std::filesystem::remove_all(dir);
         return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
     };
     for (auto& c : cases()) {
+        if (c.name[0] == '-') continue;  // a part of another case
         if (!only.empty() && std::string(c.name).find(only) == std::string::npos) continue;
         for (int off = c.off ? 1 : 0; off >= 0; --off) {
             for (auto mode : {std::pair<const char*, const char*>{"lazy", "0"}, {"async", "40"}}) {

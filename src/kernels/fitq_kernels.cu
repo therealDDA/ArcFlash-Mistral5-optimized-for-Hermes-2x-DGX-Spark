@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "af_knobs.h"
 #include "af_moe.cuh"
+#include "af_strict_sums.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -8547,6 +8548,7 @@ void launch_fitq_ffn_pair_prequant(
         else              DISPATCH_W1_RELU2_PQ(3, 4);
     }
     #undef DISPATCH_W1_RELU2_PQ
+    if (c2 == 2 && af_strict()) af_strict_row_sums(a8_q2, a8_sc2, a8_sum2, M, W1.N, stream); // [AF:AF_STRICT_SUMS] [/AF]
 
     if (c2 == 1)      dispatch_a8_imma_decode_n128<1, false>(a8_q2, a8_sc2, a8_sum2, W2, Y, sk_partial, ws.d_sk_arrive, M, stream);
     else if (c2 == 2) dispatch_a8_imma_decode_n128<2, false>(a8_q2, a8_sc2, a8_sum2, W2, Y, sk_partial, ws.d_sk_arrive, M, stream);
@@ -8617,6 +8619,7 @@ static void fitq_ffn_pair_impl(
                 else              DISPATCH_W1_RELU2(3, 4);
             }
             #undef DISPATCH_W1_RELU2
+            if (c2 == 2 && af_strict()) af_strict_row_sums(a8_q2, a8_sc2, a8_sum2, mb, W1.N, stream); // [AF:AF_STRICT_SUMS] [/AF]
 
             // 3. W2 directly on pre-quantized (a8_q2, a8_sc2, a8_sum2) -> fused WHT-128 -> BF16 Y!
             if (c2 == 1)      dispatch_a8_imma_decode_n128<1, false>(a8_q2, a8_sc2, a8_sum2, W2, ym, sk_partial, ws.d_sk_arrive, mb, stream);
@@ -8748,6 +8751,7 @@ static void fitq_ffn_pair_impl(
                 mb, W1.N, W1.K, clamp_scale);
         }
 
+        if (c2 == 2 && af_strict()) af_strict_row_sums(pf_aq2, pf_asc2, pf_asum2, mb, W1.N, stream); // [AF:AF_STRICT_SUMS] [/AF]
         dispatch_fitq_prequant_prefill_bf16(pf_aq2, pf_asc2, pf_asum2, W2, ym, mb, false, stream, w2_optc);
     }
 }
@@ -8933,6 +8937,7 @@ void launch_fitq_wide_write_read_rmsnorm_ffn_pair(
                 mb, W1.N, W1.K, clamp_scale);
         }
 
+        if (c2 == 2 && af_strict()) af_strict_row_sums(pf_aq2, pf_asc2, pf_asum2, mb, W1.N, stream); // [AF:AF_STRICT_SUMS] [/AF]
         dispatch_fitq_prequant_prefill_bf16(pf_aq2, pf_asc2, pf_asum2, W2, ym, mb, false, stream, w2_optc);
     }
 }
@@ -9318,6 +9323,16 @@ void launch_moe_fitq2_latent(
             inter_i8, ws.d_inter_scale, H, L, clamp_scale);
 
         dim3 g_w2(L >> 7, max_chunks, (H >= 2048 && T <= 6) ? 2 : 1);
+        // [AF:AF_STRICT_SUMS] the same kernel writes one row per slot, the rows of a token are added in the order of the list
+        if (af_strict()) {
+            const AfStrictSlots slots = af_strict_slots(total_slots, L, stream);
+            fitq_moe_w2_a8_imma_kernel<1><<<g_w2, 256, 0, stream>>>(
+                inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks,
+                slots.id, gather_wt_scratch,
+                experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                slots.out, H, L);
+            af_strict_reduce_slots(slots, gather_idx_scratch, total_slots, TOP_K, out_accum_f32, T, L, stream);
+        } else // [/AF]
         fitq_moe_w2_a8_imma_kernel<1><<<g_w2, 256, 0, stream>>>(
             inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks,
             gather_idx_scratch, gather_wt_scratch,
@@ -9334,6 +9349,9 @@ void launch_moe_fitq2_latent(
         }();
         const bool use_k128 = env_moe_k128 && ((H & 127) == 0) && ((L & 127) == 0);
         const bool use_og   = use_k128 && env_moe_og && (o_grouped_scratch != nullptr) && (x_grouped_scratch != nullptr);
+        if (!use_og && af_strict()) { // [AF:AF_STRICT_SUMS] the paths below add experts in the order in which they finish
+            throw std::runtime_error("AF_STRICT_SUMS needs the grouped expert output of prefill (NC_FITQ2_MOE_K128 and NC_FITQ2_MOE_OGROUPED at their defaults)");
+        } // [/AF]
 
         if (use_k128) {
             ensure_moe_k128_smem_attr();

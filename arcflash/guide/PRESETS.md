@@ -37,7 +37,7 @@ All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows.
 plan that a start prints adds the weights and work buffers, and one estimated row for what CUDA itself takes.
 
 A preset is a text file in `arcflash/presets`. A speed switch moves from `max.conf` to the other presets only after it has a row
-in [RESULTS.md](RESULTS.md).
+in [RESULTS.md](RESULTS.md) and the owner has said yes to it. `AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` also need the suite `paused` before that.
 
 `AF_KV_SPLIT_DECODE=0` means that tokens are written without CUDA graphs, because the graphs cannot read a split pool yet. The switches of
 `max` that act on graphs do nothing until then, and a start names them.
@@ -51,7 +51,7 @@ switches in `include/af_knobs.def`. The launcher reads the same lines and stops 
 
 | Class | Meaning |
 |---|---|
-| `SAME_BITS` | the same numbers as before, only sooner |
+| `SAME_BITS` | the same numbers as before, only sooner. `ab.py run strict` checks that bit by bit |
 | `PREFILL_NUM` | rounding differs while a prompt is read |
 | `DECODE_NUM` | rounding or draft choices differ while tokens are written |
 | `FIX` | changes results only where they were wrong |
@@ -83,6 +83,8 @@ settings in the order A, B, B, A, checks the tokens, and tells a gain from noise
 arcflash/bench/ab.py plan moe                    # what would run, and about how long
 arcflash/bench/ab.py run moe --arms n256         # stops and starts the pair as needed
 arcflash/bench/ab.py run ablation                # everything in max on, one part off at a time
+arcflash/bench/ab.py run strict                  # which SAME_BITS switches really change no bit
+arcflash/bench/ab.py sheet FOLDER...             # one row per switch: what it does, what it gains, what it risks
 ```
 
 A comparison of your own is a small file like those in `arcflash/bench/matrix`. [CLUSTER_DAY.md](CLUSTER_DAY.md) explains the result table.

@@ -48,9 +48,12 @@ std::vector<PrefixView> NemoChonkEngine::af_prefix_views(bool find_superseded) c
     return v;
 }
 
-bool NemoChonkEngine::af_make_room(int want) {
+bool NemoChonkEngine::af_make_room(int want, bool yield) {
     if (kv_pool_.free_page_count() >= want) return true;
-    const GrowthPlan plan = plan_page_growth(af_pool_view(), af_prefix_views(), want, af(AF_EVICT_POLICY) != 0);
+    GrowthPlan plan = plan_page_growth(af_pool_view(), af_prefix_views(), want, af(AF_EVICT_POLICY) != 0);
+    // [AF:SESSION_DISK] a session never waits for the disk
+    while (!plan.ok && yield && af_disk_yield()) plan = plan_page_growth(af_pool_view(), af_prefix_views(), want, af(AF_EVICT_POLICY) != 0);
+    // [/AF]
     if (!plan.ok) return false;
     for (int i : plan.evict) clear_global_prefix_entry(global_prefixes_[i]);
     return kv_pool_.free_page_count() >= want;
@@ -65,7 +68,7 @@ bool NemoChonkEngine::af_evict_one() {
 
 int NemoChonkEngine::af_prefix_target() const {
     for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
-        if (global_prefixes_[i].len <= 0) return i;
+        if (global_prefixes_[i].len <= 0 && global_prefixes_[i].af_pins == 0) return i;  // pinned: being read from disk
     }
     return pick_prefix_victim(af_pool_view(), af_prefix_views(), EvictFor::ENTRY, af(AF_EVICT_POLICY) != 0);
 }
@@ -106,8 +109,11 @@ bool NemoChonkEngine::af_admit_front(int active_sessions, int owed_pages, std::v
 
     const AdmitLimits lim = af_admit_limits(kv_pool_, weights_.rt.max_seq_len);
     size_t look = 0;  // requests that wait in front of i
+    size_t head = pending_queue_.size();
     for (size_t i = 0; i < pending_queue_.size();) {
         ConcurrentRequest& r = pending_queue_[i];
+        if (af_disk_holds(r)) { ++i; continue; }  // [AF:SESSION_DISK] its prefix comes from disk, others may start [/AF]
+        head = std::min(head, i);
         const auto at = pending_queue_.begin() + static_cast<std::ptrdiff_t>(i);
         if (r.prompt_ids.empty()) {
             std::rotate(pending_queue_.begin(), at, at + 1);
@@ -117,12 +123,13 @@ bool NemoChonkEngine::af_admit_front(int active_sessions, int owed_pages, std::v
         AdmitState st;
         st.active_sessions = active_sessions;
         st.free_pages      = kv_pool_.free_page_count();
-        st.owed_pages      = owed_pages;
+        st.owed_pages      = owed_pages + af_disk_owed(r.af_q.id);
         st.reclaimable     = active_sessions > 0 ? reclaimable_pages(af_pool_view(), af_prefix_views(false), r.af_q.match_idx) : 0;
         std::string why;
         const Admit verdict = admit_request({static_cast<int>(r.prompt_ids.size()), r.params.max_tokens - r.af_q.generated, r.af_q.match_len}, st, lim, &why);
         if (verdict == Admit::REJECT) { end(i, why); continue; }
-        if (verdict == Admit::YES) {
+        const bool in_line = af_disk_in_line(r, verdict == Admit::YES);  // [AF:SESSION_DISK] waits for the pages of its stored prefix [/AF]
+        if (verdict == Admit::YES && !in_line) {
             // One page now, for the copy of the matched prefix's last page
             PrefixCheckpoint* m = r.af_q.match_idx >= 0 ? &global_prefixes_[r.af_q.match_idx] : nullptr;
             if (m != nullptr) ++m->af_pins;
@@ -133,7 +140,7 @@ bool NemoChonkEngine::af_admit_front(int active_sessions, int owed_pages, std::v
                 return true;
             }
         }
-        const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - pending_queue_.front().af_q.since).count();
+        const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - pending_queue_[head].af_q.since).count();
         if (static_cast<int>(++look) > af(AF_ADMIT_BYPASS) || waited > 10.0) return false;
         ++i;
     }
@@ -167,7 +174,7 @@ bool NemoChonkEngine::af_drain(double seconds) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
     int idle = 0;  // the scheduler counts a session a moment after it has taken it from the queue
     while (idle < 3) {
-        idle = (active_sessions_ == 0 && pending_requests_ == 0) ? idle + 1 : 0;
+        idle = (active_sessions_ == 0 && pending_requests_ == 0 && !af_disk_busy()) ? idle + 1 : 0;
         if (std::chrono::steady_clock::now() > end) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
