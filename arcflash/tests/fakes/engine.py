@@ -95,7 +95,8 @@ class Disk:
                 os.makedirs(os.path.join(d, s), exist_ok=True)
             for f in os.listdir(os.path.join(d, "tmp")) if not self.sim.get("leftovers") else []:
                 os.unlink(os.path.join(d, "tmp", f))
-        for f in sorted(os.listdir(os.path.join(self.dirs[0], "seg"))):
+        both = [set(os.listdir(os.path.join(d, "seg"))) for d in self.dirs]
+        for f in sorted(both[0] & both[1]):         # the end of the engine can leave a file on one rank only
             name, blocks, _ = f.split(".")
             self.known[name] = int(blocks)
         self.say(f"[session] ready: {len(self.known)} checkpoints in {len(self.known)} segments at {top}")

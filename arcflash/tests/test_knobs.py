@@ -129,6 +129,7 @@ class Refusals(unittest.TestCase):
         import matrix as mx
         for path in sorted(glob.glob(os.path.join(os.path.dirname(HERE), "bench/matrix/*.json"))):
             m = mx.load(os.path.basename(path)[:-5], self.reg)
+            m.env = {k: v for k, v in m.env.items() if k not in m.missing}      # a switch that is still on another branch: the run says so and starts nothing
             for name, env in [("base", {})] + [(a.name, {**a.base_env, **a.env}) for a in m.arms]:
                 with self.subTest(m.name + " " + name):
                     p = self.plan({"AF_PROFILE": m.profile, **m.env, **env})

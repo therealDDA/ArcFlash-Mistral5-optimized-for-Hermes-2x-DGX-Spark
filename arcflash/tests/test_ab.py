@@ -356,6 +356,12 @@ class FakePair(ab.Pair):
                 return ["0 running 0", "1 running 0"]
             return ["0 exited 75 (it lost the other rank, start both again)", f"1 exited {code}"]
         if what == "kill":
+            for _ in range(200):                    # in the middle of a file, also on a busy machine: hold the engine and look
+                p.send_signal(signal.SIGSTOP)
+                if any(x.split()[4] != "0" for x in self.files("list", f"{self.top}/sessions-check")):
+                    break
+                p.send_signal(signal.SIGCONT)
+                time.sleep(0.01)
             FakePair.kill()
         if what == "said":
             with contextlib.suppress(OSError):

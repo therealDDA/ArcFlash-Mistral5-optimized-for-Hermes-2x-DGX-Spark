@@ -76,7 +76,8 @@ class Scripts(unittest.TestCase):
     def test_a_running_benchmark_is_recognized(self):
         pattern = re.search(r"pgrep -f " + QUOTED + r" >/dev/null 2>&1; then af_check \"\$sw_busy_level\"", read(f"{ROOT}/swap.sh")).group(1)
         for want, line in ((True, "python3 arcflash/bench/ab.py run moe"), (True, "python3 ab.py run moe"), (True, "/usr/bin/python3.12 -u /x/arcflash/bench/ab.py solo max"),
-                           (True, "python3 arcflash/bench/ab.py --results /x run --resume /y"), (False, "python3 arcflash/bench/ab.py report /x"),
+                           (True, "python3 arcflash/bench/ab.py --results /x run --resume /y"), (True, "python3 arcflash/bench/ab.py stop turbo"),
+                           (False, "python3 arcflash/bench/ab.py report /x"), (False, "python3 arcflash/bench/ab.py sheet /x"),
                            (False, "vim arcflash/bench/ab.py"), (False, "python3 arcflash/bench/lab.py run"), (False, "python3 arcflash/bench/ab.py plan moe")):
             with self.subTest(line):
                 r = subprocess.run(["grep", "-qE", "--", pattern], input=line, text=True)
