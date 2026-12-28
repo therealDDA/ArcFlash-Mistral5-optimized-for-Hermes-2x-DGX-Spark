@@ -124,7 +124,9 @@ public:
     // ---- debug modes, after plan() + bind() or track() + analyse() ----
     // Registered bytes that no phase needs any more when `ph` starts: poison them. Overlap with a live buffer is left out.
     std::vector<AfRange> dead_ranges(AfPhase ph) const;
+    std::vector<AfRange> idle_ranges(AfPhase ph) const; // the part of dead_ranges() outside every buffer (and guard) in use during `ph`
     std::vector<AfRange> guards(AfPhase ph) const;      // guard bytes behind the buffers in use during `ph`
+    bool boundary(AfPhase ph) const { return prob_.stages[static_cast<size_t>(stage_of(ph))].boundary; }  // other commands run here
     bool follows(AfPhase from, AfPhase to) const;       // may `to` come directly after `from`?
 
     // Problem for the static table with the registered sizes.

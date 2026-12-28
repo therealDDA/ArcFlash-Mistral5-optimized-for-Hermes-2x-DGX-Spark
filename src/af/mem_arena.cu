@@ -5,13 +5,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
 namespace nc {
 namespace {
 
-constexpr int DBG_POISON = 1, DBG_CANARY = 2;
+constexpr int DBG_POISON = 1, DBG_CANARY = 2, DBG_WATCH = 4;
 constexpr int POISON_BYTE = 0xFF;  // NaN as BF16 and f32, -1 as an index
 constexpr int GUARD_BYTE  = 0xA5;
 
@@ -98,7 +99,7 @@ bool NemoChonkEngine::af_arena_begin() {
         std::printf("[af-arena] Off on rank %d, separate scratch buffers as upstream: %s.\n", tp_.rank(), why.c_str());
         return false;
     }
-    af_dbg_ = (poison ? DBG_POISON : 0) | (canary && mode != 0 ? DBG_CANARY : 0);
+    af_dbg_ = (poison ? DBG_POISON : 0) | (canary && mode != 0 ? DBG_CANARY : 0) | (af(AF_SCRATCH_POISON) == 2 ? DBG_WATCH : 0);
     if (canary && mode == 0) std::printf("[af-arena] AF_SCRATCH_CANARY needs AF_SCRATCH_ARENA, ignored.\n");
     af_sa_on_ = mode != 0;
     const bool     vision = af(AF_VISION_ARENA_ALIAS) != 0 && af_vision_work_bytes() != 0;
@@ -193,6 +194,24 @@ void NemoChonkEngine::af_phase_enter(AfPhase ph, int rows) {
                 if (bad != seen.end()) {
                     arena_fatal(std::string("write past the end of ") + af_arena_buf(g.item).name + " in phase " + from + ", " +
                                 std::to_string(bad - seen.begin()) + " bytes behind it (chunk of " + std::to_string(rows) + " rows)");
+                }
+            }
+        }
+        // The poison of the phase before must still lie in every buffer that it does not use according to the table
+        if ((af_dbg_ & DBG_WATCH) && !af_sa_.boundary(static_cast<AfPhase>(prev))) {
+            std::vector<uint8_t> seen(4u << 20);
+            for (const AfRange& g : af_sa_.idle_ranges(static_cast<AfPhase>(prev))) {
+                for (uint64_t at = 0; at < g.n; at += seen.size()) {
+                    const size_t n = static_cast<size_t>(std::min<uint64_t>(seen.size(), g.n - at));
+                    NC_CUDA_CHECK(cudaMemcpy(seen.data(), g.p + at, n, cudaMemcpyDeviceToHost));
+                    if (seen[0] == POISON_BYTE && std::memcmp(seen.data(), seen.data() + 1, n - 1) == 0) continue;
+                    const uint8_t* x = g.p + at + (std::find_if(seen.begin(), seen.end(), [](uint8_t v) { return v != POISON_BYTE; }) - seen.begin());
+                    std::string who;
+                    for (int i = 0; i < AF_BUF_COUNT; ++i) {
+                        const uint8_t* p = static_cast<const uint8_t*>(af_sa_.ptr(static_cast<AfBuf>(i)));
+                        if (p != nullptr && x >= p && x < p + af_sa_.bytes(static_cast<AfBuf>(i))) who += std::string(" ") + af_arena_buf(i).name + "+" + std::to_string(x - p);
+                    }
+                    arena_fatal(std::string("phase ") + from + " wrote to a buffer that the table does not list there (chunk of " + std::to_string(rows) + " rows):" + who);
                 }
             }
         }

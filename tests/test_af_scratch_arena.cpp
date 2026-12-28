@@ -314,20 +314,23 @@ int main(int argc, char** argv) {
             const AfPhase phase = static_cast<AfPhase>(ph);
             if (a.stage_of(phase) < 0) continue;
             const uint64_t live = a.result().live_in[a.stage_of(phase)], used = a.result().occupied[a.stage_of(phase)];
-            const auto dead = a.dead_ranges(phase);
+            const auto dead = a.dead_ranges(phase), idle = a.idle_ranges(phase);
             auto in = [](const uint8_t* x, const uint8_t* p, uint64_t n) { return x >= p && x < p + n; };
             for (size_t k = 0; k < dead.size(); ++k) CHECK(dead[k].n > 0 && (k == 0 || dead[k].p >= dead[k - 1].p + dead[k - 1].n));
             for (int t = 0; t < 4000; ++t) {
                 const uint8_t* x = base + (uint64_t(rng()) % (900ULL << 20));
-                bool reg = !separate && in(x, base, a.total()), keep = false, is_dead = false;
+                bool reg = !separate && in(x, base, a.total()), keep = false, is_dead = false, busy = false, is_idle = false;
                 for (int i = 0; i < AF_BUF_COUNT; ++i) {
                     const auto b = static_cast<AfBuf>(i);
+                    if (a.active(b) && ((used >> a.item_of(b)) & 1)) busy |= in(x, static_cast<uint8_t*>(a.ptr(b)), a.bytes(b) + a.guard());
                     if (!a.active(b) || !in(x, static_cast<uint8_t*>(a.ptr(b)), a.bytes(b))) continue;
                     reg = true;
                     keep |= (live >> a.item_of(b)) & 1;
                 }
                 for (const auto& r : dead) is_dead |= in(x, r.p, r.n);
                 CHECK(is_dead == (reg && !keep));
+                for (const auto& r : idle) is_idle |= in(x, r.p, r.n);
+                CHECK(is_idle == (is_dead && !busy));
             }
             const auto g = a.guards(phase);
             CHECK(static_cast<int>(g.size()) == (separate ? 0 : __builtin_popcountll(used)));
