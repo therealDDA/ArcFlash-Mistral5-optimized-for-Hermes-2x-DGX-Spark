@@ -5,6 +5,7 @@
   "AF_AR_TRAIN": "Reading: the two machines exchange results in small pieces, so the next step starts sooner.",
   "AF_BALANCED_CHUNKS": "Reading: cuts a prompt into equal pieces instead of full ones and a tiny last one.",
   "AF_COW_STRICT": "Correction: a stored beginning can no longer be changed by the reply that made it.",
+  "AF_CYCLE_TRACE": "Test tool: records where the time of each writing step goes. Not for daily use.",
   "AF_DRAFT_CAL_ALL": "Writing: better tuned guesses of the next words, for one client as well as for many.",
   "AF_DSA_AG_PACK": "Reading past 64K: sends the exchanged positions in fewer bits.",
   "AF_DSA_AG_STREAM": "Reading past 64K: exchanges positions while the next ones are computed.",

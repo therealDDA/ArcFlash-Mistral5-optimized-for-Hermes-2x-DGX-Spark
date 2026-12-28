@@ -344,7 +344,8 @@ class Engine:
             add = sum(v for k, v in SIM.get("nll", {}).items() if self.on(k))
             add += SIM.get("paused", {}).get("nll", 0) if r.get("paused") else 0
             if x := SIM.get("noise") if SIM.get("restless") or not self.on("AF_STRICT_SUMS") else 0:
-                add += x * (1 + time.time_ns() % 97)
+                self.drawn = (getattr(self, "drawn", 0) + 1 + time.time_ns() % 96) % 97      # never the same twice in a row
+                add += x * (1 + self.drawn)
             add += SIM.get("by_start", 0) * self.born
             nll = [round((i * 7919 % 1000) / 250 + add, 9) for i in range(len(d["ids"]) - 1)]
             return {"ok": True, **({} if SIM.get("rounded") else {"digits": 9}), "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": self.first_choices(d["ids"])}
