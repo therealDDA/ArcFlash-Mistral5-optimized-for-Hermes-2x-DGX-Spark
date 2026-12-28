@@ -165,7 +165,7 @@ sw_check_all() {
       af_check FAIL boot "arcflash-m5.service is enabled or active, so both models would start at boot. First: systemctl $v disable --now arcflash-m5"
     fi
   done
-  if pgrep -f "arcflash/bench/ab.py (run|solo)" >/dev/null 2>&1; then af_check "$sw_busy_level" busy "arcflash/bench/ab.py is running"; fi
+  if pgrep -f 'python[^ ]*( -[^ ]+)* ([^ ]*/)?ab\.py (.* )?(run|solo)( |$)' >/dev/null 2>&1; then af_check "$sw_busy_level" busy "arcflash/bench/ab.py is running"; fi
   if why="$(sw_leave)"; then af_check "$sw_busy_level" busy "$why"
   elif [[ "$sw_from" == other && -z "$AF_OTHER_BUSY" ]]; then
     af_check WARN busy "AF_OTHER_BUSY is not set, so a benchmark on $AF_OTHER_NAME is only noticed by its requests"

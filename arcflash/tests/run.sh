@@ -17,6 +17,7 @@ for f in "${files[@]}"; do
   if [[ "$f" == test_launcher.py || "$f" == test_swap.py ]] && python3 -c 'import pytest' 2>/dev/null; then
     # Slow because of many processes: split over four workers.
     names="$(python3 -m pytest -p no:cacheprovider --collect-only -q "$f" 2>/dev/null | grep '::')"
+    if [[ -z "$names" ]]; then echo "no tests found in $f"; fail=1; continue; fi
     printf '%s\n' "$names" | xargs -P "${TEST_JOBS:-4}" -n 4 python3 -m pytest -p no:cacheprovider -q || fail=1
   else
     python3 -m unittest -q "${f%.py}" || fail=1
