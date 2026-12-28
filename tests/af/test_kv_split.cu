@@ -1,6 +1,6 @@
-// AF_KV_SPLIT=2 on two emulated ranks (query parallel decode: test_kv_split_decode.cu), against an unsplit copy of the same sequences. Runs the real engine members, page pool,
-// worker loop and RDMA mesh; only the model around them is small. Every rank is a process of its own, as in production: some kernel
-// files keep their scratch buffers in static variables.
+// AF_KV_SPLIT=2 on two emulated ranks, against an unsplit copy of the same sequences. Runs the real engine members, page pool, worker
+// loop and RDMA mesh; only the model around them is small. Every rank is a process of its own, as in production: some kernel files keep
+// their scratch buffers in static variables. Decode without a copy of the history: test_kv_split_decode.cu.
 //
 //   tools/gpuemu/run.sh -t tests/af/test_kv_split.cu [-- view fuzz attention refuse]
 //
