@@ -100,8 +100,11 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     s.vision_rank   = nc_env_on("NC_FITQ2_TP2_VISION_RANK1", true) ? 1 : 0;
     s.vis_compact   = af(AF_VISION_COMPACT) != 0;
     s.vis_alias     = s.arena != 0 && af(AF_VISION_ARENA_ALIAS) != 0;
-    s.vis_streamed  = af_str(AF_VISION_RESIDENCY) != "resident" && af(AF_VISION_STATUS) != 0;
+    const std::string& residency = af_str(AF_VISION_RESIDENCY);  // the loader keeps the tower in memory for any other word
+    s.vis_streamed  = (residency == "cached" || residency == "stream") && af(AF_VISION_STATUS) != 0;
     s.debt_mib      = af(AF_MEM_DEBT_MIB);
+    if (!af_arena_rows_ok(s.max_batch)) { s.arena = 0; s.canary = false; }
+    if (s.arena == 0 || s.vision_rank != 1) s.vis_alias = false;
     return s;
 }
 
