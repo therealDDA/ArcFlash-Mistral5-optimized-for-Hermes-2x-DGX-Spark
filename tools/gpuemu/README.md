@@ -38,13 +38,14 @@ run_ranks(2, [](int rank, int world, nc::RdmaMesh& mesh, cudaStream_t s) {
 });
 ```
 
-Each rank is a host thread with its own emulated GPU. `src/rdma_mesh.cpp` runs unmodified, proxy thread and start-up self tests included.
+Each rank is a host thread with its own emulated GPU. A test that needs a real process per rank, because it kills one or wants the TCP
+control channel, forks before the first CUDA call: `tests/af/rdma_fault.cu` does that. `src/rdma_mesh.cpp` runs unmodified, proxy thread and start-up self tests included.
 Only libibverbs underneath is replaced: writes are bounds checked against the registered regions, ordering holds within a queue pair and
 not between queue pairs, payloads are read when the write is delivered, and send slots return only through polled completions. Host tests
 of an engine helper without a kernel do not need the emulator.
 
 A new kernel should pass, in this order: the default run, `EMU_LOCKSTEP=off`, `EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand` with a few seeds, `EMU_STREAMS=lazy`
-and `rand` plus `EMU_ORDER=1` if it touches streams or events, `EMU_WIRE_US=200` if it communicates, and once each with `EMU_RACE=2` and `EMU_TRACK_INIT=1`.
+`rand` and `EMU_ORDER=1` if it touches streams or events, `EMU_WIRE_US=200` if it communicates, and once each with `EMU_RACE=2` and `EMU_TRACK_INIT=1`.
 
 ## Options
 
@@ -70,6 +71,8 @@ and `rand` plus `EMU_ORDER=1` if it touches streams or events, `EMU_WIRE_US=200`
 | `EMU_ORDER_TRACE` | | file that receives one JSON line per operation: stream, kernel, waits, ranges read and written (needs `EMU_ORDER`) |
 | `EMU_HANG_SEC` | 120 | report a hang, with the position of each waiting thread, after this time without progress |
 | `EMU_WIRE_US`, `EMU_HCAS` | 0, 2 | random delay per RDMA write in microseconds, number of rails |
+| `EMU_RETRY_MS` | 600 | time until a write to a dead peer, queue pair or link completes with "transport retry counter exceeded". The queue pair is then in the error state and flushes everything else, as on hardware |
+| `EMU_RDMA_FAULT` | | faults in the RDMA writes of this process: `drop@S[/R]`, `delay@S=MS`, `err@S[/R]`, `cut@S[=MS]`, comma separated. `S` is the sequence number of the collective, `R` the rail, `r<N>:` in front limits one to emulated device N. See the head of `emu_verbs.cpp`; `gpuemu_rdma_fault(spec)` adds more at run time |
 | `EMU_DEVICES`, `EMU_MEM_GB` | 1, 119.7 | what the program sees (`run_ranks` raises the device count itself) |
 | `EMU_ATS` | 0 | 1: kernels may dereference plain host pointers, as on GB10. Such accesses are not bounds checked |
 | `EMU_JIT_JOBS` | 4 (`run.sh`: 2) | parallel kernel compilations |
@@ -138,6 +141,31 @@ memory (lanes with the lowest program counter go first, all loads of one instruc
 around `cp.async`. `off` is strict PTX: a kernel that passes in this mode does not rely on lockstep at all. Test new kernels with `off` too, and
 add the missing `__syncwarp()` if they fail there.
 
+Upstream kernels known to need lockstep, found by running `tests/test_kernels.cu` with `off`:
+
+| Kernel | Pattern |
+|---|---|
+| `fitq_a8_imma_prefill_kernel`, `fitq_a8_imma_prefill_relu2_a8_kernel`, `fitq_moe_w1_a8_imma_prefill_k128_kernel` | `cp.async` is issued into the buffer the warp has just read, no `__syncwarp()` in between |
+| `dsa_prefill_dense_radix_reg_kernel` | a shared counter is read by all lanes and then overwritten by one of them |
+
+### Known failure
+
+`round5_kernels` fails in its last check with the default options. The same check, copied into a small program, passes with `EMU_WARPS=fair` and
+with `EMU_THREAD_ORDER=rev`. The kernel is wrong, not the emulator:
+`pca_finalize_sparse_draft_kernel` uses `s_dval[0]` first for the sum Z, which all threads read after a barrier, and then for the best key of
+warp 0, without a barrier in between. When warp 0 is far ahead, the other warps normalise with the wrong number. `EMU_RACE=1` names both
+instructions. On the GPU warp 0 has to finish its random race first, so a collision is unlikely, but nothing excludes it. A barrier before the
+second use, or a separate array for the keys, should fix it.
+
+### Coverage so far
+
+51 of the 57 suites have passed with `--no-bench`, all `fitq2_*` ones among them. Four of them (`layer_pattern`, `wide_residual`, `round6_dsa_prefill`,
+`round6_long_decode`) were not repeated after the last changes to the emulator. All `fitq2_*` suites, `gdp_rank3`, `relu2_and_router`,
+`round7_paged_kv_and_16lane`, `round10_dsa_shared_prefix`, `flash_p6_dsa_8h_dev` and `flash_r5_seq_prefill_parity` also ran with `EMU_RACE=1` without a warning. Not finished, because the shared machine was too slow for them: `p01_p02_block_verify_and_pca`,
+`round2_decode_and_smqa`, `round3_prefill_and_decode` (12000 to 20000 Monte Carlo launches each), `round4_gdp_and_moe`, `flash_r2_prefill_kernels`.
+Every check they reached passed. Of the hostile modes, only `EMU_LOCKSTEP=off` and `EMU_RACE=1` have been run over whole suites. `EMU_CTA_ORDER`,
+`EMU_THREAD_ORDER`, `EMU_TRACK_INIT`, `EMU_STREAMS` other than `eager` and `EMU_WIRE_US` have only been used on small programs or not at all.
+
 ## Limits of fidelity
 
 - `rcp`, `sqrt`, `rsqrt`, `div`, `ex2`, `lg2`, `sin`, `cos`, `tanh` return correctly rounded or libm values. The hardware `.approx` forms are
@@ -155,4 +183,4 @@ add the missing `__syncwarp()` if they fail there.
 - Caches, cache hints, prefetch, persisting L2 and priorities have no effect.
 - Not supported (hard error): `.func` definitions (inline them), textures and surfaces, dynamic allocation in kernels, add with carry,
   `cudaDeviceGetAttribute` values other than those in `emu_cuda.cpp`, RDMA operations other than write, verbs parent domains (the mesh falls back
-  to a normal protection domain). Several processes as ranks go through `process_vm_writev`; that path has not been tested.
+  to a normal protection domain). Ranks that are separate processes write into each other with `process_vm_writev`.
