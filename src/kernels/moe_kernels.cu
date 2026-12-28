@@ -255,9 +255,14 @@ __global__ void sigmoid_bias_topk_kernel(
                     bi = s_best_idx[w];
                 }
             }
-            s_ids[k] = bi;
-            s_wts[k] = s_scores[bi];
-            s_keys[bi] = -FLT_MAX; // Mask out for next iteration
+            if (bi < 0 || bi >= num_experts) {
+                s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0;
+                s_wts[k] = 0.0f;
+            } else {
+                s_ids[k] = bi;
+                s_wts[k] = isfinite(s_scores[bi]) ? s_scores[bi] : 0.0f;
+                s_keys[bi] = -FLT_MAX; // Mask out for next iteration
+            }
         }
         __syncthreads();
     }
@@ -290,14 +295,14 @@ __global__ void moe_mxfp4_w1_clamped_relu2_kernel(
     const uint8_t* __restrict__ w1_data,        // [E, 4096, 384]
     const uint8_t* __restrict__ w1_scale,       // [E, 4096, 24]
     __nv_bfloat16* __restrict__ inter_out,      // [T * 10, 4096]
-    int T, int top_k, int hidden_dim, int latent_dim,
+    int T, int top_k, int num_experts, int hidden_dim, int latent_dim,
     float clamp_scale, float inv_clamp_scale,
     uint8_t* __restrict__ act_mask_u8 = nullptr) // optional [T * 10, hidden_dim / 8] (exclusive byte per CTA!)
 {
     int slot = blockIdx.y; // 0 .. T*top_k - 1
     int t = slot / top_k;
     int expert_id = topk_ids[slot];
-    if (expert_id < 0) return;
+    if (expert_id < 0 || expert_id >= num_experts) return;
 
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -368,12 +373,12 @@ __global__ void moe_mxfp4_w2_accum_kernel(
     const uint8_t* __restrict__ w2_data,        // [E, 768, 2048]
     const uint8_t* __restrict__ w2_scale,       // [E, 768, 128]
     float* __restrict__ out_accum_f32,          // [T, 768] (zero-initialized)
-    int T, int top_k, int hidden_dim, int latent_dim)
+    int T, int top_k, int num_experts, int hidden_dim, int latent_dim)
 {
     int slot = blockIdx.y; // 0 .. T*top_k - 1
     int t = slot / top_k;
     int expert_id = topk_ids[slot];
-    if (expert_id < 0) return;
+    if (expert_id < 0 || expert_id >= num_experts) return;
 
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -784,7 +789,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp4_w1_clamped_relu2_flash1536_k
     const uint8_t* __restrict__ w1_data,          // [E, hidden_dim, 768]
     const uint8_t* __restrict__ w1_scale,         // [E, hidden_dim, 48]
     __nv_bfloat16* __restrict__ inter_out,        // [T * 10, hidden_dim]
-    int top_k, int hidden_dim,
+    int top_k, int num_experts, int hidden_dim,
     float clamp_scale, float inv_clamp_scale,
     uint32_t* __restrict__ act_mask)              // nullable [T * 10, hidden_dim / 32]
 {
@@ -794,7 +799,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp4_w1_clamped_relu2_flash1536_k
     int slot = blockIdx.y;
     int t = slot / top_k;
     int expert_id = topk_ids[slot];
-    if (expert_id < 0) return;
+    if (expert_id < 0 || expert_id >= num_experts) return;
 
     int hw = threadIdx.x >> 4; // 0..15 half-warps
     int hl = threadIdx.x & 15; // 0..15 lanes/half-warp
@@ -3149,11 +3154,11 @@ __global__ void moe_w2_kmajor_sparse_t1_kernel(
     const float* __restrict__ topk_weights,       // [T, 10]
     const W2StripeK32* __restrict__ w2_kmajor,    // [E, 128, 3]
     float* __restrict__ out_accum_f32,            // [T, 768]
-    int top_k, int hidden_dim, int latent_dim, int split_k)
+    int top_k, int num_experts, int hidden_dim, int latent_dim, int split_k)
 {
     int slot      = blockIdx.y;
     int expert_id = topk_ids[slot];
-    if (expert_id < 0) return;
+    if (expert_id < 0 || expert_id >= num_experts) return;
 
     int num_stripes = latent_dim >> 8; // 3
     int sp          = blockIdx.x / num_stripes;
@@ -5526,13 +5531,13 @@ void launch_moe_mxfp4_latent(
         dim3 grid_w1(experts.hidden_dim >> 5, total_slots);
         moe_mxfp4_w1_clamped_relu2_flash1536_kernel<<<grid_w1, 256, 0, stream>>>(
             x_latent, topk_ids, experts.w1_data, experts.w1_scale, inter_scratch,
-            TOP_K, experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask_t1);
+            TOP_K, experts.num_experts, experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask_t1);
     } else {
         constexpr int WARPS_W1 = 8; // 8 output rows per block -> 512 blocks along N=4096
         dim3 grid_w1((experts.hidden_dim + WARPS_W1 - 1) / WARPS_W1, total_slots);
         moe_mxfp4_w1_clamped_relu2_kernel<<<grid_w1, WARPS_W1 * 32, 0, stream>>>(
             x_latent, topk_ids, experts.w1_data, experts.w1_scale, inter_scratch,
-            T, TOP_K, experts.hidden_dim, experts.latent_dim, clamp_scale, 1.0f / clamp_scale,
+            T, TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim, clamp_scale, 1.0f / clamp_scale,
             act_mask_t1_u8);
     }
 
@@ -5544,14 +5549,14 @@ void launch_moe_mxfp4_latent(
             const AfStrictSlots slots = af_strict_slots(total_slots, experts.latent_dim, stream);
             moe_w2_kmajor_sparse_t1_kernel<256><<<dim3(num_stripes * 2, total_slots), 256, 0, stream>>>(
                 inter_scratch, act_mask_t1, topk_ids, topk_weights, experts.w2_kmajor, slots.out,
-                1, experts.hidden_dim, experts.latent_dim, 2);
+                1, experts.num_experts, experts.hidden_dim, experts.latent_dim, 2);
             af_strict_reduce_slots(slots, nullptr, total_slots, TOP_K, out_accum_f32, T, experts.latent_dim, stream);
         } else { // [/AF]
         dim3 grid_w2(num_stripes * split_k, total_slots);
         moe_w2_kmajor_sparse_t1_kernel<256><<<grid_w2, 256, 0, stream>>>(
             inter_scratch, act_mask_t1, topk_ids, topk_weights,
             experts.w2_kmajor, out_accum_f32,
-            TOP_K, experts.hidden_dim, experts.latent_dim, split_k);
+            TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim, split_k);
         } // [AF:AF_STRICT_SUMS] [/AF]
     } else {
         if (af_strict()) throw std::runtime_error(AF_STRICT_NO_KMAJOR); // [AF:AF_STRICT_SUMS] [/AF]
@@ -5559,7 +5564,7 @@ void launch_moe_mxfp4_latent(
         dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
         moe_mxfp4_w2_accum_kernel<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
             inter_scratch, topk_ids, topk_weights, experts.w2_data, experts.w2_scale,
-            out_accum_f32, T, TOP_K, experts.hidden_dim, experts.latent_dim);
+            out_accum_f32, T, TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim);
     }
 
     int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;

@@ -3497,7 +3497,13 @@ __global__ void dist_pca_draft_finalize_kernel(
     int32_t raw_cnt = arena_counts[eff_slot];
     if (raw_cnt > SPARSE_DRAFT_MAX_K) raw_cnt = SPARSE_DRAFT_MAX_K;
     if (raw_cnt <= 0) {
-        if (tid == 0) d_verify_window[d.out_win_idx] = 0;
+        if (tid == 0) {
+            d_verify_window[d.out_win_idx] = 0;
+            if (out_stats != nullptr && is_stoch) {
+                DraftRowStats z{};
+                out_stats[d.prop_slot] = z;
+            }
+        }
         return;
     }
 
