@@ -14,6 +14,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools", "tinymodel"))
 sys.path.insert(0, os.path.join(ROOT, "arcflash", "lib"))
+import af_config
 import e2e
 import op_ring
 from make_tiny import lm_head
@@ -188,7 +189,9 @@ def main():
     print("knobs")
     check("unknown knob", "not a knob" in line(r, {"af": "knobs", "set": {"AF_NOPE": 1}})["error"])
     check("knob that needs a restart", "restart" in line(r, {"af": "knobs", "set": {"AF_HEALTH": 1, "AF_SCORE": 0}})["error"])
-    fast = "AF_MOE_EPI_FAST" if "AF_MOE_EPI_FAST" in open(os.path.join(ROOT, "include", "af_knobs.def")).read() else "AF_HEALTH"
+    # One that changes what decoding does, if this tree has it as a knob of this class. AF_HEALTH is on already, so it goes off
+    reg = af_config.load_registry(os.path.join(ROOT, "include", "af_knobs.def"))
+    fast = next((n for n in ("AF_MTP_CATCHUP_NOBCAST", "AF_GDP_PIPE2") if n in reg and (reg[n].klass, reg[n].numerics) == ("RUNTIME", "SAME_BITS")), "AF_HEALTH")
     val = 1 if fast != "AF_HEALTH" else 0
     k = line(r, {"af": "knobs", "set": {fast: val}})
     check("change", k["ok"] and k["epoch"] == 1 and k["digest"] != h0["af_digest"], k)
