@@ -239,11 +239,11 @@ answers correctly. **No-go** means: do not leave it running unattended.
 ### 10. Decide
 
 The owner decides what serves tonight, and decides on **every knob on its own**. Steps 6 and 7 look at the whole set, so they do not replace that. One knob at
-a time against `sprint` takes about 18 hours in all, which is two or three nights:
+a time against `sprint` takes about 19 hours in all, which is two or three nights:
 
 | Matrix | `kv` | `moe` | `trunk` | `seq` | `decode` | `sessions` | `mem` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Hours | 2.7 | 2.1 | 1.9 | 2.2 | 5.5 | 1.6 | 2.4 |
+| Hours | 2.7 | 2.1 | 1.9 | 2.4 | 5.5 | 1.6 | 2.4 |
 
 ```bash
 $AB run moe                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
