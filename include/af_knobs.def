@@ -22,6 +22,9 @@
 // --- foundation ---
 AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differs from its off value at startup")
 
+// --- guards added at the merge ---
+AF_KNOB(AF_FFN_ROWS_FIX, BOOT, FIX, 0, 1, 0, 1, "TP=2: room for every row of a chunk in the FFN scratch when a setting or the model leaves the pipelined prefill path (upstream: 1024 and 512 rows, written beyond)")
+
 // --- decode ---
 AF_KNOB(AF_TP2_RECV_SPIN, BOOT, SAME_BITS, 0, 0, 0, 1, "TP=2: the worker spins on the command socket instead of sleeping (falls back to blocking after 200 ms)")
 AF_KNOB(AF_PAIR_CAP_FIX, BOOT, FIX, 0, 1, 0, 1, "TP=2: room for 32768 target logits in the distributed verifier instead of 16384 (dropped ones used stale values)")
@@ -110,7 +113,7 @@ AF_KNOB(AF_PREFILL_ORDER, RUNTIME, SAME_BITS, 0, 0, 0, 1, "pick the prompt with 
 AF_KNOB(AF_CANCEL_PROBE, RUNTIME, FIX, 0, 1, 0, 1, "stop prefilling for a client that has left and keep the finished part as a prefix")
 AF_KNOB(AF_PARK, RUNTIME, SAME_BITS, 0, 0, 0, 1, "requeue the newest reply instead of ending it when the KV pool runs out")
 AF_KNOB(AF_GRACEFUL_STOP, BOOT, FIX, 0, 1, 0, 1, "end sessions, publish prefixes and stop rank 1 on SIGTERM")
-AF_KNOB(AF_STOP_SEC, BOOT, SAME_BITS, 0, 25, 0, 3600, "seconds after SIGTERM until the process ends in any case, for example because rank 1 is gone (0 = wait for ever)")
+AF_KNOB(AF_STOP_SEC, BOOT, FIX, 0, 25, 0, 3600, "seconds after SIGTERM until the process ends in any case, for example because rank 1 is gone (0 = wait for ever)")
 AF_KNOB(AF_LINE_READER, RUNTIME, FIX, 0, 1, 0, 1, "read daemon requests in linear time")
 AF_KNOB(AF_MULTI_K4_ROWFIX, GRAPH, FIX, 0, 1, 0, 1, "capture the fused 2 to 4 lane graph with five rows per lane when a lane may draft four tokens")
 AF_KNOB(AF_THINK_COMMIT_FIX, RUNTIME, FIX, 0, 1, 0, 1, "commit only the emitted drafts when the thinking budget closes a reply's reasoning")

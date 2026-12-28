@@ -525,7 +525,11 @@ void NemoChonkEngine::allocate_scratchpads() {
         const size_t gdp_db_full = static_cast<size_t>(cfg.gdp_n_v_heads) * static_cast<size_t>(1 + cfg.gdp_num_householder);
         scratch_.gdp_dec_beta_owned     = static_cast<__nv_bfloat16*>(alloc(max_owned * gdp_db_full * 2));
     }
-    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0);
+    // [AF:FFN_ROWS_FIX] The short buffers are enough only on the pipelined path. The other paths write one row per token of the chunk.
+    const std::string af_slow_ffn = af(AF_FFN_ROWS_FIX) ? af_arena_refusal() : std::string();
+    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0) && af_slow_ffn.empty();
+    if (tp == 2 && !af_slow_ffn.empty() && B > 1024) std::printf("[af] FFN scratch holds all %d rows of a chunk: %s\n", B, af_slow_ffn.c_str());
+    // [/AF]
     // p2b_base_ok requires T >= 1024 on TP=2 (2 * 512 rows/pair); T in [513, 1023] falls back to scratch_.normed_ffn!
     // Allocate 1024 rows (11.0 MiB, +5.5 MiB vs 512) — fits all T < 1024 safely with zero overflow.
     const int tp2_normed_ffn_rows = tp2_wide_cap ? std::min(B, 1024) : B;
