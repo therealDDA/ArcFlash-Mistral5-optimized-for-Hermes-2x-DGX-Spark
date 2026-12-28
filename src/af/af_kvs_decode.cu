@@ -556,6 +556,7 @@ __global__ void __launch_bounds__(256) af_kvs_merge_kernel(
 
 template <int NS>
 void launch_states_and_merge(const RdmaDevChannel& ch, const KvsDecode& q, __nv_bfloat16* out, int R, uint32_t tag, uint32_t* h_err, cudaStream_t stream) {
+    RdmaUse use(ch, "split KV partial attention", stream);
     af_kvs_post_states_kernel<NS><<<R, 256, 0, stream>>>(ch, q.rows, q.o_part, q.m_part, q.l_part, R, tag);
     af_kvs_merge_kernel<NS><<<R, 256, 0, stream>>>(ch, q.rows, q.o_part, q.m_part, q.l_part, out, R, tag, h_err);
 }
@@ -637,13 +638,15 @@ bool NemoChonkEngine::kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int 
     // Everything before this point ran next to the exchange that the caller may have left open. The remaining writers run behind the
     // flight of message 1.
     kvs_wait_open_collective();
-    RdmaUse use(ch, "split KV decode", st);   // both messages, main_stream_ has the channel until the merge is done
-    const uint32_t tag = kvs_tag(1, layer, long_ctx);
-    af_kvs_post_queries_kernel<<<R, 256, 0, st>>>(ch, scratch_.smqa_qkv, q.rows, scratch_.idx_scores, scratch_.idx_topk, q.own_ord, R, lng, tag);
-    if (!long_ctx) launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, d_batch, num_lanes, max_rows, layer, st);
-    launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
-        scratch_.smqa_qkv, (KVS_HEADS + 2) * KVS_HEAD_DIM, KVS_HEADS * KVS_HEAD_DIM, d_batch, num_lanes, max_rows, layer, st);
-    af_kvs_select_kernel<<<R, 256, 0, st>>>(ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err);
+    {
+        const uint32_t tag = kvs_tag(1, layer, long_ctx);
+        RdmaUse use(ch, "split KV queries", st);
+        af_kvs_post_queries_kernel<<<R, 256, 0, st>>>(ch, scratch_.smqa_qkv, q.rows, scratch_.idx_scores, scratch_.idx_topk, q.own_ord, R, lng, tag);
+        if (!long_ctx) launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, d_batch, num_lanes, max_rows, layer, st);
+        launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
+            scratch_.smqa_qkv, (KVS_HEADS + 2) * KVS_HEAD_DIM, KVS_HEADS * KVS_HEAD_DIM, d_batch, num_lanes, max_rows, layer, st);
+        af_kvs_select_kernel<<<R, 256, 0, st>>>(ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err);
+    }
 
     const int ns = num_lanes == 1 ? NS_ONE_LANE : NS_LANES;
     af_kvs_attn_kernel<<<dim3(ns, R, 2), 128, 0, st>>>(
