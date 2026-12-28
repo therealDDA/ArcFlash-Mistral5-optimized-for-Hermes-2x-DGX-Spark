@@ -4,7 +4,7 @@
 //   moe [-r N] [-c N] [-t ROWS] [suite...]   -r runs the list N times with other random data, -c cases of fuzz, -t rows of skew
 //   suites: tiles full lowt nan range lmhead chase chasefull graph mix streams fuzz (default: these), skew, big, deadlock
 //
-// On a GPU: make TARGET=spark build/gpu_moe && ./build/gpu_moe, then `gpu_moe -r 200 chase streams mix` for the fences of
+// On a GPU: make TARGET=spark build/af/moe && ./build/af/moe, then `build/af/moe -r 200 chase streams mix` for the fences of
 // AF_MOE_CHASE: the emulator checks them against the memory model it implements, not against the chip.
 //
 // deadlock starts the chained launch with lag == ring on purpose and must hang on the emulator with EMU_RESIDENCY of 4 or less.
