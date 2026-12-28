@@ -782,9 +782,10 @@ void SessionTier::run_writer() {
             j = writes_.front();
             writes_.pop_front();
         }
-        if (cfg_.shape.rank == 0) do_persist(j);
-        else follow_plan(j);
-        finish(j);
+        if (cfg_.shape.rank != 0) { follow_plan(j); finish(j); continue; }
+        const TierErr err = do_persist(j);
+        finish(j);  // before the event, after which the scheduler may sleep: it has to see that there is room for the next write
+        post({err == TierErr::NONE || err == TierErr::SKIPPED ? TierEvent::STORED : TierEvent::NOT_STORED, j->id, err, nullptr});
     }
 }
 
@@ -874,7 +875,7 @@ TierErr SessionTier::make_plan(Job& j, Plan& p) {
     return TierErr::NONE;
 }
 
-void SessionTier::do_persist(const JobPtr& j) {
+TierErr SessionTier::do_persist(const JobPtr& j) {
     Plan p;
     TierErr err = j->failed() ? TierErr::CANCELLED : (off_ || store_->broken()) ? TierErr::OFF : make_plan(*j, p);
     if (err != TierErr::NONE) {
@@ -946,7 +947,7 @@ void SessionTier::do_persist(const JobPtr& j) {
         quiet_until_ = Clock::now() + std::chrono::seconds(wait);
         if (!stop_ && !off_) say("a checkpoint of %d tokens was not stored (%s). Next attempt in %d s", j->len, tier_err_name(err), wait);
     }
-    post({err == TierErr::NONE || err == TierErr::SKIPPED ? TierEvent::STORED : TierEvent::NOT_STORED, j->id, err, nullptr});
+    return err;
 }
 
 void SessionTier::follow_plan(const JobPtr& j) {

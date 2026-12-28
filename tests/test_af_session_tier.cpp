@@ -73,9 +73,16 @@ public:
     struct Known { std::vector<int32_t> t; std::vector<uint64_t> seeds; uint64_t state; };
 
     Driver(TierConfig c, std::function<void(const Cmd&)> to_peer) : peer(std::move(to_peer)), entries(ENTRIES), refs(PAGES, 0), uid(PAGES, 0) {
-        me = std::make_unique<RigRank>(c, [this] { { std::lock_guard<std::mutex> lk(mu); woken = true; } cv.notify_all(); });
+        me = std::make_unique<RigRank>(c, [this] {
+            std::function<void()> f;
+            { std::lock_guard<std::mutex> lk(mu); f = on_event; }
+            if (f) f();
+            { std::lock_guard<std::mutex> lk(mu); woken = true; }
+            cv.notify_all();
+        });
         for (int i = PAGES; i-- > 0;) free_pages.push_back(static_cast<uint32_t>(i));
     }
+    ~Driver() { me.reset(); }  // its threads use what is declared below
     std::unique_ptr<RigRank> me;
     std::function<void(const Cmd&)> peer;
     std::vector<Entry> entries;
@@ -103,7 +110,9 @@ public:
             woken = false;
         }
     }
-    bool settle() { const bool ok = wait([&] { return me->tier.idle() || off; }); events(); return ok; }  // a job posts its last event before it is gone
+    // A read posts its last event before it is gone, a write after that
+    bool settle() { const bool ok = wait([&] { return (me->tier.idle() && writing.empty()) || off; }); events(); return ok; }
+    std::function<void()> on_event;  // on the thread that posts it
 
     void events() {
         for (const TierEvent& e : me->tier.poll()) {
@@ -375,6 +384,32 @@ static void basic(int world) {
     CHECK(p.d->restore(other) == -1);
     p.verify();
     CHECK(p.d->me->tier.stats().checkpoints == 4);
+}
+
+// The scheduler may look at the tier once after the last event of a write and then sleep. It has to see that the next write can begin.
+static void next_write() {
+    for (int world = 1; world <= 2; ++world) {
+        Pair p(world);
+        p.tweak = [](TierConfig& c) { c.max_writes = 1; };
+        p.start();
+        CHECK(p.d->wait_ready());
+        std::atomic<int> ends{0}, busy{0};
+        SessionTier& t = p.d->me->tier;
+        const std::function<void()> look = [&] {
+            { std::lock_guard<std::mutex> lk(t.event_mu_); if (t.events_.empty() || t.events_.back().type != TierEvent::STORED) return; }
+            ++ends;
+            if (!t.can_persist()) ++busy;
+        };
+        { std::lock_guard<std::mutex> lk(p.d->mu); p.d->on_event = look; }
+        for (int i = 0; i < 3; ++i) {
+            const int e = p.d->compute(prompt(40 + i, 100));
+            CHECK(p.d->persist(e));
+            for (int k = 0; k < 20000 && ends <= i; ++k) usleep(500);  // without looking at the events, so that the last one stays
+            CHECK(p.d->settle());
+        }
+        p.verify();
+        CHECK(ends == 3 && busy == 0, "%d of %d writes ended without room for the next one", busy.load(), ends.load());
+    }
 }
 
 // Rank 1 copies late: the pages belong to the job until both ranks are through with them
@@ -1144,6 +1179,7 @@ int main(int argc, char** argv) {
     part("kill", [&] { kill_everywhere(scale > 1 ? 1 : 5); });  // first, because it forks
     part("one rank", [] { basic(1); });
     part("two ranks", [] { basic(2); });
+    part("next write", next_write);
     part("late rank", late_rank);
     part("recomputed", recomputed);
     part("long session", [] { one_long_session(20, 600000); one_long_session(10, 300000); });  // the second one has room for one turn
