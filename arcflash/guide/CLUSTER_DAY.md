@@ -323,7 +323,7 @@ a time against `sprint` takes about 20 hours in all, which is two or three night
 
 | Matrix | `kv` | `moe` | `trunk` | `seq` | `decode` | `sessions` | `mem` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Hours | 2.7 | 2.3 | 2.0 | 2.4 | 5.9 | 2.0 | 2.4 |
+| Hours | 3.2 | 2.3 | 2.0 | 2.4 | 5.9 | 2.0 | 2.4 |
 
 ```bash
 $AB run moe                                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
