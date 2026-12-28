@@ -103,7 +103,7 @@ class Guide(unittest.TestCase):
         self.assertGreater(n, 12)
 
     def test_hours_of_the_matrices(self):
-        """The table of step 10 against the estimate, with every switch that the matrices name"""
+        """The table of step 13 against the estimate, with every switch that the matrices name"""
         reg = af_config.load_registry(KNOBS)
         text = read(f"{ROOT}/guide/CLUSTER_DAY.md")
         names, hours = (re.findall(r"[^|\s][^|]*[^|\s]", re.search(rf"^\| {t} \|(.*)\|$", text, re.M)[1]) for t in ("Matrix", "Hours"))

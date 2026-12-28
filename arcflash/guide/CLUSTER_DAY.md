@@ -53,7 +53,7 @@ Allow half a day, mostly for copying. Read the operating notes of these machines
 | # | Do | Go if |
 |---|---|---|
 | a | On the build machine: `make test-host` and `arcflash/tests/run.sh` for the exact commit | both pass |
-| b | `$AB check` | every line says `ok`, and none says `not in this engine` |
+| b | `$AB check` | every line says `ok`, and none says `not in this engine`. If only `strict` misses `AF_STRICT_SUMS`, leave out step 7 |
 | c | Build both engines, see below | two ids are written down |
 | d | `both 'df -h ~'` first, on **both** nodes, then weights and `nc_pca256.bin`, about 170 GiB each: [INSTALL.md](INSTALL.md), section 2 | 210 GiB free on both before the copy, 40 GiB after it |
 | e | `arcflash/local.sh` holds `AF_PORT=8890` | clients of the other model never meet this server |
@@ -97,21 +97,27 @@ watchdog timer), and whether the GPU clock is capped. A cap stays on during the 
 
 Set the two ids first: `U=...` (upstream) and `A=...` (this build), then `echo "AF_ENGINE=$A" >> arcflash/local.sh`.
 
-| Step | What | Time | Sum |
+The order: wrong answers before speed, and what takes the least machine time first. Each step decides whether the next one is worth its time.
+
+| Step | What it decides | Time | Sum |
 |---|---|---:|---:|
 | 0 | Stop the other model | 10 min | 0:10 |
-| 1 | Kernel tests on each node | 15 min | 0:25 |
-| 2 | Fabric and first start | 10 min | 0:35 |
-| 3 | Upstream against this build with every knob off | 35 min | 1:10 |
-| 4 | The corrections | 30 min | 1:40 |
-| 5 | Split pool with 4,194,304 tokens | 75 min | 2:55 |
-| 6 | Everything on | 50 min | 3:45 |
-| 7 | One part off at a time | 3:00 h | 6:45 |
-| 8 | Soak | 105 min | 8:30 |
-| 9 | Break it | 30 min | 9:00 |
-| 10 | Decide | | |
+| 1 | Kernel tests on each node: do the kernels compute the right numbers here? | 15 min | 0:25 |
+| 2 | Fabric and first start: does the pair run at all? | 10 min | 0:35 |
+| 3 | Mixed prompts: do requests get each other's text, in upstream's engine and in ours? | 20 min | 0:55 |
+| 4 | Upstream against this build with every knob off: did we change anything by accident? | 35 min | 1:30 |
+| 5 | The corrections: can `sprint` serve? | 30 min | 2:00 |
+| 6 | Split pool with 4,194,304 tokens: can `turbo` serve? | 80 min | 3:20 |
+| 7 | Bit by bit: which of the knobs that must not change a bit really do not? | 90 min | 4:50 |
+| 8 | Everything on: how much is there to gain? | 65 min | 5:55 |
+| 9 | One part off at a time: which knob is worth it? | 2:30 h | 8:25 |
+| 10 | Soak | 105 min | 10:10 |
+| 11 | Stop with session files | 45 min | 10:55 |
+| 12 | Break it | 30 min | 11:25 |
+| 13 | Decide | | |
 
-**Half a day**: steps 0 to 6, then [Back](#back). Add 10 minutes for that at the end of every plan.
+**Half a day**: steps 0 to 7, then [Back](#back). **A long day**: steps 0 to 8, and 12. Add 10 minutes for the way back at the end of every plan.
+Steps 9 and 10 need nobody in front of them and can run in a night. Step 11 is only needed before `AF_SESSION_DISK` serves.
 
 ### 0. Stop the other model
 
@@ -146,7 +152,26 @@ arcflash/status.sh; free_gib
 **Go** if the start ends with code 0 and reports two rails and RDMA active on both ranks. **No-go** with one rail or NCCL instead of
 RDMA: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
-### 3. Baseline and neutrality
+### 3. Mixed prompts
+
+```bash
+$AB run full --arms sprint --suites crosstalk --set AF_ENGINE=$U --set sprint:AF_ENGINE=$A
+```
+
+Up to 24 short requests arrive at the same moment, each with a code word of its own that the answer has to repeat: with and without a common
+beginning, with clients that leave halfway, with pictures, and behind a long prompt. Upstream's engine can give a request the text of another one that
+arrives with it (its issue 38). The control is upstream's engine, so the table shows whether that happens here.
+
+| The table says | Meaning |
+|---|---|
+| `PROMPTS MIXED` or a wrong code word | an answer to somebody else's text. In our engine this is a **no-go for the whole day** |
+| `THE CONTROL MIXES PROMPTS` | the defect of upstream's engine, seen on these machines. `sprint` has the correction |
+| `... have other tokens than alone (not proven either way)` | the right word, with other tokens around it. Requests that run together round differently, so this is no proof of anything. It is counted apart |
+
+**Go** if no reply of `sprint` has a wrong code word. If the control has none either, the defect did not show in these three bursts. That does not mean that
+upstream's engine is free of it.
+
+### 4. Baseline and neutrality
 
 ```bash
 $AB run neutral --set AF_ENGINE=$U --set arcflash:AF_ENGINE=$A
@@ -160,7 +185,7 @@ $AB run neutral --set AF_ENGINE=$U --set arcflash:AF_ENGINE=$A
 **No-go** on 1: a hook changes something with its knob off. On 2, look for the reason first: a clock cap, heat, one rail, a missing sidecar. With a known
 clock cap, write the control down as today's baseline and go on.
 
-### 4. The corrections
+### 5. The corrections
 
 ```bash
 $AB run full --arms sprint --suites quick checks
@@ -170,7 +195,7 @@ $AB run full --arms sprint --suites quick checks
 change results that were wrong. Look at the first difference by hand if there is one.
 **No-go** if it crashes: serve nothing from this build.
 
-### 5. Split pool
+### 6. Split pool
 
 ```bash
 $AB run kv --arms split,split-4m
@@ -178,19 +203,44 @@ $AB run kv --arms split,split-4m
 
 **Go** if both arms find all codes, the score stays inside its limit, `prefill/131072` loses less than 1% and `decode/c1` less than 3%, and the
 line `lowest free memory` stays at 3.0 GiB or more on both ranks.
-**If not**: go on with `sprint` in place of `turbo` and leave out step 6 and 7. Run single matrices instead (`moe`, `trunk`, `decode`).
+**If not**: go on with `sprint` in place of `turbo` and leave out steps 8 and 9. Run single matrices instead (`moe`, `trunk`, `decode`).
 
-### 6. Everything on
+### 7. Bit by bit
+
+```bash
+$AB run strict
+```
+
+Most knobs are of class `SAME_BITS`: they promise the same numbers, only sooner. Normally that cannot be checked bit by bit, because sums over parallel
+blocks change their last digit from run to run. `AF_STRICT_SUMS=1` puts them into a fixed order. The control and every arm run with it, so every token id and every
+likelihood has to be the same number. It is slow, and no speed is measured.
+
+First the control runs twice. **If these two differ, the run says so and stops**, after about 15 minutes, because then a difference says nothing about a knob. An
+engine without `AF_STRICT_SUMS` is told apart before anything starts.
+
+| Result | Meaning | Do |
+|---|---|---|
+| `PROVEN` | every number was equal in the cases that ran | only its speed is left to decide |
+| `DIFFERENT` | it changes a number although it must not. The first one is named | leave it off, also in step 8: `--set max:AF_...=0`, and fix it |
+| `NOT COMPARED` | the engine lacks the knob, was lost, or the control does not repeat itself in the only cases where this knob acts | as before the run: judge it by its tokens |
+
+Knobs that need a start share one, and it is taken apart only if it gives other bits. Each time that happens costs up to 20 minutes more.
+Requests that run together may differ from run to run even here. Such cases are listed and never count as a proof.
+
+### 8. Everything on
 
 ```bash
 $AB run stack --arms max
 ```
 
+The lines `paused/...` belong to `AF_PF_CURSOR_TP2`: a long prompt that is interrupted by short requests is compared with the same prompt read in one go. If they are
+over the limit, go on with `--set max:AF_PF_CURSOR_TP2=0`.
+
 **Go** if `max` is not `FAILED`. The table says how much there is to gain in total, and what it does to the answers. Compare with the goals in
 [RESULTS.md](RESULTS.md).
-**If it fails**, skip step 7 and find the part with the matrix of each stream, in this order: `moe`, `trunk`, `seq`, `decode`, `sessions`, `mem`.
+**If it fails**, skip step 9 and find the part with the matrix of each stream, in this order: `moe`, `trunk`, `seq`, `decode`, `sessions`, `mem`.
 
-### 7. One part off at a time
+### 9. One part off at a time
 
 ```bash
 RUNTIME=no-m128,no-train,no-early,no-pipe2,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-order
@@ -204,15 +254,15 @@ The result speaks about the part that was off: `NEEDED` earns its place, `NO EFF
 Then test the reduced set together, because gains do not add up:
 
 ```bash
-$AB run stack --arms max --set max:AF_...=0        # one --set for every part that was dropped, 50 minutes more
+$AB run stack --arms max --set max:AF_...=0        # one --set for every part that was dropped, 65 minutes more
 ```
 
-**Go** if this is not slower than step 6.
+**Go** if this is not slower than step 8.
 
 Two rules for later days. A knob that wins by switching is confirmed once with `--restarts`, because a graph captured before the switch could hide
 or fake a gain. Chunks above 16,384 rows (`AF_CHUNK`) are in no matrix: they cost memory on both ranks, so try them last and alone.
 
-### 8. Soak
+### 10. Soak
 
 ```bash
 $AB solo max --suites "long 1000000" "mixed 131072x4" "sessions 8x3" "fanout 8x4" "late 131072x3"
@@ -228,32 +278,72 @@ work on port 8890, with an image in the middle of a long prompt.
 from quarter to quarter of the first command or during the loop.
 **No-go**: lower `AF_POOL_TOKENS` or `AF_PREFIX_ENTRIES` and repeat, or serve `sprint`.
 
-### 9. Break it
+### 11. Stop with session files
+
+Only for an engine with `AF_SESSION_DISK`. The command says so if there is none.
+
+```bash
+$AB stop turbo                                    # 45 minutes, with sprint about 27
+```
+
+It fills the pool, stops while replies and files are being written, and starts again. Then it kills both ranks in the middle of writing, damages one file on each node, and
+asks for every conversation once more. The files are in a folder of their own, `sessions-check`, which is emptied at the end. Look for 70 GiB of free disk space first.
+
+**Go** if it says `PASSED`. Write down how long the stop with a full pool took: a restart needs that long.
+`CUT OFF` means that a rank did not get to its end in time. Nothing is damaged then, but conversations are lost: raise `AF_SESSION_FLUSH_MS`, `AF_STOP_SEC` and
+`AF_STOP_WAIT` together, each a few seconds longer than the one before it. `FAILED` means that a damaged file was used or a wrong answer came back:
+`AF_SESSION_DISK` stays off.
+
+### 12. Break it
 
 ```bash
 bash arcflash/systemd/supervise.sh AF_PROFILE=max 2>&1 | tee "$DAY/drill.txt" &
 ssh -n "$W" docker kill arcflash-m5               # during a long prompt from a client
 ```
 
-**Go** if a capture appears in `arcflash/archive`, both ranks go down, and the supervisor ends with code 1 (systemd would start it again). The next start
+**Go** if a capture appears in `arcflash/archive`, both ranks go down, and the supervisor ends with code 1 (systemd would start both again). `drill.txt` should
+say that rank 1 ended with code 137, that rank 0 followed within seconds with code 75 (it lost the other rank), and that rank 1 failed first. The next start
 answers correctly. **No-go** means: do not leave it running unattended.
 
-### 10. Decide
+One rank never goes on alone. Whatever ended the other one, both are started again, by systemd, by `./start-arcflash.sh`, and by the benchmark in the middle of a
+run. The codes are in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#exit-codes-of-the-engine).
 
-The owner decides what serves tonight, and decides on **every knob on its own**. Steps 6 and 7 look at the whole set, so they do not replace that. One knob at
-a time against `sprint` takes about 19 hours in all, which is two or three nights:
+### 13. Decide
+
+The owner decides what serves tonight, and decides on **every knob on its own**. Steps 8 and 9 look at the whole set, so they do not replace that. One knob at
+a time against `sprint` takes about 20 hours in all, which is two or three nights:
 
 | Matrix | `kv` | `moe` | `trunk` | `seq` | `decode` | `sessions` | `mem` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Hours | 2.7 | 2.3 | 2.0 | 2.4 | 5.6 | 1.7 | 2.4 |
+| Hours | 2.7 | 2.3 | 2.0 | 2.4 | 5.9 | 2.0 | 2.4 |
 
 ```bash
-$AB run moe                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
-$AB sheet arcflash/results/FOLDER...              # the page for the decision: one block per knob
+$AB run moe                                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
+$AB sheet arcflash/results/FOLDER...                              # the page for the decision, one row per knob
+$AB sheet arcflash/results/FOLDER... --all --html "$DAY/sheet.html"     # the same for a browser, with the knobs that nobody has measured yet
 ```
 
-The sheet gives the class, the speed, the quality checks with their numbers, the lowest free memory and the result of each knob. A knob that can change tokens is
-never `KEEP` when a quality check of its class did not run. Accepted knobs go into `arcflash/local.sh`, and every start prints those that can change tokens.
+The sheet takes all folders of the day, finished or not. Each row says in plain words what the knob does, whether it can change answers, what it gains in each case, how
+the quality checks went, how much memory stays free, and what the numbers suggest:
+
+| Suggestion | Meaning |
+|---|---|
+| `YOUR DECISION` | better, but it can change answers, or it is better in some cases and worse in others |
+| `TURN ON` | faster, and the same answers. The row says whether step 7 has proven that bit by bit |
+| `KEEP ON` | a correction, or a part that step 9 found necessary |
+| `MEASURE AGAIN` | this run cannot tell, or a quality check is missing |
+| `LEAVE OFF` | nothing to gain, or slower |
+| `DO NOT USE` | a check failed, or too little memory stays free |
+
+Nothing is switched on by the sheet. Accepted knobs go into `arcflash/local.sh`, and every start prints those that can change tokens.
+
+`AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` let short requests in while a long prompt is being read. Neither goes into a preset before the suite `paused` has passed
+with it. It is part of `sessions` and `decode`, and takes about 20 minutes alone:
+
+```bash
+$AB run sessions --arms yield4 --suites paused
+$AB run decode --arms cursor --suites paused
+```
 
 To let this build take turns with the other model on port 8888, go [Back](#back) first, then set `AF_PORT=8888`, `AF_PROFILE` and `AF_ENGINE` in
 `arcflash/local.sh` and use the [swap command](INSTALL.md#8-two-models-on-one-port). The other model stays the one that starts at boot. Do not install
@@ -307,6 +397,8 @@ it won again together with the others.
 | `FAILED` | other tokens where none may change, a lost code, a worse score, or two crashes | off, and fix it |
 | `SAME`, `MOVED` | only for arms that must not change anything | `MOVED` needs an explanation |
 | `NEEDED`, `NO EFFECT`, `DROP` | only in `ablation`, about the part that was off | keep, simplify, remove |
+| `PROVEN`, `DIFFERENT`, `NOT COMPARED` | only in `strict`, see step 7 | |
+| `PASSED`, `CUT OFF` | only checks ran and found nothing. `CUT OFF` only in `stop`, see step 11 | |
 
 In the tables:
 
@@ -320,6 +412,10 @@ In the tables:
   the first runs. `score/16384@3` is the same while other clients decode.
 - `agree`: how many tokens of greedy replies are also the first choice of the prefill path, for the arm and in brackets for the control. It finds a decode path
   that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
+- `crosstalk`: many requests at the same moment. Only a wrong code word is a failure, see step 3.
+- `paused`: a cold prompt of 32K and 128K tokens that short requests interrupt, against the same prompt undisturbed. The likelihood of the text has the limit
+  of `score`. A reply that differs is reported and proves nothing. Without a short request that was answered meanwhile, the arm stays `OPEN`.
+- `visit N was lost`: the engine ended. The line has the exit codes of both ranks. The one with 75 only followed the other one.
 - `lowest free memory` per rank. Below 3 GiB a preset is not fit to serve.
 - `NOTE, disturbed in every attempt`: heat, another process, another client, or a different number of optional shadows. The arm is `OPEN` then.
   When the switch itself takes the memory of a shadow, `"allow_memory_change": true` in the matrix accepts that.
