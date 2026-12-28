@@ -1,6 +1,8 @@
 // Work buffer layouts (AF_VISION_COMPACT, AF_VISION_ARENA_ALIAS) and layer streaming (AF_VISION_RESIDENCY) of the vision tower, on the
 // real encoder with a small random tower. Every variant must give the bits of the upstream path.
 // Emulator: tools/gpuemu/run.sh -t tests/af/vision_mem.cu
+// Run it with EMU_ORDER=1 (finds a missing wait between the copy stream and the encoder) and again with EMU_STREAMS=async: by default a copy is
+// done when the call returns, so a staging buffer that is filled again too early cannot show up.
 
 #include "af_knobs.h"
 #include "af_vision_plan.h"
