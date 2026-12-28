@@ -56,7 +56,11 @@ def line(r, body):
     with socket.socket(socket.AF_UNIX) as s:
         s.connect(r.sock)
         s.sendall(json.dumps(body).encode() + b"\n")
-        return json.loads(s.makefile("rb").readline())
+        got = s.makefile("rb").readline()
+    if not got:
+        time.sleep(1)
+        raise SystemExit(f"no answer to {str(body)[:80]}, the ranks ended with {[q.poll() for q in r.p]} (-9: the container has no memory left)")
+    return json.loads(got)
 
 
 def ask(r, body):
@@ -117,13 +121,13 @@ class Head:
     change a likelihood of the small model by up to 0.02 nats, so the plain product of hidden state and matrix is no reference."""
     def __init__(self, model):
         f = os.path.join(model, "model.safetensors")
-        self.w = decode_fq6(read_tensor(f, "output.weight.streams"), read_tensor(f, "output.weight.s_row")).astype(np.float64)
+        self.w = decode_fq6(read_tensor(f, "output.weight.streams"), read_tensor(f, "output.weight.s_row"))
         self.sign = sign_vec(read_tensor(f, "HEAD.in.lm_head.signs"))
 
     def nll(self, raw, target):
         x = wht128((e2e.f32(raw) * self.sign)[None])[0].reshape(-1, 128)
         scale = np.maximum(np.abs(x).max(1, keepdims=True), 1e-8) / 127
-        z = self.w @ (np.rint(x / scale) * scale).reshape(-1).astype(np.float64)
+        z = (self.w @ (np.rint(x / scale) * scale).reshape(-1).astype(np.float32)).astype(np.float64)
         return np.log(np.exp(z - z.max()).sum()) + z.max() - z[target]
 
 
@@ -145,6 +149,7 @@ def score_checks(a, r, p, P, G):
         if rec is not None and len(rec.raw) == e2e.D and n in seen and rec.hash == seen[n].hash:
             err.append(abs(head.nll(rec.raw, ids[n]) - s["nll"][n - 1]))
     check("same likelihood as numpy from the hidden state", len(err) >= 2 and max(err) < 1e-3, f"{len(err)} rows of 4 comparable, largest difference {max(err or [9]):.3g}")
+    del head                                            # 90 MB that the long prompt needs
     n, of, d = same_rows(first, scored(r, ids, True))
     check("same bits twice", n > 0 and d == 0, f"{n} of {of} hidden states repeated, largest difference there {d:.3g}")
     long = p.make(14, 2 * a.max_batch + 400)
@@ -187,7 +192,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True); ap.add_argument("--model", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--only", choices=("score", "rest"), help="one half of the checks, without the neutral engine")
-    ap.add_argument("--max-batch", type=int, default=1024, help="rows per prefill chunk. Two ranks with 2048 need more than 4 GiB")
+    ap.add_argument("--max-batch", type=int, default=512, help="rows per prefill chunk. The score of three chunks of 1024 needs more than the 4 GiB of the container")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped from outside"))
     p = e2e.Prompts(a.model)
