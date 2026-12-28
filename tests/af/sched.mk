@@ -16,8 +16,9 @@ REPLACED := 4initE 19forward_trunk_rangeE 19forward_trunk_lanesE 17forward_mtp_l
   28run_trunk_verify_flash_graphE 26run_fused_spec_flash_graphE 32run_fused_multi_spec_flash_graphE
 WEAK := $(foreach s,$(REPLACED),--weaken-symbol='$(E)$(s)*')
 
-AF := $(patsubst src/af/%.cpp,$(B)/af_%.o,$(wildcard src/af/*.cpp)) $(patsubst src/af/%.cu,$(B)/af_%.o,$(wildcard src/af/*.cu))
-COMMON := $(B)/engine_weak.o $(B)/toy_engine.o $(AF)
+# .cu files with kernels are left out. The toy has host functions for the ones that the scheduler launches.
+AF := $(patsubst src/af/%.cpp,$(B)/af_%.o,$(wildcard src/af/*.cpp)) $(patsubst src/af/%.cu,$(B)/af_%.o,$(shell grep -L '__global__' src/af/*.cu))
+COMMON := $(B)/engine_weak.o $(B)/fs_weak.o $(B)/toy_engine.o $(filter-out %/af_af_session_fs.o,$(AF))
 # every part of the emulator runtime except its libnccl replacement, which is a library of its own
 RT := $(patsubst $(EMU)/%.cpp,$(B)/%.o,$(filter-out %/emu_nccl.cpp,$(wildcard $(EMU)/emu_*.cpp)))
 LINK = $(CXX) -o $@ $(filter %.o,$^) -L$(B) -lgpuemu -Wl,-rpath,'$$ORIGIN' -Wl,--unresolved-symbols=ignore-all -pthread -lrt -ldl
@@ -39,6 +40,8 @@ $(B)/engine.o: src/engine.cu | $(B)
 	$(CCACHE) nvcc -std=c++17 -gencode arch=compute_121a,code=compute_121a --no-compress --use_fast_math $(INC) -MMD -MP -Xcompiler "$(KEEP) -Wall -Wno-unused-parameter -pthread" -c $< -o $@
 $(B)/engine_weak.o: $(B)/engine.o
 	objcopy -w $(WEAK) $< $@
+$(B)/fs_weak.o: $(B)/af_af_session_fs.o
+	objcopy -w --weaken-symbol='_ZN2nc7PosixFs4readE*' --weaken-symbol='_ZN2nc7PosixFs5writeE*' $< $@
 $(B)/af_%.o: src/af/%.cu | $(B)
 	$(CCACHE) $(CXX) $(CXXFLAGS) -x c++ -c $< -o $@
 $(B)/af_%.o: src/af/%.cpp | $(B)
