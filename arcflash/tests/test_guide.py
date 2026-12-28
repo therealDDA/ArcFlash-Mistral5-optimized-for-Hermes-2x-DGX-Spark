@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import unittest
 
@@ -52,6 +53,12 @@ def commands():
 
 
 class Guide(unittest.TestCase):
+    def test_blocks_parse(self):
+        for g in GUIDES:
+            for m in re.finditer(r"```bash\n(.*?)```", read(g), re.S):
+                r = subprocess.run(["bash", "-n"], input=m[1], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                self.assertEqual((r.returncode, r.stdout), (0, ""), f"{os.path.basename(g)}:\n{m[1]}")
+
     def test_options(self):
         """Each option of a command is one that the script or a file that it loads knows."""
         n = 0
