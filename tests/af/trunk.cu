@@ -5,7 +5,10 @@
 //   stripe the kernels AF_AR_TRAIN runs per stripe (wide residual and mixer projection, wide residual and dense FFN) give a row the same bits
 //          whatever other rows are in the call. Upstream's split, the plan of the engine and arbitrary cuts. Needs EMU_FADD=exact on the emulator
 //   tools/gpuemu/run.sh -t tests/af/trunk.cu [-- all|train|dsa|gdp|stripe [big]]
-//   Run it again with EMU_ORDER=1, with EMU_STREAMS=async, lazy or rand, and `train` with NC_RDMA_PIPE_CONT=0.
+//   Run it again with EMU_ORDER=1 and with EMU_STREAMS=rand EMU_WIRE_US=200, and `train` with NC_RDMA_PIPE_CONT=0. These runs are not optional: the
+//   default mode finishes every operation when it is submitted, so an event that fires too early or a wait that is missing passes there.
+//   Planted faults: event one pair early, prep without its wait, one bank for both macros are found by EMU_ORDER=1 and by rand, not by the default
+//   and not by lazy. Sentinel or width of the packed positions, a row left out: every mode. Wait for one rail only: EMU_RACE=2.
 #include "af_knobs.h"
 #include "af_trunk.h"
 #include "fake_mesh.h"
