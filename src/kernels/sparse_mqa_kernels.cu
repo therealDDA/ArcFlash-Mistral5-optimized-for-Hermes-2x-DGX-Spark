@@ -7249,6 +7249,7 @@ void launch_dsa_decode_select(const float* scores, const SmqaLaneBatch* d_batch,
         scores, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk);
     dsa_decode_finish_boundary_kernel<<<rgrid, 256, 0, stream>>>(
         scores, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total, g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
+    if (af_strict()) af_strict_topk_lanes(scores, d_batch, num_lanes, max_rows, topk_indices, topk, stream);
 }
 // [/AF]
 
