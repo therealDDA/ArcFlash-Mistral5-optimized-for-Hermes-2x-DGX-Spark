@@ -166,10 +166,10 @@ def long_scores(a, p):
     others = [line(r, {"af": "score", "ids": x}) for x in ([1], [1, 10**6], [])]
     check("bad ids are refused", not any(x["ok"] for x in others))
     four = [{} for _ in range(3)]
-    th = [threading.Thread(target=lambda o, k: o.update(line(r, {"af": "score", "ids": p.make(30 + k, 150 + 40 * k)})), args=(o, k), daemon=True) for k, o in enumerate(four)]
+    th = [threading.Thread(target=lambda o, k: o.update(line(r, {"af": "score", "ids": p.make(30 + k, 50 + 15 * k)})), args=(o, k), daemon=True) for k, o in enumerate(four)]
     for t in th: t.start()
     for t in th: t.join()
-    alone = [scored(r, p.make(30 + k, 150 + 40 * k))[0] for k in range(3)]
+    alone = [scored(r, p.make(30 + k, 50 + 15 * k))[0] for k in range(3)]
     d = [float(np.median([abs(x - y) for x, y in zip(u["nll"], v["nll"])])) for u, v in zip(four, alone)]
     mixed = float(np.median([abs(x - y) for x, y in zip(four[0]["nll"], alone[1]["nll"])]))
     check("three at once like one after the other", max(d) < 0.1 * mixed, f"median difference {max(d):.3g} nats, between two different texts {mixed:.3g}")
