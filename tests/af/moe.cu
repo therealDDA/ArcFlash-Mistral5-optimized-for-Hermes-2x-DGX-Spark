@@ -98,6 +98,14 @@ struct Experts {
         w.fitq_w2_sign_in  = dev(r.words(e * (H / 32)));
         w.fitq_w2_sign_out = dev(r.words(e * (L / 32)));
     }
+    // NaN and infinity in the row scales of expert 0. The int8 steps turn a NaN of the input into finite codes, so this is the only way to
+    // the NaN branch of the og10 output.
+    void damage() {
+        const float bad[2] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()};
+        NC_CUDA_CHECK(cudaMemcpy(const_cast<float*>(w.fitq_w1_srow) + 9, &bad[0], sizeof(float), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(const_cast<float*>(w.fitq_w2_srow) + 7, &bad[0], sizeof(float), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(const_cast<float*>(w.fitq_w2_srow) + 130, &bad[1], sizeof(float), cudaMemcpyHostToDevice));
+    }
     ~Experts() {
         for (void* p : {static_cast<void*>(w.fitq_w1_streams), static_cast<void*>(w.fitq_w2_streams), static_cast<void*>(w.fitq_w1_srow),
                         static_cast<void*>(w.fitq_w2_srow), static_cast<void*>(w.fitq_w1_sign_in), static_cast<void*>(w.fitq_w1_sign_out),
@@ -341,6 +349,8 @@ void suite_nan() {
     Experts e(r, 4, 256, 256);
     Moe m(r, ids, T, 256, 256, true);
     compare("NaN and Inf", m, e, kAll);
+    e.damage();
+    compare("NaN and Inf in the row scales", m, e, kAll);
 }
 
 // Index ranges of a 32,768 row chunk with the full expert set: 327,680 slots x 3,584, expert 511, source row 32,767. The buffers have
@@ -472,6 +482,8 @@ void suite_chase() {
     Experts e(r, 24, 384, 256);
     Moe m(r, ids, T, 384, 256, true);
     compare("NaN and Inf", m, e, {chase(1, 2, 1, 3)});
+    e.damage();
+    compare("NaN and Inf in the row scales", m, e, {chase(1, 2, 1, 3)});
     // knob logic
     set_knobs(chase(2, 4, 63, 8));
     uint32_t dummy;
