@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# End-to-end proof run: the real engine binary as two TP ranks on the CPU emulator, with a small synthetic Flash checkpoint,
+# driven over the engine's own socket. See tools/tinymodel/README.md.
+#
+#   tools/tinymodel/run_e2e.sh run LABEL ['K=V K=V ...']             one server start, all scenarios, results in build/e2e/runs/LABEL
+#   tools/tinymodel/run_e2e.sh compare LABEL_A LABEL_B               tokens, hidden states, logits and checker reports of two runs
+#   tools/tinymodel/run_e2e.sh ab LABEL 'KNOBS_A' 'KNOBS_B'          runs LABEL.a and LABEL.b, then compares them
+#   tools/tinymodel/run_e2e.sh baseline                              upstream behaviour: repeat and three other schedules, all against run 1
+#
+#   -s LIST  scenarios (default: these seven): chat,sampled,prefix,streams,boundary,long,chunks, and on request copy,yield,mix8
+#   -m NAME  model preset: small (default), medium, wide           -M 'ARGS' more arguments for make_tiny.py (gives a separate model)
+#   -e 'ARGS' more arguments for e2e.py run, for example '--scale 0.5 --slots 2'
+#   -w N     emulator threads per rank (default 4)                 -g GIB   free memory the engine believes in (default 110)
+#   -b DIR   build directory (default build/e2e)                   -n       do not build
+#
+# Knobs are AF_*, NC_* and EMU_* variables. AF_NEUTRAL=1 is upstream behaviour. The run takes one of the two "emu" slots.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; ME=tools/tinymodel/run_e2e.sh
+if [[ "${1:-}" != --inside ]]; then
+    B=build/e2e SCEN='' PRESET=small MARGS='' EARGS='' W=4 AVAIL=110 BUILD=1
+    while getopts s:m:M:e:w:g:b:nh o; do case $o in s) SCEN=$OPTARG;; m) PRESET=$OPTARG;; M) MARGS=$OPTARG;; e) EARGS=$OPTARG;; w) W=$OPTARG;; g) AVAIL=$OPTARG;; b) B=$OPTARG;; n) BUILD='';; *) sed -n '2,18p' "$0"; exit 2;; esac; done
+    shift $((OPTIND - 1)); [[ $# -ge 1 ]] || { sed -n '2,18p' "$0"; exit 2; }
+    export CONTAINER_CONNECTION="${E2E_CONNECTION-ci-containers}"; IMG="${E2E_IMAGE:-localhost/arcflash-m5-dev:py}"; SLOT="${E2E_SLOT:-$HOME/arcflash-m5-work/slot.sh}"
+    mkdir -p "$ROOT/$B/runs"
+    # The engine sizes its shadow copies from /proc/meminfo, so the container sees a constant machine of 119.7 GiB.
+    printf 'MemTotal:       125513472 kB\nMemFree:        %d kB\nMemAvailable:   %d kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n' $((AVAIL << 20)) $((AVAIL << 20)) > "$ROOT/$B/meminfo.$AVAIL"
+    box() {   # slot name, command...
+        local slot=$1; shift; local run=("$SLOT" "$slot" "$([[ $slot == build ]] && echo 3 || echo 2)"); [[ -x $SLOT && $slot != none ]] || run=()
+        ${run[@]+"${run[@]}"} podman run --rm --entrypoint "" --shm-size 256m --oom-score-adj 500 -v "$ROOT:/src" -v arcflash-m5-ccache:/ccache -v "${E2E_VOLUME:-arcflash-e2e}:/e2e" \
+            -v "$ROOT/$B/meminfo.$AVAIL:/proc/meminfo:ro" -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=6G -w /src "$IMG" "/src/$ME" --inside "$@"
+    }
+    [[ -z $BUILD || $1 == compare ]] || box build build "$B"
+    one() { echo "== $1: ${2:-default knobs}"; box emu run "$B" "$W" "$PRESET" "$MARGS" "$1" "$SCEN" "$EARGS" "${2:-}"; }
+    cmp() { echo "== $1 against $2"; box none compare "$B" "$PRESET" "$MARGS" "$1" "$2"; }
+    case $1 in
+        run) one "$2" "${3:-}";;
+        compare) cmp "$2" "$3";;
+        ab) rc=0; one "$2.a" "$3" || rc=$?; one "$2.b" "$4" || rc=$?; cmp "$2.a" "$2.b" || rc=$?; exit "$rc";;
+        baseline)
+            rc=0; one base.1 'AF_NEUTRAL=1' || rc=$?
+            i=1; for k in '' 'EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand EMU_SEED=5' 'EMU_CTA_ORDER=rev EMU_THREAD_ORDER=rev EMU_STREAMS=rand EMU_SEED=9' 'EMU_STREAMS=async EMU_WIRE_US=200'; do
+                i=$((i + 1)); one "base.$i" "AF_NEUTRAL=1 $k" || rc=$?; cmp base.1 "base.$i" || rc=$?; done; exit "$rc";;
+        *) sed -n '2,18p' "$0"; exit 2;;
+    esac
+    exit
+fi
+shift; cmd=$1 B=$2; shift 2
+model() {   # preset, arguments: one directory per combination and generator version
+    M=/e2e/models/$1-$({ cat tools/tinymodel/make_tiny.py; echo "$2"; } | sha256sum | cut -c1-10); mkdir -p /e2e/models
+    ( flock 9; [[ -f $M/tiny.json ]] || { rm -rf "$M"; python3 tools/tinymodel/make_tiny.py --out "$M" --preset "$1" $2; } ) 9> /e2e/models/lock
+}
+case $cmd in
+build) mkdir -p "$B"; mk() { make -j3 -f tools/gpuemu/emu.mk B="$B" TEST=src/main.cpp CXX="ccache g++" > "$B/make.log" 2>&1; }
+    mk || { sleep 1; mk; } || { grep -E 'error|\*\*\*' "$B/make.log" | head -40; echo "build failed, see $B/make.log"; exit 1; };;
+run) W=$1; model "$2" "$3"; label=$4 scen=$5 eargs=$6 knobs=$7
+    export EMU_HOME=/src/tools/gpuemu EMU_CACHE=/e2e/jit EMU_WORKERS=$W EMU_JIT_JOBS=2; set=(); for k in $knobs; do set+=(--set "$k"); done
+    find /e2e/jit -name '*.so' -mtime +5 -delete 2>/dev/null || true
+    python3 tools/tinymodel/e2e.py run --bin "$B" --model "$M" --out "$B/runs/$label" ${scen:+--scenarios "$scen"} ${set[@]+"${set[@]}"} $eargs;;
+compare) model "$1" "$2"; python3 tools/tinymodel/e2e.py compare "$B/runs/$3" "$B/runs/$4" --model "$M";;
+esac

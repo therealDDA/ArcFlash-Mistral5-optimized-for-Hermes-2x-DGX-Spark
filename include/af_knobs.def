@@ -26,6 +26,9 @@ AF_KNOB(AF_LOG_KNOBS, BOOT, SAME_BITS, 0, 1, 0, 1, "print every knob that differ
 AF_KNOB(AF_TP2_SEQ_TRUNK, BOOT, PREFILL_NUM, 0, 0, 0, 1, "prefill on two ranks: each rank keeps the wide residual, router and down projection of its own rows only (chunks of 2048 rows and more, FITQ2 over RDMA)")
 AF_KNOB(AF_TP2_SEQ_STRIPE_PAIRS, BOOT, SAME_BITS, 4, 4, 1, 64, "with AF_TP2_SEQ_TRUNK: 512-row pairs per stripe, a stripe is what the next mixer projection starts on")
 AF_KNOB(AF_TP2_SEQ_UNIT_STRIPES, BOOT, SAME_BITS, 2, 2, 1, 64, "with AF_TP2_SEQ_TRUNK: stripes per FFN pass and reduce-scatter")
+// --- e2e ---
+AF_KNOB(AF_TINY_MODEL, BOOT, SAME_BITS, 0, 0, 0, 1, "tests only: accept a checkpoint with Flash dimensions and any number of blocks as a Flash model (tools/tinymodel)")
+AF_SKNOB(AF_E2E_TAP, BOOT, "", "tests only: file that receives the final hidden state of every committed row (include/af_tap.h)")
 
 #undef AF_KNOB
 #undef AF_SKNOB

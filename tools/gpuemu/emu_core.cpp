@@ -17,6 +17,8 @@
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <thread>
 #include <time.h>
@@ -126,6 +128,18 @@ static void arena_init() {
 }
 bool in_arena(const void* p) { return (u64)p - (u64)emu_arena < ARENA; }
 
+// Junk for new device memory. Large buffers map a file of junk copy-on-write, so they cost host memory only where they are
+// written: an engine allocates several times what a small test touches.
+static void fill_poison(u8* p, size_t n) {
+    constexpr size_t CH = 16u << 20; static int fd = -2; static const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (n < (1u << 20)) { memset(p, POISON_DEV, n); return; }
+    if (fd == -2) { fd = memfd_create("gpuemu-junk", MFD_CLOEXEC); std::string b(CH, (char)POISON_DEV); if (fd >= 0 && write(fd, b.data(), CH) != (ssize_t)CH) { close(fd); fd = -1; } }
+    n = (n + pg - 1) & ~(pg - 1);                   // the rest of the last page belongs to no other buffer
+    for (size_t o = 0; o < n; o += CH) {
+        size_t m = std::min(CH, n - o);
+        if (fd < 0 || mmap(p + o, m, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, fd, 0) == MAP_FAILED) memset(p + o, POISON_DEV, m);
+    }
+}
 void* dev_alloc(size_t n, bool poison, const char* what) {
     if (n == 0) n = 1;
     std::lock_guard<std::mutex> l(g_mem_mu);
@@ -143,7 +157,7 @@ void* dev_alloc(size_t n, bool poison, const char* what) {
         memset(f, 8, rest >> 3); if (rest & 7) f[rest >> 3] = rest & 7;
     }
     u8* p = emu_arena + off;
-    if (poison && opt.poison && n <= (256u << 20)) memset(p, POISON_DEV, n);
+    if (poison && opt.poison) fill_poison(p, n);
     g_allocs[(u64)p] = {(u64)p, n, what, true}; g_live += n;
     return p;
 }
@@ -234,11 +248,16 @@ static inline u32 pick_lane(Cta* c, u32 r, u32 from) {
     u32 n = (u32)(rnd(c->rng) % __builtin_popcount(r)); while (n--) r &= r - 1; return __builtin_ctz(r);
 }
 // Lanes parked at a lockstep point run only when no other lane of the warp can, smallest instruction index first.
-// This is the usual model of SIMT reconvergence: whoever is behind catches up before the others go on.
+// This is the usual model of SIMT reconvergence: whoever is behind catches up before the others go on. All lanes that wait
+// at the chosen instruction execute it before another one is chosen, else a lane that takes a loop back edge would get
+// ahead of the rest of its group.
 static inline Thr* pick_next(Warp* w, u32 r, u32 from) {
     u32 n = r & ~w->soft; if (EMU_LIKELY(n)) return w->t + pick_lane(w->c, n, from);
-    u32 best = ~0u, m = 0; for (u32 x = r; x; x &= x - 1) { u32 l = __builtin_ctz(x), pc = w->t[l].pc; if (pc < best) { best = pc; m = 0; } if (pc == best) m |= 1u << l; }
-    u32 l = pick_lane(w->c, m, from); w->soft &= ~(1u << l); return w->t + l;
+    u32 m = w->low & r;
+    if (!m) {
+        u32 best = ~0u; for (u32 x = r; x; x &= x - 1) { u32 l = __builtin_ctz(x), pc = w->t[l].pc; if (pc < best) { best = pc; m = 0; } if (pc == best) m |= 1u << l; }
+    }
+    u32 l = pick_lane(w->c, m, from); w->low = m & ~(1u << l); w->soft &= ~(1u << l); return w->t + l;
 }
 static inline void switch_out(Thr* t) {
     Warp* w = t->w; Cta* c = t->c; u32 r = w->ready & ~w->spun; void* dst;
@@ -309,7 +328,7 @@ static Cta* cta_start(Grid* g, u32 idx) {
     if (c->race) { memset(c->race, 0, (ssize / 4 + 1) * sizeof(RaceCell)); memset(race_reads(c), 0, (ssize / 4 + 1) * sizeof(RaceRead)); }
     for (u32 w = 0; w < c->nwarp; w++) {
         Warp* W = &c->warps[w]; u32 n = std::min(32u, nthr - 32 * w);
-        W->t = &c->thr[32 * w]; W->c = c; W->id = w; W->n = n; W->live = W->ready = n == 32 ? ~0u : (1u << n) - 1; W->spun = W->soft = 0;
+        W->t = &c->thr[32 * w]; W->c = c; W->id = w; W->n = n; W->live = W->ready = n == 32 ? ~0u : (1u << n) - 1; W->spun = W->soft = W->low = 0;
         W->bar_mask = 0; W->wepoch = 1; W->ngrp = 0;
     }
     for (u32 i = 0; i < nthr; i++) {
@@ -538,6 +557,7 @@ u8* module_var(Module* m, const EmuGVar& v) {
     mark_init(p, v.size); return m->vars[v.name] = p;
 }
 
+static int env_i(const char* n, int d) { const char* e = getenv(n); return e && *e ? atoi(e) : d; }
 static void kernel_hash(Kernel* k) { if (k->hash.empty()) k->hash = hash_text(g_toolhash + normalize(k->unit)); }
 static bool exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
 static std::string jit_command(Kernel* k) {
@@ -547,6 +567,15 @@ static std::string jit_command(Kernel* k) {
            " && mv '" + b + tag + ".so' '" + b + ".so' && mv '" + b + tag + ".ptx' '" + b + ".ptx' && " + (getenv("EMU_KEEP_CPP") ? "mv '" + b + tag + ".cpp' '" + b + ".cpp'" : "rm -f '" + b + tag + ".cpp'");
 }
 static int run_cmd(const std::string& c) { if (opt.verbose > 1) std::fprintf(stderr, "[gpuemu] %s\n", c.c_str()); int r = std::system(c.c_str()); return WIFEXITED(r) ? WEXITSTATUS(r) : 255; }
+// Translates a kernel unless another process has done it. The ranks of one engine share the cache and need the same kernels
+// at the same time. Returns 0, the exit code, or -1 when the other process is still busy with it and wait is false.
+static int translate(Kernel* k, bool wait) {
+    std::string so = opt.cache + "/" + k->hash + ".so"; if (exists(so)) return 0;
+    int fd = open((opt.cache + "/" + k->hash + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (fd >= 0 && flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)) && !wait) { close(fd); return -1; }
+    int r = exists(so) ? 0 : run_cmd(jit_command(k)); if (fd >= 0) close(fd);
+    return r;
+}
 static void prewarm() {
     if (opt.manifest.empty()) return;
     std::ifstream f(opt.manifest); std::set<std::string> want; std::string s; while (std::getline(f, s)) want.insert(s);
@@ -555,16 +584,17 @@ static void prewarm() {
     if (todo.empty()) return;
     std::sort(todo.begin(), todo.end(), [](Kernel* a, Kernel* b) { return a->unit.size() > b->unit.size(); });
     u64 t0 = now_ns(); std::atomic<size_t> nx{0}; std::atomic<int> bad{0}; std::vector<std::thread> th;
-    for (int i = 0; i < std::max(1, opt.jit_jobs); i++) th.emplace_back([&] { for (size_t j; (j = nx++) < todo.size();) if (run_cmd(jit_command(todo[j]))) bad++; });
+    for (int i = 0; i < std::max(1, opt.jit_jobs); i++) th.emplace_back([&] { for (size_t j; (j = nx++) < 2 * todo.size();) if (translate(todo[j % todo.size()], j >= todo.size()) > 0) bad++; });
     for (auto& t : th) t.join();
     std::fprintf(stderr, "[gpuemu] translated %zu kernels in %.1f s%s\n", todo.size(), (now_ns() - t0) / 1e9, bad ? " (with failures, reported when they are launched)" : "");
 }
 void Kernel::load() {
     std::call_once(g_prewarm_once, prewarm);
+    if (env_i("EMU_TRANSLATE_ONLY", 0)) { std::fflush(stdout); std::fflush(stderr); std::_Exit(0); }
     std::lock_guard<std::mutex> l(mu); if (info) return;
     kernel_hash(this); std::string so = opt.cache + "/" + hash + ".so";
     if (!exists(so)) {
-        u64 t0 = now_ns(); int r = run_cmd(jit_command(this)); if (r) die("translation of %s failed (exit %d)", describe_kernel(this).c_str(), r);
+        u64 t0 = now_ns(); int r = translate(this, true); if (r) die("translation of %s failed (exit %d)", describe_kernel(this).c_str(), r);
         if (opt.verbose) std::fprintf(stderr, "[gpuemu] jit %s %.2f s\n", short_name.c_str(), (now_ns() - t0) / 1e9);
     }
     void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL); if (!h) die("dlopen: %s", dlerror());
@@ -603,7 +633,6 @@ static void summary() {
     }
     if (n_errors) { std::fprintf(stderr, "[gpuemu] %llu checker errors\n", (unsigned long long)n_errors.load()); std::fflush(stderr); std::_Exit(97); }
 }
-static int env_i(const char* n, int d) { const char* e = getenv(n); return e && *e ? atoi(e) : d; }
 static int env_pick(const char* n, std::initializer_list<const char*> v, int d) {
     const char* e = getenv(n); if (!e || !*e) return d; int i = 0; for (auto* x : v) { if (!strcmp(x, e)) return i; i++; } die("bad value %s=%s", n, e);
 }

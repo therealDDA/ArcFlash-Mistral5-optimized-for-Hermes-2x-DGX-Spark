@@ -71,6 +71,7 @@ and `rand` if it touches streams or events, `EMU_WIRE_US=200` if it communicates
 | `EMU_DEVICES`, `EMU_MEM_GB` | 1, 119.7 | what the program sees (`run_ranks` raises the device count itself) |
 | `EMU_ATS` | 0 | 1: kernels may dereference plain host pointers, as on GB10. Such accesses are not bounds checked |
 | `EMU_JIT_JOBS` | 4 (`run.sh`: 2) | parallel kernel compilations |
+| `EMU_TRANSLATE_ONLY` | 0 | 1: compile the kernels of `EMU_MANIFEST` into the cache and exit instead of launching the first kernel. This is build work, it needs no emulator slot |
 | `EMU_KEEP_CPP`, `EMU_CXXFLAGS` | | keep the generated C++, add compiler flags |
 | `EMU_VERBOSE`, `EMU_PROFILE` | 0 | 1: log launches, print host time per kernel |
 | `EMU_HOME`, `EMU_CACHE`, `EMU_MANIFEST` | set by `run.sh` | where the translator, the kernel cache and the kernel list live |
@@ -106,6 +107,21 @@ reissues `cp.async` into a buffer the warp has just read, without `__syncwarp()`
 memory (lanes with the lowest program counter go first, all loads of one instruction happen before the following store). `cp` does so only
 around `cp.async`. `off` is strict PTX: a kernel that passes in this mode does not rely on lockstep at all. Test new kernels with `off` too, and
 add the missing `__syncwarp()` if they fail there.
+
+Upstream kernels known to need lockstep, found by running `tests/test_kernels.cu` with `off`:
+
+| Kernel | Pattern |
+|---|---|
+| `fitq_a8_imma_prefill_kernel`, `fitq_a8_imma_prefill_relu2_a8_kernel`, `fitq_moe_w1_a8_imma_prefill_k128_kernel` | `cp.async` is issued into the buffer the warp has just read, no `__syncwarp()` in between |
+| `dsa_prefill_dense_radix_reg_kernel` | a shared counter is read by all lanes and then overwritten by one of them |
+
+### Known failure
+
+`round5_kernels` fails in its last check with the default options and passes with `EMU_WARPS=fair`. The kernel is wrong, not the emulator:
+`pca_finalize_sparse_draft_kernel` uses `s_dval[0]` first for the sum Z, which all threads read after a barrier, and then for the best key of
+warp 0, without a barrier in between. When warp 0 is far ahead, the other warps normalise with the wrong number. `EMU_RACE=1` names both
+instructions. On the GPU the window is a few thousand cycles long, so it is unlikely to be hit, but nothing excludes it. A separate array for the keys
+fixes it.
 
 ## Limits of fidelity
 
