@@ -95,7 +95,7 @@ class Lab:
         self.http_port = free_port()
         self.run_dir = os.path.join(self.dir, "run")
         self.local(f"AF_WORKER={WORKER}", f"AF_MODEL_DIR={self.model[0]}", f"AF_WORKER_MODEL_DIR={self.model[1]}", f"AF_PORT={self.http_port}",
-                   f"AF_PYTHON={self.fakes}/python-http", f"AF_RUN_DIR={self.run_dir}", "AF_HOST=127.0.0.1", "AF_BOOT_TIMEOUT=30", "AF_STOP_SEC=2",
+                   f"AF_PYTHON={self.fakes}/python-http", f"AF_RUN_DIR={self.run_dir}", "AF_HOST=127.0.0.1", "AF_BOOT_TIMEOUT=30", "AF_STOP_WAIT=2",
                    "AF_WATCHDOG=0", "AF_MEMGUARD_GIB=2")
 
     @staticmethod

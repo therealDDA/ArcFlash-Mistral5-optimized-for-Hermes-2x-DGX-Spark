@@ -480,9 +480,9 @@ af_stop_pair() {
     fi
     rm -f "$run/http.pid"
   fi
-  got="$(af_call 0 af_drop_container "$name" "$AF_STOP_SEC")"
+  got="$(af_call 0 af_drop_container "$name" "$AF_STOP_WAIT")"
   [[ "$got" == removed || "$got" == absent ]] || { warn "rank 0 container $name: ${got:-Docker does not answer}"; bad=1; }
-  got="$(af_call 1 af_drop_container "$name" "$AF_STOP_SEC" 2>"$af_tmp/stop.err")"
+  got="$(af_call 1 af_drop_container "$name" "$AF_STOP_WAIT" 2>"$af_tmp/stop.err")"
   if [[ "$got" != removed && "$got" != absent ]]; then
     warn "rank 1 on ${AF_WORKER:-?} was not stopped: ${got:-$(tail -n 1 "$af_tmp/stop.err")}"
     warn "a surviving rank 1 holds more than 100 GiB there. Check with: docker ps --filter name=$name"
