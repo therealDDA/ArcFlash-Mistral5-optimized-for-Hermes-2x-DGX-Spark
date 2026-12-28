@@ -7,6 +7,7 @@
 //   --run         every case once, one line "case hash" each. AF_STRICT_SUMS and EMU_* come from the environment
 //   --check       within one process: the strict results against the normal ones, a sum and a top-k that the host computes, a broken list
 //
+// Blocks are not the only source: some selection kernels append to a list from all warps of one block, so the threads change places too.
 // The emulator reads EMU_CTA_ORDER once per process, hence the processes. They use EMU_FADD=round: the other mode makes float sums exact and
 // would hide what is tested here. With the switch off every family of cases must differ between two orders, or the test proves nothing.
 // A GPU has its own order, so there the runs with the switch off are only reported.
@@ -485,7 +486,8 @@ Hashes child(const std::string& env) {
 
 int compare_orders() {
     const bool emu = std::getenv("EMU_HOME") != nullptr;
-    const char* orders[4] = {"EMU_CTA_ORDER=fwd", "EMU_CTA_ORDER=rev", "EMU_CTA_ORDER=rand EMU_SEED=11", "EMU_CTA_ORDER=rand EMU_SEED=12"};
+    const char* orders[4] = {"EMU_CTA_ORDER=fwd", "EMU_CTA_ORDER=rev EMU_THREAD_ORDER=rev", "EMU_CTA_ORDER=rand EMU_SEED=11",
+                             "EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand EMU_WARPS=fair EMU_SEED=12"};
     for (int on = 1; on >= 0; --on) {
         std::vector<Hashes> h;
         for (const char* o : orders) h.push_back(child(std::string("EMU_FADD=round AF_STRICT_SUMS=") + (on ? "1 " : "0 ") + o));
