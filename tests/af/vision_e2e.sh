@@ -15,6 +15,7 @@ box() {   # slot, count, command...
 [[ -z $BUILD ]] || box build 3 /src/tools/tinymodel/run_e2e.sh --inside build "$B"
 box emu 2 bash -c '
     export EMU_HOME=/src/tools/gpuemu EMU_CACHE=/e2e/jit EMU_WORKERS=4 EMU_JIT_JOBS=2; B=$1; shift
-    M=/e2e/models/small-$({ cat tools/tinymodel/make_tiny.py; echo ""; } | sha256sum | cut -c1-10); mkdir -p /e2e/models
-    ( flock 9; [[ -f $M/tiny.json ]] || { rm -rf "$M"; python3 tools/tinymodel/make_tiny.py --out "$M" --preset small; } ) 9> /e2e/models/lock
+    A="--dense-hidden 5632"   # 22 tiles per rank, the narrowest FFN that takes the fused path (the arena refuses others)
+    M=/e2e/models/small-$({ cat tools/tinymodel/make_tiny.py; echo "$A"; } | sha256sum | cut -c1-10); mkdir -p /e2e/models
+    ( flock 9; [[ -f $M/tiny.json ]] || { rm -rf "$M"; python3 tools/tinymodel/make_tiny.py --out "$M" --preset small $A; } ) 9> /e2e/models/lock
     exec python3 tests/af/vision_e2e.py --bin "$B" --base "$M" --out "$B/runs/vision" "$@"' _ "$B" "$@"
