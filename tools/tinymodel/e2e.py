@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 D = 5632
 REC = struct.Struct("<IiiiiiQQ")                        # AfTapRecord in include/af_tap.h
 SCENARIOS = ["chat", "sampled", "prefix", "streams", "boundary", "long", "chunks"]     # run by default
-EXTRA = ["cold", "cold2", "wide", "copy", "yield", "mix8"]
+EXTRA = ["cold", "cold2", "wide", "copy", "yield", "mix8", "nan"]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -22,6 +22,7 @@ class Prompts:
     def __init__(self, model):
         t = json.load(open(os.path.join(model, "tiny.json")))
         self.next, self.vocab = t["next"], len(t["next"])
+        self.damaged = "--nan-token" in t["argv"]
 
     def make(self, seed, n):
         rng = np.random.Generator(np.random.PCG64(seed))
@@ -73,6 +74,15 @@ def scenario(name, p, scale):
         a = p.make(19, 50)
         return [[req(p.make(20, 2100), n(12), 0.8, 31), req(a + a[1:] + a[1:30], n(16), 0.8, 32), req(p.make(21, 25), n(16)), req(p.make(22, 2036), n(16), 0.7, 33),
                  req(p.make(23, 90), n(16), 0.8, 34), req(p.make(24, 12), n(16), 0.8, 35), req(a[:40] + a[1:40] + a[1:20], n(16)), req(p.make(25, 64), n(16), 1.0, 36)]]
+    if name == "nan":                                   # the greedy reply to `a` has token 4019 in sixth place, see README for the damaged model
+        a, n6 = p.make(1, 24), 16 if p.damaged else 6   # the healthy reply ends at the same token, so that its neighbours run in the same batches
+        bad = lambda *x: req(a, n6, *x, may_fail=True)
+        return [[req(p.make(2, 40), 24, 0.8, 11), bad(0.02, 20)],                                # sampled lanes: the fused graph for several lanes
+                [req(a, 4)],                                                                     # nothing of the damaged request may be found
+                [bad(), req(p.make(2, 40), 10, 0.8, 11), req(p.make(3, 9), 12, 0.3, 12)],        # greedy and sampled lanes: trunk and verify graph
+                [bad(), req(p.make(7, 30), 10)],                                                 # greedy lanes only: another verifier
+                [bad(0.02, 19)],                                                                 # one sampled lane: the conditional graph
+                [req(a + [2988, 2161, 692, 307, 1173, 4019], 1, may_fail=True)], [req(a, 4)]]    # the row of the first token
     sys.exit(f"unknown scenario {name}, known: {', '.join(SCENARIOS + EXTRA)}")
 
 
@@ -199,7 +209,7 @@ def cmd_run(a):
             if a.budget and t1 - t0 > a.budget:
                 res["skipped"].append(name); print(f"  {name:<9} skipped, the budget of {a.budget:.0f} s is used up", flush=True); continue
             for wave in scenario(name, prompts, a.scale):
-                outs = [{"prompt_len": len(b["prompt_ids"]), "max_tokens": b["max_tokens"], "temperature": b["temperature"], "tokens": [], "at": []} for b in wave]
+                outs = [{"prompt_len": len(b["prompt_ids"]), "max_tokens": b["max_tokens"], "temperature": b["temperature"], "may_fail": b.pop("may_fail", False), "tokens": [], "at": []} for b in wave]
                 th = [threading.Thread(target=ask, args=(ranks.sock, b, o), daemon=True) for b, o in zip(wave, outs)]
                 for t in th:
                     t.start()
@@ -214,11 +224,13 @@ def cmd_run(a):
                         raise RuntimeError(f"{name} did not finish within {a.limit} s")
                     time.sleep(0.1)
                 waves.append(outs)
-                bad = [o for o in outs if "done" not in o]
+                bad = [o for o in outs if "done" not in o and not (o["may_fail"] and "numeric_fault" in str(o.get("error")))]
                 if bad:
                     raise RuntimeError(f"{name}: request without an end: {bad[0].get('error')}")
             res["scenarios"][name] = {"wall_s": round(time.time() - t1, 1), "waves": waves}
-            d = [o["done"] for w in waves for o in w]
+            d = [o["done"] for w in waves for o in w if "done" in o]
+            for o in (o for w in waves for o in w if "done" not in o):
+                print(f"  {name}: a request ended after {len(o['tokens'])} tokens: {o['error']['error']}")
             print("  %-9s %7.1f s  %d requests, %d prompt tokens (%d cached), %d generated, MTP %d of %d drafts accepted" % (
                 name, time.time() - t1, len(d), sum(x["prompt_tokens"] for x in d), sum(x["cached_tokens"] for x in d), sum(x["generated_tokens"] for x in d),
                 sum(x["mtp_accepted"] for x in d), sum(x["mtp_drafted"] for x in d)), flush=True)
@@ -325,6 +337,12 @@ def cmd_compare(a):
         la, lb = ([o for w in r["scenarios"][name]["waves"] for o in w] for r in (ra, rb))
         for i, (x, y) in enumerate(zip(la, lb)):
             t = f"  {name}[{i}] prompt {x['prompt_len']:>4}, temperature {x['temperature']}: "
+            if "done" in x and "done" not in y and y["tokens"] == x["tokens"][:len(y["tokens"])]:      # scenario nan, the model of B has the damaged token
+                print(t + f"B ends with an error after {len(y['tokens'])} tokens, which are those of A")
+                continue
+            if "done" not in x or "done" not in y:
+                print(t + "one of the two ended with an error"); rc = max(rc, 1)
+                continue
             if x["tokens"] == y["tokens"]:
                 s = f"{len(x['tokens'])} tokens identical"
             else:

@@ -162,6 +162,7 @@ def main():
     ap.add_argument("--signal", type=float, default=0.8, help="share of the next token direction in an embedding, 0..1")
     ap.add_argument("--update", type=float, default=2.0, help="variance all block updates add to a unit embedding")
     ap.add_argument("--sharpness", type=float, default=1.5, help="standard deviation of the logits of unrelated tokens")
+    ap.add_argument("--nan-token", type=int, help="the embedding of this token is NaN, everything else stays the same (scenario nan)")
     a = ap.parse_args()
     pat, widths, dense = PRESETS[a.preset]
     pat = a.pattern or pat
@@ -283,7 +284,10 @@ def main():
     order = 16 + rng.permutation(V - 16)
     nxt = np.empty(V, np.int64); nxt[order] = np.roll(order, -1); nxt[:16] = order[:16]
     aim = (coef[nxt] / np.linalg.norm(coef[nxt], axis=1, keepdims=True)) @ basis * np.sqrt(D)
-    bf("tok_embeddings.weight", a.signal * aim + np.sqrt(1 - a.signal ** 2) * rng.standard_normal((V, D), np.float32))
+    emb = a.signal * aim + np.sqrt(1 - a.signal ** 2) * rng.standard_normal((V, D), np.float32)
+    if a.nan_token is not None:
+        emb[a.nan_token] = np.nan
+    bf("tok_embeddings.weight", emb)
     norm("norm.weight"); gate3("wide_residual_readout.read_logit", 0.0)
 
     # MTP layer: BF16 matrices, MXFP4 experts. The projection of (token, hidden state) is larger than the updates of the layer, so that
