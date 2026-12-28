@@ -104,17 +104,20 @@ The order: wrong answers before speed, and what takes the least machine time fir
 | 0 | Stop the other model | 10 min | 0:10 |
 | 1 | Kernel tests on each node: do the kernels compute the right numbers here? | 15 min | 0:25 |
 | 2 | Fabric and first start: does the pair run at all? | 10 min | 0:35 |
-| 3 | Mixed prompts: do requests get each other's text, in upstream's engine and in ours? | 20 min | 0:55 |
-| 4 | Upstream against this build with every knob off: did we change anything by accident? | 35 min | 1:30 |
-| 5 | The corrections: can `sprint` serve? | 30 min | 2:00 |
-| 6 | Split pool with 4,194,304 tokens: can `turbo` serve? | 80 min | 3:20 |
-| 7 | Bit by bit: which of the knobs that must not change a bit really do not? | 90 min | 4:50 |
-| 8 | Everything on: how much is there to gain? | 65 min | 5:55 |
-| 9 | One part off at a time: which knob is worth it? | 2:30 h | 8:25 |
-| 10 | Soak | 105 min | 10:10 |
-| 11 | Stop with session files | 45 min | 10:55 |
-| 12 | Break it | 30 min | 11:25 |
+| 3 | Mixed prompts: do requests get each other's text, in upstream's engine and in ours? | 25 min | 1:00 |
+| 4 | Upstream against this build with every knob off: did we change anything by accident? | 35 min | 1:35 |
+| 5 | The corrections: can `sprint` serve? | 30 min | 2:05 |
+| 6 | Split pool with 4,194,304 tokens: can `turbo` serve? | 80 min | 3:25 |
+| 7 | Bit by bit: which of the knobs that must not change a bit really do not? | 95 min or more | 5:00 |
+| 8 | Everything on: how much is there to gain? | 70 min | 6:10 |
+| 9 | One part off at a time: which knob is worth it? | 2:30 h | 8:40 |
+| 10 | Soak | 105 min | 10:25 |
+| 11 | Stop with session files | 45 min | 11:10 |
+| 12 | Break it | 30 min | 11:40 |
 | 13 | Decide | | |
+
+Step 7 is the least certain time: it runs with float sums in a fixed order, and nobody has measured how much slower that is. At half the speed it takes 2:40 h, and
+every knob that fails adds up to 45 minutes. `--budget 120` ends it after two hours, and `--resume` goes on later.
 
 **Half a day**: steps 0 to 7, then [Back](#back). **A long day**: steps 0 to 8, and 12. Add 10 minutes for the way back at the end of every plan.
 Steps 9 and 10 need nobody in front of them and can run in a night. Step 11 is only needed before `AF_SESSION_DISK` serves.
@@ -160,12 +163,14 @@ $AB run full --arms sprint --suites crosstalk --set AF_ENGINE=$U --set sprint:AF
 
 Up to 24 short requests arrive at the same moment, each with a code word of its own that the answer has to repeat: with and without a common
 beginning, with clients that leave halfway, with pictures, and behind a long prompt. Upstream's engine can give a request the text of another one that
-arrives with it (its issue 38). The control is upstream's engine, so the table shows whether that happens here.
+arrives with it (its issue 38). The control is upstream's engine, so the table shows whether that happens here. The defect needs a prompt that is read in
+more than one piece, so the cases that can show it are `crosstalk/8+prefix`, where the common beginning is already stored, and `crosstalk/8+queued`.
 
 | The table says | Meaning |
 |---|---|
 | `PROMPTS MIXED` or a wrong code word | an answer to somebody else's text. In our engine this is a **no-go for the whole day** |
 | `THE CONTROL MIXES PROMPTS` | the defect of upstream's engine, seen on these machines. `sprint` has the correction |
+| `... show nothing, their prompt was stored` | the engine answered from memory and read nothing. If that is most of them, the case is no answer: `OPEN` |
 | `... have other tokens than alone (not proven either way)` | the right word, with other tokens around it. Requests that run together round differently, so this is no proof of anything. It is counted apart |
 
 **Go** if no reply of `sprint` has a wrong code word. If the control has none either, the defect did not show in these three bursts. That does not mean that
@@ -213,19 +218,22 @@ $AB run strict
 
 Most knobs are of class `SAME_BITS`: they promise the same numbers, only sooner. Normally that cannot be checked bit by bit, because sums over parallel
 blocks change their last digit from run to run. `AF_STRICT_SUMS=1` puts them into a fixed order. The control and every arm run with it, so every token id and every
-likelihood has to be the same number. It is slow, and no speed is measured.
+likelihood has to be the same number. It is slow, and no speed is measured. `$AB plan strict` prints the time at full and at half speed.
 
 First the control runs twice. **If these two differ, the run says so and stops**, after about 15 minutes, because then a difference says nothing about a knob. An
 engine without `AF_STRICT_SUMS` is told apart before anything starts.
 
 | Result | Meaning | Do |
 |---|---|---|
-| `PROVEN` | every number was equal in the cases that ran | only its speed is left to decide |
+| `PROVEN` | in the cases that ran, every likelihood that was read and every token that was written was equal, one request at a time | only its speed is left to decide |
 | `DIFFERENT` | it changes a number although it must not. The first one is named | leave it off, also in step 8: `--set max:AF_...=0`, and fix it |
-| `NOT COMPARED` | the engine lacks the knob, was lost, or the control does not repeat itself in the only cases where this knob acts | as before the run: judge it by its tokens |
+| `NOT COMPARED` | the engine lacks the knob, was lost, does not repeat itself after another start, or the knob acts only where requests run together | as before the run: judge it by its tokens |
 
-Knobs that need a start share one, and it is taken apart only if it gives other bits. Each time that happens costs up to 20 minutes more.
-Requests that run together may differ from run to run even here. Such cases are listed and never count as a proof.
+Knobs that need a start share one, and it is taken apart only if it gives other bits. Before that, the control runs once more in a start of its own. Finding one
+knob costs up to 45 minutes at full speed. Requests that run together may differ from run to run even here, so the bursts prove nothing in either direction. They are in
+the run for one thing: a wrong code word is `DIFFERENT`. That is why the knobs that act only there (`canon`, `prewarm`, `order`, `bypass`, `admit-out`, `prio`, `bound`,
+`lmhead`, `shared8`) end as `NOT COMPARED` with the number of equal replies. While the engine writes, only its tokens are compared, so a last digit that changes no
+token is not seen there.
 
 ### 8. Everything on
 
@@ -254,7 +262,7 @@ The result speaks about the part that was off: `NEEDED` earns its place, `NO EFF
 Then test the reduced set together, because gains do not add up:
 
 ```bash
-$AB run stack --arms max --set max:AF_...=0        # one --set for every part that was dropped, 65 minutes more
+$AB run stack --arms max --set max:AF_...=0        # one --set for every part that was dropped, 70 minutes more
 ```
 
 **Go** if this is not slower than step 8.
@@ -329,7 +337,7 @@ the quality checks went, how much memory stays free, and what the numbers sugges
 | Suggestion | Meaning |
 |---|---|
 | `YOUR DECISION` | better, but it can change answers, or it is better in some cases and worse in others |
-| `TURN ON` | faster, and the same answers. The row says whether step 7 has proven that bit by bit |
+| `TURN ON` | faster, and the same answers. The row says whether step 7 has proven that bit by bit, for the same build of the engine |
 | `KEEP ON` | a correction, or a part that step 9 found necessary |
 | `MEASURE AGAIN` | this run cannot tell, or a quality check is missing |
 | `LEAVE OFF` | nothing to gain, or slower |
@@ -338,7 +346,7 @@ the quality checks went, how much memory stays free, and what the numbers sugges
 Nothing is switched on by the sheet. Accepted knobs go into `arcflash/local.sh`, and every start prints those that can change tokens.
 
 `AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` let short requests in while a long prompt is being read. Neither goes into a preset before the suite `paused` has passed
-with it. It is part of `sessions` and `decode`, and takes about 20 minutes alone:
+with it. It is part of `sessions` and `decode`. Alone it takes about 20 and 26 minutes:
 
 ```bash
 $AB run sessions --arms yield4 --suites paused
@@ -412,7 +420,7 @@ In the tables:
   the first runs. `score/16384@3` is the same while other clients decode.
 - `agree`: how many tokens of greedy replies are also the first choice of the prefill path, for the arm and in brackets for the control. It finds a decode path
   that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
-- `crosstalk`: many requests at the same moment. Only a wrong code word is a failure, see step 3.
+- `crosstalk`: many requests at the same moment. Only a wrong code word is a failure, see step 3. The same with `alone` is every prompt sent on its own.
 - `paused`: a cold prompt of 32K and 128K tokens that short requests interrupt, against the same prompt undisturbed. The likelihood of the text has the limit
   of `score`. A reply that differs is reported and proves nothing. Without a short request that was answered meanwhile, the arm stays `OPEN`.
 - `visit N was lost`: the engine ended. The line has the exit codes of both ranks. The one with 75 only followed the other one.
