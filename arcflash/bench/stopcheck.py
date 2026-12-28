@@ -26,6 +26,7 @@ LIVE = 2                    # replies that are being written when the stop comes
 REPLY = 32
 SHARE = 0.9                 # of the pool
 READY = 900                 # seconds after a start until the files can be used
+SETTLE = 10                 # seconds after that until half written files have to be gone
 SMALLEST = 4096             # tokens of a prompt. Shorter prefixes do not go to disk
 LATE_TOKENS = 131072
 FOLDER = "sessions-check"
@@ -84,6 +85,14 @@ class Check:
     def listed(self) -> dict:
         """{"rank0": {"files", "bytes", "unfinished"}, ...}"""
         return {f"rank{x[1]}": dict(zip(("files", "bytes", "unfinished"), map(int, x[2:]))) for x in self.files("list") if x[0] == "files"}
+
+    def after_start(self) -> dict:
+        """listed(). A start removes half written files within seconds, only what stays longer is a leftover"""
+        end, got = time.time() + SETTLE, self.listed()
+        while any(x["unfinished"] for x in got.values()) and time.time() < end:
+            time.sleep(0.5)
+            got = self.listed()
+        return got
 
     def start(self) -> dict:
         self.say("  starting the pair")
@@ -195,13 +204,14 @@ class Check:
 
         self.say("more prompts, and both ranks killed")
         self.keep("kill", self.kill())
-        hurt = [x for rank, what, nth in ((0, "cut", 1), (1, "flip", 2)) for x in self.files(what, nth, rank, f"{written:.3f}")]
-        self.keep("damage", {"files": [{"what": x[0], "rank": int(x[1]), "file": x[2], "bytes": int(x[3])} for x in hurt if len(x) > 3]})
-        if len(self.d["steps"]["damage"]["files"]) < 2:
+        did = [x for rank, what, nth in ((0, "cut", 1), (1, "flip", 2)) for x in self.files(what, nth, rank, f"{written:.3f}")]
+        self.keep("damage", {"files": [{"what": x[0], "rank": int(x[1]), "file": x[2], "bytes": int(x[3])} for x in did if len(x) > 3]})
+        hurt = self.d["steps"]["damage"]["files"]
+        if len(hurt) < 2:
             self.d["open"].append("there were not enough files to damage one on each rank")
 
         self.say("everything after the kill")
-        self.keep("start 3", {**self.start(), "files": self.listed()})
+        self.keep("start 3", {**self.start(), "files": self.after_start()})
         last = self.ask(self.fill + self.late)
         self.judge(last, "after the kill")
         last["said"] = [x for x in self.said() if NOTICED.search(x)]

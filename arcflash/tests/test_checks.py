@@ -353,7 +353,14 @@ class Stop(test_ab.Bench):
         shutil.rmtree(self.out)
         self.assertEqual(self.stop()["result"][0], "PASSED", "computed again without a word is right too")
 
+    def test_no_file_to_damage(self):
+        """Then no file was damaged, so an engine that says nothing has done nothing wrong."""
+        real = FakePair.files
+        self.swap(FakePair, "files", staticmethod(lambda what, folder, nth=1, rank=None, before="inf": [f"{what} {rank} none"] if what in ("cut", "flip") else real(what, folder, nth, rank, before)))
+        self.assertEqual(self.stop(expect=1)["result"], ["OPEN", "there were not enough files to damage one on each rank"], self.text)
+
     def test_half_written_files_that_stay(self):
+        self.swap(ab.stopcheck, "SETTLE", 1)
         self.sim(leftovers=True)
         self.assertRegex(self.stop(expect=1)["result"][1], r"half written files are still there after a start: rank [01] \d")
 

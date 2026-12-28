@@ -49,6 +49,14 @@ af_bench_files() {
   esac
 }
 
+# af_bench_kill NAME   kills our own container, never one without our label
+af_bench_kill() {
+  local label
+  label="$(docker inspect -f '{{index .Config.Labels "arcflash.engine"}}' "$1" 2>/dev/null)"
+  [ -n "$label" ] && [ "$label" != "<no value>" ] || { echo "$1 is not ours"; return 3; }
+  docker kill "$1" > /dev/null 2>&1
+}
+
 # The record of the running pair wins over local.sh.
 af_bench_pair() {
   local v
@@ -93,8 +101,8 @@ PY
   kill)
     af_load_config --lenient --no-pair > /dev/null
     af_bench_pair
-    af_on 1 docker kill "$AF_CONTAINER" > /dev/null 2>&1 &
-    af_on 0 docker kill "$AF_CONTAINER" > /dev/null 2>&1
+    af_call 1 af_bench_kill "$AF_CONTAINER" &
+    af_call 0 af_bench_kill "$AF_CONTAINER"
     wait
     ;;
   files)

@@ -952,6 +952,11 @@ class ThroughTheLauncher(unittest.TestCase):
         self.assertIn("refused 0", env("files", "drop", f"{self.lab.state}/node0/home"))
         self.assertTrue(os.path.exists(f"{self.lab.state}/node0/home/precious.afs"), "only a folder with the name of the check")
         self.assertEqual(env("ended").splitlines(), ["0 unknown x", "1 unknown x"])
+        for label, ends in ((None, 0), ("engine-1", 137)):          # a container that only has the same name is left alone
+            for r in (0, 1):
+                self.lab.container(r, "arcflash-m5", label=label)
+            self.assertEqual(env("kill").count("arcflash-m5 is not ours"), 0 if label else 2)
+            self.assertEqual([self.lab.containers(r)["arcflash-m5"]["State"]["ExitCode"] for r in (0, 1)], [ends, ends], label)
 
     def test_presets_and_interruption(self):
         self.sim()
