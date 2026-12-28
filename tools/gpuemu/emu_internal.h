@@ -90,6 +90,7 @@ u64 rnd(u64& s);
 
 // memory
 void* dev_alloc(size_t n, bool poison, const char* what);
+void race_nic_store(const void* p, size_t n);       // EMU_RACE: a write that arrived from another rank
 void dev_free(void* p);
 bool dev_range_ok(const void* p, size_t n);        // completely inside one live allocation
 bool in_arena(const void* p);
