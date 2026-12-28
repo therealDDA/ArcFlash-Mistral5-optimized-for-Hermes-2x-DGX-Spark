@@ -669,10 +669,12 @@ static void refusals() {
 // Random work with small budgets, damaged files and cancels. Every restore is compared byte for byte.
 static void soak(int seconds, unsigned seed) {
     std::mt19937 rng(seed);
-    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds), latest = end + std::chrono::seconds(10 * seconds);
     int restored = 0, failed = 0, stored = 0, rounds = 0, shared = 0;
     uint64_t evicted = 0;
-    while (std::chrono::steady_clock::now() < end) {
+    // How much a round restores depends on the load of the host, so a slow one gets more rounds
+    const auto enough = [&] { return restored > 5 && stored > 20 && evicted > 0; };
+    for (auto now = end - std::chrono::seconds(seconds); now < end || (!enough() && now < latest); now = std::chrono::steady_clock::now()) {
         ++rounds;
         Pair p(rng() % 4 ? 2 : 1);
         const int dedup = static_cast<int>(rng() % 2);
@@ -738,7 +740,7 @@ static void soak(int seconds, unsigned seed) {
         p.verify();
     }
     std::printf("soak %u: %d rounds, %d stored, %d restored (%d shared pages), %d failed on purpose, %llu evicted\n", seed, rounds, stored, restored, shared, failed, (unsigned long long)evicted);
-    CHECK(restored > 5 && stored > 20 && evicted > 0);
+    CHECK(enough());
 }
 
 // The scripted workload of the crash tests. Contents depend on the text only, so that another process can check them.
