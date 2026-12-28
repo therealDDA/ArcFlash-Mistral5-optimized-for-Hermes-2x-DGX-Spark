@@ -290,8 +290,9 @@ __global__ void __launch_bounds__(256) af_kvs_select_kernel(
 // ---- Attention ----------------------------------------------------------------------------------------------------------------------
 
 // Split-K attention of 16 heads over own rows, after sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<16>. Grid (ns, rows, 2): z = 0 are
-// the own heads, z = 1 the heads of the peer. Part z * ns + x of a row gets the x-th share of the selected rows.
-__global__ void __launch_bounds__(128) af_kvs_attn_kernel(
+// the own heads, z = 1 the heads of the peer. Part z * ns + x of a row gets the x-th share of the selected rows. The bounds ask for few
+// enough registers to have four blocks per SM, which is what the shared memory allows. Without them the compiler takes 143, room for three.
+__global__ void __launch_bounds__(128, 4) af_kvs_attn_kernel(
     const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ q_peer, const KvsRows* __restrict__ rows,
     const uint8_t* __restrict__ kv_layer, const int32_t* __restrict__ sel, const int32_t* __restrict__ n_sel,
     float* __restrict__ o_part, float* __restrict__ m_part, float* __restrict__ l_part)
