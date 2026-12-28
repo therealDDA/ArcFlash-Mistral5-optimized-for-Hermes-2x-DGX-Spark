@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes a small synthetic Flash checkpoint in the format src/weight_loader.cpp reads for FITQ2.
 
-  make_tiny.py --out DIR [--preset small] [--seed 1] [--vocab 4096] [--experts 32] ...
+  make_tiny.py --out DIR [--preset small] [--seed 1] [--vocab 4096] [--experts 16] ...
 
 What is real: tensor names, dtypes, shapes (apart from block count, experts, vocabulary, expert and dense widths), the FITQ2
 tile format, the MTP layer in BF16 / MXFP4 and the PCA-256 sidecar. What is synthetic: the values. All large tensors are
@@ -293,7 +293,9 @@ def main():
     gauss(q + ".attention.wo.weight", D, 8192); indexer(q + ".attention", False); router(q)
     gauss(q + ".routed_expert_down_proj.weight", L, D); gauss(q + ".routed_expert_up_proj.weight", D, L)
     gauss(q + ".shared_experts.w1.weight", 7168, D); gauss(q + ".shared_experts.w2.weight", D, 7168)
-    s1, s2 = w.blob(rng.integers(119, 121, 7168 * 48, np.uint8, True)), w.blob(rng.integers(117, 119, 1536 * 224, np.uint8, True))
+    live = rng.random((7168, 1)) < 0.25                 # the other hidden units stay at zero, which exercises the sparse W2 kernels and keeps them fast
+    s1 = w.blob((rng.integers(119, 121, (7168, 48), np.uint8, True) * live).astype(np.uint8))
+    s2 = w.blob(rng.integers(118, 120, 1536 * 224, np.uint8, True))
     for e in range(E):
         n1, n2 = 7168 * 768, 1536 * 3584
         w.alias(f"{q}.experts.{e}.w1.weight", "U8", [7168, 768], at_rand + pick(rand_bytes, n1), n1)

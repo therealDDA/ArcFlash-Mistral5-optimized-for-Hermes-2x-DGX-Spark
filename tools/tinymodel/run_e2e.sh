@@ -7,7 +7,7 @@
 #   tools/tinymodel/run_e2e.sh ab LABEL 'KNOBS_A' 'KNOBS_B'          runs LABEL.a and LABEL.b, then compares them
 #   tools/tinymodel/run_e2e.sh baseline                              upstream behaviour: repeat and three other schedules, all against run 1
 #
-#   -s LIST  scenarios (default: all): chat,sampled,prefix,streams,boundary,long,chunks
+#   -s LIST  scenarios (default: these seven): chat,sampled,prefix,streams,boundary,long,chunks, and on request copy,yield,mix8
 #   -m NAME  model preset: small (default), medium, wide           -M 'ARGS' more arguments for make_tiny.py (gives a separate model)
 #   -e 'ARGS' more arguments for e2e.py run, for example '--scale 0.5 --slots 2'
 #   -w N     emulator threads per rank (default 4)                 -g GIB   free memory the engine believes in (default 110)
@@ -25,13 +25,13 @@ if [[ "${1:-}" != --inside ]]; then
     # The engine sizes its shadow copies from /proc/meminfo, so the container sees a constant machine of 119.7 GiB.
     printf 'MemTotal:       125513472 kB\nMemFree:        %d kB\nMemAvailable:   %d kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n' $((AVAIL << 20)) $((AVAIL << 20)) > "$ROOT/$B/meminfo.$AVAIL"
     box() {   # slot name, command...
-        local slot=$1; shift; local run=("$SLOT" "$slot" "$([[ $slot == build ]] && echo 3 || echo 2)"); [[ -x $SLOT ]] || run=()
+        local slot=$1; shift; local run=("$SLOT" "$slot" "$([[ $slot == build ]] && echo 3 || echo 2)"); [[ -x $SLOT && $slot != none ]] || run=()
         ${run[@]+"${run[@]}"} podman run --rm --entrypoint "" --shm-size 256m --oom-score-adj 500 -v "$ROOT:/src" -v arcflash-m5-ccache:/ccache -v "${E2E_VOLUME:-arcflash-e2e}:/e2e" \
             -v "$ROOT/$B/meminfo.$AVAIL:/proc/meminfo:ro" -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=6G -w /src "$IMG" "/src/$ME" --inside "$@"
     }
     [[ -z $BUILD || $1 == compare ]] || box build build "$B"
     one() { echo "== $1: ${2:-default knobs}"; box emu run "$B" "$W" "$PRESET" "$MARGS" "$1" "$SCEN" "$EARGS" "${2:-}"; }
-    cmp() { echo "== $1 against $2"; box emu compare "$B" "$PRESET" "$MARGS" "$1" "$2"; }
+    cmp() { echo "== $1 against $2"; box none compare "$B" "$PRESET" "$MARGS" "$1" "$2"; }
     case $1 in
         run) one "$2" "${3:-}";;
         compare) cmp "$2" "$3";;
