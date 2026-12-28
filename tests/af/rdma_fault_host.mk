@@ -46,10 +46,11 @@ ipc: $(B)/ipc_writer
 
 # EMU_STREAMS=async: streams run at the same time, as on a GPU. The processes of a case are killed on purpose, so a sanitizer
 # must report at once and with an exit code of its own. A sanitizer resolves dlopen() itself and would find the real NCCL without
-# the library path.
+# the library path. The fake stack of AddressSanitizer makes the self test loops of rdma_mesh.cpp 50 times slower, longer than
+# AF_RDMA_SELFTEST_MS allows, so it is off.
 run: $(B)/rdma_fault
 	LD_LIBRARY_PATH=$(CURDIR)/$(B) EMU_HOME=$(CURDIR)/tools/gpuemu EMU_CACHE=$(B)/cache EMU_STREAMS=async EMU_WORKERS=2 \
-	TSAN_OPTIONS="exitcode=66 ignore_noninstrumented_modules=1 memory_limit_mb=300 atexit_sleep_ms=0 $(TSAN_OPTIONS)" ASAN_OPTIONS="exitcode=66 detect_leaks=0 quarantine_size_mb=16" UBSAN_OPTIONS="halt_on_error=1 exitcode=66" \
+	TSAN_OPTIONS="exitcode=66 ignore_noninstrumented_modules=1 memory_limit_mb=300 atexit_sleep_ms=0 $(TSAN_OPTIONS)" ASAN_OPTIONS="exitcode=66 detect_leaks=0 quarantine_size_mb=16 detect_stack_use_after_return=0" UBSAN_OPTIONS="halt_on_error=1 exitcode=66" \
 	$(B)/rdma_fault $(ARGS)
 
 -include $(wildcard $(B)/*.d)
