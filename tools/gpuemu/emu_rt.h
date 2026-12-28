@@ -412,8 +412,9 @@ EMU_INL f32 rcpf(f32 x) { return 1.0f / x; }
 EMU_INL f64 rcp_approx_d(f64 x) { return D(L(1.0 / D(L(x) & 0xffffffff00000000ul)) & 0xffffffff00000000ul); }
 EMU_INL f64 rsqrt_approx_d(f64 x) { return D(L(1.0 / __builtin_sqrt(D(L(x) & 0xffffffff00000000ul))) & 0xffffffff00000000ul); }
 
-// float -> int: saturating, NaN -> 0 (matches both PTX and FCVT*)
-#define EMU_F2I(NAME, INS, DT, DR, ST, SR) EMU_INL DT NAME(ST x) { DT r; __asm__(INS " %" DR "0, %" SR "1" : "=r"(r) : "w"(x)); return r; }
+// float -> int: saturating like FCVT*. NaN gives 0 only for f32 -> 32 bits and below, everything else gives 1 << (bits - 1).
+#define EMU_F2I(NAME, INS, DT, DR, ST, SR) EMU_INL DT NAME(ST x) { DT r; __asm__(INS " %" DR "0, %" SR "1" : "=r"(r) : "w"(x)); \
+    return (sizeof(ST) == 8 || sizeof(DT) == 8) && EMU_UNLIKELY(x != x) ? (DT)(1ull << (8 * sizeof(DT) - 1)) : r; }
 EMU_F2I(f2i_rni_s32, "fcvtns", s32, "w", f32, "s") EMU_F2I(f2i_rzi_s32, "fcvtzs", s32, "w", f32, "s")
 EMU_F2I(f2i_rmi_s32, "fcvtms", s32, "w", f32, "s") EMU_F2I(f2i_rpi_s32, "fcvtps", s32, "w", f32, "s")
 EMU_F2I(f2i_rni_u32, "fcvtnu", u32, "w", f32, "s") EMU_F2I(f2i_rzi_u32, "fcvtzu", u32, "w", f32, "s")
@@ -435,6 +436,7 @@ template <class D_, class S_> EMU_INL D_ clampi(S_ v) {
     constexpr s64 hi = (D_)-1 < 0 ? (1ll << (8 * sizeof(D_) - 1)) - 1 : (s64)((1ull << (8 * sizeof(D_))) - 1);
     return (s64)v < lo ? (D_)lo : (s64)v > hi ? (D_)hi : (D_)v;
 }
+template <class D_> EMU_INL D_ d2i_small(f64 x, s32 r) { return x != x ? (D_)(1u << (8 * sizeof(D_) - 1)) : clampi<D_, s32>(r); }
 #define EMU_FRINT(NAME, INS) EMU_INL f32 NAME(f32 x) { f32 r; __asm__(INS " %s0, %s1" : "=w"(r) : "w"(x)); return r; } \
                              EMU_INL f64 NAME(f64 x) { f64 r; __asm__(INS " %d0, %d1" : "=w"(r) : "w"(x)); return r; }
 EMU_FRINT(frint_rni, "frintn") EMU_FRINT(frint_rzi, "frintz") EMU_FRINT(frint_rmi, "frintm") EMU_FRINT(frint_rpi, "frintp")

@@ -188,6 +188,59 @@ static void t_mma() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// corner cases written down from the PTX ISA manual (version 9.5), section numbers in the comments
+// ---------------------------------------------------------------------------------------------------------------------
+#define F2I(k, rnd, dt, T, reg) { T r_; asm volatile("cvt." rnd "." dt ".f32 %0, %1;" : reg(r_) : "f"(v)); p[k] = (long long)r_; }
+#define D2I(k, rnd, dt, T, reg) { T r_; asm volatile("cvt." rnd "." dt ".f64 %0, %1;" : reg(r_) : "d"(w)); p[k] = (long long)r_; }
+__global__ void f2i_kernel(const float* x, const double* y, long long* o) {
+    float v = x[threadIdx.x]; double w = y[threadIdx.x]; long long* p = o + threadIdx.x * 12;
+    F2I(0, "rni", "s32", int, "=r") F2I(1, "rzi", "s32", int, "=r") F2I(2, "rmi", "s32", int, "=r") F2I(3, "rpi", "s32", int, "=r") F2I(4, "rni", "u32", unsigned, "=r") F2I(5, "rzi", "s64", long long, "=l") F2I(6, "rzi", "u64", unsigned long long, "=l")
+    D2I(7, "rzi", "s32", int, "=r") D2I(8, "rni", "u32", unsigned, "=r") D2I(9, "rmi", "s64", long long, "=l") F2I(10, "rni", "s16", short, "=h") F2I(11, "rzi", "u16", unsigned short, "=h")
+}
+__global__ void shf_kernel(uint32_t a, uint32_t b, uint32_t* o) {
+    uint32_t c = blockIdx.x * 8 + threadIdx.x, r; if (c >= 80) c = 0xffffffe0u + (c - 80); uint32_t* p = o + (blockIdx.x * 8 + threadIdx.x) * 4;
+    asm volatile("shf.l.clamp.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); p[0] = r; asm volatile("shf.l.wrap.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); p[1] = r;
+    asm volatile("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); p[2] = r; asm volatile("shf.r.wrap.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); p[3] = r;
+}
+__global__ void bf_kernel(uint32_t a, uint32_t b, uint32_t* o) {              // positions and lengths over the whole 0..255 range and beyond (only 8 bits count)
+    uint32_t i = blockIdx.x * 256 + threadIdx.x, q = i % 300, l = i / 300 * 9, r; uint32_t* p = o + i * 3; asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(q), "r"(l)); p[0] = r;
+    asm volatile("bfe.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(q), "r"(l)); p[1] = r; asm volatile("bfi.b32 %0, %1, %2, %3, %4;" : "=r"(r) : "r"(a), "r"(b), "r"(q), "r"(l)); p[2] = r;
+}
+__global__ void cvt2_kernel(const float* x, uint32_t* o) {                    // operand a goes to the upper half of the result
+    unsigned short e; uint32_t h; float a = x[0], b = x[1]; asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(e) : "f"(a), "f"(b)); o[0] = e; asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(e)); o[1] = h;
+    asm volatile("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(a), "f"(b)); o[2] = h;
+}
+// 9.7.16.3: SF_A for rows g and g+8 comes from the lower or upper two threads of quad g, SF_B for column g from one thread of quad g
+template <int BA, int TA, int BB, int TB> __device__ void mma_sf(const uint8_t* A, const uint8_t* B, const uint32_t* sf, float* C) {
+    int l = threadIdx.x, g = l >> 2, q = (l & 3) * 4; uint32_t a[4], b[2]; float c[4] = {0, 0, 0, 0};
+    for (int k = 0; k < 4; k++) { int row = g + (k & 1) * 8, col = q + (k >> 1) * 16; a[k] = 0; for (int i = 0; i < 4; i++) a[k] |= (uint32_t)A[row * 32 + col + i] << (8 * i); }
+    for (int k = 0; k < 2; k++) { b[k] = 0; for (int i = 0; i < 4; i++) b[k] |= (uint32_t)B[(q + k * 16 + i) * 8 + g] << (8 * i); }
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%11,%12}, %13, {%14,%15};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sf[l]), "n"(BA), "n"(TA), "r"(sf[32 + l]), "n"(BB), "n"(TB));
+    for (int k = 0; k < 4; k++) C[(g + (k >> 1) * 8) * 8 + (l & 3) * 2 + (k & 1)] = c[k];
+}
+__global__ void mma_sf_kernel(const uint8_t* A, const uint8_t* B, const uint32_t* sf, float* C) { mma_sf<0, 0, 0, 0>(A, B, sf, C); mma_sf<1, 1, 3, 2>(A, B, sf, C + 128); mma_sf<3, 0, 1, 3>(A, B, sf, C + 256); }
+static void t_isa() {
+    const float inf = INFINITY; std::vector<float> x = {0.5f, 1.5f, 2.5f, -0.5f, -1.5f, -2.7f, 2.7f, NAN, inf, -inf, 3e9f, -3e9f, 5e9f, 1e20f, -1e20f, 70000.3f, -40000.0f, 65535.5f, 2147483648.0f, 9.3e18f, 1.9e19f, -0.0f, 1e-40f, 123456.789f}; x.resize(32, -7.5f); std::vector<double> y(x.begin(), x.end());
+    auto* o = dmal<long long>(32 * 12); f2i_kernel<<<1, 32>>>(up(x), up(y), o); auto r = down(o, 32 * 12); int bad = 0;
+    for (int i = 0; i < 32; i++) {
+        double v = x[i]; auto lim = [&](double t, double lo, double hi, long long nan) { return v != v ? nan : t <= lo ? (long long)lo : t >= hi ? (hi > 1.8e19 ? -1ll : hi > 9.2e18 ? INT64_MAX : (long long)hi) : hi > 1.8e19 ? (long long)(unsigned long long)t : (long long)t; }; double I = 2147483647., U = 4294967295., L = 9223372036854775807., W = 18446744073709551615.; long long m = INT64_MIN;
+        long long e[12] = {lim(std::nearbyint(v), -I - 1, I, 0), lim(std::trunc(v), -I - 1, I, 0), lim(std::floor(v), -I - 1, I, 0), lim(std::ceil(v), -I - 1, I, 0), lim(std::nearbyint(v), 0, U, 0), lim(std::trunc(v), -L, L, m), lim(std::trunc(v), 0, W, m), lim(std::trunc(v), -I - 1, I, -(1ll << 31)), lim(std::nearbyint(v), 0, U, 1ll << 31), lim(std::floor(v), -L, L, m), lim(std::nearbyint(v), -32768, 32767, 0), lim(std::trunc(v), 0, 65535, 0)};
+        for (int k = 0; k < 12; k++) if (r[i * 12 + k] != e[k]) { bad++; std::printf("    float to integer, input %g, form %d: got %lld, want %lld\n", v, k, r[i * 12 + k], e[k]); }
+    }
+    check("cvt float to integer: four roundings, clamping, NaN", bad == 0, bad);
+    { uint32_t a = 0x89abcdefu, b = 0x71234567u; auto* p = dmal<uint32_t>(12 * 8 * 4); shf_kernel<<<12, 8>>>(a, b, p); auto z = down(p, 12 * 8 * 4); uint64_t w = (uint64_t)b << 32 | a; bad = 0;
+      for (uint32_t i = 0; i < 96; i++) { uint32_t c = i < 80 ? i : 0xffffffe0u + (i - 80), cl = std::min(c, 32u), wr = c & 31; const uint32_t e[4] = {(uint32_t)((w << cl) >> 32), (uint32_t)((w << wr) >> 32), (uint32_t)(w >> cl), (uint32_t)(w >> wr)}; for (int k = 0; k < 4; k++) bad += z[i * 4 + k] != e[k]; } check("shf left and right, clamp and wrap, amounts past 32", bad == 0, bad); }
+    { uint32_t a = 0xb3c5a96du, b = 0x5a5a1234u; const int n = 36 * 256; auto* p = dmal<uint32_t>(n * 3); bf_kernel<<<n / 256, 256>>>(a, b, p); auto z = down(p, n * 3); bad = 0;
+      for (int i = 0; i < n; i++) { uint32_t q = (i % 300) & 255, l = (i / 300 * 9) & 255, f = b; for (uint32_t k = 0; k < l && q + k < 32; k++) f = (f & ~(1u << (q + k))) | ((a >> k & 1) << (q + k)); bad += z[i * 3] != h_bfe(a, q, l, false); bad += z[i * 3 + 1] != h_bfe(a, q, l, true); bad += z[i * 3 + 2] != f; } check("bfe and bfi, positions and lengths past the register", bad == 0, bad); }
+    { auto* p = dmal<uint32_t>(3); cvt2_kernel<<<1, 1>>>(up(std::vector<float>{1.0f, -2.0f}), p); auto z = down(p, 3); check("packed conversions: operand a in the upper half", z[0] == 0x38c0u && z[1] == 0x3c00c000u && z[2] == 0x3f80c000u, z[0]); }
+    { std::mt19937 g(7); std::normal_distribution<float> nd(0, 1); auto f = [](uint8_t u) { __nv_fp8_e4m3 q; q.__x = u; return (double)float(q); }; std::vector<uint8_t> A(512), B(256); for (auto& v : A) { __nv_fp8_e4m3 q(nd(g)); v = q.__x; } for (auto& v : B) { __nv_fp8_e4m3 q(nd(g)); v = q.__x; }
+      std::vector<uint32_t> sf(64); for (auto& v : sf) for (int k = 0; k < 4; k++) v |= (uint32_t)(121 + g() % 13) << (8 * k); auto* c = dmal<float>(384); mma_sf_kernel<<<1, 32>>>(up(A), up(B), up(sf), c); auto z = down(c, 384); const int sel[3][4] = {{0, 0, 0, 0}, {1, 1, 3, 2}, {3, 0, 1, 3}}; double w = 0;
+      for (int t = 0; t < 3; t++) for (int m = 0; m < 16; m++) for (int n = 0; n < 8; n++) { double s = 0; for (int k = 0; k < 32; k++) s += f(A[m * 32 + k]) * f(B[k * 8 + n]); auto sc = [&](uint32_t u, int by) { return std::ldexp(1.0, (int)(u >> (8 * by) & 255) - 127); };
+          s *= sc(sf[(m & 7) * 4 + 2 * sel[t][1] + (m >> 3)], sel[t][0]) * sc(sf[32 + n * 4 + sel[t][3]], sel[t][2]); w = std::max(w, std::fabs(s - z[t * 128 + m * 8 + n]) / std::max(1.0, std::fabs(s))); } check("mma m16n8k32 e4m3 with block scale, three selector settings", w < 1e-6, w); }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // memory model: atomics over many CTAs, CTAs that wait for each other, cp.async, conditional graphs
 // ---------------------------------------------------------------------------------------------------------------------
 __global__ void atom_kernel(uint32_t* s, unsigned long long* q, float* f) { uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; atomicAdd(&s[0], i); atomicMax(&s[1], i * 7 % 10007); atomicInc(&s[2], 99); atomicAdd(q, (unsigned long long)i << 20); atomicAdd(f, 1.0f); for (uint32_t o = s[3];;) { uint32_t n = atomicCAS(&s[3], o, o + 1); if (n == o) break; o = n; } }
@@ -285,7 +338,7 @@ static int run_case(const char* self, size_t i, const Case& c) {
 int main(int argc, char** argv) {
     auto cs = cases(); const char* want = argc > 1 ? argv[1] : "";
     if (!strncmp(want, "--case=", 7)) { int r = cs.at(atoi(want + 7)).run(); if (!r) { (void)cudaDeviceSynchronize(); } return r; }
-    struct { const char* n; void (*f)(); } T[] = {{"int", t_int}, {"cvt", t_cvt}, {"flt", t_flt}, {"warp", t_warp}, {"mma", t_mma}, {"mem", t_mem}};
+    struct { const char* n; void (*f)(); } T[] = {{"int", t_int}, {"cvt", t_cvt}, {"flt", t_flt}, {"warp", t_warp}, {"mma", t_mma}, {"isa", t_isa}, {"mem", t_mem}};
     std::printf("instruction semantics\n"); for (auto& t : T) if (strstr(t.n, want)) t.f();
     std::printf("checkers\n"); std::fflush(stdout); for (size_t i = 0; i < cs.size(); i++) if (!*want || strstr(cs[i].name, want)) run_case("/proc/self/exe", i, cs[i]);
     std::printf("\n=== %s (%d failures) ===\n", g_fail ? "FAILED" : "ALL PASSED", g_fail); return g_fail ? 1 : 0;

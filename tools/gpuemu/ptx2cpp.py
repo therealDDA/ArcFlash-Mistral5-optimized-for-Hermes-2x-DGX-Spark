@@ -866,8 +866,10 @@ class Entry:
             p = 'f2i' if st == 'f32' else 'd2i'
             if TSIZE[dt] >= 4:
                 e = '%s_%s_%s(%s)' % (p, rnd, dt, x)
+            elif st == 'f32':
+                e = 'clampi<%s, s32>(f2i_%s_s32(%s))' % (dt, rnd, x)
             else:
-                e = 'clampi<%s, s32>(%s_%s_s32(%s))' % (dt, p, rnd, x)
+                e = 'd2i_small<%s>(%s, d2i_%s_s32(%s))' % (dt, x, rnd, x)
             return self.set(o[0], e, dt)
         if dt in FLOATT and ints(st):
             if rnd not in (None, 'rn') or satf or sat:
