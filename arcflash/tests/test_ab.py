@@ -499,7 +499,8 @@ class Bench(unittest.TestCase):
         self.addCleanup(setattr, obj, name, old)
 
     def sim(self, **d):
-        write(f"{self.dir}/sim.json", json.dumps({"stamp": True, "t0": time.time(), "arms": ["AF_FAST", "AF_NOTHING", "AF_WIDE", "AF_BOOT"],
+        # hold: `mixed` and `burst 5` send requests while others write
+        write(f"{self.dir}/sim.json", json.dumps({"stamp": True, "hold": [[3, 2400, 32, 1], [suites.RUNNING, 512, 32, 5]], "t0": time.time(), "arms": ["AF_FAST", "AF_NOTHING", "AF_WIDE", "AF_BOOT"],
                                                   "effects": {"AF_FAST": {"prefill": 0.05}, "AF_WIDE": {"prefill": 0.08}, "AF_BOOT": {"decode4": 0.1}}, "tokens": {"AF_WIDE": 40}, **d}))
 
     ARMS = {"fast": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}, "nothing": {"env": {"AF_NOTHING": 1}, "touches": ["prefill/*"]}}
@@ -918,8 +919,7 @@ class Runs(Bench):
         self.assertEqual({len(b["prompt_ids"]) > 1400: b.get("cache_before_suffix") for b in sent if b["max_tokens"] == 256 and b["temperature"]}, {False: 2, True: None},
                          "a direct request carries the hint of the HTTP server, one with a system prompt does not")
         self.assertEqual({b.get("cache_before_suffix") for b in sent if b["max_tokens"] in (128, 64) and b["temperature"] and b["seed"] < 1000 and len(b["prompt_ids"]) < 250}, {2})
-        # The prompts of a burst arrive in real time, the fake engine counts its own: only this case differs from visit to visit here
-        self.assertEqual({k: v for k, v in res.verdicts("nothing").items() if v != "FLAT" and k[0] != "burst/5"}, {}, self.text)
+        self.assertEqual({k: v for k, v in res.verdicts("nothing").items() if v != "FLAT"}, {}, self.text)
         self.assertEqual(res.skipped("nothing"), {}, "every number of every case can be judged")
 
     def test_solo(self):
