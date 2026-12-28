@@ -15,6 +15,7 @@ Start with `arcflash/status.sh`, then `arcflash/fleet-doctor.py`. Both only read
 | 6 | the engine did not start | the reason and the last log lines are printed. Both logs are in `arcflash/state` |
 | 7 | the HTTP server did not start | its log is in `arcflash/state`, often a missing Python package |
 | 8 | the pair is up but the smoke test failed | try a request by hand before you trust it |
+| 130 | Ctrl-C, a lost terminal or a stop by systemd | what this start had begun was stopped on both nodes, and nothing serves if the old pair was down already |
 
 The systemd unit does not retry after 2, 3 and 4.
 
@@ -39,6 +40,9 @@ The systemd unit does not retry after 2, 3 and 4.
 | `RDMA is off, the engine fell back to NCCL` | the pair would run, but slowly, so the start fails. Look at link state and GIDs with `fleet-doctor.py` |
 | `different ArcFlash knobs` | the ranks got different settings. That is a defect in the launcher, please report it with a capture |
 | `rank 1 needs N GiB with a large image` | something else uses memory on that node, or the preset is too large. As a warning the start goes on, because one part of the plan is an estimate until the first good start has measured it (saved in `arcflash/state/memory-plan.json`). As an error it stops before anything is touched |
+| `made no memory plan` | the planner failed, so nobody knows whether the preset fits, and the start ends before anything is touched. The line above it has the reason. `AF_MEM_CHECK=0` starts without a plan |
+| `Docker does not answer` during a stop | the Docker daemon of that node is down or restarting. The engine may still run and hold its memory. Look at `systemctl status docker` there, then stop again |
+| `arcflash/local.sh failed ... Going on without it` | an error in that file. Commands that look at or stop the recorded pair still work, a start does not |
 | `foreign GPU container NAME` | a container that computes on the GPU or holds more than 8 GiB. Dashboards that only read the GPU are listed, but do not block a start |
 | `The model ... is not loaded. This server has ...` (404) | the client asks for another model. Change the name in the client, or `arcflash/swap.sh` changes the model. `AF_MODEL_CHECK=0` answers any name |
 | `AF_OTHER_BUSY says that NAME is needed now` | a benchmark or another job uses the model that would leave. Wait for it, or add `--ignore-busy` |
@@ -61,6 +65,7 @@ With the watchdog on (`AF_WATCHDOG=1`, default) this happens by itself: when a r
 
 ## Wrong or strange text
 
-1. `./start-arcflash.sh --neutral` starts with every ArcFlash switch off. If the problem stays, it is in the original engine or in the weights.
+1. `./start-arcflash.sh --neutral` starts with every ArcFlash switch off, and with upstream's pool of 1,638,400 tokens when the preset needs the split
+   pool. If the problem stays, it is in the original engine or in the weights.
 2. `./start-arcflash.sh --verify-weights` compares every weight file on both nodes.
 3. If neutral is right, turn switches back on in halves.

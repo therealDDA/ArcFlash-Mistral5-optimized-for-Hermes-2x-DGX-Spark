@@ -64,7 +64,7 @@ af_capture_node() {
   timeout 20 docker logs --tail 2000 "$name" 2>&1
 }
 
-af_load_config --no-pair >/dev/null
+af_load_config --lenient --no-pair >/dev/null
 af_pair_file="$af_state/pair.txt"
 pair() { sed -n "s/^$1=//p" "$af_pair_file" 2>/dev/null | tail -n 1; }
 v="$(pair worker)"; AF_WORKER="${v:-$AF_WORKER}"

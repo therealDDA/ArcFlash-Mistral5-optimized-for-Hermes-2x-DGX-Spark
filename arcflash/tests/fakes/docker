@@ -210,6 +210,8 @@ def main():
         c = load(argv[-1])
         if c is None or (a == "kill" and not c["State"]["Running"]):
             fail("no such running container")
+        if a == "stop" and os.path.exists(os.path.join(DIR, "slow_stop")):
+            time.sleep(float(open(os.path.join(DIR, "slow_stop")).read()))
         end(c, 137 if a == "kill" else 143)
     elif a == "rm":
         c = load(argv[-1])

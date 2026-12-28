@@ -9,6 +9,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   wobble    tokens differ between runs when several requests are active, "always": in every run
   blind     ["AF_X"] loses one of the hidden codes                      nll        {"AF_X": 0.01} added to every likelihood
   crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20}        hang       the same, but it only stops answering
+  cold      {"tokens": 30000, "by": -0.2}: slower until the engine has read this many prompt tokens
   sticky    clear_prefixes forgets nothing                              foreign    prompt tokens of somebody else per request
 
 FAKE_STATE/health.json replaces the health reply. One request is prefilled at a time, the others get a token between its chunks."""
@@ -55,6 +56,7 @@ class Engine:
         self.slots = int(sys.argv[2]) if len(sys.argv) > 2 else 8
         self.lock = threading.Condition()
         self.pending, self.lanes, self.jobs = [], [], []
+        self.coming = 0         # connections whose line has not been read yet
         self.store = set()
         self.said = []          # (length, key) of the prompts answered last
         self.now = 0.0          # simulated seconds
@@ -66,6 +68,8 @@ class Engine:
 
     def speed(self, what, lanes=1):
         f = 1.0 + SIM.get("drift", 0) * (time.time() - SIM.get("t0", time.time()))
+        if (x := SIM.get("cold")) and self.prompt <= x["tokens"]:
+            f *= 1 + x["by"]
         for k, e in SIM.get("effects", {}).items():
             if self.on(k) and self.on(SIM.get("needs", {}).get(k, k)):
                 f *= 1 + e.get(what, 0) + (e.get(f"decode{lanes}", 0) if what == "decode" else 0)
@@ -99,21 +103,35 @@ class Engine:
                                         "generation_tokens_total": self.generated})
 
     # ---- socket threads ----
-    def serve(self, c):
-        with c:
-            buf = bytearray()
+    def read(self, c):
+        """The request, or None. The scheduler waits for it, so that requests sent at once run together on a busy machine too."""
+        d, buf = None, bytearray()
+        try:
             while b"\n" not in buf[-65536:]:
                 b = c.recv(1 << 20)
                 if not b:
-                    return
+                    return None
                 buf += b
             d = json.loads(bytes(buf).split(b"\n", 1)[0])
+            return d
+        finally:
+            with self.lock:
+                if d is not None and "prompt_ids" in d:
+                    d["request"] = self.queue(d, c)
+                self.coming -= 1
+                self.lock.notify_all()
+
+    def serve(self, c):
+        with c:
+            d = self.read(c)
+            if d is None:
+                return
             if "af" in d and not self.neutral and self.admin:
                 self.send(c, self.command(d))
             elif "health" in d:
                 self.send(c, self.health())
             else:
-                self.finish(self.enqueue(d, c))
+                self.finish(d["request"])
 
     @staticmethod
     def send(c, d):
@@ -122,13 +140,15 @@ class Engine:
         except OSError:
             pass
 
-    def enqueue(self, d, c):
-        r = {"ids": d["prompt_ids"], "max": d.get("max_tokens", 512), "conn": c, "done": threading.Event(), "n": 0, "score": d.get("score")}
-        with self.lock:
-            r["sent"] = self.now
-            self.pending.append(r)
-            self.lock.notify_all()
+    def queue(self, d, c):
+        r = {"ids": d["prompt_ids"], "max": d.get("max_tokens", 512), "conn": c, "done": threading.Event(), "n": 0, "score": d.get("score"), "sent": self.now}
+        self.pending.append(r)
         return r
+
+    def enqueue(self, d, c):
+        with self.lock:
+            self.lock.notify_all()
+            return self.queue(d, c)
 
     @staticmethod
     def finish(r):
@@ -260,8 +280,8 @@ class Engine:
             with self.lock:
                 while not (self.pending or self.lanes or self.jobs):
                     self.lock.wait()
-                n = 0
-                while self.pending and not self.lanes and n != len(self.pending):       # requests sent at once are seen at once
+                n, end = 0, time.time() + 5
+                while self.pending and not self.lanes and (n != len(self.pending) or self.coming and time.time() < end):    # requests sent at once are seen at once
                     n = len(self.pending)
                     self.lock.wait_for(lambda: len(self.pending) != n, 0.03)
                 if not self.pending and not self.lanes:
@@ -299,6 +319,8 @@ def main():
     def accept():
         while True:
             c, _ = s.accept()
+            with e.lock:
+                e.coming += 1
             threading.Thread(target=e.serve, args=(c,), daemon=True).start()
     threading.Thread(target=accept, daemon=True).start()
     threading.Timer(float(os.environ.get("FAKE_LIFE", "300")), lambda: os._exit(0)).start()       # never outlives a test run by much

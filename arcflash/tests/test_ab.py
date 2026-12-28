@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import signal
@@ -64,25 +65,73 @@ class Statistics(unittest.TestCase):
             self.assertAlmostEqual(e.percent, 5.0, places=9)
             self.assertAlmostEqual(e.spread, 3 * abs(drift), places=9)
             self.assertEqual(e.verdict, "WIN")
-            self.assertEqual(stats.combine([self.block(0, 60, 0.0, drift)]).verdict, "FLAT")
+            self.assertIn(stats.combine([self.block(0, 60, 0.0, drift)]).verdict, ("FLAT", "NOISY"))
+        self.assertEqual(stats.combine([self.block(0, 60, 0.0, 0.002)]).verdict, "FLAT")
 
     def test_two_percent_need_calm_controls(self):
         self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.003)]).verdict, "WIN")
-        self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.005)]).verdict, "FLAT")
+        self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.005)]).verdict, "NOISY", "2% that cannot be told from the machine are not nothing")
         self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.008)]).verdict, "NOISY")
         self.assertEqual(stats.combine([self.block(0, 60, -0.03, 0.003)]).verdict, "LOSS")
         self.assertEqual(stats.combine([self.block(0, 60, 0.008, 0.0)]).verdict, "FLAT", "below 1%")
+        self.assertEqual(stats.combine([self.block(0, 60, 0.0, 0.007)], 0.0).verdict, "NOISY", "controls 2.1% apart could hide 2%")
+
+    def test_an_effect_inside_the_control_spread_is_never_shown(self):
+        for effect in (0.012, 0.03, 0.08):
+            b, arms, a = self.block(0, 60, effect, 0.0)
+            for spread in (effect * 0.99, effect * 1.01):
+                e = stats.combine([(b, [(t, v + spread * (t - b[0]) / (a[0] - b[0])) for t, v in arms], (a[0], a[1] + spread))], 0.0)
+                self.assertAlmostEqual(e.effect, effect, places=9)
+                self.assertEqual(e.verdict, "WIN" if spread < effect else "NOISY", (effect, spread))
+
+    def test_controls_that_agree_by_luck(self):
+        """One block looks perfect, but elsewhere in the run equal visits differ by 1%."""
+        b = [self.block(0, 60, 0.02, 0.0)]
+        self.assertEqual(stats.combine(b).verdict, "WIN")
+        self.assertEqual(stats.combine(b, 0.01).verdict, "NOISY")
+        self.assertEqual(stats.combine(b * 3, 0.01).verdict, "WIN", "three blocks see more than one")
+        self.assertAlmostEqual(stats.typical([self.block(0, 60, 0.02, 0.001)]), 0.002, places=9, msg="median of 0.3% between the controls and 0.1% between the arm visits")
 
     def test_halves_have_to_agree(self):
         b, (x, y), a = self.block(0, 60, 0.0, 0.0)
-        e = stats.combine([(b, [(x[0], x[1] + 0.06), (y[0], y[1] - 0.01)], a)])
+        split = (b, [(x[0], x[1] + 0.06), (y[0], y[1] - 0.01)], a)
+        e = stats.combine([split], 0.0)
         self.assertGreater(e.effect, 0.02)
-        self.assertEqual(e.verdict, "FLAT")
+        self.assertEqual(e.verdict, "NOISY")
+        self.assertEqual(stats.combine([split, split], 0.0).verdict, "WIN", "with several blocks their means have to agree")
+        down = (b, [(x[0], x[1] - 0.01), (y[0], y[1] - 0.01)], a)
+        self.assertEqual(stats.combine([split, split, down], 0.0).verdict, "NOISY")
+
+    def rates(self, sigma, effect, blocks, arms=10, rounds=300):
+        """Shares of the verdicts when every visit varies by sigma, as in a run with this many arms"""
+        r, n = random.Random(f"{sigma}{effect}{blocks}"), {"WIN": 0, "LOSS": 0, "FLAT": 0, "NOISY": 0}
+        g = lambda e=0.0: e + r.gauss(0, sigma)
+        for _ in range(rounds):
+            run = [[((0, g()), [(1, g(effect)), (2, g(effect))], (3, g())) for _ in range(blocks)] for _ in range(arms)]
+            noise = stats.typical([b for a in run for b in a])
+            for a in run:
+                n[stats.combine(a, noise).verdict] += 1
+        return {k: v / rounds / arms for k, v in n.items()}
+
+    def test_how_often_the_verdicts_are_wrong(self):
+        for sigma in (0.003, 0.005, 0.01, 0.02):
+            for blocks in (1, 2, 3):
+                got = self.rates(sigma, 0.0, blocks)
+                self.assertLess(got["WIN"] + got["LOSS"], 0.03, f"a knob without effect, {sigma}, {blocks} blocks: {got}")
+                got = self.rates(sigma, 0.02, blocks)
+                self.assertLess(got["FLAT"] + got["LOSS"], 0.06, f"a knob that gives 2%, {sigma}, {blocks} blocks: {got}")
+        self.assertGreater(self.rates(0.003, 0.02, 1)["WIN"], 0.97)
+        self.assertGreater(self.rates(0.003, 0.0, 1)["FLAT"], 0.97)
+        wins = [self.rates(0.01, 0.02, n)["WIN"] for n in (1, 2, 3)]
+        self.assertEqual(wins, sorted(wins), "more blocks find more")
+        self.assertGreater(wins[2], wins[0] + 0.15)
 
     def test_untouched_cases_set_the_floor(self):
         e = lambda x: stats.combine([self.block(0, 60, x, 0.0)])
         got = stats.shown({"a": e(0.03), "b": e(0.06)}, {"c": e(-0.04)})
         self.assertEqual(got, {"a": "NOT SHOWN", "b": "WIN"})
+        wild = stats.combine([self.block(0, 60, -0.04, 0.03)])
+        self.assertEqual((wild.verdict, stats.shown({"a": e(0.03)}, {"c": wild})), ("NOISY", {"a": "WIN"}), "a case that varies by itself is no evidence")
 
     def test_bad_blocks(self):
         b, arms, a = self.block(0, 60, 0.0, 0.0)
@@ -225,7 +274,7 @@ class Matrices(unittest.TestCase):
     def test_plan_counts(self):
         m = self.load(arms={"a": {"env": {"AF_FAST": 1}}, "b": {"env": {"AF_NOTHING": 1}}, "c": {"env": {"AF_BOOT": 1}}}, suites=["prefill 100", "exact 100"])
         e = ab.estimate(m, m.arms)
-        self.assertEqual((e["visits"], e["starts"]), ((3 + 3 + 1) + (1 + 1 + 2) + (3 + 1) + (1 + 2), 1 + 4))
+        self.assertEqual((e["visits"], e["starts"]), (1 + (3 + 3 + 1) + (1 + 1 + 2) + (3 + 1) + (1 + 2), 1 + 4))
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -236,11 +285,16 @@ class FakePair(ab.Pair):
     captures: list = []
     lines: dict = {}
     children: list = []
+    asked: list = []
+    gone: list = []
     engine = "engine-1"
 
     def settings(self, profile, env):
         python = f"{self.top}/python"
-        return {"registry": f"{self.top}/knobs.def", "engine_dir": self.top, "engine_id": self.engine, "state": self.top, "ok": True, "errors": [],
+        self.asked.append(env.get("AF_ENGINE"))
+        if env.get("AF_ENGINE") in self.gone:
+            raise ab.Give("the launcher refuses the settings: no such engine")
+        return {"registry": f"{self.top}/knobs.def", "engine_dir": self.top, "engine_id": env.get("AF_ENGINE") or self.engine, "state": self.top, "ok": True, "errors": [],
                 "settings": {"AF_PYTHON": python, "AF_MODEL_DIR": self.top},
                 "knobs": {k: env.get(k, v.default) for k, v in af_config.load_registry(f"{self.top}/knobs.def").items()}}
 
@@ -280,12 +334,21 @@ class FakePair(ab.Pair):
         pair = self
 
         class S(metrics.Sampler):
+            cooling = False
+
+            def hottest(self):
+                self.cooling = True
+                try:
+                    return super().hottest()
+                finally:
+                    self.cooling = False
+
             def between(self, t0, t1):
-                if t1 - t0 >= 9.9 and time.time() - t1 < 1:      # hottest()
+                if self.cooling:                    # one call of this is one visit, however long that takes on a busy machine
                     return []
                 pair.lines["n"] = pair.lines.get("n", 0) + 1
                 line = pair.lines.get(pair.lines["n"], "{} 8388608 61 2400 97 81 0x0 1")
-                return [metrics.parse(line.format(r), t0) for r in (0, 1)]
+                return [metrics.parse(line.format(r), t) for r in (0, 1) for t in (t0, t1)]
         return S(None)
 
     def guard_lines(self):
@@ -301,6 +364,7 @@ class Runs(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.addCleanup(FakePair.kill)
         FakePair.top, FakePair.boots, FakePair.captures, FakePair.lines, FakePair.engine = self.dir, [], [], {}, "engine-1"
+        FakePair.asked, FakePair.gone = [], []
         write(f"{self.dir}/knobs.def", KNOBS)
         write(f"{self.dir}/python", f'#!/bin/sh\nexec "{sys.executable}" "$@" --tokenizer words\n')
         os.chmod(f"{self.dir}/python", 0o755)
@@ -343,6 +407,8 @@ class Runs(unittest.TestCase):
     def test_order_switching_and_decisions(self):
         res = self.go(arms={**self.ARMS, **self.BOOT})
         self.assertEqual(self.order(res, "speed"), ["base", "fast", "fast", "base", "nothing", "nothing", "base", "base", "boot", "boot", "base"])
+        self.assertEqual([(i, r["arm"]) for i, r in sorted(res.visits.items()) if r["kind"] == "settle"], [(1, "base")], "the first round of the start that is shared is not counted")
+        self.assertNotIn(1, [i for b in res.state["blocks"] for i in (b["before"], *b["arms"], b["after"])])
         self.assertEqual(sorted(self.order(res, "check")), ["base"] * 4 + ["boot", "fast", "nothing"])
         self.assertEqual([b[1] for b in FakePair.boots], [{}, {}, {"AF_BOOT": "1"}, {"AF_BOOT": "1"}, {}], "one start for all runtime arms, a restart for every other visit")
         self.assertEqual([b[2] for b in FakePair.boots], [True, False, False, False, False], "one smoke test")
@@ -360,7 +426,7 @@ class Runs(unittest.TestCase):
 
     def test_blocks_alternate(self):
         res = self.go("--blocks", "2", "--suites", "prefill 4096")
-        self.assertEqual(self.order(res), "base fast fast base nothing nothing base nothing nothing base fast fast base".split())
+        self.assertEqual(self.order(res, "speed"), "base fast fast base nothing nothing base nothing nothing base fast fast base".split())
         self.assertEqual(res.effects("fast")[("prefill/4096", "tok_s")][2].blocks, 2)
 
     def test_slow_drift_is_removed_and_fast_drift_is_admitted(self):
@@ -374,7 +440,30 @@ class Runs(unittest.TestCase):
         self.sim(drift=0.04)
         res = self.go("--suites", "prefill 4096x3")
         self.assertEqual({res.decision(a)[0] for a in self.ARMS}, {"OPEN"}, self.text)
-        self.assertIn("the controls differ too much", self.text)
+        self.assertIn("this run cannot tell, add a block", self.text)
+
+    def test_first_round_of_an_engine_is_slow(self):
+        """As on the real machine. It must not become a control, or every arm behind it looks faster."""
+        self.sim(cold={"tokens": 38000, "by": -0.2}, effects={})
+        res = self.go("--suites", "prefill 4096 16384")
+        a, b, e = res.effects("fast")[("prefill/16384", "tok_s")]
+        self.assertAlmostEqual(a, b, delta=0.01 * a, msg=self.text)
+        self.assertEqual({res.decision(x)[0] for x in self.ARMS}, {"NO GAIN"}, self.text)
+        first = res.visits[1]
+        self.assertEqual(first["kind"], "settle")
+        self.assertLess(first["runs"][-1]["metrics"]["tok_s"], 0.95 * a, "the test shows nothing if the first round is as fast as the others")
+
+    def test_faster_here_and_perhaps_slower_there(self):
+        arms = {"mixed": {"env": {"AF_FAST": 1}, "touches": ["prefill/*", "decode/*"]}}
+        self.sim(effects={"AF_FAST": {"prefill": 0.05, "decode1": -0.03}})
+        res = self.go("--suites", "prefill 4096", "decode c1", "exact 100", arms=arms)
+        self.assertEqual(res.decision("mixed")[0], "MIXED", self.text)
+        last = res.visits[res.state["blocks"][0]["after"]]  # the same run, but the second control is 3% slower
+        next(x for x in last["runs"] if x["case"] == "decode/c1")["metrics"]["tok_s"] *= 0.97
+        last.pop("_medians", None)
+        what, why = res.decision("mixed")
+        self.assertEqual(what, "OPEN", why)
+        self.assertRegex(why, r"prefill/4096 \+5.0%, but perhaps worse, add a block: decode/c1 -\d")
 
     def test_drift_in_cases_the_arm_cannot_touch(self):
         self.sim(effects={"AF_FAST": {"prefill": 0.03, "decode1": -0.05}})
@@ -531,12 +620,12 @@ class Runs(unittest.TestCase):
         self.assertEqual((res.state["failed"], res.state["blocks"]), ({}, []), "no knob is blamed")
 
     def test_disturbed_visits_are_repeated(self):
-        FakePair.lines = {2: "{} 8388608 88 2400 97 81 0x20 1", 4: "{} 8388608 61 2400 97 81 0x0 2", 6: "{} 8388608 61 2100 97 81 0x0 1"}
+        FakePair.lines = {3: "{} 8388608 88 2400 97 81 0x20 1", 5: "{} 8388608 61 2400 97 81 0x0 2", 7: "{} 8388608 61 2100 97 81 0x0 1"}
         res = self.go("--suites", "prefill 4096")
         text = "\n".join(x for r in res.visits.values() for x in r["disturbed"])
         for want in ("held back (software thermal)", "2 compute processes", "ran at 2100 MHz, in the control at 2400"):
             self.assertIn(want, text)
-        self.assertEqual(len(self.order(res)), 7 + 3)
+        self.assertEqual(len(self.order(res, "speed")), 7 + 3)
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "OPEN", "nothing": "NO GAIN"}, self.text)
         self.assertIn("Its tokens were not compared here: exact", res.decision("fast")[1])
         self.assertNotIn("NOTE", self.text)
@@ -547,6 +636,8 @@ class Runs(unittest.TestCase):
         self.assertIn("somebody else used it", self.text)
         self.assertIn("NOTE, disturbed in every attempt", self.text)
         self.assertEqual(self.order(res).count("fast"), 6, "two visits with two repeats each")
+        self.assertEqual({res.decision(a)[0] for a in self.ARMS}, {"OPEN"}, "numbers of a disturbed run decide nothing")
+        self.assertRegex(res.decision("fast")[1], r"^disturbed in every attempt, the engine read .* Measured all the same: prefill/4096 \+5.0%$")
 
     def test_stored_prefix_in_a_cold_test(self):
         self.sim(sticky=True)
@@ -572,11 +663,18 @@ class Runs(unittest.TestCase):
         self.swap(ab.Runner, "block", block)
         self.go("--suites", "prefill 4096", "exact 100", arms={**self.ARMS, **self.BOOT}, expect=130)
         before = {k: v["t0"] for k, v in report.Result(self.out).visits.items()}
-        FakePair.engine = "engine-2"
+        FakePair.engine = "engine-2"                    # a newer build. The run goes on with its own
+        FakePair.gone = ["engine-1"]
         self.go("--resume", self.out, expect=1)
-        self.assertIn("the run was started with engine engine-1, now engine-2 is selected", self.text)
-        FakePair.engine = "engine-1"
+        self.assertIn("no such engine", self.text)
+        FakePair.gone = []
+        for more in (("--arms", "fast"), ("--set", "AF_ENGINE=engine-2"), ("--suites", "quick"), ("--blocks", "2"), ("--restarts",)):
+            self.go("--resume", self.out, *more, expect=2)
+            self.assertIn("--resume goes on with the options of the first start", self.text)
+        del FakePair.asked[:]
         res = self.go("--resume", self.out)
+        self.assertEqual(set(FakePair.asked), {"engine-1"})
+        self.assertIn("engine engine-1", self.text)
         self.assertEqual([b["arm"] for b in res.state["blocks"]], ["fast", "nothing", "boot"])
         self.assertEqual({k: res.visits[k]["t0"] for k in before}, before, "old records are kept")
         self.assertEqual(self.order(res, "check").count("fast"), 1, "checks are not repeated")
