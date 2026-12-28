@@ -20,12 +20,15 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterator
 
+from PIL import UnidentifiedImageError
+
 # Prevent CPU thread oversubscription across multiprocess HTTP/tokenizer workers
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from tekken_tokenizer import TekkenTokenizer, new_call_id, split_reasoning_and_tools, split_think_prefix
+from tekken_tokenizer import (IMAGE_FORMATS, TekkenTokenizer, new_call_id, split_reasoning_and_tools,
+                              split_think_prefix)
 
 NO_TOKENIZER = 78       # [AF:TOKENIZER_CHECK] exit code of a worker that refuses to start (EX_CONFIG) [/AF]
 
@@ -650,6 +653,9 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         f"nemochonk_max_slots{{{lbl}}} {max_slots}",
     ]
     return "\n".join(lines) + "\n"
+
+
+_BAD_IMAGE = f"unreadable image: supported formats are {', '.join(IMAGE_FORMATS)}"
 
 
 class EngineError(RuntimeError):
@@ -1466,6 +1472,9 @@ def make_handler(
                         },
                     },
                 )
+            except UnidentifiedImageError:  # raised while the prompt is built, before any reply
+                self._send_json(400, {"error": {"message": _BAD_IMAGE, "type": "invalid_request_error",
+                                                "param": "messages", "code": "invalid_value"}})
             except EngineError as exc:
                 if not sse_open:
                     self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})  # [AF:HTTP_ERRORS] [/AF]
@@ -2001,6 +2010,8 @@ def make_handler(
                         "usage": usage,
                     },
                 )
+            except UnidentifiedImageError:  # raised while the prompt is built, before any reply
+                self._send_anthropic_error(400, "invalid_request_error", _BAD_IMAGE)
             except EngineError as exc:
                 if not sse_open:
                     self._send_anthropic_error(exc.kind()[0], exc.kind()[2], str(exc))  # [AF:HTTP_ERRORS] [/AF]
