@@ -88,8 +88,6 @@ static void two_ranks(const std::function<void(int, RdmaMesh&, const Wires&)>& f
         {
             RdmaMesh mesh;
             if (!mesh.init(2, r, r == 0 ? std::vector<int>{boot[0]} : std::vector<int>{}, r == 0 ? -1 : boot[1])) { std::fprintf(g_out, "rank %d: RdmaMesh::init failed\n", r); std::exit(1); }
-            // As the engine does after its last vote. Before that a pause of 20 s counts as a dead peer, and the first run translates for longer
-            mesh.arm([r](const std::string& why) { std::fprintf(g_out, "rank %d: %s\n", r, why.c_str()); std::fflush(g_out); std::_Exit(1); });
             fn(r, mesh, w);
             char c = 0; (void)!write(boot[r], &c, 1); (void)!read(boot[r], &c, 1);   // both are done before one takes its slab down
         }
@@ -223,6 +221,7 @@ struct Flat {
 static void knobs(std::initializer_list<std::pair<const char*, const char*>> kv) {
     for (const char* k : {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE", "AF_KV_SPLIT_PRELAUNCH", "AF_KV_SPLIT_UNION_TOKENS", "AF_KV_SPLIT_CHECK", "AF_KV_SPLIT_SCRATCH", "AF_DSA_WIDE8", "AF_DSA_SHARED8"}) unsetenv(k);
     setenv("AF_KV_SPLIT", "2", 1); setenv("AF_KV_SPLIT_DECODE", "0", 1);
+    setenv("AF_PEER_WATCH", "0", 1);                     // a first run translates kernels for longer than the watch waits during start-up
     for (auto& p : kv) setenv(p.first, p.second, 1);
     std::string rep; if (af_load_env(&rep)) { std::fprintf(stderr, "%s", rep.c_str()); std::exit(1); }
 }
