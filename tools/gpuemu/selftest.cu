@@ -267,6 +267,63 @@ static void t_mem() {
 // ---------------------------------------------------------------------------------------------------------------------
 // part 2: one bug per kernel
 // ---------------------------------------------------------------------------------------------------------------------
+// Warps that rely on converged lanes, as some upstream kernels do: every lane finishes a shared access before any lane goes on.
+// In lk_loop a store reaches the load only over the back edge of the loop, lk_if has a store on one side of a branch. lk_quiet is legal
+// PTX with a different number of loads per lane between two __syncwarp(), where the translator leaves the lockstep out.
+__global__ void lk_loop(uint32_t* o, int n) {
+    __shared__ uint32_t s[32]; uint32_t l = threadIdx.x, a = 1; s[l] = l * l; __syncthreads();
+    #pragma unroll 1
+    for (int i = 0; i < n; i++) { uint32_t v = s[(l + 1) & 31]; if ((v ^ l) & 1) a = a * 31 + v; else a ^= v; s[l] = v * 3 + i; }
+    o[l] = a;
+}
+__global__ void lk_count(uint32_t* o) {
+    __shared__ uint32_t c[1]; uint32_t l = threadIdx.x; if (l == 0) c[0] = 5; __syncthreads();
+    uint32_t v = c[0]; if (l == 0) c[0] = v * 5 + 1;
+    asm volatile("" ::: "memory"); o[l] = v; __syncwarp(); o[l] += c[0];
+}
+__global__ void lk_if(uint32_t* o) {
+    __shared__ uint32_t s[32]; uint32_t l = threadIdx.x; s[l] = l; __syncthreads();
+    if (o[l] & 1) { s[l] = 100 + l; o[l + 32] = l; }
+    o[l] = s[(l + 1) & 31];
+}
+// A synchronising instruction that may be skipped does not gather the warp. As a predicated instruction, then as a branch.
+__global__ void lk_pred(uint32_t* o, int skip) {
+    __shared__ uint32_t s[32]; uint32_t l = threadIdx.x; s[l] = l; __syncthreads(); s[l] = l * 3 + 50;
+    asm volatile("{\n .reg .pred p;\n setp.eq.s32 p, %0, 0;\n @p bar.warp.sync 0xffffffff;\n}" :: "r"(skip) : "memory");
+    o[l] = s[(l + 1) & 31];
+}
+__global__ void lk_branch(uint32_t* o, int skip) {
+    __shared__ uint32_t s[32]; uint32_t l = threadIdx.x; s[l] = l; __syncthreads(); s[l] = l * 3 + 50;
+    if (!skip) __syncwarp();
+    o[l] = s[(l + 1) & 31];
+}
+__global__ void lk_quiet(uint32_t* o, int n) {
+    __shared__ uint32_t s[32]; uint32_t l = threadIdx.x, a = 0; s[l] = l * 11; __syncwarp();
+    #pragma unroll 1
+    for (int i = 0; i < n; i++) {
+        #pragma unroll 1
+        for (uint32_t j = 0; j <= ((l + i) & 3); j++) a = a * 3 + s[(l + j + i) & 31];
+        __syncwarp(); s[l] = a + i; __syncwarp();
+    }
+    o[l] = a;
+}
+static void t_lock() {
+    const int n = 40; uint32_t* o = dmal<uint32_t>(64); std::vector<uint32_t> s(32), t(32), a(32), h(32); auto same = [&] { return down(o, 32) == a; };
+    for (int l = 0; l < 32; l++) { s[l] = l * 11; a[l] = 0; }
+    for (int i = 0; i < n; i++) { for (int l = 0; l < 32; l++) for (int j = 0; j <= ((l + i) & 3); j++) a[l] = a[l] * 3 + s[(l + j + i) & 31]; for (int l = 0; l < 32; l++) s[l] = a[l] + i; }
+    lk_quiet<<<1, 32>>>(o, n); check("different number of shared loads per lane between __syncwarp()", same());
+    const char* m = getenv("EMU_LOCKSTEP"); if (m && *m && strcmp(m, "full")) return;
+    for (int l = 0; l < 32; l++) { s[l] = l * l; a[l] = 1; }
+    for (int i = 0; i < n; i++) { for (int l = 0; l < 32; l++) { t[l] = s[(l + 1) & 31]; if ((t[l] ^ l) & 1) a[l] = a[l] * 31 + t[l]; else a[l] ^= t[l]; } for (int l = 0; l < 32; l++) s[l] = t[l] * 3 + i; }
+    lk_loop<<<1, 32>>>(o, n); check("lockstep: neighbour read, then overwritten, in a loop", same());
+    for (int l = 0; l < 32; l++) a[l] = 5 + 26;
+    lk_count<<<1, 32>>>(o); check("lockstep: counter read by all lanes, then written by one", same());
+    for (int l = 0; l < 32; l++) a[l] = ((l + 1) & 31) * 3 + 50;
+    lk_pred<<<1, 32>>>(o, 1); check("lockstep: store, predicated __syncwarp() that is skipped, load", same());
+    lk_branch<<<1, 32>>>(o, 1); check("lockstep: store, __syncwarp() behind a branch that is skipped, load", same());
+    for (int l = 0; l < 32; l++) { h[l] = l * 5 % 7; a[l] = (l + 1) & 31; if (((l + 1) & 31) * 5 % 7 & 1) a[l] += 100; }
+    CK(cudaMemcpy(o, h.data(), 128, cudaMemcpyHostToDevice)); lk_if<<<1, 32>>>(o); check("lockstep: store on one side of a branch, then a load by all", same());
+}
 __global__ void bug_oob(uint32_t* p, int n) { if (threadIdx.x == 5) p[n] = 1; }
 __global__ void bug_align(char* p) { *(uint32_t*)(p + 2) = 1; }
 __global__ void bug_shared_oob(uint32_t* o, int n) { __shared__ uint32_t s[32]; s[threadIdx.x] = 1; __syncthreads(); o[threadIdx.x] = s[(threadIdx.x + n) % 4096]; }
@@ -358,7 +415,7 @@ static std::vector<Case> cases() {
 static int run_case(const char* self, size_t i, const Case& c) {
     int fd[2]; if (pipe(fd)) return 1; pid_t p = fork();
     if (!p) {
-        dup2(fd[1], 1); dup2(fd[1], 2); close(fd[0]); close(fd[1]); std::string v; for (const char* e = c.env; ; e++) { if (*e && *e != ' ') { v += *e; continue; } size_t q = v.find('='); if (q != std::string::npos) setenv(v.substr(0, q).c_str(), v.c_str() + q + 1, 1); v.clear(); if (!*e) break; }
+        dup2(fd[1], 1); dup2(fd[1], 2); close(fd[0]); close(fd[1]); unsetenv("EMU_THREAD_ORDER"); unsetenv("EMU_CTA_ORDER"); std::string v; for (const char* e = c.env; ; e++) { if (*e && *e != ' ') { v += *e; continue; } size_t q = v.find('='); if (q != std::string::npos) setenv(v.substr(0, q).c_str(), v.c_str() + q + 1, 1); v.clear(); if (!*e) break; }
         std::string n = "--case=" + std::to_string(i); execl(self, self, n.c_str(), (char*)nullptr); _exit(9);
     }
     close(fd[1]); std::string out; char b[4096]; ssize_t k; while ((k = read(fd[0], b, sizeof b)) > 0) out.append(b, k); close(fd[0]); int st; waitpid(p, &st, 0); int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
@@ -367,7 +424,7 @@ static int run_case(const char* self, size_t i, const Case& c) {
 int main(int argc, char** argv) {
     auto cs = cases(); const char* want = argc > 1 ? argv[1] : "";
     if (!strncmp(want, "--case=", 7)) { int r = cs.at(atoi(want + 7)).run(); (void)cudaDeviceSynchronize(); return r; }
-    struct { const char* n; void (*f)(); } T[] = {{"int", t_int}, {"cvt", t_cvt}, {"flt", t_flt}, {"warp", t_warp}, {"mma", t_mma}, {"isa", t_isa}, {"mem", t_mem}};
+    struct { const char* n; void (*f)(); } T[] = {{"int", t_int}, {"cvt", t_cvt}, {"flt", t_flt}, {"warp", t_warp}, {"mma", t_mma}, {"isa", t_isa}, {"lock", t_lock}, {"mem", t_mem}};
     std::printf("instruction semantics\n"); for (auto& t : T) if (strstr(t.n, want)) t.f();
     std::printf("checkers\n"); std::fflush(stdout); for (size_t i = 0; i < cs.size(); i++) if (!*want || strstr(cs[i].name, want)) run_case("/proc/self/exe", i, cs[i]);
     std::printf("\n=== %s (%d failures) ===\n", g_fail ? "FAILED" : "ALL PASSED", g_fail); return g_fail ? 1 : 0;
