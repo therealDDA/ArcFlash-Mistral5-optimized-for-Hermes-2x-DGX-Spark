@@ -1,9 +1,11 @@
 """Offline reader against small, hand-computed samples, independent of CUDA."""
 import argparse
+import contextlib
 import io
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
 import af_cycle
@@ -207,6 +209,56 @@ class Paired(unittest.TestCase):
         self.assertEqual((p["median_ms"], p["outliers"]), (2, 1))
         self.assertEqual(af_cycle.robust([0, 0, 0, 0, .0001])["outliers"], 0)
         self.assertEqual(af_cycle.robust([0, 0, 0, 100])["outliers"], 0)
+
+    def test_overflow_loses_the_interval_once(self):
+        bad = ROOT2.replace("steps=2 dropped=0", "steps=2048 dropped=37") + FALL*2048
+        issues = []
+        batches = list(af_cycle.read(io.StringIO(bad + MASTER.replace("id=17", "id=20")), issues=issues))
+        self.assertEqual([b["id"] for b in batches], [20])
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["lost_steps"], 2085)
+        self.assertIn("overflow", issues[0]["reason"])
+        with self.assertRaisesRegex(ValueError, "overflow"):
+            list(af_cycle.read(io.StringIO(bad)))
+
+    def test_per_rep_and_removed(self):
+        first = self.paired()[0]
+        first.update(case="decode/c2", rep=0)
+        second = self.paired()[0]
+        second.update(case="decode/c2", rep=1, id=18, steps=second["steps"][1:])
+        args = argparse.Namespace(skip=0, min_steps=2, tails=True, calibration=False, rows=False, bw=240)
+        result = af_cycle.report([first, second], args)
+        a, b = result["batches"]
+        self.assertAlmostEqual(a["median_core_ms"], (36.023 + 80.052)/2)
+        self.assertEqual(a["median_sync_ms"], 58)
+        self.assertAlmostEqual(a["median_post_ms"], .0375)
+        self.assertEqual((b["eligible"], b["removed"], b["median_core_ms"]), (1, "--min-steps 2", None))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            af_cycle.table(dict(result, rejected=[]))
+        self.assertIn("rep=0 B=2 n=2", output.getvalue())
+        self.assertIn("rep=1 B=2 removed by --min-steps 2", output.getvalue())
+
+    def test_overflow_on_either_rank(self):
+        for root, worker, lost in ((1, 0, 3), (0, 1, 2), (1, 1, 3)):
+            errors = []
+            data = {"main": MASTER.replace("dropped=0", f"dropped={root}") + MASTER.replace("id=17", "id=18"),
+                    "worker": WORKER.replace("dropped=0", f"dropped={worker}") + WORKER.replace("id=17", "id=18")}
+            with patch("builtins.open", side_effect=lambda name, **kw: io.StringIO(data[name])):
+                batches = af_cycle.load_file("main", peer="worker", issues=errors)
+            self.assertEqual([b["id"] for b in batches], [18])
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0]["lost_steps"], lost)
+
+    def test_sync_envelope(self):
+        issues = []
+        bad = MASTER.replace("80000,52", "78000,52")
+        xs = self.paired(a=bad, issues=issues)[0]["steps"]
+        self.assertEqual(len(issues), 1)
+        self.assertIn("exceeds host sync", xs[1]["rejected"])
+        with self.assertRaisesRegex(ValueError, "exceeds host sync"):
+            self.paired(a=bad)
+        self.paired(a=MASTER.replace("80000,52", "79899,52"))
 
 
 if __name__ == "__main__":
