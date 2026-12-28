@@ -36,8 +36,8 @@ using namespace nc;
 ToyCounters toy;
 std::function<void(int, int, int, int)> toy_on_block;
 std::function<bool()> toy_on_idle;
-int toy_slow_us = 0, toy_slow_scatter_us = 0;
-std::atomic<int> toy_scatters{0};
+int toy_slow_us = 0, toy_slow_scatter_us = 0, toy_slow_gather_us = 0;
+std::atomic<int> toy_scatters{0}, toy_gathers{0};
 std::function<int(bool, int, const std::string&)> toy_on_disk;
 
 extern "C" void gpuemu_set_devices(int n);
@@ -717,9 +717,9 @@ void launch_kv_idx_copy_page(uint8_t* kv, uint8_t* idx, int cap, uint32_t a, uin
 }
 static void copy_pages(uint8_t* kv, uint8_t* idx, int layer_pages, int layers, const uint32_t* phys, int n, uint8_t* buf, size_t stride, bool out, cudaStream_t s) {
     const std::vector<uint32_t> p(phys, phys + n);
-    if (!out) ++toy_scatters;
+    ++(out ? toy_gathers : toy_scatters);
     on_stream(s, [=] {
-        if (!out && toy_slow_scatter_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(toy_slow_scatter_us));
+        if (const int us = out ? toy_slow_gather_us : toy_slow_scatter_us; us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
         for (int i = 0; i < n; ++i) {
             uint8_t* rec = buf + static_cast<size_t>(i) * stride;
             for (size_t l = 0; l < static_cast<size_t>(layers); ++l) {
