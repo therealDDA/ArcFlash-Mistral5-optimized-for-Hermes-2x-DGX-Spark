@@ -9371,6 +9371,11 @@ void launch_moe_fitq2_latent(
                     ws.d_exp_counts, ws.d_exp_offsets, ws.d_exp_cursor,
                     ws.d_chunks128, ws.d_num_chunks128, experts.num_experts);
             }
+            // [AF:AF_MOE_CENSUS] Counts still belong to this launch. No device work in normal serving.
+            if (T > 32 && af(AF_MOE_CENSUS))
+                af_moe_census(ws.d_exp_counts, ws.d_num_chunks128, T, experts.num_experts,
+                              H, L, m64 && !af128 ? 64 : 128, stream);
+            // [/AF]
             int32_t* tok_to_slot = use_og ? reinterpret_cast<int32_t*>(x_grouped_scratch) : nullptr;
             fitq_moe_scatter_group_inv_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, ws.d_exp_cursor,

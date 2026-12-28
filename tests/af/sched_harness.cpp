@@ -34,6 +34,7 @@
 #include "nc_engine.h"
 #include "af_session_disk.h"
 #undef private
+#include "af_knobs.h"
 #include <fcntl.h>
 
 using namespace nc;
@@ -1347,6 +1348,7 @@ static void nan_burst() {
     b.finish();
 }
 
+#include "sched_pack.h"
 #include "sched_session.h"
 
 static std::vector<Case>& cases() {
@@ -1430,6 +1432,32 @@ static std::vector<Case>& cases() {
         {"nan_harmless", "TOY_GUARD=0", "", "the damaged last row of a complete reply is stored", nan_harmless},
         {"nan_burst", "TOY_GUARD=0", HOLD "4000", "the reply starts with token 0 and the damaged prompt is stored", nan_burst},
         {"nan_burst_max", nullptr, HOLD "4000 AF_PF_SHORT_SHARE=80 AF_TURN_TAIL=1 AF_PREFILL_ORDER=1 AF_PF_CURSOR_TP2=1", "", nan_burst},
+#define PACK_HOLD HOLD "60000 NC_PACKED_PREFILL=0 AF_PF_SHORT_SHARE=80 AF_PF_CURSOR_TP2=1 AF_TURN_TAIL=1 "
+        {"nan_burst_pack", nullptr, HOLD "4000 AF_PF_PACK=4096 NC_PACKED_PREFILL=0", "", nan_burst},
+        {"nan_burst_pack_max", nullptr, HOLD "4000 AF_PF_PACK=4096 AF_PF_SHORT_SHARE=80 AF_TURN_TAIL=1 AF_PREFILL_ORDER=1 AF_PF_CURSOR_TP2=1", "", nan_burst},
+        {"pf_pack_damage", "TOY_GUARD=0", PACK_HOLD "AF_PF_PACK=8192", "an interior row of one packed lane was damaged", pack_damage},
+        {"pf_pack_turns", nullptr, PACK_HOLD "AF_PF_PACK=8192 NC_PREFIX_GLOBAL_LRU=48", "", pack_turns},
+        {"pf_pack_restore", nullptr, PACK_HOLD "AF_PF_PACK=8192", "", pack_restore},
+        {"pf_pack_full", nullptr, PACK_HOLD "AF_PF_PACK=8192", "", pack_limit<8192>},
+        {"pf_pack_half", nullptr, PACK_HOLD "AF_PF_PACK=4096", "", pack_limit<4096>},
+        {"pf_pack_short", nullptr, PACK_HOLD "AF_PF_PACK=4095", "", pack_limit<4095>},
+        {"pf_pack_fallback", nullptr, PACK_HOLD "AF_PF_PACK=1", "", pack_limit<1>},
+        {"pf_pack_off", nullptr, PACK_HOLD "AF_PF_PACK=0", "", pack_limit<0>},
+        {"pf_pack_crosstalk8", nullptr, PACK_HOLD "AF_PF_PACK=4096 AF_PREFILL_ORDER=1", "", pack_crosstalk<8>},
+        {"pf_pack_crosstalk24", nullptr, PACK_HOLD "AF_PF_PACK=8192 AF_PREFILL_ORDER=1", "", pack_crosstalk<24>},
+        {"pf_pack_cancel", nullptr, PACK_HOLD "AF_PF_PACK=8192 NC_PREFIX_GLOBAL_LRU=48", "", pack_cancel},
+        {"pf_pack_budget", nullptr, HOLD "200 AF_PF_PACK=8192 NC_PACKED_PREFILL=0", "", pack_budget},
+        {"pf_pack_pressure", nullptr, PACK_HOLD "AF_PF_PACK=4096 NC_KV_POOL_PAGES=20 AF_ADMIT_OUT=16 AF_PARK=1", "", pack_pressure},
+#define PACK_BENCH HOLD "4000 AF_PF_SHORT_SHARE=80 AF_PF_CURSOR_TP2=1 AF_PREFILL_ORDER=1 AF_TURN_CKPT_MIN=257 AF_TURN_TAIL=1 AF_PF_PACK="
+        {"pf_pack_c4", nullptr, PACK_BENCH "4096", "", pack_bench<4, 4096, 0>},
+        {"pf_pack_c8", nullptr, PACK_BENCH "4096", "", pack_bench<8, 4096, 0>},
+        {"pf_pack_c8_wide", nullptr, PACK_BENCH "8192", "", pack_bench<8, 8192, 0>},
+        {"pf_pack_direct", nullptr, PACK_BENCH "8192", "", pack_bench<8, 8192, 1>},
+        {"pf_pack_system", nullptr, PACK_BENCH "8192", "", pack_bench<8, 8192, 2>},
+        {"pf_pack_short_direct", nullptr, PACK_BENCH "8192", "", pack_bench<8, 8192, 3>},
+        {"pf_pack_late", nullptr, PACK_BENCH "8192", "", pack_late},
+#undef PACK_BENCH
+#undef PACK_HOLD
         {"nan_decode_max", nullptr, HOLD "4000 AF_PF_SHORT_SHARE=80 AF_TURN_TAIL=1 AF_PREFILL_ORDER=1 AF_PF_CURSOR_TP2=1", "", nan_decode},
 #undef HOLD
 #define DISK "AF_SESSION_DISK=1 AF_SESSION_DISK_FLOOR_GIB=0 AF_SESSION_DISK_GIB=1 AF_SESSION_STAGING_MIB=32 "

@@ -7,6 +7,11 @@
 
 namespace nc {
 
+// [AF:AF_MOE_CENSUS]
+void af_moe_census(const int32_t* counts, const int32_t* chunks, int rows, int experts,
+                   int hidden, int latent, int tile, cudaStream_t stream);
+// [/AF]
+
 // Same layout as FitqChunkMeta: rows start .. start + count - 1 of one expert. pad bit 0: last chunk of the expert, bit 1: only chunk.
 struct AfMoeChunk {
     int32_t expert_id;

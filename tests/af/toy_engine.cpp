@@ -445,7 +445,7 @@ struct FusedMultiWire { int32_t slot_ids[8], pos_before[8], init_toks[8]; FusedM
 // replaced engine methods
 // =====================================================================================================================
 void NemoChonkEngine::forward_trunk_range(const int* d_tok, int T, int b0, int b1, __nv_bfloat16* wide, bool rec, __nv_bfloat16* out,
-                                          const int* d_img_idx, const __nv_bfloat16* d_img, int slot, int) {
+                                          const int* d_img_idx, const __nv_bfloat16* d_img, int slot, int seq, const AfPack* pack) {
     const int n = static_cast<int>(weights_.blocks.size());
     b0 = std::max(0, b0); b1 = std::min(n, b1);
     if (b0 >= b1 || T <= 0) return;
@@ -453,6 +453,42 @@ void NemoChonkEngine::forward_trunk_range(const int* d_tok, int T, int b0, int b
     if (b0 == 0 && !(rec && T > 1) && st.gdp_pending_tau > 0) flush_gdp_pending(slot);
     const bool mm = d_img_idx && d_img;
     const int rank = tp_.rank();
+    if (pack) {
+        if (b0 || b1 != n || seq || rec || mm || !pack->valid(af_pack_limits(), slot, T)) std::abort();
+        for (int i = 0; i < pack->n; ++i) {
+            const auto& x = pack->lane[i];
+            if (slots_[x.slot_id].cur_pos != x.start_pos) std::abort();
+            if (slots_[x.slot_id].gdp_pending_tau) flush_gdp_pending(x.slot_id);
+        }
+        if (!rank) {
+            TpCmdHeader h{};
+            h.op = static_cast<uint32_t>(TpOp::FORWARD_TRUNK_RANGE);
+            h.a = slot; h.b = T; h.c = b0; h.d = b1;
+            AfPackWire<TpLaneWire> w{};
+            pack->encode(h, w);
+            tp_.send_cmd(h, &w);
+            tp_.broadcast_i32(const_cast<int*>(d_tok), T, main_stream_);
+            toy.prefill_rows += static_cast<long>(T) * n;
+        }
+        const auto views = views_of(*this, pack->lane, pack->n, false);
+        on_stream(main_stream_, [=] {
+            for (const auto& v : views) for (int t = 0; t < v.rows; ++t)
+                wide_row(wide, v.row0 + t) = text_row(d_tok[v.row0 + t], v.start + t);
+            for (int b = 0; b < n; ++b) {
+                for (const auto& v : views) {
+                    if (!rank && toy_on_block) toy_on_block(v.slot, v.start, v.rows, b);
+                    run_block(v, wide, specs()[b]);
+                }
+                count_work(rank, T, 1);
+            }
+            for (const auto& v : views) run_final(v, wide, out);
+        });
+        collective(rank, main_stream_, [=] { return hash_rows(out, 0, T); });
+        for (const auto& v : views) slots_[v.slot].cur_pos += v.rows;
+        af_pack_ready_ = *pack;
+        return;
+    }
+    af_pack_ready_.n = 0;
     if (rank == 0) {
         TpCmdHeader h{};
         h.op = static_cast<uint32_t>(TpOp::FORWARD_TRUNK_RANGE);
@@ -541,14 +577,17 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(const int* d_tok, const __nv_
 }
 
 void NemoChonkEngine::forward_mtp_cache_only_layer(const int* d_tok, const __nv_bfloat16* d_prev, int T, int pos, const int* d_img_idx,
-                                                   const __nv_bfloat16* d_img, int slot, int, bool) {
+                                                   const __nv_bfloat16* d_img, int slot, int, bool, int pack_row) {
     if (T <= 0) return;
     const bool mm = d_img_idx && d_img;
-    const bool skip_h = d_prev == scratch_.final_hidden;
+    if (pack_row >= 0 && (!af_pack_ready_.interior(slot, pos, pack_row, T) ||
+        d_prev != scratch_.final_hidden + static_cast<size_t>(pack_row) * DIM)) std::abort();
+    const bool skip_h = pack_row >= 0 || d_prev == scratch_.final_hidden;
     if (tp_.rank() == 0) {
         TpCmdHeader h{};
         h.op = static_cast<uint32_t>(TpOp::FORWARD_MTP_CACHE_ONLY);
         h.a = slot; h.b = T; h.c = pos; h.d = skip_h ? 2 : 0;
+        if (pack_row >= 0) { h.d |= AF_PACK_LOCAL; h.e = pack_row; }
         tp_.send_cmd(h);
         tp_.broadcast_i32(const_cast<int*>(d_tok), T, main_stream_);  // the toy drafter only knows tokens, also for images
         if (!skip_h) tp_.broadcast_bf16(const_cast<__nv_bfloat16*>(d_prev), static_cast<size_t>(T) * DIM, main_stream_);

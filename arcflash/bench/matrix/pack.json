@@ -1,0 +1,11 @@
+{
+ "name": "pack",
+ "about": "Same max preset, 4 s burst hold and 80% short share for all visits. Change only the cap for one held prefill pass. Compare first-token times, reply gaps and whole-request rates. Keep rank 0 cursor logs for the actual group sizes.",
+ "profile": "max",
+ "env": {"AF_MULTI_K4_ROWFIX": 1, "AF_PF_BURST_HOLD_MS": 4000, "AF_PF_SHORT_SHARE": 80, "AF_PF_PACK": 0, "NC_PREFILL_CURSOR_LOG": 1},
+ "suites": ["decode c4x2 c8x2 c4+direct c8+direct c8+short c8+system", "burst", "mixed 65536x1", "crosstalk 8 24 prefix quit image queued", "exact 100 2049 turns", "score", "needle"],
+ "arms": {
+  "cap4096": {"env": {"AF_PF_PACK": 4096}, "touches": ["decode/* whole_tok_s", "mixed/*", "burst/*"], "about": "share up to 4,096 rows per held pass"},
+  "cap8192": {"env": {"AF_PF_PACK": 8192}, "touches": ["decode/* whole_tok_s", "mixed/*", "burst/*"], "about": "share up to 8,192 rows per held pass"}
+ }
+}
