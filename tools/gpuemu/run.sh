@@ -10,13 +10,13 @@
 #   -T SEC   time limit per process (default 1800)            -j N    parallel compiler jobs (default 3)
 #   -B       build only                                       -k      keep microbenchmarks (default: --no-bench)
 #
-# EMU_* and NC_* variables of the calling shell are passed on. See tools/gpuemu/README.md for the EMU_* options.
+# EMU_*, NC_* and AF_* variables of the calling shell are passed on. See tools/gpuemu/README.md for the EMU_* options.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [[ "${1:-}" != --inside ]]; then
     DEV="${GPUEMU_DEV:-$HOME/arcflash-m5-work/dev.sh}"
     if [[ "$(uname -s)-$(uname -m)" == Linux-aarch64 ]] && command -v nvcc >/dev/null; then exec "$0" --inside "$@"; fi
-    vars=(); while IFS= read -r v; do vars+=("$v=${!v}"); done < <(compgen -e | grep -E '^(EMU|NC)_' || true)
+    vars=(); while IFS= read -r v; do vars+=("$v=${!v}"); done < <(compgen -e | grep -E '^(EMU|NC|AF)_' || true)
     # The image prints a licence banner first; drop everything up to the marker.
     "$DEV" "$ROOT" env ${vars[@]+"${vars[@]}"} tools/gpuemu/run.sh --inside "$@" 2>&1 | awk 'on { print; fflush() } /^gpuemu:begin$/ { on = 1 }'
     exit "${PIPESTATUS[0]}"

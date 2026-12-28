@@ -8,6 +8,7 @@ struct Op {
     std::vector<std::shared_ptr<Op>> deps, waiters; int ndep = 0;
     std::function<void()> fn; std::shared_ptr<emu::Grid> grid;
     const char* what = ""; int dev = 0; u64 t0 = 0, t1 = 0;
+    std::shared_ptr<emu::OrderOp> ord;                                   // EMU_ORDER
 };
 namespace emu {
 // Runs fn in stream order, or records it as a graph node while the stream is captured.

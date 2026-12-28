@@ -228,6 +228,14 @@ __global__ void ok_fill(uint32_t* o, uint32_t v) { o[blockIdx.x * blockDim.x + t
 __global__ void ok_copy(const uint32_t* a, uint32_t* o) { int i = blockIdx.x * blockDim.x + threadIdx.x; o[i] = a[i]; }
 __global__ void ok_dyn(uint32_t* o) { extern __shared__ uint32_t s[]; s[threadIdx.x] = 1; __syncthreads(); o[threadIdx.x] = s[threadIdx.x]; }
 
+static void order_case(bool wait, bool sync) {
+    cudaStream_t a, b; CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking)); cudaEvent_t e; CK(cudaEventCreate(&e));
+    auto *x = up(std::vector<uint32_t>(256, 0)), *y = up(std::vector<uint32_t>(256, 0)); CK(cudaDeviceSynchronize()); ok_fill<<<8, 32, 0, a>>>(x, 7); CK(cudaEventRecord(e, a));
+    if (sync) CK(cudaStreamSynchronize(a));
+    if (wait) CK(cudaStreamWaitEvent(b, e, 0));
+    ok_copy<<<8, 32, 0, b>>>(x, y);
+}
+
 struct Case { const char* name; const char* env; const char* expect; std::function<int()> run; };
 static std::vector<Case> cases() {
     auto buf = [] { return up(std::vector<uint32_t>(256, 0)); };
@@ -254,6 +262,15 @@ static std::vector<Case> cases() {
         {"no false alarm with the event wait", "EMU_STREAMS=lazy", "fresh", [=] {
              cudaStream_t a, b; CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking)); cudaEvent_t e; CK(cudaEventCreate(&e)); auto *x = buf(), *y = buf(); CK(cudaDeviceSynchronize()); ok_fill<<<8, 32, 0, a>>>(x, 7); CK(cudaEventRecord(e, a)); CK(cudaStreamWaitEvent(b, e, 0)); ok_copy<<<8, 32, 0, b>>>(x, y);
              uint32_t v; CK(cudaMemcpyAsync(&v, y, 4, cudaMemcpyDeviceToHost, b)); CK(cudaStreamSynchronize(b)); if (v == 7) { std::fprintf(stderr, "fresh\n"); return 97; } return 0; }},
+        // EMU_ORDER: order(wait) fills a buffer on stream a and reads it on stream b, with or without the event in between
+        {"missing event wait, order checker", "EMU_ORDER=1", "no order between ok_fill", [=] { order_case(false, false); return 0; }},
+        {"order checker accepts the event wait", "EMU_ORDER=1", " 0 unordered pairs", [=] { order_case(true, false); return 97; }},
+        {"order checker accepts host synchronisation", "EMU_ORDER=1", " 0 unordered pairs", [=] { order_case(false, true); return 97; }},
+        {"order checker explains the event wait", "EMU_ORDER=2", "1 of 1 needed", [=] { order_case(true, false); return 97; }},
+        {"disjoint halves need no order", "EMU_ORDER=1", " 0 unordered pairs", [=] {
+             cudaStream_t s[2]; auto* x = buf(); CK(cudaDeviceSynchronize()); for (int i = 0; i < 2; i++) { CK(cudaStreamCreateWithFlags(&s[i], cudaStreamNonBlocking)); ok_fill<<<4, 32, 0, s[i]>>>(x + 128 * i, 7); } return 97; }},
+        {"copies and BLAS are part of the order", "EMU_ORDER=1", "no order between memcpy", [=] {
+             cudaStream_t s[2]; auto *x = buf(), *y = buf(); CK(cudaDeviceSynchronize()); for (auto& t : s) CK(cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking)); CK(cudaMemcpyAsync(x, y, 64, cudaMemcpyDeviceToDevice, s[0])); ok_fill<<<1, 32, 0, s[1]>>>(y, 7); return 0; }},
     };
 }
 static int run_case(const char* self, size_t i, const Case& c) {

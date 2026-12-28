@@ -126,6 +126,18 @@ static void arena_init() {
 }
 bool in_arena(const void* p) { return (u64)p - (u64)emu_arena < ARENA; }
 
+// Junk for new device memory. Large buffers map a file of junk copy-on-write, so they cost host memory only where they are
+// written: an engine allocates several times what a small test touches.
+static void fill_poison(u8* p, size_t n) {
+    constexpr size_t CH = 16u << 20; static int fd = -2; static const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (n < (1u << 20)) { memset(p, POISON_DEV, n); return; }
+    if (fd == -2) { fd = memfd_create("gpuemu-junk", MFD_CLOEXEC); std::string b(CH, (char)POISON_DEV); if (fd >= 0 && write(fd, b.data(), CH) != (ssize_t)CH) { close(fd); fd = -1; } }
+    n = (n + pg - 1) & ~(pg - 1);                   // the rest of the last page belongs to no other buffer
+    for (size_t o = 0; o < n; o += CH) {
+        size_t m = std::min(CH, n - o);
+        if (fd < 0 || mmap(p + o, m, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, fd, 0) == MAP_FAILED) memset(p + o, POISON_DEV, m);
+    }
+}
 void* dev_alloc(size_t n, bool poison, const char* what) {
     if (n == 0) n = 1;
     std::lock_guard<std::mutex> l(g_mem_mu);
@@ -143,7 +155,7 @@ void* dev_alloc(size_t n, bool poison, const char* what) {
         memset(f, 8, rest >> 3); if (rest & 7) f[rest >> 3] = rest & 7;
     }
     u8* p = emu_arena + off;
-    if (poison && opt.poison && n <= (256u << 20)) memset(p, POISON_DEV, n);
+    if (poison && opt.poison) fill_poison(p, n);
     g_allocs[(u64)p] = {(u64)p, n, what, true}; g_live += n;
     return p;
 }
@@ -307,6 +319,7 @@ static Cta* cta_start(Grid* g, u32 idx) {
     c->rng = opt.seed * 0x9E3779B97F4A7C15ull + idx * 0xD1B54A32D192ED03ull + 1;
     if (ssize) { memset(c->sm, opt.poison ? POISON_SHM : 0, ssize); memset(c->sms, SM_UNINIT, ssize); }
     if (c->race) { memset(c->race, 0, (ssize / 4 + 1) * sizeof(RaceCell)); memset(race_reads(c), 0, (ssize / 4 + 1) * sizeof(RaceRead)); }
+    if (opt.order) { if (!c->foot) c->foot = new FootLine[64]; for (int i = 0; i < 64; i++) c->foot[i].page = ~0ull; }
     for (u32 w = 0; w < c->nwarp; w++) {
         Warp* W = &c->warps[w]; u32 n = std::min(32u, nthr - 32 * w);
         W->t = &c->thr[32 * w]; W->c = c; W->id = w; W->n = n; W->live = W->ready = n == 32 ? ~0u : (1u << n) - 1; W->spun = W->soft = 0;
@@ -601,6 +614,7 @@ static void summary() {
         size_t n = all.size(); all.insert(g_used_names.begin(), g_used_names.end());
         if (all.size() != n) { std::string t = opt.manifest + "." + std::to_string(getpid()); { std::ofstream f(t); for (auto& s : all) f << s << "\n"; } rename(t.c_str(), opt.manifest.c_str()); }
     }
+    if (opt.order) order_summary();
     if (n_errors) { std::fprintf(stderr, "[gpuemu] %llu checker errors\n", (unsigned long long)n_errors.load()); std::fflush(stderr); std::_Exit(97); }
 }
 static int env_i(const char* n, int d) { const char* e = getenv(n); return e && *e ? atoi(e) : d; }
@@ -614,12 +628,12 @@ void core_init() {
         opt.cta_order = env_pick("EMU_CTA_ORDER", {"fwd", "rev", "rand"}, 0); opt.thr_order = env_pick("EMU_THREAD_ORDER", {"fwd", "rev", "rand"}, 0);
         opt.streams = env_pick("EMU_STREAMS", {"eager", "async", "lazy", "rand"}, 0); opt.fatal = !env_pick("EMU_ON_ERROR", {"abort", "continue"}, 0);
         opt.warn_uninit = env_pick("EMU_UNINIT", {"off", "warn", "error"}, 1); opt.poison = env_i("EMU_POISON", 1); opt.track_init = env_i("EMU_TRACK_INIT", 0); opt.race = env_i("EMU_RACE", 0); opt.fair = env_pick("EMU_WARPS", {"run", "fair"}, 0);
-        opt.verbose = env_i("EMU_VERBOSE", 0); opt.profile = env_i("EMU_PROFILE", 0); opt.hang_sec = env_i("EMU_HANG_SEC", 120); opt.devices = env_i("EMU_DEVICES", 1); opt.jit_jobs = env_i("EMU_JIT_JOBS", 4); opt.ats = env_i("EMU_ATS", 0); opt.lockstep = env_pick("EMU_LOCKSTEP", {"off", "cp", "full"}, 2);
+        opt.verbose = env_i("EMU_VERBOSE", 0); opt.profile = env_i("EMU_PROFILE", 0); opt.hang_sec = env_i("EMU_HANG_SEC", 120); opt.devices = env_i("EMU_DEVICES", 1); opt.jit_jobs = env_i("EMU_JIT_JOBS", 4); opt.ats = env_i("EMU_ATS", 0); opt.lockstep = env_pick("EMU_LOCKSTEP", {"off", "cp", "full"}, 2); opt.order = env_i("EMU_ORDER", 0);
         const char* r = getenv("EMU_RESIDENCY"); if (r && strcmp(r, "hw")) { opt.hw_residency = 0; opt.max_resident = atoi(r); }
         const char* h = getenv("EMU_HOME"); if (h) opt.home = h; else { Dl_info di{}; dladdr((void*)&core_init, &di); std::string p = di.dli_fname ? di.dli_fname : "."; opt.home = p.substr(0, p.rfind('/')); }
         const char* c = getenv("EMU_CACHE"); opt.cache = c ? c : "/tmp/gpuemu-cache"; run_cmd("mkdir -p '" + opt.cache + "'"); const char* m = getenv("EMU_MANIFEST"); if (m) opt.manifest = m;
         opt.cxxflags = "-O1 -std=c++17 -march=native -shared -fPIC -fwrapv -fno-strict-aliasing -fno-exceptions -fno-rtti -fno-math-errno -ffp-contract=off -fno-trapping-math -fno-stack-protector -fno-asynchronous-unwind-tables -w -Wframe-larger-than=100000 -Werror=frame-larger-than=100000 -Wl,--unresolved-symbols=ignore-all";
-        if (opt.track_init) opt.cxxflags += " -DEMU_TRACK_INIT"; if (opt.race) opt.cxxflags += " -DEMU_RACE"; if (opt.lockstep == 2) opt.cxxflags += " -DEMU_LOCKSTEP_FULL"; if (const char* x = getenv("EMU_CXXFLAGS")) opt.cxxflags += std::string(" ") + x;
+        if (opt.track_init) opt.cxxflags += " -DEMU_TRACK_INIT"; if (opt.race) opt.cxxflags += " -DEMU_RACE"; if (opt.order) opt.cxxflags += " -DEMU_ORDER"; if (opt.lockstep == 2) opt.cxxflags += " -DEMU_LOCKSTEP_FULL"; if (const char* x = getenv("EMU_CXXFLAGS")) opt.cxxflags += std::string(" ") + x;
         struct sigaction st{}; st.sa_handler = [](int) { if (!g_watching) std::_Exit(124); g_term = 1; }; sigaction(SIGTERM, &st, nullptr);
         g_toolhash = hash_text(slurp(opt.home + "/emu_rt.h") + slurp(opt.home + "/ptx2cpp.py") + opt.cxxflags);
         if (slurp(opt.home + "/ptx2cpp.py").empty()) die("cannot find ptx2cpp.py in %s (set EMU_HOME)", opt.home.c_str());
@@ -709,6 +723,7 @@ void emu_cp_async(Thr* t, u32 dst, u64 src, u32 size, u32 srcsize, u32 pc) {
         if (src & (size - 1)) { emu_gfault(t, src, size, FK_LOAD | FK_ALIGN, pc); return; }
         if (EMU_UNLIKELY(!gvalid(src, srcsize))) { emu_gfault(t, src, srcsize, FK_LOAD, pc); return; }
         if (emu_initmap) for (u32 i = 0; i < srcsize; i++) { u64 o = src + i - (u64)emu_arena; if (!(emu_initmap[o >> 3] >> (o & 7) & 1)) { emu_gfault(t, src, srcsize, FK_LOAD | FK_UNINIT, pc); break; } }
+        if (opt.order) for (u32 i = 0; i < srcsize; i += 4) { FootLine& f = t->c->foot[((src + i) >> 12) & 63]; if (f.page != (src + i) >> 12) emu_foot_page(t->c, (src + i) >> 12); u32 w = ((src + i) & 4095) >> 2; __atomic_fetch_or(&f.bits[w >> 6], 1ull << (w & 63), __ATOMIC_RELAXED); }
         memcpy(e->data, (const void*)src, srcsize); if (srcsize == size) e->src = (const u8*)src;
     }
     memset(t->sms + dst, SM_PENDING, size);
