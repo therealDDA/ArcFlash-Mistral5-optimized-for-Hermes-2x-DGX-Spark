@@ -24,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -446,6 +447,33 @@ void check_broken_list() {
     check(run(w) == 1 && list == w, "a list with the same position twice stays as it is and is counted");
 }
 
+// Where upstream has only a kernel that adds into the rows of the tokens, the strict launcher says so instead of going on
+void check_refusals() {
+    constexpr int E = 24, H = 512, L = 512, MAX = 33;
+    MoeRoutedWeights w{};
+    w.num_experts = E; w.hidden_dim = H; w.latent_dim = L;
+    w.w1_data = dev<uint8_t>(static_cast<size_t>(E) * H * (L / 2)); w.w1_scale = dev<uint8_t>(static_cast<size_t>(E) * H * (L / 32));
+    w.w2_data = dev<uint8_t>(static_cast<size_t>(E) * L * (H / 2)); w.w2_scale = dev<uint8_t>(static_cast<size_t>(E) * L * (H / 32));
+    auto* x = dev(normal(static_cast<size_t>(MAX) * L, 0.5f));
+    auto* ids = dev(routes(MAX, E));
+    auto* wts = dev(floats(MAX * 10, 0.01f, 0.3f));
+    auto* inter = dev<__nv_bfloat16>(static_cast<size_t>(MAX) * 10 * H);
+    auto* out = dev<__nv_bfloat16>(static_cast<size_t>(MAX) * L);
+    auto* acc = dev<float>(static_cast<size_t>(MAX) * L);
+    for (int T : {1, 4, MAX}) {
+        const auto refused = [&](bool on) {
+            strict(on);
+            bool r = false;
+            try { launch_moe_mxfp4_latent(x, ids, wts, w, inter, acc, out, T, 16.0f, g_s); }
+            catch (const std::runtime_error& e) { r = std::strstr(e.what(), "AF_STRICT_SUMS") != nullptr; }
+            sync();
+            return r;
+        };
+        const bool off = refused(false), on = refused(true);
+        check(!off && on, "mtp experts without the K-major W2, T=" + std::to_string(T) + ": they run with the switch off and are refused with it on");
+    }
+}
+
 int run_checks() {
     setup();
     strict(true);
@@ -457,6 +485,7 @@ int run_checks() {
     check(s1.lists > s0.lists && s1.ties > s0.ties && s1.rescans > s0.rescans, "there were lists with ties at the edge (" + std::to_string(s1.ties - s0.ties) + " of " +
           std::to_string(s1.lists - s0.lists) + ") and rows that were scored again (" + std::to_string(s1.rescans - s0.rescans) + ")");
     check_broken_list();
+    check_refusals();
     check_graphs();
     std::printf("strict_sums --check: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0;
