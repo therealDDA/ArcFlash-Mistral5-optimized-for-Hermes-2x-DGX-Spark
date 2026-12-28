@@ -14272,7 +14272,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 const int s0 = dec_slots[0];
                 auto& sess0  = *active[s0];
                 const auto& params0 = sess0.req.params;
-                const int kv_hr = depth_in[0].kv_headroom;
+                const int kv_hr = std::min(depth_in[0].kv_headroom, af_k_res[0]); // [AF:AF_KV_RESERVE_FIX]
                 const int max_valid_adap = mtp_base_pos[0] + 4;
                 const int min_valid_adap = mtp_base_pos[0] + 1;
                 const bool crossing_2048_adap = (max_valid_adap > weights_.cfg.dsa_topk) && (min_valid_adap <= weights_.cfg.dsa_topk);
