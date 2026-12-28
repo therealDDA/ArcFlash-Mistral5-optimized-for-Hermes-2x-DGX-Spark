@@ -45,6 +45,15 @@ $(B)/af_%.cpp.o: src/af/%.cpp | $(B)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(B)/t_$(NAME).o: $(TEST) | $(B)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
+# mutate.py: a changed copy of one kernel file, the rest of the engine comes out of an archive
+$(B)/libengine.a: $(OBJS)
+	rm -f $@ && ar rcs $@ $(OBJS)
+$(B)/mut/%.o: $(B)/mut/%.cu
+	$(NVCC) $(NVFLAGS) -c $< -o $@
+$(B)/mut/orig: $(B)/t_mutants.o $(B)/libengine.a $(B)/libgpuemu.so
+	$(CXX) -o $@ $(B)/t_mutants.o $(B)/libengine.a -L$(B) -lgpuemu -Wl,-rpath,'$$ORIGIN/..' -pthread -lrt -ldl
+$(B)/mut/%: $(B)/mut/%.o $(B)/t_mutants.o $(B)/libengine.a $(B)/libgpuemu.so
+	$(CXX) -o $@ $(B)/t_mutants.o $< $(B)/libengine.a -L$(B) -lgpuemu -Wl,-rpath,'$$ORIGIN/..' -pthread -lrt -ldl
 $(B)/shm_ring.o: src/shm_ring.c | $(B)
 	$(CC) -O2 -std=c11 -pthread $(INC) -c $< -o $@
 $(B)/%.o: src/%.cpp | $(B)
