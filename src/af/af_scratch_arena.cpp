@@ -380,6 +380,23 @@ std::vector<AfRange> AfScratchArena::dead_ranges(AfPhase ph) const {
     return out;
 }
 
+std::vector<AfRange> AfScratchArena::idle_ranges(AfPhase ph) const {
+    std::vector<AfRange> out = dead_ranges(ph), rest;
+    const uint64_t used = plan_.occupied[static_cast<size_t>(stage_of(ph))];
+    for (int i = 0; i < AF_BUF_COUNT; ++i) {
+        if (item_[i] < 0 || e_[i].ptr == nullptr || !(used & bit(item_[i]))) continue;
+        uint8_t *p = static_cast<uint8_t*>(e_[i].ptr), *q = p + e_[i].full + guard_;
+        rest.clear();
+        for (const AfRange& r : out) {
+            uint8_t* const end = r.p + r.n;
+            if (r.p < p) rest.push_back({r.p, static_cast<uint64_t>(std::min(end, p) - r.p), -1});
+            if (end > q) { uint8_t* const at = std::max(r.p, q); rest.push_back({at, static_cast<uint64_t>(end - at), -1}); }
+        }
+        out.swap(rest);
+    }
+    return out;
+}
+
 std::vector<AfRange> AfScratchArena::guards(AfPhase ph) const {
     std::vector<AfRange> out;
     if (guard_ == 0) return out;
