@@ -1,5 +1,5 @@
 // Host test for the session files of one or two ranks: crash at every step with loss of unsynced data, a manifest cut at every
-// byte, damaged files, a full disk, and the index against a plain model of it.
+// byte, damaged files, a full disk, the index against a plain model of it, and the disk budget that clients need who take turns.
 #include "af_session_index.h"
 #include "af_session_store.h"
 
@@ -528,6 +528,87 @@ static void index_model() {
     }
 }
 
+// Clients take turns, and each replaces its last message in its next turn. How much disk do they need before a client that returns
+// finds its transcript every time? Sizes are those of one rank of the real model, two prefixes are stored per turn.
+static void turns() {
+    SessShape s;
+    s.world = 2; s.page_tokens = 256; s.page_bytes = 2199552; s.conv = 3379200; s.ssm = 26214400; s.hidden = 11264;
+    constexpr int kRounds = 10, kGrow = 3000, kMessage = 2000;
+    struct Turn { Text whole; int stable; };  // stable: tokens that the next turn begins with
+    for (const int context : {32000, 128000}) {
+        for (const int clients : {4, 8}) {
+            std::vector<std::vector<Turn>> talk(static_cast<size_t>(clients));
+            uint64_t live = 0;
+            for (int c = 0; c < clients; ++c) {
+                std::mt19937 rng(static_cast<unsigned>(100 + c));
+                std::vector<int32_t> t;
+                for (int r = 0; r < kRounds; ++r) {
+                    for (int want = context + r * kGrow; static_cast<int>(t.size()) < want;) t.push_back(static_cast<int32_t>(rng() % 130000));
+                    Turn x{{t, {}}, static_cast<int>(t.size())};
+                    for (int i = 0; i < kMessage; ++i) x.whole.t.push_back(static_cast<int32_t>(rng() % 130000));
+                    extend_page_keys(x.whole.t.data(), static_cast<int>(x.whole.t.size()), {}, s.page_tokens, x.whole.keys);
+                    talk[static_cast<size_t>(c)].push_back(std::move(x));
+                }
+                CkptHeader h{};
+                live += seg_file_bytes(s, sealed_pages(static_cast<int>(t.size()) + kMessage, s.page_tokens)) + 2 * layout_checkpoint(s, static_cast<int>(t.size()), 0, 8, h);
+            }
+            auto misses = [&](uint64_t budget) {
+                SessionIndex ix(s.page_tokens);
+                uint64_t gen = 0;
+                int n = 0;
+                for (int r = 0; r < kRounds; ++r) {
+                    for (auto& client : talk) {
+                        const Turn& x = client[static_cast<size_t>(r)];
+                        const int before = r ? client[static_cast<size_t>(r - 1)].stable : 0;
+                        const CkptMeta* hit = ix.find(x.whole.keys, x.whole.t.data(), static_cast<int>(x.whole.t.size()), {}, 0);
+                        n += r > 0 && (hit == nullptr || hit->len < before);
+                        if (hit) ix.touch(hit->ref, 1);
+                        for (const int len : {x.stable, static_cast<int>(x.whole.t.size())}) {
+                            const std::vector<Key16> keys(x.whole.keys.begin(), x.whole.keys.begin() + sealed_pages(len, s.page_tokens));
+                            CkptMeta m;
+                            m.ref = {checkpoint_key(x.whole.t.data(), len, {}, s.page_tokens, keys), ++gen};
+                            m.len = len;
+                            m.kind = 3;
+                            m.last_key = keys.back();
+                            m.tail.assign(x.whole.t.begin() + static_cast<std::ptrdiff_t>(keys.size()) * s.page_tokens, x.whole.t.begin() + len);
+                            m.committed = true;
+                            std::vector<SegMeta> fresh;
+                            for (size_t p = 0; p < keys.size(); ++p) {
+                                SegRef at;
+                                if (!ix.page(keys[p], at)) {
+                                    if (fresh.empty() || fresh.back().keys.size() == SESS_SEG_PAGES) fresh.push_back({random_key16(), static_cast<int32_t>(p), {}, 0});
+                                    at = {fresh.back().id, static_cast<uint32_t>(fresh.back().keys.size()), 1};
+                                    fresh.back().keys.push_back(keys[p]);
+                                }
+                                if (!m.refs.empty() && m.refs.back().seg == at.seg && m.refs.back().first + m.refs.back().count == at.first) ++m.refs.back().count;
+                                else m.refs.push_back({at.seg, at.first, 1});
+                            }
+                            CkptHeader h{};
+                            uint64_t need = m.bytes = layout_checkpoint(s, len, 0, m.refs.size(), h);
+                            for (auto& f : fresh) need += f.bytes = seg_file_bytes(s, static_cast<int>(f.keys.size()));
+                            std::vector<CkptRef> out;
+                            std::vector<Key16> gone;
+                            ix.hold_segments(m.refs);
+                            if (ix.pick_victims(need, budget, out)) { ix.remove(out, gone); ix.add(fresh, m); }
+                            ix.release_segments(m.refs, gone);
+                            CHECK(ix.bytes() <= budget);
+                        }
+                    }
+                }
+                CHECK(ix.check().empty());
+                return n;
+            };
+            uint64_t lo = 0, hi = 256;  // in units of 256 MiB
+            CHECK(misses(hi << 28) == 0);  // the default of AF_SESSION_DISK_GIB
+            while (hi - lo > 1) { const uint64_t mid = (lo + hi) / 2; (misses(mid << 28) ? lo : hi) = mid; }
+            std::printf("%d clients with %d to %d tokens: every turn finds its transcript with %.2f GiB per rank. What they use at the end takes %.2f GiB. "
+                        "With half of the budget %d of %d turns miss\n", clients, context, context + (kRounds - 1) * kGrow, static_cast<double>(hi) / 4,
+                        static_cast<double>(live) / (1u << 30), misses(hi << 27), clients * (kRounds - 1));
+            CHECK(static_cast<double>(hi << 28) < 1.5 * static_cast<double>(live) + (512u << 20));
+        }
+    }
+}
+
 int main() {
     if (std::freopen("/dev/null", "w", stderr) == nullptr) return 1;  // hundreds of notes about cut manifests
     power_loss();
@@ -537,6 +618,7 @@ int main() {
     full_disk();
     locking_and_trim();
     index_model();
+    turns();
     std::printf(fails ? "test_af_session_store: %d FAILED\n" : "test_af_session_store: ok\n", fails);
     return fails != 0;
 }
