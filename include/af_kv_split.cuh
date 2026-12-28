@@ -72,6 +72,13 @@ int launch_kvs_history_gather(const RdmaDevChannel& ch, const KvsDevice& d, int 
 // AF_KV_SPLIT_CHECK: compares bank W with bank R, then fills the dump page of the layer with NaN keys and values.
 void launch_kvs_check_tables(const KvsDevice& d, int layer, const KvsLanes& lanes, const uint32_t* const* w_tables, cudaStream_t stream);
 
+// Query parallel decode (AF_KV_SPLIT_DECODE=1) is not part of this build. What it finds here:
+//   - Readers of own rows use bank R (KvPagePool::slot_bundles_dev) with the pool layer pointer, local rows and kvs_n_local(). Writers
+//     use bank W (slot_table_dev, also in SmqaLaneBatch::page_table) with global positions.
+//   - Both flash emitters record dec_unpack_ev_ behind the MoE projection exchange and set KvsState::open_ev. The mixer calls
+//     kvs_wait_open_collective() before its first exchange on main_stream_.
+//   - KVS_QP_DECODE_READY = true lifts the startup refusal and the aborts at the top of both emitters.
+
 // State of the split inside the engine
 struct KvsState {
     bool        on = false;
