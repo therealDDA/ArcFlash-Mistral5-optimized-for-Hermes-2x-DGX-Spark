@@ -34,6 +34,7 @@ public:
     enum Lane { WRITE = 0, READ = 1 };
     virtual ~TierGpu() = default;
     virtual uint8_t* alloc_host(size_t bytes) = 0;       // pinned, aligned to a file block, freed with the object
+    virtual void attach() {}                             // called first on every tier thread
     // Command thread
     virtual void mark(int ticket) = 0;                   // the point in the main stream that a job has to wait for
     virtual void join(Lane lane) = 0;                    // later work of the main stream runs after everything the lane has queued
@@ -154,7 +155,7 @@ private:
     void run_writer();
     void run_reader();
     void run_io();
-    void lower_priority();
+    void begin_thread();
 
     void do_persist(const JobPtr& j);
     void follow_plan(const JobPtr& j);

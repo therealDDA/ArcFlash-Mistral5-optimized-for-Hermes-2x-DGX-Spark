@@ -171,10 +171,10 @@ void SessionTier::start() {
         buf_[l].size = size;
         for (int i = n - 1; i >= 0; --i) buf_[l].free.push_back(i);
     }
-    for (int i = 0; i < cfg_.lanes; ++i) io_threads_.emplace_back([this] { lower_priority(); run_io(); });
-    threads_.emplace_back([this] { lower_priority(); run_net(); });
-    threads_.emplace_back([this] { lower_priority(); run_writer(); });
-    threads_.emplace_back([this] { lower_priority(); run_reader(); });
+    for (int i = 0; i < cfg_.lanes; ++i) io_threads_.emplace_back([this] { begin_thread(); run_io(); });
+    threads_.emplace_back([this] { begin_thread(); run_net(); });
+    threads_.emplace_back([this] { begin_thread(); run_writer(); });
+    threads_.emplace_back([this] { begin_thread(); run_reader(); });
 }
 
 void SessionTier::stop() {
@@ -196,7 +196,8 @@ void SessionTier::stop() {
     store_->close();
 }
 
-void SessionTier::lower_priority() {
+void SessionTier::begin_thread() {
+    gpu_.attach();
 #if defined(__linux__)
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
     if (cfg_.cpus.empty()) return;
@@ -954,7 +955,7 @@ void SessionTier::follow_plan(const JobPtr& j) {
 
 // Writes and names all files of a checkpoint and lists them in this rank's manifest. Leaves nothing behind on failure.
 TierErr SessionTier::write_files(const JobPtr& j, CkptMeta& c, std::vector<SegMeta>& fresh, uint32_t n_spans) {
-    constexpr auto W = TierGpu::WRITE;
+    static constexpr auto W = TierGpu::WRITE;
     const SessShape& shape = cfg_.shape;
     const size_t stride = shape.stride();
     std::vector<std::shared_ptr<OutFile>> files;
@@ -1108,7 +1109,7 @@ void SessionTier::do_restore(const JobPtr& j) {
     auto out = std::make_shared<TierRestored>();
     TierErr err = off_ ? TierErr::OFF : read_files(j, *out);
     wait_tasks(*j);
-    { std::lock_guard<std::mutex> lk(j->mu); if (err == TierErr::NONE) err = j->err; }
+    { std::lock_guard<std::mutex> lk(j->mu); if (j->err != TierErr::NONE) err = j->err; }  // the first one says what is wrong
 
     if (cfg_.shape.rank != 0) {
         ByteOut o;
@@ -1164,7 +1165,7 @@ void SessionTier::do_restore(const JobPtr& j) {
 }
 
 TierErr SessionTier::read_files(const JobPtr& j, TierRestored& out) {
-    constexpr auto R = TierGpu::READ;
+    static constexpr auto R = TierGpu::READ;
     const SessShape& shape = cfg_.shape;
     const size_t stride = shape.stride();
     SessFs& fs = store_->fs();
