@@ -10,6 +10,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cfloat>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -4940,7 +4941,10 @@ void launch_sigmoid_bias_topk(
 
 // [AF:AF_STRICT_SUMS] defined behind its caller, so that the kernels keep the order in which they are instantiated
 static void launch_moe_w2_dedup_by_slot(const __nv_bfloat16* inter, const uint32_t* act_mask, const int32_t* gtok, const float* gwt,
-                                        const MoeRoutedWeights& experts, float* out_accum_f32, int T, int top_k, cudaStream_t stream); // [/AF]
+                                        const MoeRoutedWeights& experts, float* out_accum_f32, int T, int top_k, cudaStream_t stream);
+// The older W2 kernels add into the rows of the tokens from every block, and no other kernel can give them a slot per expert
+static constexpr const char* AF_STRICT_NO_KMAJOR =
+    "AF_STRICT_SUMS: this batch of MXFP4 experts has no W2 kernel with a fixed order (NC_W2_KMAJOR=0, or more than 32 rows without scratch memory)"; // [/AF]
 
 void launch_moe_mxfp4_latent(
     const __nv_bfloat16* x_latent,
@@ -5115,6 +5119,7 @@ void launch_moe_mxfp4_latent(
                     experts.hidden_dim, experts.latent_dim, split_k);
             }
         } else {
+            if (af_strict()) throw std::runtime_error(AF_STRICT_NO_KMAJOR); // [AF:AF_STRICT_SUMS] [/AF]
             constexpr int WARPS_W2 = 8;
             dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
             moe_grouped_mxfp4_w2_dedup_accum_kernel<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
@@ -5549,6 +5554,7 @@ void launch_moe_mxfp4_latent(
             TOP_K, experts.hidden_dim, experts.latent_dim, split_k);
         } // [AF:AF_STRICT_SUMS] [/AF]
     } else {
+        if (af_strict()) throw std::runtime_error(AF_STRICT_NO_KMAJOR); // [AF:AF_STRICT_SUMS] [/AF]
         constexpr int WARPS_W2 = 4; // 4 output rows per block -> 192 blocks along N=768
         dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
         moe_mxfp4_w2_accum_kernel<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(

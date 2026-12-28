@@ -16573,6 +16573,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
         switch (op) {
             case TpOp::RESET_SLOT: {
                 af_request_start(); // [AF:MEM] [/AF]
+                af_strict_report(tp_.rank()); // [AF:AF_STRICT_SUMS] so far, a worker that is killed never gets to its destructor [/AF]
                 int s = hdr.a;
                 if (s >= 0 && s < static_cast<int>(slots_.size())) {
                     slots_[s].reset(main_stream_);
@@ -16616,6 +16617,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
             }
             case TpOp::RESTORE_PREFIX: {
                 af_request_start(); // [AF:MEM] [/AF]
+                af_strict_report(tp_.rank()); // [AF:AF_STRICT_SUMS] [/AF]
                 int s = hdr.a;
                 int gidx = hdr.b;
                 int blen = hdr.c;

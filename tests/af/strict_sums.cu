@@ -7,6 +7,7 @@
 //   --run         every case once, one line "case hash" each. AF_STRICT_SUMS and EMU_* come from the environment
 //   --check       within one process: the strict results against the normal ones, a sum and a top-k that the host computes, a broken list
 //
+// Blocks are not the only source: some selection kernels append to a list from all warps of one block, so the threads change places too.
 // The emulator reads EMU_CTA_ORDER once per process, hence the processes. They use EMU_FADD=round: the other mode makes float sums exact and
 // would hide what is tested here. With the switch off every family of cases must differ between two orders, or the test proves nothing.
 // A GPU has its own order, so there the runs with the switch off are only reported.
@@ -14,6 +15,7 @@
 #include "af_knobs.h"
 #include "af_strict_sums.cuh"
 #include "nc_kernels.cuh"
+#include "nc_rdma.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,6 +25,7 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -81,7 +84,7 @@ void put(Out& o, const float* p, size_t n) { const auto v = host(p, n); o.num.in
 void put(Out& o, const __nv_bfloat16* p, size_t n) { for (const auto& x : host(p, n)) o.num.push_back(__bfloat162float(x)); }
 
 struct Case {
-    std::string name;                    // family, a blank, details
+    std::string name;                    // family, a blank, details. Lists come from the DSA and from the draft candidates
     bool        orderly;                 // upstream repeats itself here: must be equal with the switch off too
     bool        graph;                   // the engine captures this one
     std::function<void()> prepare;
@@ -331,6 +334,56 @@ void dsa_cases() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Draft candidates of one rank without the PCA head: every column that passes min_p, or the first ones when there are too many
+// ---------------------------------------------------------------------------------------------------------------------
+void draft_cases() {
+    constexpr int B = 4, COLS = 9001, COL0 = 9001;               // the last 256 columns are not complete
+    auto h = floats(static_cast<size_t>(B) * COLS, -8.0f, 8.0f);
+    std::vector<float> top(static_cast<size_t>(B) * PARALLEL_VERIFY_TILES, -1e9f);
+    std::vector<DraftLaneDesc> desc(B);
+    for (int b = 0; b < B; ++b) {
+        top[static_cast<size_t>(b) * PARALLEL_VERIFY_TILES] = *std::max_element(h.begin() + b * COLS, h.begin() + (b + 1) * COLS);
+        desc[b].prop_slot = 4 * b; desc[b].temperature = 0.8f; desc[b].min_p = b == 1 ? 0.0f : 0.02f; desc[b].greedy = b == 2;
+    }
+    auto* logits = dev(h);
+    auto* d_top = dev(top);
+    auto* d_desc = dev(desc);
+    for (int cap : {64, 4096}) {
+        auto* pairs = dev<RdmaSparsePair>(static_cast<size_t>(B) * cap);
+        auto* cnt = dev<int32_t>(B);
+        auto* slot = dev<int32_t>(B);
+        g_cases.push_back({"draft candidates, " + std::to_string(cap) + " places", false, true, [=] {
+            NC_CUDA_CHECK(cudaMemset(pairs, 0, static_cast<size_t>(B) * cap * sizeof(RdmaSparsePair)));
+            NC_CUDA_CHECK(cudaMemset(cnt, 0x5A, B * 4));
+        }, [=] {
+            launch_dist_draft_local_compact(logits, B, COLS, COL0, cap, d_desc, d_top, pairs, cnt, slot, g_s);
+        }, [=] {
+            Out o;
+            o.list = host(cnt, B);
+            for (int32_t s : host(slot, B)) o.list.push_back(s);
+            for (const RdmaSparsePair& p : host(pairs, static_cast<size_t>(B) * cap)) { int32_t v[2]; std::memcpy(v, &p, 8); o.list.insert(o.list.end(), v, v + 2); }
+            return o;
+        }, [=] {
+            std::vector<int32_t> n(B, 0), v(static_cast<size_t>(B) * cap * 2, 0), slots;
+            for (int b = 0; b < B; ++b) {
+                slots.push_back(desc[b].greedy ? -1 : desc[b].prop_slot);
+                const double cut = desc[b].min_p > 0 ? top[static_cast<size_t>(b) * PARALLEL_VERIFY_TILES] + static_cast<double>(desc[b].temperature) * std::log(static_cast<double>(desc[b].min_p)) : -1e300;
+                for (int c = 0; c < COLS && !desc[b].greedy; ++c) {
+                    const float x = h[static_cast<size_t>(b) * COLS + c];
+                    if (x < cut) continue;
+                    const RdmaSparsePair p{COL0 + c, x};
+                    if (n[b] < cap) std::memcpy(&v[(static_cast<size_t>(b) * cap + n[b]) * 2], &p, 8);
+                    ++n[b];
+                }
+            }
+            n.insert(n.end(), slots.begin(), slots.end());
+            n.insert(n.end(), v.begin(), v.end());
+            return n;
+        }});
+    }
+}
+
 void setup() {
     NC_CUDA_CHECK(cudaStreamCreate(&g_s));
     warmup_fitq_workspace();
@@ -338,6 +391,7 @@ void setup() {
     ffn_cases();
     moe_cases();
     dsa_cases();
+    draft_cases();
     sync();
 }
 
@@ -445,6 +499,33 @@ void check_broken_list() {
     check(run(w) == 1 && list == w, "a list with the same position twice stays as it is and is counted");
 }
 
+// Where upstream has only a kernel that adds into the rows of the tokens, the strict launcher says so instead of going on
+void check_refusals() {
+    constexpr int E = 24, H = 512, L = 512, MAX = 33;
+    MoeRoutedWeights w{};
+    w.num_experts = E; w.hidden_dim = H; w.latent_dim = L;
+    w.w1_data = dev<uint8_t>(static_cast<size_t>(E) * H * (L / 2)); w.w1_scale = dev<uint8_t>(static_cast<size_t>(E) * H * (L / 32));
+    w.w2_data = dev<uint8_t>(static_cast<size_t>(E) * L * (H / 2)); w.w2_scale = dev<uint8_t>(static_cast<size_t>(E) * L * (H / 32));
+    auto* x = dev(normal(static_cast<size_t>(MAX) * L, 0.5f));
+    auto* ids = dev(routes(MAX, E));
+    auto* wts = dev(floats(MAX * 10, 0.01f, 0.3f));
+    auto* inter = dev<__nv_bfloat16>(static_cast<size_t>(MAX) * 10 * H);
+    auto* out = dev<__nv_bfloat16>(static_cast<size_t>(MAX) * L);
+    auto* acc = dev<float>(static_cast<size_t>(MAX) * L);
+    for (int T : {1, 4, MAX}) {
+        const auto refused = [&](bool on) {
+            strict(on);
+            bool r = false;
+            try { launch_moe_mxfp4_latent(x, ids, wts, w, inter, acc, out, T, 16.0f, g_s); }
+            catch (const std::runtime_error& e) { r = std::strstr(e.what(), "AF_STRICT_SUMS") != nullptr; }
+            sync();
+            return r;
+        };
+        const bool off = refused(false), on = refused(true);
+        check(!off && on, "mtp experts without the K-major W2, T=" + std::to_string(T) + ": they run with the switch off and are refused with it on");
+    }
+}
+
 int run_checks() {
     setup();
     strict(true);
@@ -456,6 +537,7 @@ int run_checks() {
     check(s1.lists > s0.lists && s1.ties > s0.ties && s1.rescans > s0.rescans, "there were lists with ties at the edge (" + std::to_string(s1.ties - s0.ties) + " of " +
           std::to_string(s1.lists - s0.lists) + ") and rows that were scored again (" + std::to_string(s1.rescans - s0.rescans) + ")");
     check_broken_list();
+    check_refusals();
     check_graphs();
     std::printf("strict_sums --check: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0;
@@ -485,7 +567,8 @@ Hashes child(const std::string& env) {
 
 int compare_orders() {
     const bool emu = std::getenv("EMU_HOME") != nullptr;
-    const char* orders[4] = {"EMU_CTA_ORDER=fwd", "EMU_CTA_ORDER=rev", "EMU_CTA_ORDER=rand EMU_SEED=11", "EMU_CTA_ORDER=rand EMU_SEED=12"};
+    const char* orders[4] = {"EMU_CTA_ORDER=fwd", "EMU_CTA_ORDER=rev EMU_THREAD_ORDER=rev", "EMU_CTA_ORDER=rand EMU_SEED=11",
+                             "EMU_CTA_ORDER=rand EMU_THREAD_ORDER=rand EMU_WARPS=fair EMU_SEED=12"};
     for (int on = 1; on >= 0; --on) {
         std::vector<Hashes> h;
         for (const char* o : orders) h.push_back(child(std::string("EMU_FADD=round AF_STRICT_SUMS=") + (on ? "1 " : "0 ") + o));

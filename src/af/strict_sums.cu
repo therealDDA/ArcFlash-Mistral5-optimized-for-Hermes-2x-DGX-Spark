@@ -4,12 +4,14 @@
 
 #include "af_strict_sums.cuh"
 #include "af_knobs.h"
+#include "nc_rdma.h"
 #include "nc_types.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -168,7 +170,8 @@ __device__ void order_list(const Row& row, int32_t* __restrict__ dst, int topk, 
     const uint32_t need = k - s.above;
     if (s.at_edge != need) {
         if (tid == 0) atomicAdd(stats + TIES, 1u);
-        uint32_t last = 0u;                              // position of the tie number `need`, counted from the lowest position
+        uint32_t last = 0u;                              // position of the tie number `need`, counted from the lowest position. 21 bits:
+                                                         // MAX_SEQ_LEN is at most 2^20
         for (int bit = 20; bit >= 0; --bit) {
             if (tid == 0) s.n = 0u;
             __syncthreads();
@@ -319,6 +322,41 @@ __global__ void af_strict_topk_rescan_kernel(AfStrictCands c, const uint8_t* __r
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// draft candidates
+// ---------------------------------------------------------------------------------------------------------------------
+__global__ void af_strict_draft_pairs_kernel(const float* __restrict__ logits, int cols, int col0, int max_k, const DraftLaneDesc* __restrict__ descs,
+                                             const float* __restrict__ tile_max, RdmaSparsePair* __restrict__ pairs, int32_t* __restrict__ cnts,
+                                             int32_t* __restrict__ prop_slots) {
+    const int b = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const DraftLaneDesc d = descs[b];
+    const bool drawn = d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0;
+    if (tid == 0) prop_slots[b] = drawn ? d.prop_slot : -1;
+    if (!drawn) { if (tid == 0) cnts[b] = 0; return; }
+    const double cutoff = (d.min_p > 0.0f)               // the formula of the upstream kernel
+        ? static_cast<double>(tile_max[b * PARALLEL_VERIFY_TILES]) + static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p)) : -1e300;
+    const float*    row = logits + static_cast<int64_t>(b) * cols;
+    RdmaSparsePair* dst = pairs + static_cast<int64_t>(b) * max_k;
+    __shared__ uint32_t s_bits[8];
+    int n = 0;
+    for (int c0 = 0; c0 < cols; c0 += 256) {
+        const int      c    = c0 + tid;
+        const bool     in   = c < cols && static_cast<double>(row[c]) >= cutoff;
+        const uint32_t bits = __ballot_sync(0xffffffffu, in);
+        if (lane == 0) s_bits[warp] = bits;
+        __syncthreads();
+        int at = n + __popc(bits & ((1u << lane) - 1u));
+        for (int w = 0; w < 8; ++w) {
+            const int k = __popc(s_bits[w]);
+            if (w < warp) at += k;
+            n += k;
+        }
+        if (in && at < max_k) dst[at] = RdmaSparsePair{col0 + c, row[c]};
+        __syncthreads();
+    }
+    if (tid == 0) cnts[b] = n;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // host side
 // ---------------------------------------------------------------------------------------------------------------------
 std::mutex g_mu;
@@ -401,6 +439,11 @@ void af_strict_topk_cands(const AfStrictCands& c, const uint8_t* q_fp8, const fl
     } else {
         af_strict_topk_rescan_kernel<4><<<T, 256, 0, stream>>>(c, q_fp8, weights, idx_k_cache, page_table, topk_indices, start_pos, topk, stats_mem());
     }
+}
+
+void af_strict_draft_pairs(const float* logits, int B, int cols, int col0, int max_k, const DraftLaneDesc* descs, const float* tile_max,
+                           RdmaSparsePair* pairs, int32_t* cnts, int32_t* prop_slots, cudaStream_t stream) {
+    if (B > 0) af_strict_draft_pairs_kernel<<<B, 256, 0, stream>>>(logits, cols, col0, max_k, descs, tile_max, pairs, cnts, prop_slots);
 }
 
 AfStrictStats af_strict_stats() {

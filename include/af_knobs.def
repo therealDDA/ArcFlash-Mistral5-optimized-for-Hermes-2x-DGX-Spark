@@ -178,6 +178,7 @@ AF_KNOB(AF_SCORE, BOOT, SAME_BITS, 0, 0, 0, 1, "accept the score command on the 
 // --- strict ---
 AF_KNOB(AF_STRICT_SUMS, GRAPH, PREFILL_NUM, 0, 0, 0, 1, "debug, slow: TP=2 FITQ2 repeats itself bit for bit when the same requests come one at a time. Fixed order for float sums over blocks and for DSA top-k lists, scheduler without a clock")
 AF_RULE("AF_STRICT_SUMS=1 AF_KV_SPLIT=2 AF_KV_SPLIT_DECODE=1", "AF_STRICT_SUMS=1 does not order the lists of query parallel decode. Use AF_KV_SPLIT_DECODE=0 or AF_KV_SPLIT=0")
+AF_RULE("AF_STRICT_SUMS=1 AF_SESSION_DISK!=0", "AF_STRICT_SUMS=1 repeats a run bit by bit, with AF_SESSION_DISK=1 the speed of the disk decides whether a prefix is read or computed. Use AF_SESSION_DISK=0")
 
 #undef AF_KNOB
 #undef AF_SKNOB
