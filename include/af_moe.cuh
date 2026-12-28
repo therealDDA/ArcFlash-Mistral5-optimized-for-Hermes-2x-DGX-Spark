@@ -64,4 +64,12 @@ struct AfMoeChase {
 AfMoeChase af_moe_chase_plan(const AfMoeM128Plan& tiles, int total_slots, int max_chunks, void* state, size_t state_bytes);
 void af_launch_moe_chase(const AfMoeArgs& a, const AfMoeChase& c, cudaStream_t stream);
 
+// Prints one line on stderr for every expert path that is taken for the first time, and one when a knob is set but cannot act, so
+// that an A/B run can prove what it measured. Silent with all knobs at off and with AF_LOG_KNOBS=0. `og10_m64` tells whether
+// the launch is on upstream's M64 path with og10 output, the only one that has 128 row tiles.
+void af_moe_note_path(int T, const AfMoeM128Plan& tiles, const AfMoeChase& chase, bool epi_fast, bool og10_m64);
+
+// For tests: the K128 scales of the last W1 output on this stream, [slots, H/128], unless AF_MOE_CHASE ran.
+const float* af_moe_inter_scale(cudaStream_t stream);
+
 } // namespace nc

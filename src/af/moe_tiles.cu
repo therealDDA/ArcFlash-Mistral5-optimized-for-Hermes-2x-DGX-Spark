@@ -18,6 +18,8 @@
 #include "moe_tiles.cuh"
 #include "nc_types.h"
 
+#include <atomic>
+#include <cstdio>
 #include <mutex>
 
 namespace nc {
@@ -123,6 +125,29 @@ AfMoeM128Plan af_moe_m128_plan(int T, int H, int L) {
     if ((H & 255) != 0) p.w1 = 1;    // mode 2 covers 256 output columns per CTA
     if ((L & 255) != 0) p.w2 = 1;
     return p;
+}
+
+void af_moe_note_path(int T, const AfMoeM128Plan& tiles, const AfMoeChase& chase, bool epi_fast, bool og10_m64) {
+    const int want_m128 = static_cast<int>(af(AF_MOE_M128)), want_chase = static_cast<int>(af(AF_MOE_CHASE));
+    if ((want_m128 | want_chase | static_cast<int>(af(AF_MOE_EPI_FAST))) == 0 || af(AF_LOG_KNOBS) == 0) return;
+    static std::atomic<uint32_t> seen{0};
+    const auto first = [](int bit) { const uint32_t b = 1u << bit; return (seen.load(std::memory_order_relaxed) & b) == 0 && (seen.fetch_or(b) & b) == 0; };
+    static const char* const kTile[3] = {"upstream", "4w2t", "8w2t"};
+    if (chase) {
+        if (first(chase.mode)) std::fprintf(stderr, "[af] experts at T=%d: W1 and W2 chained, %s, %d tiles per block, lag %d, ring %d\n",
+                                            T, kTile[chase.mode], chase.quota, chase.lag, chase.ring);
+        return;
+    }
+    if (tiles) {
+        if (first(3 + (tiles.w1 - 1) * 2 + tiles.w2 - 1)) std::fprintf(stderr, "[af] experts at T=%d: W1 %s, W2 %s\n", T, kTile[tiles.w1], kTile[tiles.w2]);
+        if (want_chase != 0 && first(8)) std::fprintf(stderr, "[af] AF_MOE_CHASE not used at T=%d: the ring needs %d slots\n", T, static_cast<int>(af(AF_MOE_CHASE_RING)) * 128);
+        return;
+    }
+    if (epi_fast && first(9)) std::fprintf(stderr, "[af] experts at T=%d: W1 64 rows with the fast epilogue, W2 upstream\n", T);
+    if (want_m128 != 0 && T >= af(AF_MOE_M128_MIN_T) && first(10))
+        std::fprintf(stderr, "[af] AF_MOE_M128 has no effect at T=%d: %s\n", T,
+                     og10_m64 ? "expert widths are not multiples of 128" : "it needs upstream's M64 tiles with og10 output (NC_FITQ2_MOE_M64, _OG10, _OGROUPED, _K128)");
+    if (want_m128 == 0 && want_chase != 0 && first(11)) std::fprintf(stderr, "[af] AF_MOE_CHASE has no effect without AF_MOE_M128\n");
 }
 
 void af_launch_moe_w1_m128(const AfMoeArgs& a, int mode, cudaStream_t stream) {

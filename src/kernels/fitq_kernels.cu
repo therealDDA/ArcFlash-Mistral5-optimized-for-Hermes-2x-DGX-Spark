@@ -8465,6 +8465,8 @@ void launch_fitq_linear_f32_out(
     launch_fitq_a8_decode_impl<true>(X, W, Y_f32, M, false, stream);
 }
 
+const float* af_moe_inter_scale(cudaStream_t stream) { return get_fitq_ws(stream).d_inter_scale; } // [AF:AF_MOE_M128] tests [/AF]
+
 void get_fitq_a8_buffers(
     cudaStream_t stream,
     uint32_t*& a8_q,
@@ -9318,11 +9320,13 @@ void launch_moe_fitq2_latent(
                 reinterpret_cast<uint8_t*>(o_grouped_scratch), H, L, clamp_scale, g_fitq_moe_m64_l2_mode, max_c128};
             // d_chunks serves T <= 16 only, so it is free here
             const AfMoeChase af_chase = af_moe_chase_plan(af128, total_slots, max_c128, ws.d_chunks, FITQ_MOE_MAX_CHUNKS * sizeof(FitqChunkMeta));
+            const bool af_epi = m64 && !af128 && use_m64_w1_ldsm && af(AF_MOE_EPI_FAST) != 0;
+            af_moe_note_path(T, af128, af_chase, af_epi, m64 && use_og && g_fitq_moe_og10);
             if (af_chase) {
                 af_launch_moe_chase(af_args, af_chase, stream); // W1 and W2
             } else if (af128) {
                 af_launch_moe_w1_m128(af_args, af128.w1, stream);
-            } else if (m64 && use_m64_w1_ldsm && af(AF_MOE_EPI_FAST) != 0) {
+            } else if (af_epi) {
                 af_launch_moe_w1_m64(af_args, stream);
             } else
             // [/AF]
