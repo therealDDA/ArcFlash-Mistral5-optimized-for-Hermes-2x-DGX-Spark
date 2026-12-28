@@ -33,9 +33,12 @@ af_read_local() {
   )
 }
 
-# af_load_config [--no-pair] [NAME=value...]
+# af_load_config [--lenient] [--no-pair] [NAME=value...]
+# --lenient: for commands that work on the recorded pair. A local.sh that somebody is editing must not keep them from stopping it, so
+# a file that fails is left out and a value that cannot be used becomes its default.
 af_load_config() {
-  local pair=() kv n
+  local pair=() kv n lenient=()
+  if [[ "${1:-}" == --lenient ]]; then lenient=(--lenient); shift; fi
   if [[ "${1:-}" == --no-pair ]]; then pair=(--no-pair); shift; fi
   af_tmpdir
   env -0 > "$af_tmp/env"
@@ -46,8 +49,10 @@ af_load_config() {
   done
   if [[ "${ARCFLASH_NO_LOCAL:-0}" == 1 ]]; then
     : > "$af_tmp/local"
-  else
-    af_read_local "$af_dir/local.sh" > "$af_tmp/local" || die "arcflash/local.sh failed, see the message above"
+  elif ! af_read_local "$af_dir/local.sh" > "$af_tmp/local"; then
+    (( ${#lenient[@]} )) || die "arcflash/local.sh failed, see the message above"
+    warn "arcflash/local.sh failed, see the message above. Going on without it"
+    : > "$af_tmp/local"
   fi
 
   # The knob list comes from the engine that will run, so its folder is found first.
@@ -68,7 +73,7 @@ af_load_config() {
   local rc=0
   af_py "$af_dir/lib/af_config.py" resolve --registry "$af_registry" --presets "$af_dir/presets" --cli "$af_tmp/cli" \
     --env "$af_tmp/env" --local "$af_tmp/local" --env-names "$af_engine_dir/env_names.txt" --home "$HOME" --root "$af_root" \
-    "${pair[@]}" --out "$af_plan" || rc=$?
+    "${pair[@]}" "${lenient[@]}" --out "$af_plan" || rc=$?
   (( rc == 0 || rc == 2 )) && [[ -s "$af_plan" ]] || die "could not resolve the configuration"
   local -a vals=()
   af_read_array vals af_py "$af_dir/lib/af_config.py" assign --plan "$af_plan"

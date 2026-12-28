@@ -402,7 +402,9 @@ def can_change(values: dict, registry: dict) -> list[str]:
 
 
 def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], presets: str, *, home: str = "~",
-            root: str = "", need_pair: bool = True, env_names: set | None = None) -> dict:
+            root: str = "", need_pair: bool = True, env_names: set | None = None, lenient: bool = False) -> dict:
+    """lenient: a value that cannot be used is still an error in the plan, but its default takes its place. For commands that stop or
+    look at a pair and must work with a local.sh that somebody is editing."""
     errors: list[str] = []
     warnings: list[str] = []
     notes: list[str] = []
@@ -483,12 +485,16 @@ def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], preset
         settings[n] = r
         if msg := check_value(s, r["value"]):
             errors.append(f"{msg} ({r['source']})")
+            if lenient:
+                r["value"] = s.default
     for n, k in registry.items():
         r = settle(n, k.off if neutral == "1" else k.default)
         r.update(klass=k.klass, numerics=k.numerics or "STRING", off=k.off, default=k.default)
         knobs[n] = r
         if msg := check_knob(k, r["value"]):
             errors.append(f"{msg} ({r['source']})")
+            if lenient:
+                r["value"] = k.default
     for n in sorted(names):
         if n.startswith(("NC_", "NCCL_", "CUDA_")) and n not in HTTP_ONLY:
             r = settle(n, "")
@@ -521,6 +527,8 @@ def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], preset
     if not any("is not a" in e or "must be" in e or "outside" in e for e in errors):
         _derive(plan, home, root)
         _validate(plan, preset, registry, need_pair)
+    elif lenient:
+        _derive(plan, home, root)
     if preset.unmeasured:
         on = [n for n, r in knobs.items() if r["source"] == "preset" and r["value"] != r["off"]]
         warnings.append(f"preset {prof} turns on {len(on)} engine knobs that have no hardware measurement yet")
@@ -761,6 +769,7 @@ def main(argv=None) -> int:
     p.add_argument("--home", default=os.path.expanduser("~"))
     p.add_argument("--root", default="")
     p.add_argument("--no-pair", action="store_true")
+    p.add_argument("--lenient", action="store_true")
     p = sub.add_parser("peek", help="one launch setting before the engine is known")
     p.add_argument("--name", required=True)
     for o in ("--cli", "--env", "--local"):
@@ -797,7 +806,7 @@ def main(argv=None) -> int:
             with open(a.env_names, encoding="utf-8") as f:
                 names = set(f.read().split())
         plan = resolve(read_nul(a.cli), read_nul(a.env), read_nul(a.local), load_registry(a.registry), a.presets,
-                       home=a.home, root=a.root, need_pair=not a.no_pair, env_names=names)
+                       home=a.home, root=a.root, need_pair=not a.no_pair, env_names=names, lenient=a.lenient)
         with open(a.out, "w", encoding="utf-8", errors="surrogateescape") as f:
             json.dump(plan, f, indent=1)
         return 2 if plan["errors"] else 0

@@ -174,10 +174,14 @@ af_check_links() {
   done < <(af_json "$af_links" 'for r in d["rails"]: print(r["rank1"]["ip"], r["rank1"]["mtu"])')
 }
 
-# af_json FILE 'python code using d'
+# af_json FILE 'python code using d'   prints nothing for a file or a field that is not there. A mistake in the code itself is reported.
 af_json() { af_py -c 'import json, sys
-d = json.load(open(sys.argv[1]))
-exec(sys.argv[2])' "$1" "$2" 2>/dev/null; }
+code = compile(sys.argv[2], "af_json", "exec")
+try:
+    d = json.load(open(sys.argv[1]))
+    exec(code)
+except (OSError, ValueError, LookupError, TypeError):
+    sys.exit(1)' "$1" "$2"; }
 
 af_check_weights() {
   local r key val side="$AF_PCA_SIDECAR"
@@ -343,8 +347,8 @@ af_check_memory() {
     while IFS= read -r line; do
       af_check "$([[ "$AF_MEM_CHECK" == 1 ]] && echo FAIL || echo WARN)" memory "$line"
     done < <(af_json "$af_tmp/mem.json" 'for e in d["refused"]: print(e)')
-  elif (( rc != 0 )); then
-    af_check "$(if af_leaving ""; then echo FAIL; else echo WARN; fi)" memory "no memory plan"
+  elif (( rc != 0 )); then              # without a plan nobody knows whether the start takes the machine down
+    af_check "$([[ "$AF_MEM_CHECK" == 1 ]] && echo FAIL || echo WARN)" memory "lib/af_mem.py made no memory plan (code $rc). AF_MEM_CHECK=0 starts anyway"
   elif [[ "$af_offline" == 1 ]]; then
     af_check SKIP memory "free memory unknown"
   elif [[ -n "$busy" ]]; then
@@ -446,7 +450,7 @@ af_wait_memory() {
     af_py "$af_dir/lib/af_mem.py" --plan "$af_plan" --idle "${a:-0},${b:-0}" "${extra[@]}" --out "$af_tmp/mem.json" >/dev/null
     rc=$?
     # With a warning it also waits while the free memory is still growing.
-    if (( rc != 3 )) && [[ "$last" == "$a,$b" || "$(af_json "$af_tmp/mem.json" 'print(len(d["warnings"]))')" == 0 ]]; then
+    if (( rc == 0 )) && [[ "$last" == "$a,$b" || "$(af_json "$af_tmp/mem.json" 'print(len(d["warnings"]))')" == 0 ]]; then
       af_free_before="${a:-0},${b:-0}"
       log "free memory: rank 0 ${a:-?} GiB, rank 1 ${b:-?} GiB"
       return 0
@@ -455,14 +459,24 @@ af_wait_memory() {
     last="$a,$b"
     sleep 3
   done
-  af_json "$af_tmp/mem.json" 'for e in d["refused"]: print(e)' >&2
+  if (( rc == 3 )); then af_json "$af_tmp/mem.json" 'for e in d["refused"]: print(e)' >&2; else warn "lib/af_mem.py made no memory plan (code $rc)"; fi
   return 1
+}
+
+# af_http_pids RUN_DIR   our HTTP server processes that use the socket of this folder. Not from the pid file alone: the server may run as a
+# systemd unit that this session cannot reach, and a number in a file can belong to somebody else by now.
+af_http_pids() {
+  local p
+  for p in $(pgrep -u "$(id -u)" -f http_server.py); do
+    if tr '\0' '\n' 2>/dev/null < "/proc/$p/cmdline" | grep -qxF -- "$1/engine.sock"; then echo "$p"; fi
+  done
 }
 
 # Stops the pair in the record, or a labelled leftover of the current settings. Only this worker and this container name are used.
 # af_as_pair af_stop_pair now|drain
 af_stop_pair() {
-  local name="$AF_CONTAINER" run="$AF_RUN_DIR" bad=0 got pid
+  local name="$AF_CONTAINER" run="$AF_RUN_DIR" bad=0 got pid AF_SSH_TIMEOUT="$AF_SSH_TIMEOUT"
+  (( AF_SSH_TIMEOUT >= AF_STOP_WAIT + 60 )) || AF_SSH_TIMEOUT=$((AF_STOP_WAIT + 60))        # docker stop alone may take AF_STOP_WAIT
   : > "$af_stop_mark"
   if [[ "$1" == drain && -S "$run/engine.sock" ]]; then
     af_py "$af_dir/lib/af_sock.py" drain "$run/engine.sock" --max "$AF_DRAIN_SEC" || log "stopping with requests still active"
@@ -471,15 +485,10 @@ af_stop_pair() {
     systemctl --user stop "$name-http" >/dev/null 2>&1
     systemctl --user reset-failed "$name-http" >/dev/null 2>&1
   fi
-  if [[ -f "$run/http.pid" ]]; then
-    pid="$(tr -dc 0-9 < "$run/http.pid")"
-    if [[ -n "$pid" ]] && grep -qs http_server.py "/proc/$pid/cmdline"; then
-      kill "$pid" 2>/dev/null
-      for _ in {1..50}; do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
-      kill -9 "$pid" 2>/dev/null
-    fi
-    rm -f "$run/http.pid"
-  fi
+  for pid in $(af_http_pids "$run"); do kill "$pid" 2>/dev/null; done
+  for _ in {1..50}; do [[ -n "$(af_http_pids "$run")" ]] || break; sleep 0.2; done
+  for pid in $(af_http_pids "$run"); do kill -9 "$pid" 2>/dev/null; done
+  rm -f "$run/http.pid"
   got="$(af_call 0 af_drop_container "$name" "$AF_STOP_WAIT")"
   [[ "$got" == removed || "$got" == absent ]] || { warn "rank 0 container $name: ${got:-Docker does not answer}"; bad=1; }
   got="$(af_call 1 af_drop_container "$name" "$AF_STOP_WAIT" 2>"$af_tmp/stop.err")"
@@ -498,7 +507,7 @@ af_stop_pair() {
 af_abort() {
   local code="$1"
   shift
-  trap - INT TERM
+  trap '' INT TERM HUP                   # a second Ctrl-C must not leave one rank behind
   warn "$*"
   if [[ "$af_live" == 1 ]]; then
     local dest
@@ -516,16 +525,20 @@ af_abort() {
   exit "$code"
 }
 
+# The folders of the new pair, made while the old one still runs.
+af_make_folders() {
+  mkdir -p "$AF_RUN_DIR" && [[ -w "$AF_RUN_DIR" ]] || { warn "cannot write to AF_RUN_DIR=$AF_RUN_DIR"; return 1; }
+  af_sessions_on || return 0
+  mkdir -p "$AF_SESSION_HOST_DIR" || { warn "cannot make AF_SESSION_HOST_DIR=$AF_SESSION_HOST_DIR"; return 1; }
+  af_ssh mkdir -p "$(af_worker_path "$AF_SESSION_HOST_DIR")" || { warn "cannot make the session folder on rank 1"; return 1; }
+}
+
 af_run_engines() {
-  mkdir -p "$AF_RUN_DIR"
   rm -f "$AF_RUN_DIR/engine.sock" "$af_stop_mark"
-  if af_sessions_on; then
-    mkdir -p "$AF_SESSION_HOST_DIR" && af_ssh mkdir -p "$(af_worker_path "$AF_SESSION_HOST_DIR")" || return 1
-  fi
   af_pair_write "worker=$AF_WORKER" "ssh_opts=$AF_SSH_OPTS" "container=$AF_CONTAINER" "run_dir=$AF_RUN_DIR" "http_port=$AF_PORT" \
     "engine=$af_engine_id" "profile=$AF_PROFILE" "env=$af_digest" "started=$(af_now_iso)" "stall=$AF_STALL_SEC" "stall_legacy=$AF_STALL_SEC_LEGACY"
   af_live=1
-  trap 'af_abort 130 "interrupted"' INT TERM
+  trap 'af_abort 130 "interrupted"' INT TERM HUP
   log "starting rank 1 on $AF_WORKER"
   af_ssh "${R1_CMD[@]}" >/dev/null || af_abort 6 "rank 1 did not start"
   log "starting rank 0"
@@ -607,7 +620,7 @@ af_smoke() {
   [[ "$AF_SMOKE" != off ]] || return 0
   klass="$AF_PROFILE-$(af_json "$af_plan" '
 import hashlib
-k = sorted(f"{n}={r[\"value\"]}" for n, r in d["knobs"].items() if r["numerics"] in ("PREFILL_NUM", "DECODE_NUM") and r["value"] != r["off"])
+k = sorted(n + "=" + str(r["value"]) for n, r in d["knobs"].items() if r["numerics"] in ("PREFILL_NUM", "DECODE_NUM") and r["value"] != r["off"])
 s = d["settings"]
 k += [s[n]["value"] for n in ("AF_GDP_QUANT", "AF_TRUNK_QUANT", "AF_LM_HEAD_QUANT", "AF_MODEL_NAME", "AF_CHUNK")]
 print(hashlib.sha256("|".join(k).encode()).hexdigest()[:8])')"
@@ -720,6 +733,7 @@ af_cmd_start() {
     die "$af_fails check(s) failed. Nothing was touched, a running pair keeps serving"
   fi
 
+  af_make_folders || die "the folders of the new pair cannot be made. A running pair keeps serving"
   af_ship
   if [[ -f "$af_pair_file" || -n "${n0[ours]:-}${n1[ours]:-}" ]]; then
     log "stopping the old pair, its logs are in $(af_as_pair af_save_logs run)"
@@ -742,7 +756,7 @@ af_cmd_start() {
   [[ "$AF_SMOKE" != off ]] || smoke=skipped
   af_calibrate
   af_record "$smoke"
-  trap - INT TERM
+  trap - INT TERM HUP
   af_start_watchdog
   log "up: $AF_PROFILE, $AF_POOL_TOKENS tokens, $AF_SLOTS slots, engine $af_engine_id, $af_url/v1"
   log "$(af_json "$af_plan" 'print("knobs that can change tokens: " + (", ".join(d["can_change"]) or "none is on"))')"
@@ -760,7 +774,7 @@ af_cmd_stop() {
       *) die "unknown option $a, see --help" ;;
     esac
   done
-  af_load_config --no-pair
+  af_load_config --lenient --no-pair
   af_lock
   if [[ -z "$AF_WORKER" && ! -f "$af_pair_file" ]]; then die "AF_WORKER is not set and no started pair is on record"; fi
   if [[ -f "$af_pair_file" ]] || docker container inspect "$AF_CONTAINER" >/dev/null 2>&1; then
@@ -772,6 +786,8 @@ af_cmd_stop() {
   exit "$rc"
 }
 
+# A reader of our output that ends first (start-arcflash.sh | tee, Ctrl-C) must not end us between the two ranks.
+trap : PIPE
 case "${1:-}" in
   start) shift; af_cmd_start "$@" ;;
   stop) shift; af_cmd_stop "$@" ;;

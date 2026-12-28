@@ -7,7 +7,7 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/config.sh"
 source "$af_dir/lib/nodes.sh"
 case "${1:-}" in -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
 
-af_load_config --no-pair >/dev/null
+af_load_config --lenient --no-pair >/dev/null
 pair() { sed -n "s/^$1=//p" "$af_state/pair.txt" 2>/dev/null | tail -n 1; }
 if [[ -f "$af_state/pair.txt" ]]; then
   AF_WORKER="$(pair worker)"; AF_SSH_OPTS="$(pair ssh_opts)"; AF_CONTAINER="$(pair container)"; AF_RUN_DIR="$(pair run_dir)"; AF_PORT="$(pair http_port)"

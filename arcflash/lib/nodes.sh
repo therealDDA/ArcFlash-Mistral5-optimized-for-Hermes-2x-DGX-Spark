@@ -212,11 +212,17 @@ af_free_gib() { mem_counting | awk '{print $1, $2}'; }
 # af_drop_container NAME SECONDS   stops and removes our own container, refuses one without our label (writes)
 af_drop_container() {
   local label
-  docker container inspect "$1" >/dev/null 2>&1 || { echo absent; return 0; }
+  if ! docker container inspect "$1" >/dev/null 2>&1; then
+    # Without an answer from Docker nobody knows whether the engine still runs
+    docker version >/dev/null 2>&1 || { echo "Docker does not answer"; return 2; }
+    echo absent
+    return 0
+  fi
   label="$(docker inspect -f '{{index .Config.Labels "arcflash.engine"}}' "$1" 2>/dev/null)"
   [ -n "$label" ] && [ "$label" != "<no value>" ] || { echo "not ours"; return 3; }
   docker stop -t "$2" "$1" >/dev/null 2>&1
   docker rm -f "$1" >/dev/null 2>&1
   if docker container inspect "$1" >/dev/null 2>&1; then echo "still there"; return 1; fi
+  docker version >/dev/null 2>&1 || { echo "Docker does not answer"; return 2; }
   echo removed
 }
