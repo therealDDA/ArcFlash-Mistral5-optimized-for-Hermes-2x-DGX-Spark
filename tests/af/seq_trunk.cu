@@ -1,9 +1,9 @@
 // SeqTrunk::run (src/af/seq_trunk.cu) on two emulated ranks, each in its own process with three streams, against serial
 // full-row implementations of the same model.
 //
-//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes 4,2]
+//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes PAIRS_PER_STRIPE,STRIPES_PER_UNIT]
 //   EMU_WORKERS=1 tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- --w2-fq5 --quick --T 2303
-//   --quick: only A and the trunk, --sweep: more stripe and unit sizes, --stripes P,U: P pairs per stripe and U stripes per unit
+//   --quick: only A and the trunk, --sweep: more stripe and unit sizes
 //
 // Model: six blocks that contain every transition of the hybrid pattern (GDP+dense, GDP without FFN, SMQA+MoE, GDP+MoE twice,
 // GDP+dense) with random FITQ2 weights, tensor-parallel shards as in the engine. The mixers are stand-ins that consume
@@ -27,7 +27,7 @@ using namespace nc;
 using namespace seqtest;
 
 static int g_rank = 0, g_ctl = -1;
-static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false; static int g_pairs = 4, g_unit = 2;
+static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false;
 
 static std::string swap_str(uint64_t mine, uint64_t& peer) {   // both sides write, then read: 8 bytes always fit
     if (write(g_ctl, &mine, 8) != 8 || read(g_ctl, &peer, 8) != 8) { std::printf("rank %d lost its peer\n", g_rank); std::exit(5); }
@@ -279,7 +279,8 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                 check(g_rank, tag + " " + what + ": expert sets", d.route); check(g_rank, tag + " " + what + ": guard zones", sc.guards() + tap.wide.guard());
                 same_as_peer(tag + " " + what + ": final hidden", hash_of(s.fin));
             };
-            const Shot X = trunk(g_pairs, g_unit); exact(X, "stripes of " + std::to_string(512 * g_pairs) + ", units of " + std::to_string(g_unit));
+            int pairs = 4, unit = 2; if (const char* s = std::getenv("SEQ_TEST_STRIPES")) if (std::sscanf(s, "%d,%d", &pairs, &unit) != 2) { std::printf("--stripes takes two numbers\n"); std::exit(2); }
+            const Shot X = trunk(pairs, unit); exact(X, "stripes of " + std::to_string(512 * pairs) + ", units of " + std::to_string(unit));
             if (sweep) for (auto p : {std::pair<int, int>{1, 1}, {1, 3}, {2, 1}, {3, 2}, {64, 1}}) exact(trunk(p.first, p.second), "stripes of " + std::to_string(512 * p.first) + ", units of " + std::to_string(p.second));
             if (g_quick) continue;
             show(tag + " trunk against upstream arithmetic (B)", compare(Bs, X, T, D, m.w));
@@ -304,11 +305,11 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--T") { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) Ts.push_back(std::atoi(t)); }
         else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5; else if (a == "--quick") g_quick = true;
-        else if (a == "--stripes") { if (std::sscanf(argv[++i], "%d,%d", &g_pairs, &g_unit) != 2) return 2; }
     }
     if (Ts.empty()) Ts = {2048, 2049, 2303, 3333, 4096};
     std::string joined; for (int t : Ts) joined += (joined.empty() ? "" : ",") + std::to_string(t);
     setenv("NC_RDMA_PROXY_CPU", "-1", 0);
+    for (int i = 1; i + 1 < argc; ++i) if (!std::strcmp(argv[i], "--stripes")) setenv("SEQ_TEST_STRIPES", argv[i + 1], 1);   // for both processes
 
     // Rank 1 is a second process: the FITQ2 workspaces are per process and there are four of them, the trunk uses three.
     const char* child = std::getenv("SEQ_TEST_CHILD"); int mesh_fd = -1; pid_t pid = 0;
@@ -318,7 +319,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout); pid = fork();
         if (pid == 0) {
             setenv("SEQ_TEST_CHILD", (std::to_string(a[1]) + "," + std::to_string(b[1])).c_str(), 1); unsetenv("EMU_MANIFEST"); close(a[0]); close(b[0]);
-            std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B), "--stripes", std::to_string(g_pairs) + "," + std::to_string(g_unit)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick");
+            std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick");
             std::vector<char*> p; for (auto& s : v) p.push_back(s.data()); p.push_back(nullptr);
             execv("/proc/self/exe", p.data()); std::perror("execv"); _exit(1);
         }
