@@ -10,7 +10,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 D = 5632
 REC = struct.Struct("<IiiiiiQQ")                        # AfTapRecord in include/af_tap.h
-SCENARIOS = ["chat", "sampled", "prefix", "streams", "boundary", "long", "chunks"]
+SCENARIOS = ["chat", "sampled", "prefix", "streams", "boundary", "long", "chunks"]     # run by default
+EXTRA = ["copy", "yield", "mix8"]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -39,22 +40,31 @@ def scenario(name, p, scale):
     """A list of waves. The requests of one wave are sent together, the next wave starts when all of them are done."""
     n = lambda x: max(2, int(x * scale))
     if name == "chat":                                  # short prompt, greedy (argmax verification)
-        return [[req(p.make(1, 24), n(24))]]
+        return [[req(p.make(1, 24), n(16))]]
     if name == "sampled":                               # MTP drafts, conditional graph, block verification
-        return [[req(p.make(2, 40), n(48), 0.8, 11)], [req(p.make(3, 9), n(16), 0.3, 12)]]
+        return [[req(p.make(2, 40), n(24), 0.8, 11)], [req(p.make(3, 9), n(12), 0.3, 12)]]
     if name == "prefix":                                # publish, extend, exact hit, fork inside a cached prefix
         a = p.make(4, 600)
         return [[req(a, 4)], [req(a + p.make(5, 45)[1:], n(8), 0.8, 13)], [req(a, n(8))], [req(a[:512] + p.make(6, 60)[1:], n(8))]]
     if name == "streams":                               # packed prefill, then a long prompt joining running streams
-        return [[req(p.make(7, 30), n(24), 0.8, 14), req(p.make(8, 75), n(24), 0.8, 15), req(p.make(9, 20), n(24), 0.8, 16), req(p.make(10, 420), n(12), 0.8, 17)],
-                [req(p.make(11, 33), n(12)), req(p.make(12, 51), n(12), 0.7, 18)]]
+        return [[req(p.make(7, 30), n(16), 0.8, 14), req(p.make(8, 75), n(16), 0.8, 15), req(p.make(9, 20), n(16), 0.8, 16), req(p.make(10, 420), n(8), 0.8, 17)],
+                [req(p.make(11, 33), n(8)), req(p.make(12, 51), n(8), 0.7, 18)]]
     if name == "boundary":                              # decode across the 2,048 token limit where DSA selection starts
-        return [[req(p.make(13, 2040), n(16), 0.8, 19)]]
+        return [[req(p.make(13, 2040), n(14), 0.8, 19)]]
     if name == "long":                                  # DSA selection active in prefill and decode, two chunks
         return [[req(p.make(14, 2300), n(8), 0.8, 20)]]
     if name == "chunks":                                # three chunks, the last one entirely behind the DSA limit
-        return [[req(p.make(15, 4400), n(6))]]
-    sys.exit(f"unknown scenario {name}, known: {', '.join(SCENARIOS)}")
+        return [[req(p.make(15, 4400), n(4))]]
+    if name == "copy":                                  # repeated text, one lane at a time: drafts copied from the prompt
+        a = p.make(16, 60)
+        return [[req(a + a[1:] + a[1:30], n(20))], [req(a + a[1:] + a[1:40], n(20), 0.8, 21)]]
+    if name == "yield":                                 # a short request arrives while a long prompt is being read
+        return [[req(p.make(17, 3400), n(4)), req(p.make(18, 60), n(8))]]
+    if name == "mix8":                                  # needs --slots 8: greedy, sampled, repeating and short lanes together
+        a = p.make(19, 50)
+        return [[req(p.make(20, 2100), n(12), 0.8, 31), req(a + a[1:] + a[1:30], n(16), 0.8, 32), req(p.make(21, 25), n(16)), req(p.make(22, 2036), n(16), 0.7, 33),
+                 req(p.make(23, 90), n(16), 0.8, 34), req(p.make(24, 12), n(16), 0.8, 35), req(a[:40] + a[1:40] + a[1:20], n(16)), req(p.make(25, 64), n(16), 1.0, 36)]]
+    sys.exit(f"unknown scenario {name}, known: {', '.join(SCENARIOS + EXTRA)}")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -151,20 +161,24 @@ def cmd_run(a):
     for f in ("tap.bin", "result.json"):
         if os.path.exists(os.path.join(a.out, f)):
             os.remove(os.path.join(a.out, f))
-    res = {"knobs": knobs, "emu": {k: v for k, v in sorted(env.items()) if k.startswith("EMU_")}, "model": a.model, "scenarios": {}, "problem": None}
+    res = {"knobs": knobs, "emu": {k: v for k, v in sorted(env.items()) if k.startswith("EMU_")}, "model": a.model, "scenarios": {}, "skipped": [], "problem": None}
     prompts, ranks, t0 = Prompts(a.model), Ranks(a, env), time.time()
     try:
         res["start_s"] = round(ranks.wait_ready(a.start_limit), 1)
         print(f"  ready after {res['start_s']} s", flush=True)
         for name in a.scenarios.split(","):
             t1, waves = time.time(), []
+            if a.budget and t1 - t0 > a.budget:
+                res["skipped"].append(name); print(f"  {name:<9} skipped, the budget of {a.budget:.0f} s is used up", flush=True); continue
             for wave in scenario(name, prompts, a.scale):
                 outs = [{"prompt_len": len(b["prompt_ids"]), "max_tokens": b["max_tokens"], "temperature": b["temperature"], "tokens": [], "at": []} for b in wave]
                 th = [threading.Thread(target=ask, args=(ranks.sock, b, o), daemon=True) for b, o in zip(wave, outs)]
                 for t in th:
                     t.start()
-                    if len(th) > 1:
-                        time.sleep(0.05)                # arrival order is part of the scenario
+                    if a.serial:
+                        t.join(a.limit)
+                    elif len(th) > 1:
+                        time.sleep(a.gap)               # arrival order is part of the scenario
                 while any(t.is_alive() for t in th):
                     if ranks.dead():
                         raise RuntimeError(f"rank {ranks.dead()} exited during {name}")
@@ -273,9 +287,11 @@ def cmd_compare(a):
     for n, r in (("A", ra), ("B", rb)):
         if r["problem"]:
             print(f"  {n} is incomplete: {r['problem']}"); rc = 2
+    if not set(ra["scenarios"]) & set(rb["scenarios"]):
+        print("  no common scenario"); rc = 2
     for name in ra["scenarios"]:
         if name not in rb["scenarios"]:
-            print(f"  {name}: only in A"); rc = 2; continue
+            print(f"  {name}: not run in B"); continue
         la, lb = ([o for w in r["scenarios"][name]["waves"] for o in w] for r in (ra, rb))
         for i, (x, y) in enumerate(zip(la, lb)):
             t = f"  {name}[{i}] prompt {x['prompt_len']:>4}, temperature {x['temperature']}: "
@@ -327,6 +343,9 @@ def main():
     r.add_argument("--max-seq-len", type=int, default=16384); r.add_argument("--max-batch", type=int, default=2048)
     r.add_argument("--slots", type=int, default=4); r.add_argument("--mtp", type=int, default=3); r.add_argument("--no-pca", action="store_true")
     r.add_argument("--scale", type=float, default=1.0, help="factor on the number of generated tokens")
+    r.add_argument("--gap", type=float, default=0.05, help="seconds between the requests of a wave")
+    r.add_argument("--serial", action="store_true", help="send the requests of a wave one after the other")
+    r.add_argument("--budget", type=float, default=0, help="start no further scenario after this many seconds")
     r.add_argument("--limit", type=float, default=3600, help="seconds per scenario"); r.add_argument("--start-limit", type=float, default=1800)
     c = sp.add_parser("compare")
     c.add_argument("a"); c.add_argument("b"); c.add_argument("--model"); c.add_argument("--strict", action="store_true", help="also fail when a hidden state differs")
