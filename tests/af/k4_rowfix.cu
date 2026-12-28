@@ -1,4 +1,4 @@
-// The fused 2 to 4 lane trunk graph with one lane that verifies five rows (it drafted four tokens) next to a lane with fewer.
+// The fused trunk graph of 2 to 8 lanes, here two, with one lane that verifies five rows (it drafted four tokens) next to a lane with fewer.
 // The attention kernels run as emit_trunk_dev_kernels_flash_tp() launches them at TP=2 (16 local heads, 8 indexer heads), with
 // the row count the engine uses for the capture. Every row must leave the same index key, KV row and attention output as the
 // same lane alone. Fails with AF_MULTI_K4_ROWFIX=0: row 4 of the long lane is never launched.
@@ -94,7 +94,8 @@ Result run(const Inputs& in, const int (&row0)[2], const int (&rows)[2], const i
 
 void compare(const char* name, bool long_ctx, const int (&rows)[2], const int (&pos)[2], const Inputs& in, cudaStream_t s) {
     const int row0[2] = {0, rows[0]};
-    const Result fused = run(in, row0, rows, pos, 0, 2, multi_trunk_rows(af(AF_MULTI_K4_ROWFIX) != 0, true), long_ctx, s);
+    const int max_rows = multi_trunk_rows(af(AF_MULTI_K4_ROWFIX) != 0, true, 2, rows[0] + rows[1], true, false);
+    const Result fused = run(in, row0, rows, pos, 0, 2, max_rows, long_ctx, s);
     for (int l = 0; l < 2; ++l) {
         const Result alone = run(in, row0, rows, pos, l, 1, rows[l], long_ctx, s);
         long bad = 0;
@@ -125,6 +126,8 @@ int main() {
     const Inputs in{noise(size_t(ROWS) * QKV, rng), noise(size_t(ROWS) * DSA_H * 128, rng), noise(size_t(ROWS) * 128, rng), noise(size_t(ROWS) * KW, rng)};
     compare("short context, long lane first", false, {5, 2}, {40, 700}, in, s);
     compare("short context, long lane last", false, {3, 5}, {7, 253}, in, s);
+    compare("short context, a lane without a draft first", false, {1, 5}, {90, 511}, in, s);
+    compare("short context, a lane without a draft last", false, {5, 1}, {255, 3}, in, s);
     compare("indexed context", true, {5, 2}, {2250, 300}, in, s);
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;

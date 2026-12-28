@@ -9045,7 +9045,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const int trunk_score_stride = static_cast<int>((score_cap / (4 * B)) & ~int64_t(15));
     const int max_row_chk = allow_multi_k4 ? 5 : 4;
     // [AF:MULTI_K4_ROWFIX] the attention grids must launch the fifth row of a lane that drafts four tokens
-    const int af_trunk_rows = multi_trunk_rows(af(AF_MULTI_K4_ROWFIX) != 0, allow_multi_k4);
+    auto af_trunk_rows = [&](int lanes, int rows) {
+        return multi_trunk_rows(af(AF_MULTI_K4_ROWFIX) != 0, allow_multi_k4, lanes, rows, (af_fl & afm::F_K0) != 0, (af_fl & afm::F_CANON) != 0);
+    };
     // [/AF]
     const int max_k_chk   = allow_multi_k4 ? 4 : 3;
     if (long_ctx) {
@@ -9194,7 +9196,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
 
     SmqaLaneBatch& tsb = scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT];
     tsb.num_lanes  = B;
-    tsb.max_rows   = af_trunk_rows; // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
+    tsb.max_rows   = af_trunk_rows(B, 0); // [AF:MULTI_K4_ROWFIX] 4 upstream, the row count is decided on the GPU [/AF]
     tsb.total_rows = 2 * B;
     tsb.score_stride = trunk_score_stride;
     tsb.kv_layer_stride_rows = st0.kv_layer_stride_rows;
@@ -9254,7 +9256,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         cudaGraph_t cap = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
-        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/af_trunk_rows, R, long_ctx, // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
+        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/af_trunk_rows(B, R), R, long_ctx, // [AF:MULTI_K4_ROWFIX] 4 upstream [/AF]
                                         scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
         launch_rdma_dist_global_max_f32(
