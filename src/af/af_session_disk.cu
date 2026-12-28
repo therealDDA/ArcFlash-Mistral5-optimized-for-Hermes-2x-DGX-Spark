@@ -427,7 +427,11 @@ void NemoChonkEngine::af_disk_events(uint64_t& lru) {
             if (r == d.reads.end()) break;
             PrefixCheckpoint& e = global_prefixes_[static_cast<size_t>(r->entry)];
             TierRestored& got = *ev.data;
-            if (got.mode_tag != prefill_numeric_mode_tag_ || static_cast<int>(got.tokens.size()) != r->len) { clear_global_prefix_entry(e); break; }
+            // The numerics may have been changed by an admin command since the read began
+            if (got.mode_tag != prefill_numeric_mode_tag_ || af_session_numerics() != d.numerics || static_cast<int>(got.tokens.size()) != r->len) {
+                clear_global_prefix_entry(e);
+                break;
+            }
             e.len              = r->len;
             e.tokens           = std::move(got.tokens);
             e.image_spans      = from_disk(got.spans);

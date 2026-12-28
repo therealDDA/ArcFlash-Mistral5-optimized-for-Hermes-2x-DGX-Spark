@@ -296,20 +296,40 @@ static void disk_cancel_copy() {
     for (auto& x : more) { b.expect(x.ask(), *x.r); CHECK(x.r->st.cached_tokens >= 3000); }
 }
 
-// An admin command runs while a prefix is being read. Its bytes were computed with the settings that the engine started with.
+// An admin command runs while a prefix is being read. The bytes on disk were computed with the settings that the engine started with, so
+// after a change nobody may use them, also when the read ends just before the command.
 template <bool KNOB> static void disk_admin() {
     first_life("-disk_first_life");
     auto t = four_talks();
     const int had = static_cast<int>(t[2].prompt.size());
     Bench b(4);
     b.start();
+    std::atomic<bool> hold{false}, held{false};
+    Ask first;  // keeps the scheduler busy until the read has ended and the command waits
+    first.prompt = text(2549, 300);
+    first.max_tokens = 100000;
+    first.stop = {-1};
+    const auto left = std::make_shared<Reply>();
+    auto q = b.request(first, left);
+    q.on_token = [&](int) {
+        left->t_first = 1;
+        if (!hold) return true;
+        held = true;
+        for (int k = 0; k < 500 && (disk_stats(b).restores == 0 || !b.e->af_admin_.pending()); ++k) usleep(10000);
+        usleep(50000);
+        return false;  // its client has gone
+    };
+    b.e->enqueue_request(std::move(q));
+    while (left->t_first == 0) usleep(100);
     toy_slow_scatter_us = 100000;
     t[2].next(2550, 300);
     const auto r = b.submit(t[2].ask());
     while (toy_scatters < 2) usleep(100);
+    hold = true;
+    while (!held) usleep(100);
     const std::string said = admin(b, KNOB ? "\"knobs\",\"set\":{\"AF_ALLOC_EXP_US\":691}" : "\"clear_prefixes\"");
     CHECK(has(said, "\"ok\":true"), "%s", said.c_str());
-    b.wait({r});
+    b.wait({left, r});
     b.expect(t[2].ask(), *r);
     CHECK(KNOB ? r->st.cached_tokens == 0 : r->st.cached_tokens >= had, "%d tokens found", r->st.cached_tokens);
     toy_slow_scatter_us = 0;
