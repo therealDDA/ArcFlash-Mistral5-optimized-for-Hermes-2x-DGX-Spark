@@ -243,6 +243,8 @@ private:
     void        af_phase(AfPhase ph, int rows) { if (af_dbg_ != 0) af_phase_enter(ph, rows); }
     void        af_phase_enter(AfPhase ph, int rows);
     void        af_phase_attention(int rows);
+    // For run_seq_trunk: QE replaces EMB, then per block one call before it starts any work and one behind the launch of its mixer
+    void        af_phase_seq(int block, bool mixer_launched, int rows, bool hist_early = false);
     std::string af_phase_counts() const;
     // [/AF]
     void prepare_prefill_dense_weights();

@@ -346,6 +346,42 @@ int main(int argc, char** argv) {
     CHECK(af_arena_features(1, 2, true, true, true, true) == AF_AR_ALL);
     CHECK(af_arena_features(2, 0, false, false, false, false) == (AF_AR_EARLY | AF_AR_PAUSE));
 
+    // Every block pattern the sequence trunk accepts walks through its phases, with and without a history that is gathered early.
+    for (uint32_t feat : {uint32_t(AF_AR_SEQ), AF_AR_SEQ | AF_AR_KVS, uint32_t(AF_AR_ALL)}) {
+        AfScratchArena a;
+        CHECK(fill(a, 32768, feat, 0, nullptr, err) && a.plan(err));
+        Rng rng{77};
+        const bool kvs = (feat & AF_AR_KVS) != 0;
+        for (int t = 0; t < 2000; ++t) {
+            std::vector<std::pair<bool, AfBlockFfn>> blocks{{true, AfBlockFfn::DENSE}};  // mixer is GDP, FFN. SMQA only behind a block without FFN
+            for (int n = rng.below(12); n > 0; --n) {
+                const int k = rng.below(3);
+                if (k == 0) { blocks.push_back({true, AfBlockFfn::NONE}); blocks.push_back({false, AfBlockFfn::MOE}); }
+                else blocks.push_back({true, k == 1 ? AfBlockFfn::MOE : AfBlockFfn::DENSE});
+            }
+            blocks.push_back({true, AfBlockFfn::DENSE});
+            AfPhase at = AfPhase::QE;
+            bool walk = true;
+            const auto step = [&](AfPhase to) {
+                const bool ok = a.stage_of(at) >= 0 && a.stage_of(to) >= 0 && a.follows(at, to);
+                if (!ok && walk) std::printf("%s to %s\n", af_arena_phase(static_cast<int>(at)).name, af_arena_phase(static_cast<int>(to)).name);
+                walk = walk && ok;
+                at   = to;
+            };
+            bool hist = false;
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                const auto [gdp, ffn] = blocks[i];
+                const bool early = ffn == AfBlockFfn::NONE ? kvs && rng.below(2) == 0 : !gdp && hist;
+                step(af_arena_seq_phase(gdp, ffn, i + 1 == blocks.size(), false, early));
+                if (!gdp) step(AfPhase::QSB);
+                step(af_arena_seq_phase(gdp, ffn, i + 1 == blocks.size(), true, early));
+                hist = early;
+            }
+            step(AfPhase::IDLE);
+            CHECK(walk);
+        }
+    }
+
     // Property test with random tables.
     {
         Rng rng{20261227};

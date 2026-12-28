@@ -92,6 +92,11 @@ bool af_arena_verify(const AfArenaProblem& p, const AfArenaPlan& plan, std::stri
 // (AF_MOE_EARLY and AF_PREFILL_YIELD are RUNTIME knobs, but the placement is fixed at startup).
 uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision);
 
+// Phase of a block of the two-rank sequence trunk (AF_TP2_SEQ_TRUNK). mixer_launched = false: before the block starts any work,
+// true: right behind the launch of its mixer. hist_early: the history of the next SMQA block is gathered beside this GDP mixer.
+enum class AfBlockFfn { NONE, DENSE, MOE };
+AfPhase af_arena_seq_phase(bool gdp, AfBlockFfn ffn, bool last_block, bool mixer_launched, bool hist_early);
+
 struct AfRange {
     uint8_t* p = nullptr;
     uint64_t n = 0;

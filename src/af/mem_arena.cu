@@ -213,6 +213,14 @@ void NemoChonkEngine::af_phase_attention(int rows) {
     const AfPhase at = static_cast<AfPhase>(af_dbg_phase_);
     if (at == AfPhase::SAN) af_phase_enter(AfPhase::SBN, rows);
     else if (at == AfPhase::SAP || at == AfPhase::SAH) af_phase_enter(AfPhase::SBP, rows);
+    else if (at == AfPhase::QSA || at == AfPhase::QSH) af_phase_enter(AfPhase::QSB, rows);
+}
+
+void NemoChonkEngine::af_phase_seq(int block, bool mixer_launched, int rows, bool hist_early) {
+    if (af_dbg_ == 0) return;
+    const auto& s = weights_.blocks[static_cast<size_t>(block)].spec;
+    const AfBlockFfn ffn = s.ffn == FfnType::MOE ? AfBlockFfn::MOE : s.ffn == FfnType::DENSE ? AfBlockFfn::DENSE : AfBlockFfn::NONE;
+    af_phase_enter(af_arena_seq_phase(s.mixer == MixerType::GDP, ffn, static_cast<size_t>(block) + 1 == weights_.blocks.size(), mixer_launched, hist_early), rows);
 }
 
 std::string NemoChonkEngine::af_phase_counts() const {

@@ -229,6 +229,16 @@ uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_
            (vision ? VIS : 0);
 }
 
+AfPhase af_arena_seq_phase(bool gdp, AfBlockFfn ffn, bool last_block, bool mixer_launched, bool hist_early) {
+    if (!mixer_launched) {
+        if (!gdp) return hist_early ? AfPhase::QSH : AfPhase::QSA;
+        return hist_early && ffn == AfBlockFfn::NONE ? AfPhase::QMH : AfPhase::QM;
+    }
+    if (last_block) return AfPhase::QL;
+    if (ffn == AfBlockFfn::NONE) return hist_early ? AfPhase::QNH : AfPhase::QN;
+    return ffn == AfBlockFfn::DENSE ? AfPhase::QD : gdp ? AfPhase::QB : AfPhase::QBS;
+}
+
 // ---- AfScratchArena ----
 
 void AfScratchArena::number() {
