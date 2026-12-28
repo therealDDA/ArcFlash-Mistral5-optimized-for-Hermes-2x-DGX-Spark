@@ -1192,7 +1192,7 @@ void projection() {
                 else ok = add(start, !hist || v == "upstream" || start + T > 65535, p.layers);       // the knob of the index acts on positions past 64K only
             }
             if (!ok) {
-                if (v == "upstream") { missing += (missing.empty() ? "" : ", ") + p.name; missing_json += (missing_json.empty() ? "\"" : ",\"") + p.name + "\""; }
+                if (v == "upstream") { missing += (missing.empty() ? "" : "; ") + p.name; missing_json += (missing_json.empty() ? "\"" : ",\"") + p.name + "\""; }
                 continue;
             }
             const double delta = sum.ms - sum.control;
@@ -1298,7 +1298,7 @@ int main(int argc, char** argv) {
     projection();
     std::printf("\n%d cases in %.0f s, %d skipped, plain read %.1f GB/s. %s\n", g_cases, seconds(), g_skipped, g_read_gbs,
                 g_wrong ? "FAILED: a knob that must not change results changed them" : "Every SAME_BITS variant that could be judged gave the bits of the control");
-    if (g_unjudged) std::printf("No verdict on the bits of %d variants: their control does not repeat its own bits.\n", g_unjudged);
+    if (g_unjudged) std::printf("No verdict on the bits of %d SAME_BITS variant(s): the control does not repeat its own bits.\n", g_unjudged);
     if (g_json) { std::fprintf(g_json, "{\"type\":\"end\",\"cases\":%d,\"skipped\":%d,\"wrong\":%d,\"unjudged\":%d,\"seconds\":%.1f}\n", g_cases, g_skipped, g_wrong, g_unjudged, seconds()); std::fflush(g_json); }
     std::fflush(stdout);
     return g_wrong ? 1 : 0;
