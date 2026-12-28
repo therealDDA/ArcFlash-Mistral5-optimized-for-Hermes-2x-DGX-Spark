@@ -6,7 +6,8 @@
 #
 #   --build DIR      folder with test_kernels and af/ (default build)      --out DIR     folder for the logs (default arcflash/state/gpu-tests/<time>)
 #   --parts LIST     kernels, af, bench (default all three, in this order) --only PATS   suites and programs to run, shell patterns with commas between
-#   --need-gib N     refuse to start with less free memory (default 48)    --list        print what would run and leave
+#   --need-gib N     needs this much free memory before every part (default 48)     --list   print what would run and leave
+#   --ignore-busy    run next to other programs on the GPU, then no time is valid
 #   --limit SEC      limit for one suite or program (default 600)          --bench-limit SEC   limit for bench_layers (default 2400, with --quick 240)
 #   --quick          bench_layers --quick                                  --bench-args "..."  more arguments for bench_layers
 #   --tool "CMD"     docker or podman with options (default: docker if there is one)
@@ -15,12 +16,14 @@
 # Build the programs first, in the compiler image:
 #   make TARGET=spark build/test_kernels $(cd tests/af && ls *.cu | sed 's#\(.*\)\.cu#build/af/\1#')
 # One line per part: PASS, FAIL, or TIME when the limit ended it. Exit code 0 when everything passed, 1 otherwise, 2 when nothing was started.
-# It starts and ends only containers of its own, named af-gputest-<pid>-<number>.
+# It starts and ends only containers of its own, named af-gputest-<pid>-<number>. A Spark that serves a model is left alone: before every
+# container it looks for other programs on the GPU and at the free memory, and stops if it finds one or too little. While a part runs, its
+# container is ended when less than 4 GiB of the machine are free, and the kernel would pick it before any other program.
 set -uo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 root="$(dirname "$(dirname "$here")")"
-image="" build="$root/build" out="" parts=kernels,af,bench only="" need=48 limit=600 bench_limit="" quick="" list="" gpu=1
+image="" build="$root/build" out="" parts=kernels,af,bench only="" need=48 limit=600 bench_limit="" quick="" list="" gpu=1 share=""
 tool=() run_args=() bench_args=()
 
 die() { echo "[gpu-tests] ERROR: $*" >&2; exit 2; }
@@ -38,6 +41,7 @@ while [ $# -gt 0 ]; do
     --run-args) read -r -a run_args <<< "${2?--run-args needs a string}"; shift ;;
     --quick) quick=1 ;;
     --no-gpu) gpu="" ;;
+    --ignore-busy) share=1 ;;
     --list) list=1 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     -*) die "unknown option $1, see --help" ;;
@@ -46,7 +50,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$image" ] || die "which image? See --help"
-for n in "$need" "$limit" "${bench_limit:-0}"; do case "$n" in ''|*[!0-9]*) die "$n is no whole number" ;; esac; done
+for n in "$need" "$limit" "${bench_limit:-1}"; do case "$n" in ''|0*|*[!0-9]*) die "$n is no whole number above 0" ;; esac; done
 for p in ${parts//,/ }; do case "$p" in kernels|af|bench) ;; *) die "no part is called $p" ;; esac; done
 : "${bench_limit:=$([ -n "$quick" ] && echo 240 || echo 2400)}"
 if [ ${#tool[@]} -eq 0 ]; then
@@ -55,16 +59,50 @@ fi
 build="$(cd -- "$build" 2>/dev/null && pwd -P)" || die "the build folder does not exist"
 "${tool[@]}" image inspect "$image" >/dev/null 2>&1 || die "the image $image is not on this machine (nothing is pulled)"
 
-args=(--rm --entrypoint "" --network none -v "$build:/b:ro" -w /tmp)
+base=(--rm --pull never --entrypoint "" --network none)
+args=("${base[@]}" --oom-score-adj 1000 -v "$build:/b:ro" -w /tmp)
 if [ -n "$gpu" ]; then case "$(basename "${tool[0]}")" in podman) args+=(--device nvidia.com/gpu=all) ;; *) args+=(--gpus all) ;; esac; fi
 args+=(${run_args[@]+"${run_args[@]}"})
 number=0 name=""
+
+# Free GiB where the containers run: this machine, or the virtual machine of podman on macOS
+meminfo="${ARCFLASH_MEMINFO:-/proc/meminfo}"
+free_gib() {
+  if [ -r "$meminfo" ]; then cat "$meminfo"; else "${tool[@]}" run "${base[@]}" "$image" cat /proc/meminfo 2>/dev/null; fi | awk '$1 == "MemAvailable:" { print int($2 / 1048576) }'
+}
+# room GIB: true when nothing else uses the GPU and so much memory is free, otherwise the reason is in $why
+room() {
+  local try users free
+  for try in 1 2 3; do
+    why=""
+    free="$(free_gib)"
+    if [ -z "$free" ]; then why="cannot read the free memory"
+    elif [ "$free" -lt "$1" ]; then why="only $free GiB of memory are free, $1 GiB needed"; fi
+    if [ -n "$gpu" ] && [ -z "$share" ]; then
+      if ! users="$(timeout 20 nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null)"; then why="nvidia-smi does not tell whether the GPU is in use (--ignore-busy)"
+      elif [ -n "$users" ]; then why="other programs use the GPU (--ignore-busy): $(tr '\n' ';' <<< "$users")"; fi
+    fi
+    [ -n "$why" ] || return 0
+    [ "$try" = 3 ] || sleep 3        # a container that has just ended may need a moment to give everything back
+  done
+  return 1
+}
 # in_container SECONDS LOG command...   the limit works inside, --kill-after ends a program that ignores it
 in_container() {
-  local sec="$1" log="$2"; shift 2
+  local sec="$1" log="$2" run free; shift 2
   number=$((number + 1)); name="af-gputest-$$-$number"
   "${tool[@]}" run --name "$name" "${args[@]}" "$image" timeout --kill-after=20 "$sec" "$@" > "$log" 2>&1 < /dev/null &
-  wait $!
+  run=$!
+  if [ -r "$meminfo" ]; then
+    while kill -0 "$run" 2>/dev/null; do
+      free="$(free_gib)"
+      if [ "${free:-0}" -lt 4 ] && "${tool[@]}" kill "$name" >/dev/null 2>&1; then       # tried again as long as there is no container yet
+        echo "[gpu-tests] ERROR: ended, only ${free:-0} GiB of memory were free on this machine" >> "$log"; break
+      fi
+      sleep 1
+    done &
+  fi
+  wait "$run"
   local rc=$?
   name=""
   return $rc
@@ -72,11 +110,7 @@ in_container() {
 stop() { trap - INT TERM HUP; [ -z "$name" ] || "${tool[@]}" kill "$name" >/dev/null 2>&1; echo "[gpu-tests] stopped" >&2; exit 130; }
 trap stop INT TERM HUP
 
-# Free memory where the containers run: this machine, or the virtual machine of podman on macOS
-if [ -r /proc/meminfo ]; then info="$(cat /proc/meminfo)"; else info="$("${tool[@]}" run --rm --entrypoint "" --network none "$image" cat /proc/meminfo 2>/dev/null)"; fi
-free="$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' <<< "$info")"
-[ -n "$free" ] || die "cannot read the free memory"
-if [ -z "$list" ] && [ "$free" -lt "$need" ]; then die "only $free GiB of memory are free, $need GiB needed (--need-gib). Stop the engine first"; fi
+if [ -n "$list" ]; then room 8 || die "$why"; else room "$need" || die "$why. Stop the engine first"; fi      # test_kernels --list uses the GPU too
 
 wanted() {   # name against --only
   [ -n "$only" ] || return 0
@@ -119,14 +153,13 @@ if [ -n "$list" ]; then printf '%s\n' "${plan[@]}" | awk '{ printf "%-36s %5s s 
 [ -n "$out" ] || out="$root/arcflash/state/gpu-tests/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out" && out="$(cd -- "$out" && pwd -P)" || die "cannot create $out"
 say() { echo "$*" | tee -a "$out/summary.txt"; }
-say "image $image, build $build, $free GiB free, ${#plan[@]} parts, logs in $out"
-if [ -n "$gpu" ] && command -v nvidia-smi >/dev/null 2>&1; then
-  busy="$(timeout 20 nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null)"
-  [ -z "$busy" ] || say "WARNING: other programs use the GPU, times are not valid: $(tr '\n' ';' <<< "$busy")"
-fi
+say "image $image, build $build, $(free_gib) GiB free, ${#plan[@]} parts, logs in $out"
+[ -z "$share" ] || say "WARNING: --ignore-busy, no time is valid if other programs use the GPU"
 
-pass=0 fail=0 late=0 bad="" t_all=$(date +%s)
+pass=0 fail=0 late=0 left=${#plan[@]} bad="" t_all=$(date +%s)
 for line in "${plan[@]}"; do
+  room "$need" || { say "STOP before ${line%% *}: $why"; break; }
+  left=$((left - 1))
   read -r -a w <<< "$line"
   s="${w[0]}" sec="${w[1]}" prog="${w[2]}" log="$out/${w[0]}.log" t0=$(date +%s)
   if [ ! -x "$build/$prog" ]; then echo "not built" > "$log"; rc=127; else
@@ -137,7 +170,7 @@ for line in "${plan[@]}"; do
   case "$rc" in
     0) verdict=PASS pass=$((pass + 1)) ;;
     124) verdict=TIME late=$((late + 1)) note="limit of $sec s" ;;
-    137) if [ "$dt" -ge "$sec" ]; then verdict=TIME late=$((late + 1)) note="limit of $sec s"; else verdict=FAIL fail=$((fail + 1)) note="killed, out of memory?"; fi ;;
+    137) if [ "$dt" -ge "$sec" ]; then verdict=TIME late=$((late + 1)) note="limit of $sec s"; else verdict=FAIL fail=$((fail + 1)) note="killed, see the end of its log"; fi ;;
     127) verdict=FAIL fail=$((fail + 1)) note="$prog is not built" ;;
     *) verdict=FAIL fail=$((fail + 1)) note="exit code $rc" ;;
   esac
@@ -147,5 +180,5 @@ for line in "${plan[@]}"; do
   if [ "$verdict" != PASS ]; then grep -E '\[FAIL\]|ERROR|[Ee]rror|WRONG' "$log" | cut -c1-240 | head -5 | sed 's/^/       /' | tee -a "$out/summary.txt"; fi
 done
 part af && say "SKIP multi_graph rdma_fault seq_collectives seq_trunk test_kv_split, trunk train and dsa: they need two ranks"
-say "$pass passed, $fail failed, $late over the time limit, $(($(date +%s) - t_all)) s.${bad:+ Look at:$bad}"
-[ $((fail + late)) -eq 0 ]
+say "$pass passed, $fail failed, $late over the time limit, $left not started, $(($(date +%s) - t_all)) s.${bad:+ Look at:$bad}"
+[ $((fail + late + left)) -eq 0 ]
