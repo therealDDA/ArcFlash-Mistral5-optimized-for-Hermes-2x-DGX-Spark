@@ -341,6 +341,43 @@ template <bool KNOB> static void disk_admin() {
     for (auto& x : t) b.expect(x.ask(), *x.r);
 }
 
+// An admin command clears a prefix while it is copied out, and other requests get its pages at once. What goes to disk under its name must
+// not have their rows.
+static Ask cleared_prompt() { Ask a; a.prompt = text(2560, 9000); a.max_tokens = 40; return a; }
+static void disk_cleared_while_written() {
+    Bench b(4);
+    b.start();
+    wait_ready(b);
+    toy_slow_gather_us = 60000;
+    const auto r = b.submit(cleared_prompt());
+    b.wait({r});
+    while (toy_gathers < 3) usleep(100);
+    const int before = toy_gathers;
+    const std::string said = admin(b, "\"clear_prefixes\"");
+    CHECK(has(said, "\"ok\":true"), "%s", said.c_str());
+    std::vector<Talk> more(4);
+    for (int i = 0; i < 4; ++i) more[i].prompt = text(2570 + i, 3000);
+    turn(b, more, true);
+    toy_slow_gather_us = 0;
+    b.finish();
+    std::printf("  cleared after %d copies\n", before);
+    b.expect(cleared_prompt(), *r);
+    for (auto& x : more) b.expect(x.ask(), *x.r);
+}
+static void disk_clear_writing() {
+    first_life("-disk_cleared_while_written");
+    Bench b(4);
+    b.start();
+    wait_ready(b);
+    Talk t;
+    t.prompt = cleared_prompt().prompt;
+    t.next(2580, 200);
+    const auto r = b.submit(t.ask());
+    b.wait({r});
+    b.finish();
+    b.expect(t.ask(), *r);
+}
+
 // Writes fail on one rank, now with a full disk and now with an I/O error. No text changes, and nothing half written is used.
 static void disk_write_errors() {
     const int rank = atoi(getenv("TOY_RANK"));
@@ -386,11 +423,22 @@ static void disk_rotation() {
             const auto r = b.submit(a);
             b.wait({r});
             b.expect(a, *r);
-            usleep(30000);  // with no pause at all, prefixes leave a pool this small before they are written
+            // With no pause at all, prefixes leave a pool this small before they are written. The idle engine has to write them by itself.
+            int waiting = 1;
+            for (int k = 0; k < 12000 && waiting > 0; ++k) {  // a minute, for a disk with other users
+                usleep(5000);
+                std::lock_guard<std::mutex> l(b.e->queue_mu_);
+                waiting = 0;
+                for (const auto& e : b.e->global_prefixes_) waiting += e.af_disk == DiskCopy::WANTED || e.af_disk == DiskCopy::WRITING;
+            }
+            const TierStats d = disk_stats(b);
+            CHECK(waiting == 0, "%d prefixes are not written by an idle engine. %d jobs, %llu writes, %llu failed", waiting, d.jobs, (unsigned long long)d.writes,
+                  (unsigned long long)d.write_failures);
             if (round > 0) { asked += static_cast<long>(a.prompt.size()); cached += r->st.cached_tokens; best += static_cast<long>(stable[c].size()); }
         }
     }
     const TierStats s = disk_stats(b);
+    CHECK(s.write_failures == 0, "%llu failed", (unsigned long long)s.write_failures);
     b.finish();
     std::printf("  %d clients, %d entries and %d pages in RAM: %ld of %ld prompt tokens came from a stored prefix, at best %ld. Disk: %llu checkpoints, "
                 "%.0f MB per rank, %llu read, %llu failed, %d left RAM too early\n", clients, static_cast<int>(b.e->global_prefixes_.size()), b.e->kv_pool_.page_capacity, cached,
@@ -590,6 +638,7 @@ static void disk_eight_slots() {
 }
 
 // Eight long prefixes come from a slow disk one after the other. All of that takes longer than AF_SESSION_RESTORE_MS, no single one does.
+// After each read the store syncs its manifest, which is slow too. The next read cannot begin before that.
 static void disk_queue() {
     first_life("-disk_first_eight");
     auto t = eight_talks();
@@ -597,7 +646,8 @@ static void disk_queue() {
     for (int i = 0; i < 8; ++i) { had.push_back(static_cast<int>(t[i].prompt.size())); t[i].next(2850 + i, 100); }
     std::atomic<bool> slow{false};
     toy_on_disk = [&](bool write, int r, const std::string& path) {
-        if (slow && !write && r == 0 && path.find("/ckpt/") != std::string::npos) usleep(40000);
+        if (slow && !write && r == 0 && path.find("/ckpt/") != std::string::npos) usleep(20000);
+        if (slow && write && r == 0 && path.find("MANIFEST") != std::string::npos) usleep(60000);
         return 0;
     };
     Bench b(8);

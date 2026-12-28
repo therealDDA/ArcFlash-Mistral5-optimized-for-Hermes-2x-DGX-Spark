@@ -158,7 +158,7 @@ private:
     void run_io();
     void begin_thread();
 
-    void do_persist(const JobPtr& j);
+    TierErr do_persist(const JobPtr& j);
     void follow_plan(const JobPtr& j);
     TierErr make_plan(Job& j, Plan& p);
     TierErr write_files(const JobPtr& j, CkptMeta& c, std::vector<SegMeta>& fresh, uint32_t n_spans);
