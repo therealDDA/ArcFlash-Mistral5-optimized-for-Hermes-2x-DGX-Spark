@@ -30,13 +30,17 @@ An unknown `AF_` name stops the start, with a suggestion, because a typing error
 | `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 4 |
 | Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB |
 | ArcFlash fixes | off | on | on | on | on | on |
+| `AF_TURN_CKPT_MIN=257`, `AF_TURN_TAIL=1` | off | off | on | on | on | on |
 | ArcFlash speed switches | off | off | off | off | refused if they can change a token | all recommended ones, **unmeasured** |
 
 All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows. The sizes are exact arithmetic from the allocation code. The memory
 plan that a start prints adds the weights and work buffers, and one estimated row for what CUDA itself takes.
 
 A preset is a text file in `arcflash/presets`. A speed switch moves from `max.conf` to the other presets only after it has a row
-in [RESULTS.md](RESULTS.md) and the owner has said yes to it. `AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` also need the suite `paused` before that.
+in [RESULTS.md](RESULTS.md) and the owner has said yes to it. `AF_TURN_CKPT_MIN` and `AF_TURN_TAIL` in `turbo` are not measured either. They are there because
+they take back what the fix `AF_TURN_CKPT` costs against upstream: it reads short direct answers one by one instead of together, and lets the last tokens of a
+prompt wait behind other clients. Matrix `starts2` measures both, together with the switches for several short prompts at once.
+`AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` need the suite `paused` as well before they move.
 
 A split pool is read by both ranks while tokens are written: each rank computes the attention over its own half of the rows, inside the CUDA graphs.
 `AF_KV_SPLIT_DECODE=0` is the fallback for a doubt about that path. It gathers the whole history for every layer and writes without graphs, which is slower,
@@ -56,8 +60,9 @@ switches in `include/af_knobs.def`. The launcher reads the same lines and stops 
 | `DECODE_NUM` | rounding or draft choices differ while tokens are written |
 | `FIX` | changes results only where they were wrong |
 
-`quality` refuses `PREFILL_NUM` and `DECODE_NUM`, with one exception. The split pool is needed for 4,194,304 tokens, and it adds partial sums from two
-ranks, which can change the last bits. For upstream's exact arithmetic use `AF_KV_SPLIT=0 AF_POOL_TOKENS=1638400`.
+`quality` refuses `PREFILL_NUM` and `DECODE_NUM`, with two exceptions. The split pool is needed for 4,194,304 tokens, and it adds partial sums from two
+ranks, which can change the last bits. For upstream's exact arithmetic use `AF_KV_SPLIT=0 AF_POOL_TOKENS=1638400`. `AF_TURN_CKPT_MIN` decides which short
+prompts are read together with others, and with 257 it does so like upstream.
 
 Every start ends with the line `knobs that can change tokens`, with the names and classes of those that are on, and `arcflash/config.sh` says where each one
 comes from. In the presets they are:
@@ -65,8 +70,8 @@ comes from. In the presets they are:
 | Preset | Switches that can change tokens |
 |---|---|
 | `upstream`, `sprint` | none |
-| `turbo`, `agents`, `quality` | `AF_KV_SPLIT` |
-| `max` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_CURSOR_TP2`, `AF_TP2_SEQ_TRUNK` |
+| `turbo`, `agents`, `quality` | while writing: `AF_KV_SPLIT`. While reading a prompt: `AF_TURN_CKPT_MIN` |
+| `max` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_BURST_HOLD_MS`, `AF_PF_CURSOR_TP2`, `AF_PF_SHORT_SHARE`, `AF_TP2_SEQ_TRUNK`, `AF_TURN_CKPT_MIN` |
 
 ## Try one switch
 

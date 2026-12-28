@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -48,6 +49,7 @@ struct Reply {
     GenerationStats st;
     bool done = false;
     long t_submit = 0, t_first = 0, t_done = 0;  // toy.work
+    long s_first = 0;                            // decode steps before the first token
 };
 struct Ask {
     std::vector<int> prompt;
@@ -60,6 +62,8 @@ struct Ask {
     int suffix = 0;
     std::function<bool()> cancelled;
     int token_us = 0;  // the scheduler takes this much longer for each token of the reply
+    std::function<void()> hook;      // runs on the scheduler thread with token number `hook_at` of the reply
+    size_t hook_at = 1;
 };
 
 struct Bench {
@@ -90,7 +94,13 @@ struct Bench {
         q.cancelled = a.cancelled;
         q.think_budget.init(a.think.budget, a.think.open, a.think.close, a.think.inside);
         for (const auto& im : a.images) { ImageInput i; i.height = im.height; i.width = im.width; i.rgb_chw = im.rgb; q.images.push_back(i); }
-        q.on_token = [r, us = a.token_us](int t) { if (r->toks.empty()) r->t_first = toy.work; r->toks.push_back(t); if (us) usleep(us); return true; };
+        q.on_token = [r, us = a.token_us, hook = a.hook, hook_at = a.hook_at](int t) {
+            if (r->toks.empty()) { r->t_first = toy.work; r->s_first = toy.fused_steps + toy.eager_steps; }
+            r->toks.push_back(t);
+            if (hook && r->toks.size() == hook_at) hook();
+            if (us) usleep(us);
+            return true;
+        };
         q.on_done = [this, r](const GenerationStats& s) {
             std::lock_guard<std::mutex> l(m);
             r->st = s; r->t_done = toy.work; r->done = true;
@@ -778,6 +788,470 @@ static void balanced_turn() {
     CHECK(c.size() == 4 && c[0] + c[1] + c[2] == 9001 && *std::min_element(c.begin(), c.begin() + 3) >= 2500, "chunks up to the turn boundary");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Several short prompts at once. AF_STRICT_SUMS=1 gives every pass and every decode step its nominal time (7.68 ms per block for 983 rows,
+// 40 ms per step), so the number of steps before a reply starts is the same in every run.
+// ---------------------------------------------------------------------------------------------------------------------
+static std::vector<Ask> shorts(int seed, int n, int max_tokens = 24, int len = 983) {
+    std::vector<Ask> v(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) { v[i].prompt = text(seed + i, len); v[i].max_tokens = max_tokens; v[i].stop = {-1}; }
+    return v;
+}
+static std::vector<std::shared_ptr<Reply>> submit_all(Bench& b, const std::vector<Ask>& asks) {
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (const auto& a : asks) rs.push_back(b.submit(a));
+    return rs;
+}
+static void print_starts(const char* what, const std::vector<std::shared_ptr<Reply>>& rs) {
+    std::printf("  %s, decode steps before each start:", what);
+    for (const auto& r : rs) std::printf(" %ld", r->s_first);
+    std::printf("\n");
+}
+
+// Eight prompts wait when an idle engine looks. All are read before the first reply goes on, or as many as fit into the limit.
+static void burst_from_idle() {
+    Bench b(8);
+    const auto asks = shorts(2200, 8);
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("eight prompts", rs);
+    const char* e = std::getenv("TOY_HELD");
+    const int held = e ? std::atoi(e) : 7;
+    for (int i = 0; i < 8; ++i) CHECK((rs[i]->s_first == 0) == (i <= held), "reply %d started after %ld steps", i, rs[i]->s_first);
+    CHECK(b.e->af_held_rounds_ == held, "%ld rounds without a decode step", b.e->af_held_rounds_);
+}
+
+// Prompts that arrive one after the other while the replies stand still do not belong to the burst, however long the limit is.
+static void burst_stream() {
+    Bench b(8);
+    auto asks = shorts(2210, 8);
+    std::vector<std::shared_ptr<Reply>> rs(asks.size());
+    for (size_t i = 1; i + 2 < asks.size(); ++i) asks[i].hook = [&b, &rs, &asks, i] { rs[i + 2] = b.submit(asks[i + 2]); };
+    for (size_t i = 0; i < 3; ++i) rs[i] = b.submit(asks[i]);
+    b.start();
+    for (size_t i = 0; i < asks.size(); ++i) b.wait({rs[i]});
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("three prompts and five late ones", rs);
+    CHECK(rs[2]->s_first == 0 && rs[3]->s_first > 0 && rs[7]->s_first > rs[3]->s_first);
+    CHECK(b.e->af_held_rounds_ == 2, "%ld rounds without a decode step", b.e->af_held_rounds_);
+}
+
+// A reply runs when the prompts arrive: it never stands still.
+static void burst_beside_reply() {
+    Bench b(8);
+    Ask old;
+    old.prompt = text(2220, 300);
+    old.max_tokens = 400;
+    old.stop = {-1};
+    const auto asks = shorts(2221, 5);
+    std::vector<std::shared_ptr<Reply>> rs;
+    old.hook = [&] { rs = submit_all(b, asks); };
+    old.hook_at = 5;
+    b.start();
+    auto r0 = b.submit(old);
+    b.wait({r0});
+    b.wait(rs);
+    b.finish();
+    b.expect(old, *r0);
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("five prompts beside a reply", rs);
+    CHECK(b.e->af_held_rounds_ == 0, "%ld rounds without a decode step", b.e->af_held_rounds_);
+    for (size_t i = 1; i < rs.size(); ++i) CHECK(rs[i]->s_first > rs[i - 1]->s_first, "no step between two starts");
+}
+
+// AF_PF_SHORT_SHARE: the prompts beside the reply take fewer steps each, and at least one, so the reply goes on.
+static void short_share() {
+    Bench b(8);
+    Ask old;
+    old.prompt = text(2300, 300);
+    old.max_tokens = 400;
+    old.stop = {-1};
+    const auto asks = shorts(2301, 5);
+    std::vector<std::shared_ptr<Reply>> rs;
+    old.hook = [&] { rs = submit_all(b, asks); };
+    old.hook_at = 5;
+    b.start();
+    auto r0 = b.submit(old);
+    b.wait({r0});
+    b.wait(rs);
+    b.finish();
+    b.expect(old, *r0);
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("five prompts beside a reply", rs);
+    const long most = std::atol(std::getenv("TOY_STEPS"));
+    for (size_t i = 1; i < rs.size(); ++i) {
+        const long d = rs[i]->s_first - rs[i - 1]->s_first;
+        CHECK(d >= 1 && d <= most, "%ld steps for a prompt", d);
+    }
+}
+
+// A long prompt beside two replies takes the same number of steps with and without the larger share, its last rows included. The cases
+// share_long_off and share_long_on run it both ways (a second engine in one process would find the toy's old state).
+static void share_long_prompt() {
+    Bench b(4);
+    auto olds = shorts(2310, 2, 1500, 100);
+    Ask big;
+    big.prompt = text(2312, 15000);
+    big.max_tokens = 2;
+    std::shared_ptr<Reply> r;
+    long at = 0;
+    olds[1].hook = [&] { at = toy.fused_steps + toy.eager_steps; r = b.submit(big); };
+    olds[1].hook_at = 5;
+    const auto rs = submit_all(b, olds);
+    b.start();
+    b.wait(rs);
+    b.wait({r});
+    b.finish();
+    for (int i = 0; i < 2; ++i) b.expect(olds[i], *rs[i]);
+    b.expect(big, *r);
+    CHECK(r->t_first < rs[0]->t_done && r->t_first < rs[1]->t_done, "the replies ended too early");
+    CHECK(r->s_first - at == std::atol(std::getenv("TOY_STEPS")), "%ld steps", r->s_first - at);
+    CHECK(b.e->af_short_rounds_ == 0, "%ld rounds with the larger share", b.e->af_short_rounds_);
+}
+
+// The pool has room for two of three prompts that were admitted together. While the third one waits for pages the share stays as it was, and
+// it is larger only while the second and later the third prompt are read.
+static void share_no_pages() {
+    Bench b(4);
+    auto asks = shorts(2320, 3, 250, 769);      // four pages each, their replies included
+    asks[2].prompt = text(2323, 2000);
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("two prompts and one without pages", rs);
+    CHECK(rs[2]->s_first - rs[1]->s_first >= 20, "there was room for all three");
+    CHECK(b.e->af_short_rounds_ > 0 && b.e->af_short_rounds_ <= 12, "%ld rounds with the larger share", b.e->af_short_rounds_);
+}
+
+// Two bursts while a long prompt is read, so the engine is never empty. The replies of the first one get one or two steps, which is less
+// than the time they stood still, so the second burst has to do without.
+static void burst_again() {
+    Bench b(8);
+    Ask big;
+    big.prompt = text(2230, 15900);
+    big.max_tokens = 4;
+    const auto one = shorts(2231, 4, 2), two = shorts(2241, 3, 2);
+    std::vector<std::shared_ptr<Reply>> r1, r2;
+    std::atomic<bool> hit{false}, sent{false};
+    toy_on_block = [&](int, int pos, int rows, int block) {
+        if (rows <= 2048 || pos < 8192 || block != 1 || hit.exchange(true)) return;
+        while (!sent) std::this_thread::yield();
+    };
+    r1 = submit_all(b, one);
+    auto r = b.submit(big);
+    b.start();
+    while (!hit) std::this_thread::yield();
+    const long first = b.e->af_held_rounds_;
+    { std::lock_guard<std::mutex> l(b.m); for (const auto& x : r1) CHECK(x->done, "the first burst should be over"); }
+    r2 = submit_all(b, two);
+    sent = true;
+    b.wait({r});
+    b.wait(r1);
+    b.wait(r2);
+    b.finish();
+    toy_on_block = nullptr;
+    b.expect(big, *r);
+    for (size_t i = 0; i < one.size(); ++i) b.expect(one[i], *r1[i]);
+    for (size_t i = 0; i < two.size(); ++i) b.expect(two[i], *r2[i]);
+    print_starts("first burst", r1);
+    print_starts("second burst", r2);
+    CHECK(first == 3 && b.e->af_held_rounds_ == 3, "%ld and %ld rounds without a decode step", first, b.e->af_held_rounds_ - first);
+}
+
+// Two bursts with an idle engine in between. The replies of the first one get only a few steps, but nobody is left to whom the engine
+// owes decode time, so the second burst is read at once as well.
+static void burst_after_idle() {
+    Bench b(8);
+    const auto one = shorts(2280, 4, 2), two = shorts(2290, 4, 2);
+    const auto r1 = submit_all(b, one);
+    b.start();
+    b.wait(r1);
+    for (bool idle = false; !idle; usleep(1000)) { std::lock_guard<std::mutex> l(b.e->queue_mu_); idle = b.e->active_sessions_ == 0; }
+    usleep(100000);  // the scheduler waits for requests now
+    const long first = b.e->af_held_rounds_;
+    std::atomic<bool> hit{false}, sent{false};
+    toy_on_block = [&](int, int, int, int) { if (!hit.exchange(true)) while (!sent) std::this_thread::yield(); };
+    const auto r2 = submit_all(b, two);
+    sent = true;
+    b.wait(r2);
+    b.finish();
+    toy_on_block = nullptr;
+    for (size_t i = 0; i < one.size(); ++i) { b.expect(one[i], *r1[i]); b.expect(two[i], *r2[i]); }
+    print_starts("first burst", r1);
+    print_starts("second burst", r2);
+    CHECK(first == 3 && b.e->af_held_rounds_ - first == 3, "%ld and %ld rounds without a decode step", first, b.e->af_held_rounds_ - first);
+}
+
+// The clock instead of nominal times. Every prompt has a turn boundary and takes two passes of at least 0.1 s each, 0.24 s in all, far more than
+// the estimate before the first measurement and also more than the time of one pass. The limit has room for one prompt, not for two.
+static void burst_limit_clock() {
+    Bench b(8);
+    toy_slow_us = 5000;
+    toy_on_block = [](int, int, int, int block) { if (block == 0) usleep(100000); };
+    std::vector<Ask> asks(6);
+    for (int i = 0; i < 6; ++i) { asks[i].prompt = text(2500 + i, 699) + std::vector<int>{3} + text(2510 + i, 283); asks[i].max_tokens = 4; asks[i].stop = {-1}; }
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    toy_on_block = nullptr;
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("six prompts of two passes", rs);
+    int held = -1;
+    for (const auto& r : rs) held += r->s_first == 0;
+    CHECK(held <= 1, "the first reply stood still for %d prompts", held);
+}
+
+// The engine is told to stop while the replies stand still.
+static void burst_stop() {
+    Bench b(8);
+    auto asks = shorts(2520, 6);
+    asks[2].hook = [&b] { b.stop = true; };
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait({rs[0], rs[1], rs[2]}, 20);
+    b.finish();
+    CHECK(b.e->af_held_rounds_ == 2, "%ld rounds without a decode step", b.e->af_held_rounds_);
+    for (int i = 0; i < 6; ++i) CHECK(rs[i]->done && rs[i]->toks.size() == (i < 3 ? 1u : 0u), "request %d", i);
+}
+
+// A prompt with a picture arrives in the middle of a burst, and short prompts arrive while a long chunk is paused.
+static void burst_picture() {
+    Bench b(6);
+    auto asks = shorts(2530, 5, 60);
+    ToyImage x;
+    x.height = x.width = 56;
+    x.rgb.resize(3 * 56 * 56);
+    for (size_t i = 0; i < x.rgb.size(); ++i) x.rgb[i] = 0.25f + static_cast<float>(i % 89) / 200.0f;
+    asks[2].prompt = text(2540, 500) + std::vector<int>(4, TOY_IMG) + text(2541, 60);
+    asks[2].images = {x};
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("five prompts, the third one with a picture", rs);
+    CHECK(rs[4]->s_first == 0);
+}
+
+// The pool has room for two of three prompts. The third one waits for pages, and the replies go on. When one of them has ended there is room,
+// and then the other one stands still for the two chunks of the third prompt. Held back all the time it would be hundreds of rounds.
+static void burst_no_pages() {
+    Bench b(4);
+    auto asks = shorts(2250, 3, 30);
+    asks[2].prompt = text(2253, 2000);
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("two prompts and one without pages", rs);
+    CHECK(rs[1]->s_first == 0 && rs[2]->s_first >= 8);
+    CHECK(b.e->af_held_rounds_ <= 3, "%ld rounds without a decode step", b.e->af_held_rounds_);
+}
+
+// The clients of the last two prompts leave when the first reply starts.
+static void burst_leaves() {
+    Bench b(8);
+    auto asks = shorts(2260, 4);
+    std::atomic<bool> gone{false};
+    asks[0].hook = [&] { gone = true; };
+    asks[2].cancelled = asks[3].cancelled = [&] { return gone.load(); };
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    b.expect(asks[0], *rs[0]);
+    b.expect(asks[1], *rs[1]);
+    CHECK(rs[1]->s_first == 0 && rs[2]->toks.empty() && rs[3]->toks.empty() && rs[2]->st.error == "cancelled");
+    CHECK(b.e->af_held_rounds_ == 1, "%ld rounds without a decode step", b.e->af_held_rounds_);
+}
+
+// The chunks of single prompts in the order in which they start: "prompt:first row+rows"
+struct Chunks {
+    std::mutex m;
+    std::string order;
+    std::map<int, char> name;  // slot
+    Chunks() {
+        toy_on_block = [this](int slot, int pos, int rows, int block) {
+            if (block != 0) return;
+            std::lock_guard<std::mutex> l(m);
+            const char c = name.emplace(slot, static_cast<char>('A' + name.size())).first->second;
+            order += (order.empty() ? "" : " ") + std::string(1, c) + ":" + std::to_string(pos) + "+" + std::to_string(rows);
+        };
+    }
+    ~Chunks() { toy_on_block = nullptr; }
+};
+
+// A long prompt has waited so long that AF_PREFILL_ORDER puts it in front of everything (1,500 tokens per second of waiting). A short prompt
+// beside it runs after the chunk that is under way: the larger share is there for the short one, not for the rest of the long one.
+static void share_behind_long() {
+    Chunks c;
+    Bench b(4);
+    auto olds = shorts(2330, 2, 400, 100);
+    Ask big, small;
+    big.prompt = text(2332, 9000);
+    small.prompt = text(2333, 983);
+    big.max_tokens = small.max_tokens = 4;
+    std::shared_ptr<Reply> r1, r2;
+    size_t at = 0;
+    olds[0].hook = [&] { r1 = b.submit(big); };
+    olds[0].hook_at = 5;
+    olds[1].hook = [&] {
+        usleep(6000000);  // worth 9,000 tokens
+        std::lock_guard<std::mutex> l(c.m);
+        at = c.order.size();
+        r2 = b.submit(small);
+    };
+    olds[1].hook_at = 20;
+    const auto rs = submit_all(b, olds);
+    b.start();
+    b.wait(rs);
+    b.wait({r1, r2});
+    b.finish();
+    for (int i = 0; i < 2; ++i) b.expect(olds[i], *rs[i]);
+    b.expect(big, *r1);
+    b.expect(small, *r2);
+    std::string late = c.order.substr(at);
+    std::printf("  chunks before it: %s, then:%s\n", c.order.substr(0, at).c_str(), late.c_str());
+    const size_t first = late.find("+983");
+    CHECK(at > 0 && first != std::string::npos && std::count(late.begin(), late.begin() + first, '+') <= 1);
+    CHECK(std::count(late.begin(), late.end(), '+') >= 4, "the long prompt was too far");
+}
+
+// Short prompts in two of four slots, a new one for each that has started. The long prompt in the third slot still gets its turns.
+static void share_stream() {
+    Chunks c;
+    Bench b(4);
+    auto old = shorts(2340, 1, 3000, 100)[0];
+    Ask big;
+    big.prompt = text(2341, 5000);
+    big.max_tokens = 4;
+    auto asks = shorts(2342, 30, 1, 600);
+    std::shared_ptr<Reply> r;
+    std::vector<std::shared_ptr<Reply>> rs(asks.size());
+    for (size_t i = 0; i + 2 < asks.size(); ++i) asks[i].hook = [&b, &rs, &asks, i] { rs[i + 2] = b.submit(asks[i + 2]); };
+    old.hook = [&] { r = b.submit(big); rs[0] = b.submit(asks[0]); rs[1] = b.submit(asks[1]); };
+    old.hook_at = 5;
+    b.start();
+    auto r0 = b.submit(old);
+    b.wait({r0});
+    b.wait({r});
+    b.wait(rs);
+    b.finish();
+    b.expect(old, *r0);
+    b.expect(big, *r);
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    int chunks = 0, between = 0, most = 0;
+    for (size_t p = c.order.find('+', c.order.find("+600") + 1); p != std::string::npos; p = c.order.find('+', p + 1)) {
+        if (c.order.compare(p, 4, "+600") == 0) { ++between; continue; }
+        if (chunks++ > 0) most = std::max(most, between);
+        between = 0;
+    }
+    std::printf("  %d chunks of the long prompt, up to %d short prompts between two of them\n", chunks, most);
+    CHECK(r->t_first < r0->t_done && chunks >= 2 && most >= 1 && most <= 8, "%s", c.order.c_str());
+}
+
+// Two direct answers beside a reply. The first prompt is complete but for its last two tokens when the second one would get its turn.
+static void tail_direct() {
+    Chunks c;
+    Bench b(4);
+    Ask old;
+    old.prompt = text(2400, 300);
+    old.max_tokens = 300;
+    old.stop = {-1};
+    auto asks = shorts(2401, 2);
+    for (auto& a : asks) a.suffix = 2;
+    std::vector<std::shared_ptr<Reply>> rs;
+    old.hook = [&] { rs = submit_all(b, asks); };
+    old.hook_at = 5;
+    b.start();
+    auto r0 = b.submit(old);
+    b.wait({r0});
+    b.wait(rs);
+    b.finish();
+    b.expect(old, *r0);
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("two direct answers beside a reply", rs);
+    CHECK(c.order == "A:0+300 B:0+981 B:981+2 C:0+981 C:981+2", "%s", c.order.c_str());
+}
+
+// Four prompts with a system prompt of 700 tokens on an idle engine: the first client does not wait for the first parts of all others.
+static void tail_turn() {
+    Chunks c;
+    Bench b(4);
+    std::vector<Ask> asks(4);
+    for (int i = 0; i < 4; ++i) { asks[i].prompt = text(2410 + i, 699) + std::vector<int>{3} + text(2420 + i, 283); asks[i].max_tokens = 4; asks[i].stop = {-1}; }
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    CHECK(c.order.rfind("A:0+700 A:700+283 B:0+700 B:700+283 ", 0) == 0, "%s", c.order.c_str());
+}
+
+// A long prompt that is cut at a turn does not get a second chunk for it: without the cut the chunk would not have finished it either.
+static void tail_long() {
+    Chunks c;
+    Bench b(4);
+    std::vector<Ask> asks(2);
+    asks[0].prompt = text(2430, 3999) + std::vector<int>{3} + text(2431, 5000);
+    asks[1].prompt = text(2432, 983);
+    for (auto& a : asks) a.max_tokens = 4;
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    CHECK(c.order.rfind("A:0+4000 B:0+983 ", 0) == 0, "%s", c.order.c_str());
+}
+
+// Eight direct answers to 200 tokens. With AF_TURN_CKPT_MIN=257 they are packed as in the original engine, two at a time (512 rows).
+static void direct_packed() {
+    Chunks c;
+    Bench b(8);
+    auto asks = shorts(2440, 8, 24, 200);
+    for (auto& a : asks) a.suffix = 2;
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    CHECK(c.order.empty(), "single prompts: %s", c.order.c_str());
+}
+
+// Prompts for the packed path, single ones, one of two cursor chunks and a long one. The long one is not read while the replies stand still:
+// its chunks have the size of the cursor beside replies, not the one of an idle engine.
+static void burst_sizes() {
+    Bench b(8);
+    std::vector<Ask> asks;
+    for (int n : {983, 90, 1500, 200, 600, 120, 2040, 9000}) {
+        Ask a;
+        a.prompt = text(2270 + n, n);
+        a.max_tokens = n == 983 ? 400 : 40;  // the first reply runs until the long prompt is done
+        a.stop = {-1};
+        asks.push_back(a);
+    }
+    std::atomic<int> widest{0};
+    toy_on_block = [&](int, int, int rows, int) { if (rows > widest) widest = rows; };
+    const auto rs = submit_all(b, asks);
+    b.start();
+    b.wait(rs);
+    b.finish();
+    toy_on_block = nullptr;
+    for (size_t i = 0; i < asks.size(); ++i) b.expect(asks[i], *rs[i]);
+    print_starts("eight prompts of different lengths", rs);
+    // The toy counts a packed prefill as one step
+    for (int i = 0; i < 7; ++i) CHECK(rs[i]->s_first == 1);
+    CHECK(rs[7]->s_first > 1 && widest == 2040, "a chunk of %d rows", widest.load());
+}
+
 #include "sched_session.h"
 
 static std::vector<Case>& cases() {
@@ -809,6 +1283,49 @@ static std::vector<Case>& cases() {
         {"balanced_turn", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1", "a short chunk in front of the turn boundary", balanced_turn},
         {"balanced_turn_cursor", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1 AF_PF_CURSOR_TP2=1", "a short chunk in front of the turn boundary", balanced_turn},
         {"plain_lanes", "AF_MULTI_K0=0", "AF_MULTI_K0=1", "one lane without a draft sends the batch to the eager path", plain_lanes},
+#define HOLD "AF_STRICT_SUMS=1 AF_PF_BURST_HOLD_MS="
+        {"burst_from_idle", "AF_PF_BURST_HOLD_MS=0", HOLD "4000", "the first reply runs and every other prompt waits for it slice by slice", burst_from_idle},
+        {"burst_from_idle_v2", "AF_PF_BURST_HOLD_MS=0", HOLD "4000 AF_PF_CURSOR_TP2=1", "the same with the other cursor", burst_from_idle},
+        {"burst_limit", "AF_PF_BURST_HOLD_MS=4000", HOLD "200 TOY_HELD=3", "the replies stand still for longer than 200 ms", burst_from_idle},
+        {"burst_limit_small", "AF_PF_BURST_HOLD_MS=200", HOLD "50 TOY_HELD=0", "a limit below the time of one prompt holds nothing", burst_from_idle},
+        {"burst_stream", nullptr, HOLD "60000", "", burst_stream},
+        {"burst_beside_reply", nullptr, HOLD "4000", "", burst_beside_reply},
+        {"burst_again", nullptr, HOLD "4000", "", burst_again},
+        {"burst_after_idle", nullptr, HOLD "4000", "", burst_after_idle},
+        {"burst_limit_clock", nullptr, "AF_PF_BURST_HOLD_MS=450 AF_TURN_TAIL=1", "", burst_limit_clock},
+        {"burst_stop", nullptr, HOLD "4000", "", burst_stop},
+        {"burst_picture", nullptr, HOLD "4000", "", burst_picture},
+        {"burst_yield_mix", nullptr, HOLD "4000 AF_PREFILL_YIELD=1", "", prefill_yield_mix},
+        {"burst_no_pages", nullptr, HOLD "60000 AF_ADMIT_PAGES=0 NC_KV_POOL_PAGES=12", "", burst_no_pages},
+        {"burst_leaves", nullptr, HOLD "4000", "", burst_leaves},
+        {"burst_sizes", "AF_PF_BURST_HOLD_MS=0", HOLD "4000", "", burst_sizes},
+#undef HOLD
+#define SHARE "AF_STRICT_SUMS=1 AF_PF_SHORT_SHARE=80 "
+        {"short_share", "AF_PF_SHORT_SHARE=0", SHARE "TOY_STEPS=1", "a prompt takes four slices of one or two blocks", short_share},
+        {"short_share_v2", "AF_PF_SHORT_SHARE=0", SHARE "AF_PF_CURSOR_TP2=1 TOY_STEPS=2", "a prompt takes five slices", short_share},
+        {"short_share_ms", "AF_PF_SHORT_MS=16", SHARE "AF_PF_SHORT_MS=30 TOY_STEPS=3", "slices are not longer than AF_PF_SHORT_MS", short_share},
+        {"share_long_off", nullptr, "AF_STRICT_SUMS=1 TOY_STEPS=58", "", share_long_prompt},
+        {"share_long_on", nullptr, SHARE "TOY_STEPS=58", "", share_long_prompt},
+        {"share_long_v2_off", nullptr, "AF_STRICT_SUMS=1 AF_PF_CURSOR_TP2=1 TOY_STEPS=47", "", share_long_prompt},
+        {"share_long_v2_on", nullptr, SHARE "AF_PF_CURSOR_TP2=1 TOY_STEPS=47", "", share_long_prompt},
+        {"share_behind_long", "AF_PF_SHORT_SHARE=0", "AF_PF_SHORT_SHARE=80 AF_PREFILL_ORDER=1", "the short prompt waits for the whole long one", share_behind_long},
+        {"share_stream", nullptr, SHARE, "", share_stream},
+        {"share_stream_v2", nullptr, SHARE "AF_PF_CURSOR_TP2=1", "", share_stream},
+        {"share_no_pages", nullptr, SHARE "AF_ADMIT_PAGES=0 NC_KV_POOL_PAGES=12", "", share_no_pages},
+#undef SHARE
+#define TAIL "AF_STRICT_SUMS=1 AF_TURN_TAIL=1"
+        {"tail_direct", "AF_TURN_TAIL=0", TAIL, "two tokens wait for the whole prompt of another client", tail_direct},
+        {"tail_direct_v2", nullptr, TAIL " AF_PF_CURSOR_TP2=1", "", tail_direct},  // this cursor lets 256 tokens or less pass anyway
+        {"tail_turn", "AF_TURN_TAIL=0", TAIL, "the first parts of all prompts come before the first reply", tail_turn},
+        {"tail_long", nullptr, TAIL, "", tail_long},
+#undef TAIL
+        {"direct_packed", "AF_TURN_CKPT_MIN=1", "AF_TURN_CKPT_MIN=257", "every prompt is read alone, and again for its last two tokens", direct_packed},
+#define STARTS "AF_PF_BURST_HOLD_MS=300 AF_PF_SHORT_SHARE=80 AF_TURN_TAIL=1 AF_TURN_CKPT_MIN=257 AF_PREFILL_ORDER=1 "
+        {"mixed_load_starts", nullptr, STARTS, "", mixed_load},
+        {"mixed_load_starts_v2", nullptr, STARTS "AF_PF_CURSOR_TP2=1 AF_PREFILL_YIELD=3 AF_PARK=1 AF_ADMIT_BYPASS=2 AF_ADMIT_OUT=16 NC_KV_POOL_PAGES=80", "", mixed_load},
+        {"tight_pool_starts", nullptr, STARTS "NC_KV_POOL_PAGES=40 AF_ADMIT_PAGES=0", "", tight_pool},
+        {"park_starts", nullptr, STARTS "AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=24", "", park},
+#undef STARTS
         {"admin_at_stop", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_at_stop},
         {"admin_while_parked", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1 AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=16", "", admin_while_parked},
         {"admin_beside_prewarm", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_beside_prewarm},

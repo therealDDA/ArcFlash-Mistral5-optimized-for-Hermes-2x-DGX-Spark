@@ -21,6 +21,9 @@ int main() {
     for (int i = 0; i < 20; ++i) e = af_pf_step_ema(e, 60.0);
     CHECK(std::fabs(e - 60.0) < 1.0);
     CHECK(af_pf_step_ema(0.0, 3000.0) == 200.0);
+    CHECK(af_pf_short_ms(80, 500.0, 50.0) == 200.0 && af_pf_short_ms(80, 125.0, 50.0) == 125.0);
+    CHECK(af_pf_short_ms(5, 125.0, 40.0) == 16.0 && af_pf_short_ms(95, 500.0, 91.0) == 500.0);
+    CHECK(af_pf_short_ms(50, 125.0, 0.0) == 50.0);
     std::printf(fails ? "af pf quantum: %d failures\n" : "af pf quantum: ok\n", fails);
     return fails ? 1 : 0;
 }

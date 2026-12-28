@@ -125,6 +125,7 @@ struct ConcurrentRequest {
         int generated = 0;            // AF_PARK: reply tokens sent before it had to give way
         std::shared_ptr<AfParkedReply> parked;
         std::shared_ptr<AfDiskAsk> disk;  // AF_SESSION_DISK, null if the request does not look there
+        bool long_prompt = false;     // AF_PARK gave back the slot of a long prompt. It stays one, whatever part is stored by now
     } af_q;
     // [/AF]
 };
@@ -636,6 +637,8 @@ private:
     bool     af_mtp_inputs_local_      = false; // [AF:AF_MTP_CATCHUP_NOBCAST] inputs are on every rank already
     int32_t  af_prewarm_flags_         = -1;    // [AF:AF_GRAPH_PREWARM]
     int      af_prewarm_next_          = 0;     // [AF:AF_GRAPH_PREWARM]
+    long     af_held_rounds_           = 0;     // [AF:PF_BURST_HOLD] rounds without a decode step, for the tests
+    long     af_short_rounds_          = 0;     // [AF:PF_SHORT_SHARE] rounds with the larger share, for the tests
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;
