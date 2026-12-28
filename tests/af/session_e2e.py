@@ -80,7 +80,7 @@ def main():
     later = [e2e.req(head + p.make(52, 45)[1:], 8, 0.8, 13), e2e.req(head + p.make(53, 330)[1:], 8)]
     both = {"NC_PREFIX_GLOBAL_LRU": "12", "EMU_FADD": "exact", "EMU_THREAD_ORDER": "rev", "EMU_ON_ERROR": "continue"}
     if a.split:
-        both["AF_KV_SPLIT"] = "2"
+        both.update(AF_KV_SPLIT="2", AF_KV_SPLIT_DECODE="0")
     disk = dict(both, AF_SESSION_DISK="1", AF_SESSION_DIR=a.files, AF_SESSION_DISK_GIB="1", AF_SESSION_DISK_FLOOR_GIB="0", AF_SESSION_DISK_MIN="256",
                 AF_SESSION_MIN_GAIN="64", AF_SESSION_STAGING_MIB="32", AF_SESSION_RESTORE_MS="600000", AF_SESSION_FLUSH_MS="20000")
     lives = a.life.split(",")
