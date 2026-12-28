@@ -121,6 +121,8 @@ def decode(fields, shape):
     timing(x, fields, shape)
     require(all(l["k"] <= len(x["waves"]) for l in x["lanes"] if l["kind"] == "m"), "draft beyond last wave")
     x["outside_ms"] = x["sync_ms"] - x["gpu_ms"]
+    # The sync envelope contains the whole graph. Allow 10 us for the two timer domains.
+    require(x["outside_ms"] >= -0.010, "GPU duration exceeds host sync by more than 10 us")
     x["routes"] = [vector(i, 2, "/") for i in fields["routes"].split(",")] if fields["routes"] != "-" else []
     h = [(a, b) for _, a, b in shape if a]
     require(len(x["routes"]) == len(h), "layer count")
@@ -212,10 +214,12 @@ def read(lines, name="log", *, peer=False, issues=None):
         if b.get("broken"):
             return False
         if len(b["steps"]) != b["expected"]:
-            reject(issues, "truncated interval", file=name, id=b["id"], seen=len(b["steps"]), expected=b["expected"])
+            reject(issues, "truncated interval", file=name, id=b["id"], peer=peer,
+                   seen=len(b["steps"]), expected=b["expected"], lost_steps=b["expected"])
             return False
         if b["v"] == 2 and b["fused"] != b["count"]:
-            reject(issues, "fused command count", file=name, id=b["id"], seen=b["count"], expected=b["fused"])
+            reject(issues, "fused command count", file=name, id=b["id"], peer=peer,
+                   seen=b["count"], expected=b["fused"], lost_steps=b["expected"])
             return False
         return True
 
@@ -230,6 +234,9 @@ def read(lines, name="log", *, peer=False, issues=None):
             if batch is not None and complete(batch):
                 yield batch
             batch = None
+        elif batch is not None and batch.get("broken"):
+            # No row under a bad header can be used. Keep the one original error and resync at the next header.
+            continue
         fields = {}
         location = dict(file=name, line=lineno, peer=peer)
         try:
@@ -254,8 +261,6 @@ def read(lines, name="log", *, peer=False, issues=None):
                 batch = b
                 continue
             require(batch is not None and int(fields["id"]) == batch["id"], "missing batch header")
-            if batch.get("broken"):
-                continue
             if peer:
                 x = {k: int(fields[k]) for k in ("f", "b", "r", "graph", "valid")}
                 require(x["graph"] in (6, 7), "non-fused worker command")
@@ -267,9 +272,16 @@ def read(lines, name="log", *, peer=False, issues=None):
             if batch["v"] == 2:
                 require(int(fields["f"]) == (batch["count"] if x["graph"] else 0), "fused command ordinal")
         except (ValueError, KeyError, IndexError, OverflowError) as e:
-            reject(issues, e, fields=fields, **location)
+            # steps is the number stored. dropped counts additional unstored rows (cycle_trace.cpp).
             if batch is not None:
-                batch["broken"] = True
+                lost = batch["expected"]
+            else:
+                try:
+                    lost = max(0, int(fields["steps"])) + max(0, int(fields["dropped"]))
+                except (KeyError, ValueError):
+                    lost = None
+            reject(issues, e, fields=fields, lost_steps=lost, **location)
+            batch = {"broken": True}
             continue
         try:
             if peer:
@@ -307,7 +319,7 @@ def join_peer(batches, workers, *, issues=None):
                 m0 == m1 and l0 == l1 and bool(h0) == bool(h1) and h0-h1 in (0, 128) and h0 % 128 == 0
                 for (m0, h0, l0), (m1, h1, l1) in zip(b["shape"], other["shape"])), "peer shard layout")
         except ValueError as e:
-            reject(issues, e, file=b["file"], id=b["id"])
+            reject(issues, e, file=b["file"], id=b["id"], lost_steps=len(b["steps"]))
             continue
         for x in b["steps"]:
             if not x["graph"]:
@@ -316,7 +328,7 @@ def join_peer(batches, workers, *, issues=None):
             if x.get("rejected"):
                 continue
             try:
-                require(not y.get("rejected"), "peer sample rejected")
+                require(not y.get("rejected"), "peer sample rejected: " + y.get("rejected", ""))
                 require(all(x[k] == y[k] for k in ("f", "b", "r", "graph", "split_flags")), "peer shape or path")
                 require([w[0] for w in x["waves"]] == [w[0] for w in y["waves"]], "peer wave width")
                 pairs = [h*l*7//8 for _, h, l in other["shape"] if h]
@@ -381,12 +393,26 @@ def join_visit(batches, visit, *, issues=None):
 
 
 def load_file(path, *, peer=None, visit=None, issues=None):
+    start = len(issues) if issues is not None else 0
     with open(path, errors="replace") as f:
         batches = list(read(f, str(path), issues=issues))
-    require(batches, f"{path}: no complete cycle trace")
+    require(batches or (issues is not None and len(issues) > start), f"{path}: no complete cycle trace")
     if peer:
+        # An interval discarded by rank 0 can also overflow on rank 1. Count scheduler steps once.
+        lost = {str(x["id"]) for x in (issues or [])[start:] if "lost_steps" in x and "id" in x}
+        peer_issues = None if issues is None else []
         with open(peer, errors="replace") as f:
-            workers = list(read(f, str(peer), peer=True, issues=issues))
+            workers = list(read(f, str(peer), peer=True, issues=peer_issues))
+        workers = [b for b in workers if str(b["id"]) not in lost]
+        # Rejected worker steps surface at their rank 0 launch. Preserve the original cause there.
+        if issues is not None:
+            failed = {str(x["id"]): x for x in peer_issues if "lost_steps" in x and "id" in x}
+            for b in batches:
+                issue = failed.get(str(b["id"]))
+                if issue is not None:
+                    issue.update(lost_steps=len(b["steps"]), peer_lost_steps=issue["lost_steps"])
+            issues.extend(x for x in peer_issues if str(x.get("id")) not in lost and "lost_steps" in x)
+            batches = [b for b in batches if str(b["id"]) not in failed]
         batches = join_peer(batches, workers, issues=issues)
     if visit:
         with open(visit) as f:
@@ -499,11 +525,19 @@ def report(batches, args):
         xs = batch["steps"]
         peak = max((x["b"] for x in xs), default=0)
         selected = [x for x in xs if args.tails or x["b"] == peak]
-        if len(selected) < args.min_steps:
+        eligible = len(selected)
+        if eligible < args.min_steps:
             selected = []
         selected = [x for x in selected[args.skip:] if not x.get("rejected")]
-        out["batches"].append({k: batch[k] for k in ("file", "line", "id", "mode", "expected", "dropped", "case", "rep", "epoch_us") if k in batch} |
-                              dict(peak=peak, selected=len(selected)))
+        item = {k: batch[k] for k in ("file", "line", "id", "mode", "expected", "dropped", "case", "rep", "epoch_us") if k in batch}
+        item.update(peak=peak, eligible=eligible, selected=len(selected))
+        if eligible < args.min_steps:
+            item["removed"] = f"--min-steps {args.min_steps}"
+        elif not selected:
+            item["removed"] = "skip or rejected samples"
+        for k in ("core_ms", "sync_ms", "post_ms"):
+            item["median_" + k] = median(x[k] for x in selected) if selected else None
+        out["batches"].append(item)
         for x in selected:
             label = f"mode{batch['mode']}/B{x['b']}"
             if "case" in batch:
@@ -521,6 +555,14 @@ def report(batches, args):
 
 
 def table(result):
+    print("Per repetition, medians in ms on selected steps")
+    for b in result["batches"]:
+        name = f"{b['file']} id={b['id']} {b.get('case', 'unlabeled')} rep={b.get('rep', '-')} B={b['peak']}"
+        if b.get("removed"):
+            print(f"  {name} removed by {b['removed']} ({b['eligible']} eligible)")
+        else:
+            print(f"  {name} n={b['selected']} core={b['median_core_ms']:.3f}"
+                  f" sync={b['median_sync_ms']:.3f} post={b['median_post_ms']:.3f}")
     previous = None
     for label, s in result["groups"].items():
         case = label.split("mode", 1)[0].rstrip("/") or "unlabeled"
@@ -595,7 +637,6 @@ def main(argv=None):
             return 0
         result = report(batches, args)
         result["rejected"] = issues
-        require(result["groups"], "no steps passed the filters")
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
         for issue in issues or []:
             print("rejected", json.dumps(issue), file=sys.stderr)
@@ -609,6 +650,9 @@ def main(argv=None):
         if not args.peer:
             print("rank 0 alone, supply --peer to compare local durations", file=sys.stderr)
         table(result)
+    if not result["groups"]:
+        print("no steps passed the filters", file=sys.stderr)
+        return 1
     return 0
 
 
