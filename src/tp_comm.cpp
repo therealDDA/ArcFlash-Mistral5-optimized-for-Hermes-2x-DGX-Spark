@@ -4,6 +4,9 @@
 #include "af_op_ring.h" // [AF:OP_RING] [/AF]
 #include "af_pair.h"    // [AF:PAIR_CHECK] [/AF]
 
+#include "af_knobs.h"
+#include "af_peer.h"
+
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -98,6 +101,7 @@ void set_tcp_nodelay(int fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    if (af(AF_PEER_WATCH) != 0) af_tcp_keepalive(fd); // [AF:AF_PEER_WATCH]
 }
 
 bool write_exact(int fd, const void* buf, size_t len) {
@@ -139,21 +143,65 @@ bool read_exact(int fd, void* buf, size_t len) {
     return true;
 }
 
+// [AF:AF_PEER_WATCH] A control message could not be sent or received: the peer is gone. Never returns when the watch runs.
+// Upstream ignores the result at 14 of 25 call sites and then launches a collective that nobody answers.
+bool control_failed(const char* what) {
+    if (!PeerWatch::get().fail(std::string(what) + " failed")) return false;
+    PeerWatch::park();
+}
+
+bool is_shutdown_cmd(const void* p) {
+    TpCmdHeader h;
+    std::memcpy(&h, p, sizeof(h));
+    return h.op == static_cast<uint32_t>(TpOp::SHUTDOWN) && h.payload_bytes == 0u;
+}
+// [/AF]
+
 } // namespace
+
+// [AF:AF_PEER_WATCH] Starts as soon as the ranks are connected, so it covers NCCL, the RDMA self tests and weight loading too.
+bool TpCommunicator::start_peer_watch() {
+    if (af(AF_PEER_WATCH) == 0) return true;
+    PeerWatch::Config c;
+    c.rank    = tp_rank_;
+    c.fds     = tp_rank_ == 0 ? worker_fds_ : std::vector<int>{master_fd_};
+    c.exit_ms = static_cast<int>(af(AF_PEER_EXIT_MS));
+    c.ack_ms  = static_cast<unsigned>(af(AF_RDMA_STALL_MS));
+    c.close_ms = c.ack_ms;
+    c.release_gpu = [this]() {
+        std::lock_guard<std::mutex> l(mesh_mu_);
+        if (rdma_mesh_) rdma_mesh_->release_gpu();
+    };
+    int dev = 0;
+    cudaGetDevice(&dev);
+    c.wait_gpu_idle = [dev]() {
+        cudaSetDevice(dev);
+        cudaDeviceSynchronize();
+    };
+    if (tp_rank_ != 0) {
+        c.bye_bytes = sizeof(TpCmdHeader);
+        c.is_bye    = is_shutdown_cmd;
+    }
+    return PeerWatch::get().start(std::move(c));
+}
+// [/AF]
 
 TpCommunicator::~TpCommunicator() {
     shutdown();
 }
 
 void TpCommunicator::shutdown() {
+    PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH]
     if (rdma_mesh_) {
         rdma_mesh_->shutdown();
+        std::lock_guard<std::mutex> l(mesh_mu_); // [AF:AF_PEER_WATCH]
         rdma_mesh_.reset();
     }
     if (nccl_comm_ && g_nccl.comm_destroy) {
         g_nccl.comm_destroy(nccl_comm_);
         nccl_comm_ = nullptr;
     }
+    PeerWatch::get().stop(); // [AF:AF_PEER_WATCH] before the sockets close
     for (int fd : worker_fds_) {
         if (fd >= 0) close(fd);
     }
@@ -290,9 +338,12 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
         }
     }
 
+    // [AF:PAIR_CHECK] before the peer watch: a failed check ends both ranks, and the watch would end this one before its report
+    if (!af_pair_check(tp_rank_, tp_rank_ == 0 ? worker_fds_ : std::vector<int>{master_fd_})) return false; // [/AF]
+    if (!start_peer_watch()) return false; // [AF:AF_PEER_WATCH]
+
     std::printf("[tp] Rank %d/%d initializing NCCL communicator...\n", tp_rank_, tp_world_);
     std::fflush(stdout);
-    if (!af_pair_check(tp_rank_, tp_rank_ == 0 ? worker_fds_ : std::vector<int>{master_fd_})) return false; // [AF:PAIR_CHECK] [/AF]
     NcclResult nr = g_nccl.comm_init_rank(&nccl_comm_, tp_world_, uid, tp_rank_);
     if (nr != NCCL_SUCCESS) {
         std::fprintf(stderr, "[tp] ncclCommInitRank failed on rank %d: %s\n",
@@ -324,10 +375,17 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
     std::fflush(stdout);
 
     // Initialize bare-metal direct ConnectX-7 Full-Mesh RDMA transport (auto-falls back to NCCL if unavailable)
-    rdma_mesh_ = std::make_unique<RdmaMesh>();
+    // [AF:AF_PEER_WATCH] mesh_mu_: the watch thread may want to release the GPU at any time
+    { std::lock_guard<std::mutex> l(mesh_mu_); rdma_mesh_ = std::make_unique<RdmaMesh>(); }
     if (!rdma_mesh_->init(tp_world_, tp_rank_, worker_fds_, master_fd_)) {
+        std::lock_guard<std::mutex> l(mesh_mu_);
         rdma_mesh_.reset();
+    } else if (af(AF_PEER_WATCH) != 0) {
+        rdma_mesh_->arm([this](const std::string& why) {
+            if (!PeerWatch::get().fail(why)) rdma_mesh_->release_gpu();
+        });
     }
+    // [/AF]
     return true;
 }
 
@@ -457,13 +515,13 @@ bool TpCommunicator::send_cmd(const TpCmdHeader& hdr, const void* payload) {
         if (!write_exact(fd, &hdr, sizeof(hdr))) {
             std::fprintf(stderr, "[tp] Fatal: send_cmd(op=%u) header write failed to worker rank %zu.\n",
                          hdr.op, w + 1);
-            return false;
+            return control_failed("send_cmd"); // [AF:AF_PEER_WATCH]
         }
         if (hdr.payload_bytes > 0 && payload != nullptr) {
             if (!write_exact(fd, payload, hdr.payload_bytes)) {
                 std::fprintf(stderr, "[tp] Fatal: send_cmd(op=%u) payload write (%u B) failed to worker rank %zu.\n",
                              hdr.op, hdr.payload_bytes, w + 1);
-                return false;
+                return control_failed("send_cmd"); // [AF:AF_PEER_WATCH]
             }
         }
     }
@@ -473,10 +531,10 @@ bool TpCommunicator::send_cmd(const TpCmdHeader& hdr, const void* payload) {
 bool TpCommunicator::recv_cmd(TpCmdHeader& hdr, std::vector<uint8_t>& payload) {
     af_ring_op_end(); // [AF:OP_RING] [/AF]
     if (tp_world_ <= 1 || tp_rank_ == 0 || master_fd_ < 0) return false;
-    if (!read_exact(master_fd_, &hdr, sizeof(hdr))) return false;
+    if (!read_exact(master_fd_, &hdr, sizeof(hdr))) return control_failed("recv_cmd"); // [AF:AF_PEER_WATCH]
     payload.resize(hdr.payload_bytes);
     if (hdr.payload_bytes > 0) {
-        if (!read_exact(master_fd_, payload.data(), hdr.payload_bytes)) return false;
+        if (!read_exact(master_fd_, payload.data(), hdr.payload_bytes)) return control_failed("recv_cmd"); // [AF:AF_PEER_WATCH]
     }
     af_ring_op(hdr.op, hdr.a, hdr.b, hdr.c); // [AF:OP_RING] [/AF]
     return true;
@@ -484,26 +542,26 @@ bool TpCommunicator::recv_cmd(TpCmdHeader& hdr, std::vector<uint8_t>& payload) {
 
 bool TpCommunicator::send_to_master(const void* buf, size_t nbytes) {
     if (tp_world_ <= 1 || tp_rank_ == 0 || master_fd_ < 0 || nbytes == 0) return true;
-    return write_exact(master_fd_, buf, nbytes);
+    return write_exact(master_fd_, buf, nbytes) || control_failed("send_to_master"); // [AF:AF_PEER_WATCH]
 }
 
 bool TpCommunicator::recv_from_worker(int worker_rank, void* buf, size_t nbytes) {
     if (tp_world_ <= 1 || tp_rank_ != 0 || nbytes == 0) return true;
     const int idx = worker_rank - 1;
     if (idx < 0 || idx >= static_cast<int>(worker_fds_.size())) return false;
-    return read_exact(worker_fds_[idx], buf, nbytes);
+    return read_exact(worker_fds_[idx], buf, nbytes) || control_failed("recv_from_worker"); // [AF:AF_PEER_WATCH]
 }
 
 bool TpCommunicator::send_to_worker(int worker_rank, const void* buf, size_t nbytes) {
     if (tp_world_ <= 1 || tp_rank_ != 0 || nbytes == 0) return true;
     const int idx = worker_rank - 1;
     if (idx < 0 || idx >= static_cast<int>(worker_fds_.size())) return false;
-    return write_exact(worker_fds_[idx], buf, nbytes);
+    return write_exact(worker_fds_[idx], buf, nbytes) || control_failed("send_to_worker"); // [AF:AF_PEER_WATCH]
 }
 
 bool TpCommunicator::recv_from_master(void* buf, size_t nbytes) {
     if (tp_world_ <= 1 || tp_rank_ == 0 || master_fd_ < 0 || nbytes == 0) return true;
-    return read_exact(master_fd_, buf, nbytes);
+    return read_exact(master_fd_, buf, nbytes) || control_failed("recv_from_master"); // [AF:AF_PEER_WATCH]
 }
 
 } // namespace nc

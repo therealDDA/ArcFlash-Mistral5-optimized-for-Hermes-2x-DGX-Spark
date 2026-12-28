@@ -1,3 +1,6 @@
+// Modified for ArcFlash (2026), see NOTICE.
+#include "af_rdma_order.h"
+#include "af_seq_part.h"
 #include "nc_rdma.h"
 #include "nc_types.h"
 
@@ -599,19 +602,14 @@ __global__ void __launch_bounds__(256) rdma_pipe_unpack_ag_nospin_kernel(
 //     WideResidual + AG(normed_a) AND Chunked Overlapped Shortcut AG!
 // ============================================================================
 
-__device__ __forceinline__ int rdma_owned_to_global_row(
-    int oi, int rank, int n_full_macros, int q_tail)
+// World size of the row split. A channel of world 1 is the loopback of the unit tests, which uses the split of four ranks.
+__host__ __device__ __forceinline__ int rdma_seq_world(const RdmaDevChannel& ch) { return ch.world > 1 ? ch.world : 4; }   // [AF:SEQ_PART]
+
+__device__ __forceinline__ int rdma_owned_to_global_row(   // [AF:SEQ_PART] any world size, see af_seq_part.h
+    int oi, int rank, int world, int n_full_macros, int q_tail)
 {
-    const int full_owned = n_full_macros << 7; // n_full_macros * 128
-    if (oi < full_owned) {
-        const int m = oi >> 7;
-        const int j = oi & 127;
-        return (m << 9) + (rank << 7) + j;
-    } else {
-        const int j = oi - full_owned;
-        return (n_full_macros << 9) + rank * q_tail + j;
-    }
-}
+    return seq_owned_to_global_row(oi, rank, world, n_full_macros, q_tail);
+}   // [/AF]
 
 __global__ void __launch_bounds__(256) rdma_pipe_pack_rs_rows_nospin_kernel(
     RdmaDevChannel ch,
@@ -1151,7 +1149,7 @@ __global__ void __launch_bounds__(256) rdma_shortcut_ag_pack_kernel(
 
     for (int r_loc = static_cast<int>(blockIdx.x); r_loc < chunk_rows; r_loc += static_cast<int>(gridDim.x)) {
         const int oi = chunk_base + r_loc;
-        const int global_t = rdma_owned_to_global_row(oi, ch.rank, n_full_macros, q_tail);
+        const int global_t = rdma_owned_to_global_row(oi, ch.rank, rdma_seq_world(ch), n_full_macros, q_tail);
         uint8_t* stage_row = ch.src[ag_slot][ch.rank] + static_cast<size_t>(r_loc) * row_bytes;
         uint4* stage_lat_v = reinterpret_cast<uint4*>(stage_row);
         const uint4* src_lat_v = reinterpret_cast<const uint4*>(latent_owned + static_cast<size_t>(oi) * L);
@@ -1203,7 +1201,7 @@ __global__ void __launch_bounds__(256) rdma_shortcut_ag_unpack_kernel(
         const uint8_t* src_k = ch.src[ag_slot][k];
         for (int r_loc = static_cast<int>(blockIdx.x); r_loc < chunk_rows; r_loc += static_cast<int>(gridDim.x)) {
             const int oi = chunk_base + r_loc;
-            const int global_t = rdma_owned_to_global_row(oi, k, n_full_macros, q_tail);
+            const int global_t = rdma_owned_to_global_row(oi, k, rdma_seq_world(ch), n_full_macros, q_tail);
             if (global_t < T) {
                 const uint8_t* src_row = src_k + static_cast<size_t>(r_loc) * row_bytes;
                 uint4* dst_lat_v = reinterpret_cast<uint4*>(latent_full + static_cast<size_t>(global_t) * L);
@@ -1799,13 +1797,14 @@ __global__ void __launch_bounds__(256) rdma_dist_verify_gather_kernel(
     double* __restrict__ out_tile_best_key,
     int32_t* __restrict__ out_tile_best_id,
     float* __restrict__ out_single_lgt,
-    float* __restrict__ out_target_lgt)
+    float* __restrict__ out_target_lgt,
+    int max_pairs) // [AF:AF_PAIR_CAP_FIX] was the constant 16384
 {
     const uint64_t s = rdma_next_seq(ch);
     const int slot   = rdma_slot(s);
     const uint32_t sum_off  = 16u;
     const uint32_t pair_off = sum_off + static_cast<uint32_t>(R * sizeof(RdmaVerifySummary));
-    const uint32_t max_p    = 16384u;
+    const uint32_t max_p    = static_cast<uint32_t>(max_pairs);
     uint32_t my_cnt         = static_cast<uint32_t>(local_pair_cnt[0]);
     if (my_cnt > max_p) my_cnt = max_p;
 
@@ -2890,7 +2889,7 @@ __global__ void __launch_bounds__(256) rdma_decay_beta_ag_pack_kernel(
         int u     = i - r_loc * row_u4;
         int my_u0 = ch.rank * loc_u4;
         if (u >= my_u0 && u < my_u0 + loc_u4) {
-            int gt = rdma_owned_to_global_row(chunk_base + r_loc, ch.rank, n_full_macros, q_tail);
+            int gt = rdma_owned_to_global_row(chunk_base + r_loc, ch.rank, rdma_seq_world(ch), n_full_macros, q_tail);
             if (gt < T) {
                 uint4* dst_v = reinterpret_cast<uint4*>(db_out + static_cast<size_t>(gt) * db_local);
                 dst_v[u - my_u0] = val;
@@ -2928,7 +2927,7 @@ __global__ void __launch_bounds__(256) rdma_decay_beta_ag_unpack_kernel(
         for (int i = tid; i < total_u4; i += stride) {
             int r_loc = i / loc_u4;
             int lu    = i - r_loc * loc_u4;
-            int gt    = rdma_owned_to_global_row(chunk_base + r_loc, k, n_full_macros, q_tail);
+            int gt    = rdma_owned_to_global_row(chunk_base + r_loc, k, rdma_seq_world(ch), n_full_macros, q_tail);
             if (gt < T) {
                 size_t byte_off = static_cast<size_t>(r_loc * row_u4 + my_u0 + lu) * 16;
                 uint4* dst_v = reinterpret_cast<uint4*>(db_out + static_cast<size_t>(gt) * db_local);
@@ -2967,7 +2966,7 @@ __global__ void __launch_bounds__(256) rdma_rs_rows_pack_kernel(
         for (int i = tid; i < total_u4; i += stride) {
             int r_loc = i / row_u4;
             int u     = i - r_loc * row_u4;
-            int gt    = rdma_owned_to_global_row(chunk_base + r_loc, peer, n_full_macros, q_tail);
+            int gt    = rdma_owned_to_global_row(chunk_base + r_loc, peer, rdma_seq_world(ch), n_full_macros, q_tail);
             if (gt < T) {
                 const uint4* src_v = reinterpret_cast<const uint4*>(in_full + static_cast<size_t>(gt) * L);
                 dst_v[i] = src_v[u];
@@ -3002,7 +3001,7 @@ __global__ void __launch_bounds__(256) rdma_rs_rows_reduce_kernel(
     for (int i = tid; i < total_u4; i += stride) {
         int r_loc = i / row_u4;
         int u     = i - r_loc * row_u4;
-        int gt    = rdma_owned_to_global_row(chunk_base + r_loc, ch.rank, n_full_macros, q_tail);
+        int gt    = rdma_owned_to_global_row(chunk_base + r_loc, ch.rank, rdma_seq_world(ch), n_full_macros, q_tail);
         if (gt < T) {
             const uint4* own_v = reinterpret_cast<const uint4*>(in_full + static_cast<size_t>(gt) * L);
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
@@ -3464,7 +3463,7 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel(
 
     for (int r_loc = static_cast<int>(blockIdx.x); r_loc < chunk_rows; r_loc += static_cast<int>(gridDim.x)) {
         const int oi = chunk_base + r_loc;
-        const int gt = rdma_owned_to_global_row(oi, ch.rank, n_full_macros, q_tail);
+        const int gt = rdma_owned_to_global_row(oi, ch.rank, rdma_seq_world(ch), n_full_macros, q_tail);
         uint8_t* st_row = ch.src[ag_slot][ch.rank] + static_cast<size_t>(r_loc) * SMQA_KVIDX_PACK_BYTES;
 
         if (gt < T) {
@@ -3559,7 +3558,7 @@ __global__ void __launch_bounds__(256) rdma_smqa_kv_idx_ag_unpack_kernel(
         for (int i = tid; i < total_u4; i += stride) {
             int r_loc = i / ROW_U4;
             int u     = i - r_loc * ROW_U4;
-            int gt    = rdma_owned_to_global_row(chunk_base + r_loc, k, n_full_macros, q_tail);
+            int gt    = rdma_owned_to_global_row(chunk_base + r_loc, k, rdma_seq_world(ch), n_full_macros, q_tail);
             if (gt < T) {
                 int pos = start_pos + gt;
                 uint4 v = rdma_ld_cv16(src_k + static_cast<size_t>(i) * 16);
@@ -3593,12 +3592,12 @@ __global__ void __launch_bounds__(256) wide_write_dual_read_owned_kernel(
     const __nv_bfloat16* __restrict__ norm2_weight,
     __nv_bfloat16* __restrict__ out2_owned,
     int T, int D, int num_streams, float eps,
-    int rank, int n_full_macros, int q_tail)
+    int rank, int n_full_macros, int q_tail, int world)
 {
     const int oi  = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int d_vec = D >> 3;
-    const int global_t = rdma_owned_to_global_row(oi, rank, n_full_macros, q_tail);
+    const int global_t = rdma_owned_to_global_row(oi, rank, world, n_full_macros, q_tail);
     uint4* out1_own_v = reinterpret_cast<uint4*>(out1_owned + static_cast<size_t>(oi) * D);
     uint4* out2_own_v = DO_READ2
         ? reinterpret_cast<uint4*>(out2_owned + static_cast<size_t>(oi) * D)
@@ -3728,10 +3727,10 @@ __global__ void __launch_bounds__(256) wide_write_only_owned_kernel(
     const __nv_bfloat16* __restrict__ retention_logit,
     float max_forget,
     int T, int D, int num_streams,
-    int rank, int n_full_macros, int q_tail)
+    int rank, int n_full_macros, int q_tail, int world)
 {
     const int oi = static_cast<int>(blockIdx.x);
-    const int global_t = rdma_owned_to_global_row(oi, rank, n_full_macros, q_tail);
+    const int global_t = rdma_owned_to_global_row(oi, rank, world, n_full_macros, q_tail);
     if (global_t >= T) return;
     const int tid = static_cast<int>(threadIdx.x);
     __shared__ float s_write[4];
@@ -3773,12 +3772,12 @@ __global__ void __launch_bounds__(256) wide_write_dual_read_owned_vec4_kernel(
     const __nv_bfloat16* __restrict__ norm2_weight,
     __nv_bfloat16* __restrict__ out2_owned,
     int T, int D, int num_streams, float eps,
-    int rank, int n_full_macros, int q_tail)
+    int rank, int n_full_macros, int q_tail, int world)
 {
     const int oi       = static_cast<int>(blockIdx.x);
     const int tid      = static_cast<int>(threadIdx.x);
     const int d_vec    = D >> 3;
-    const int global_t = rdma_owned_to_global_row(oi, rank, n_full_macros, q_tail);
+    const int global_t = rdma_owned_to_global_row(oi, rank, world, n_full_macros, q_tail);
     uint4* out1_own_v  = reinterpret_cast<uint4*>(out1_owned + static_cast<size_t>(oi) * D);
     uint4* out2_own_v  = DO_READ2 ? reinterpret_cast<uint4*>(out2_owned + static_cast<size_t>(oi) * D) : nullptr;
 
@@ -3919,10 +3918,10 @@ __global__ void __launch_bounds__(256) wide_write_only_owned_vec4_kernel(
     const __nv_bfloat16* __restrict__ retention_logit,
     float max_forget,
     int T, int D, int num_streams,
-    int rank, int n_full_macros, int q_tail)
+    int rank, int n_full_macros, int q_tail, int world)
 {
     const int oi = static_cast<int>(blockIdx.x);
-    const int global_t = rdma_owned_to_global_row(oi, rank, n_full_macros, q_tail);
+    const int global_t = rdma_owned_to_global_row(oi, rank, world, n_full_macros, q_tail);
     if (global_t >= T) return;
     const int tid   = static_cast<int>(threadIdx.x);
     const int d_vec = D >> 3;
@@ -4004,7 +4003,7 @@ __global__ void __launch_bounds__(160) rdma_gdp_owner_wo_a8_pack_kernel(
         const size_t row_off = static_cast<size_t>(oi) * GDP_OWNER_WO_PACK_BYTES;
         #pragma unroll
         for (int dst_r = 0; dst_r < 4; ++dst_r) {
-            const int gt = rdma_owned_to_global_row(oi, dst_r, n_full_macros, q_tail);
+            const int gt = rdma_owned_to_global_row(oi, dst_r, rdma_seq_world(ch), n_full_macros, q_tail);
             uint8_t* dst_row = s_tx_ptr[dst_r] + row_off;
             if (gt < T) {
                 const __nv_bfloat16* xm = X    + static_cast<int64_t>(gt) * 640;
@@ -5255,6 +5254,7 @@ void launch_rdma_allreduce_bf16(
     cudaStream_t stream)
 {
     if (count == 0) return;
+    RdmaUse use(ch, "allreduce_bf16", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t max_elems = static_cast<size_t>(ch.cap) / sizeof(__nv_bfloat16);
     size_t off = 0;
     while (off < count) {
@@ -5278,8 +5278,19 @@ void launch_rdma_allreduce_bf16_rs_ag(
     size_t split_after_pairs,
     cudaEvent_t split_event,
     size_t early_split_after_pairs,
-    cudaEvent_t early_split_event)
+    cudaEvent_t early_split_event,
+    const size_t* train_after_pairs,
+    const cudaEvent_t* train_evs,
+    int n_train)
 {
+    RdmaUse use(ch, "allreduce_bf16_rs_ag", stream); // [AF:RDMA_ORDER] [/AF]
+    // [AF:AR_TRAIN] The destructor records whatever the pair loop did not reach, so no return path leaves a waiter behind.
+    struct Train {
+        const size_t* after; const cudaEvent_t* ev; int n; cudaStream_t stream; int next = 0;
+        void pairs_done(size_t p) { while (next < n && after[next] <= p) cudaEventRecord(ev[next++], stream); }
+        ~Train() { while (next < n) cudaEventRecord(ev[next++], stream); }
+    } train{train_after_pairs, train_evs, (train_after_pairs && train_evs) ? n_train : 0, stream};
+    // [/AF]
     bool recorded_early = (early_split_event == nullptr);
     auto record_early = [&]() {
         if (!recorded_early) { cudaEventRecord(early_split_event, stream); recorded_early = true; }
@@ -5360,6 +5371,7 @@ void launch_rdma_allreduce_bf16_rs_ag(
                 rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, boff + 3u, dual_rail);
                 rdma_pipe_unpack_ag_nospin_kernel<<<32, 256, 0, stream>>>(
                     ch, out1, q_el, boff + 3u, is_last ? static_cast<int>(boff + 3u) : -1);
+                train.pairs_done(p + 1); // [AF:AR_TRAIN]
                 if (early_split_after_pairs > 0 && (p + 1 == early_split_after_pairs)) record_early();
                 if (split_event != nullptr && split_after_pairs > 0 && (p + 1 == split_after_pairs)) {
                     record_early();
@@ -5397,6 +5409,7 @@ void launch_rdma_allreduce_bf16_rs_ag(
                 }
                 rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 3u, dual_rail);
                 rdma_pipe_unpack_ag_nospin_kernel<<<32, 256, 0, stream>>>(ch, out1, q_el, 3u, 3);
+                train.pairs_done(p + 1); // [AF:AR_TRAIN]
                 if (split_event != nullptr && split_after_pairs > 0 && (p + 1 == split_after_pairs)) {
                     cudaEventRecord(split_event, stream);
                     recorded_split = true;
@@ -5453,18 +5466,30 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     cudaStream_t stream,
     size_t split_after_pairs,
     cudaEvent_t split_event,
-    __nv_bfloat16* out1_owned)
+    __nv_bfloat16* out1_owned,
+    int train_pairs, cudaEvent_t* train_evs, int n_train)
 {
+    RdmaUse use(ch, "allreduce_bf16_rs_ag_wide", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
         if (split_event != nullptr) cudaEventRecord(split_event, stream);
+        for (int i = 0; train_evs != nullptr && i < n_train; ++i) cudaEventRecord(train_evs[i], stream);   // [AF:SEQ_PART]
         return;
     }
     const bool do_read2 = (read2_logit != nullptr && norm2_weight != nullptr && out2_owned != nullptr);
-    const int n_full_macros = T / 512;
-    const int rem_rows      = T % 512;
+    const SeqPart sp(T, rdma_seq_world(ch));              // [AF:SEQ_PART]
+    const int macro         = sp.macro;         // rows per macro, 128 owned rows per rank
+    const int n_full_macros = sp.n_full;
     const int n_pairs       = n_full_macros / 2;
     const bool has_odd      = (n_full_macros & 1) != 0;
-    const int q_tail        = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
+    const int q_tail        = sp.q_tail;
+    // Train event i fires as soon as rows [0, min(T, (i + 1) * train_pairs * 2 * macro)) of every output are complete.
+    int train_idx = 0;
+    auto mark_train = [&](int rows_done, bool all) {
+        if (train_evs == nullptr || train_pairs <= 0) return;
+        while (train_idx < n_train && (all || (train_idx + 1) * train_pairs * 2 * macro <= rows_done)) {
+            cudaEventRecord(train_evs[train_idx++], stream);
+        }
+    };                                          // [/AF]
 
     const bool vec4_wide = use_rdma_wide_vec4(D);
     auto launch_reduce_wide = [&](int row_base, int owned_base, int q_rows,
@@ -5514,13 +5539,13 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
         const int dual_rail    = (ch.num_rails >= 2 && q_bytes >= ch.dual_rail_bytes) ? 1 : 0;
 
         rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, 0,   128, T, D, 0u, 1);
-        rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, 512, 128, T, D, 1u, 1);
+        rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, macro, 128, T, D, 1u, 1);
 
         for (int p = 0; p < n_pairs; ++p) {
             const uint32_t boff = static_cast<uint32_t>(p * 4);
             const bool is_last  = (p + 1 == n_pairs);
-            const int r0 = p * 1024;
-            const int r1 = r0 + 512;
+            const int r0 = p * 2 * macro;
+            const int r1 = r0 + macro;
             const int o0 = p * 256;
             const int o1 = o0 + 128;
 
@@ -5534,7 +5559,7 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
             rdma_pipe_unpack_ag_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, out1_normed, r0, 128, T, D, boff + 2u, -1);
 
             if (!is_last) {
-                const int nxt_r0 = r0 + 1024;
+                const int nxt_r0 = r0 + 2 * macro;
                 rdma_pipe_wait_tx_1warp_kernel<<<1, 32, 0, stream>>>(ch, boff + 4u);
                 rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, nxt_r0, 128, T, D, boff + 4u, 1);
             } else {
@@ -5550,13 +5575,14 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
                 cudaEventRecord(split_event, stream);
                 recorded_split = true;
             }
+            mark_train(r1 + macro, false);   // [AF:SEQ_PART]
             if (!is_last) {
-                const int nxt_r1 = r0 + 1024 + 512;
+                const int nxt_r1 = r0 + 3 * macro;
                 rdma_pipe_wait_tx_1warp_kernel<<<1, 32, 0, stream>>>(ch, boff + 5u);
                 rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, nxt_r1, 128, T, D, boff + 5u, 1);
             }
         }
-        row_off   = n_pairs * 1024;
+        row_off   = n_pairs * 2 * macro;
         owned_off = n_pairs * 256;
     }
 
@@ -5574,8 +5600,9 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
         launch_reduce_wide(row_off, owned_off, 128, 0u, 1u, 1);
         rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 1u, dual_rail);
         rdma_pipe_unpack_ag_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, out1_normed, row_off, 128, T, D, 1u, 1);
-        row_off   += 512;
+        row_off   += macro;
         owned_off += 128;
+        mark_train(row_off, false);   // [AF:SEQ_PART]
         prev_tx_delta = (q_tail > 0) ? 2ULL : 0ULL;
     }
 
@@ -5596,6 +5623,7 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     if (split_event != nullptr && !recorded_split) {
         cudaEventRecord(split_event, stream);
     }
+    mark_train(T, true);   // [AF:SEQ_PART]
 }
 
 void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
@@ -5618,18 +5646,30 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     int T, int D, int num_streams, float eps,
     cudaStream_t stream,
     size_t split_after_pairs,
-    cudaEvent_t split_event)
+    cudaEvent_t split_event,
+    int train_pairs, cudaEvent_t* train_evs, int n_train)
 {
+    RdmaUse use(ch, "allreduce_bf16_rs_ag_wide_a8", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
         if (split_event != nullptr) cudaEventRecord(split_event, stream);
+        for (int i = 0; train_evs != nullptr && i < n_train; ++i) cudaEventRecord(train_evs[i], stream);   // [AF:SEQ_PART]
         return;
     }
     const bool do_read2     = (read2_logit != nullptr && norm2_weight != nullptr && out2_owned != nullptr);
-    const int n_full_macros = T / 512;
-    const int rem_rows      = T % 512;
+    const SeqPart sp(T, rdma_seq_world(ch));              // [AF:SEQ_PART]
+    const int macro         = sp.macro;         // rows per macro, 128 owned rows per rank
+    const int n_full_macros = sp.n_full;
     const int n_pairs       = n_full_macros / 2;
     const bool has_odd      = (n_full_macros & 1) != 0;
-    const int q_tail        = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
+    const int q_tail        = sp.q_tail;
+    // Train event i fires as soon as rows [0, min(T, (i + 1) * train_pairs * 2 * macro)) of every output are complete.
+    int train_idx = 0;
+    auto mark_train = [&](int rows_done, bool all) {
+        if (train_evs == nullptr || train_pairs <= 0) return;
+        while (train_idx < n_train && (all || (train_idx + 1) * train_pairs * 2 * macro <= rows_done)) {
+            cudaEventRecord(train_evs[train_idx++], stream);
+        }
+    };                                          // [/AF]
     const size_t a8_row_b   = static_cast<size_t>(D) + static_cast<size_t>(D >> 7) * sizeof(float) + 16ULL;
 
     const bool vec4_wide = use_rdma_wide_vec4(D);
@@ -5680,12 +5720,12 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
         const int dual_rail_ag  = (ch.num_rails >= 2 && ag_bytes >= ch.dual_rail_bytes) ? 1 : 0;
 
         rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, 0,   128, T, D, 0u, 1);
-        rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, 512, 128, T, D, 1u, 1);
+        rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, macro, 128, T, D, 1u, 1);
 
         for (int p = 0; p < n_pairs; ++p) {
             const uint32_t boff = static_cast<uint32_t>(p * 4);
             const bool is_last  = (p + 1 == n_pairs);
-            const int r0 = p * 1024, r1 = r0 + 512;
+            const int r0 = p * 2 * macro, r1 = r0 + macro;
             const int o0 = p * 256,  o1 = o0 + 128;
 
             rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, boff + 0u, dual_rail_rs);
@@ -5700,7 +5740,7 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
 
             if (!is_last) {
                 rdma_pipe_wait_tx_1warp_kernel<<<1, 32, 0, stream>>>(ch, boff + 4u);
-                rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, r0 + 1024, 128, T, D, boff + 4u, 1);
+                rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, r0 + 2 * macro, 128, T, D, boff + 4u, 1);
             } else {
                 rdma_pipe_post_ag_only_kernel<<<1, 32, 0, stream>>>(ch, ag_bytes, boff + 3u);
             }
@@ -5713,12 +5753,13 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
                 cudaEventRecord(split_event, stream);
                 recorded_split = true;
             }
+            mark_train(r1 + macro, false);   // [AF:SEQ_PART]
             if (!is_last) {
                 rdma_pipe_wait_tx_1warp_kernel<<<1, 32, 0, stream>>>(ch, boff + 5u);
-                rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, r0 + 1536, 128, T, D, boff + 5u, 1);
+                rdma_pipe_pack_rs_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, in_partial, r0 + 3 * macro, 128, T, D, boff + 5u, 1);
             }
         }
-        row_off   = n_pairs * 1024;
+        row_off   = n_pairs * 2 * macro;
         owned_off = n_pairs * 256;
     }
 
@@ -5737,8 +5778,9 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
         launch_reduce_wide_a8(row_off, owned_off, 128, 0u, 1u, 1);
         rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 1u, dual_rail_ag);
         rdma_pipe_unpack_ag_a8_rows_nospin_kernel<<<32, 256, 0, stream>>>(ch, out1_aq, out1_asc, out1_asum, row_off, 128, T, D, 1u, 1);
-        row_off   += 512;
+        row_off   += macro;
         owned_off += 128;
+        mark_train(row_off, false);   // [AF:SEQ_PART]
         prev_tx_delta = (q_tail > 0) ? 2ULL : 0ULL;
     }
 
@@ -5761,6 +5803,7 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     if (split_event != nullptr && !recorded_split) {
         cudaEventRecord(split_event, stream);
     }
+    mark_train(T, true);   // [AF:SEQ_PART]
 }
 
 void launch_rdma_allgather_decay_beta(
@@ -5771,48 +5814,44 @@ void launch_rdma_allgather_decay_beta(
     cudaStream_t stream)
 {
     if (T <= 0 || db_local <= 0) return;
-    const int n_full_macros  = T / 512;
-    const int rem_rows       = T % 512;
-    const int q_tail         = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
-    const int n_owned_padded = n_full_macros * 128 + q_tail;
+    RdmaUse use(ch, "allgather_decay_beta", stream); // [AF:RDMA_ORDER] [/AF]
+    const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
+    const int n_full_macros  = sp.n_full;
+    const int q_tail         = sp.q_tail;
+    const int n_owned_padded = sp.n_owned;   // [/AF]
     if (n_owned_padded <= 0) return;
 
     const size_t row_bytes = static_cast<size_t>(ch.world) * static_cast<size_t>(db_local) * sizeof(__nv_bfloat16);
     int max_chunk_rows = static_cast<int>(static_cast<size_t>(ch.cap) / row_bytes);
     if (max_chunk_rows < 1) max_chunk_rows = 1;
 
-    int c_base[16], c_rows[16], c_dual[16];
-    int n_chunks = 0;
-    for (int off = 0; off < n_owned_padded; ) {
-        int cr = std::min(max_chunk_rows, n_owned_padded - off);
-        uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(cr) * row_bytes);
-        c_base[n_chunks] = off;
-        c_rows[n_chunks] = cr;
-        c_dual[n_chunks] = (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
-        off += cr;
-        n_chunks++;
-    }
+    const SeqChunks ck(n_owned_padded, max_chunk_rows);   // [AF:SEQ_PART] no fixed-size chunk table
+    const int n_chunks = ck.count();
+    auto c_dual = [&](int c) {
+        const uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(ck.rows(c)) * row_bytes);
+        return (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
+    };   // [/AF]
 
     auto do_pack = [&](int c) {
-        int grid = std::min(32, std::max(1, (c_rows[c] + 15) / 16));
+        int grid = std::min(32, std::max(1, (ck.rows(c) + 15) / 16));
         rdma_decay_beta_ag_pack_kernel<<<grid, 256, 0, stream>>>(
-            ch, db_owned, db_out, c_base[c], c_rows[c], T, db_local, n_full_macros, q_tail, static_cast<uint32_t>(c));
+            ch, db_owned, db_out, ck.base(c), ck.rows(c), T, db_local, n_full_macros, q_tail, static_cast<uint32_t>(c));
     };
     auto do_unpack = [&](int c, int fin) {
-        int grid = std::min(32, std::max(1, (c_rows[c] + 15) / 16));
+        int grid = std::min(32, std::max(1, (ck.rows(c) + 15) / 16));
         rdma_decay_beta_ag_unpack_kernel<<<grid, 256, 0, stream>>>(
-            ch, db_out, c_base[c], c_rows[c], T, db_local, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
+            ch, db_out, ck.base(c), ck.rows(c), T, db_local, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
     };
 
     if (n_chunks == 1) {
         do_pack(0);
-        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual[0]);
+        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual(0));
         do_unpack(0, 0);
     } else {
         int pre_end = std::min(2, n_chunks - 1);
         for (int c = 0; c < pre_end; ++c) do_pack(c);
         for (int c = 0; c < n_chunks; ++c) {
-            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual[c]);
+            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual(c));
             do_unpack(c, (c == n_chunks - 1) ? c : -1);
             if (c + 2 < n_chunks - 1) {
                 do_pack(c + 2);
@@ -5831,43 +5870,39 @@ void launch_rdma_reducescatter_bf16_rows(
     cudaStream_t stream)
 {
     if (T <= 0 || L <= 0) return;
-    const int n_full_macros  = T / 512;
-    const int rem_rows       = T % 512;
-    const int q_tail         = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
-    const int n_owned_padded = n_full_macros * 128 + q_tail;
+    RdmaUse use(ch, "reducescatter_bf16_rows", stream); // [AF:RDMA_ORDER] [/AF]
+    const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
+    const int n_full_macros  = sp.n_full;
+    const int q_tail         = sp.q_tail;
+    const int n_owned_padded = sp.n_owned;   // [/AF]
     if (n_owned_padded <= 0) return;
 
     const size_t row_bytes = static_cast<size_t>(L) * sizeof(__nv_bfloat16);
     int max_chunk_rows = static_cast<int>(static_cast<size_t>(ch.cap) / row_bytes);
     if (max_chunk_rows > 512) max_chunk_rows = 512;
 
-    int c_base[16], c_rows[16], c_dual[16];
-    int n_chunks = 0;
-    for (int off = 0; off < n_owned_padded; ) {
-        int cr = std::min(max_chunk_rows, n_owned_padded - off);
-        uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(cr) * row_bytes);
-        c_base[n_chunks] = off;
-        c_rows[n_chunks] = cr;
-        c_dual[n_chunks] = (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
-        off += cr;
-        n_chunks++;
-    }
+    const SeqChunks ck(n_owned_padded, max_chunk_rows);   // [AF:SEQ_PART] no fixed-size chunk table
+    const int n_chunks = ck.count();
+    auto c_dual = [&](int c) {
+        const uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(ck.rows(c)) * row_bytes);
+        return (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
+    };   // [/AF]
 
     auto do_pack = [&](int c) {
         if (c >= 2 && ch.rs_tx_done[0] != nullptr) {
             rdma_pipe_wait_tx_delta_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), 2ULL);
         }
         rdma_rs_rows_pack_kernel<<<32, 256, 0, stream>>>(
-            ch, in_full, c_base[c], c_rows[c], T, L, n_full_macros, q_tail, static_cast<uint32_t>(c), 1);
+            ch, in_full, ck.base(c), ck.rows(c), T, L, n_full_macros, q_tail, static_cast<uint32_t>(c), 1);
     };
     auto do_reduce = [&](int c) {
         rdma_rs_rows_reduce_kernel<<<32, 256, 0, stream>>>(
-            ch, in_full, out_owned, c_base[c], c_rows[c], T, L, n_full_macros, q_tail, static_cast<uint32_t>(c));
+            ch, in_full, out_owned, ck.base(c), ck.rows(c), T, L, n_full_macros, q_tail, static_cast<uint32_t>(c));
     };
 
     if (n_chunks == 1) {
         do_pack(0);
-        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual[0]);
+        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual(0));
         do_reduce(0);
         rdma_pipe_wait_tx_and_finish_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, 0);
     } else {
@@ -5875,7 +5910,7 @@ void launch_rdma_reducescatter_bf16_rows(
         int pre_end = std::min(2, n_chunks - 1);
         for (int c = 0; c < pre_end; ++c) do_pack(c);
         for (int c = 0; c < n_chunks; ++c) {
-            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual[c]);
+            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual(c));
             do_reduce(c);
             if (c + 2 < n_chunks - 1) {
                 do_pack(c + 2);
@@ -5905,17 +5940,16 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     __nv_bfloat16* out2_owned)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "reducescatter_bf16_wide_owned", stream); // [AF:RDMA_ORDER] [/AF]
     const bool do_read1     = (read1_logit != nullptr && norm1_weight != nullptr && out1_owned != nullptr);
     const bool do_read2     = (read2_logit != nullptr && norm2_weight != nullptr && out2_owned != nullptr);
-    const int n_full_macros = T / 512;
-    const int rem_rows      = T % 512;
-    const int q_tail        = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
-    const int n_macros      = n_full_macros + ((q_tail > 0) ? 1 : 0);
+    const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
+    const int n_macros      = sp.n_macros();   // [/AF]
     if (n_macros <= 0) return;
 
-    auto m_row_base = [&](int m) { return m * 512; };
-    auto m_own_base = [&](int m) { return m * 128; };
-    auto m_q_rows   = [&](int m) { return (m < n_full_macros) ? 128 : q_tail; };
+    auto m_row_base = [&](int m) { return sp.row_base(m); };
+    auto m_own_base = [&](int m) { return sp.own_base(m); };
+    auto m_q_rows   = [&](int m) { return sp.q_rows(m); };
     auto m_dual     = [&](int m) {
         uint32_t nb = static_cast<uint32_t>(m_q_rows(m)) * static_cast<uint32_t>(D) * static_cast<uint32_t>(sizeof(__nv_bfloat16));
         return (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
@@ -6001,50 +6035,46 @@ void launch_rdma_smqa_kv_idx_allgather(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    const int n_full_macros  = T / 512;
-    const int rem_rows       = T % 512;
-    const int q_tail         = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
-    const int n_owned_padded = n_full_macros * 128 + q_tail;
+    RdmaUse use(ch, "smqa_kv_idx_allgather", stream); // [AF:RDMA_ORDER] [/AF]
+    const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
+    const int n_full_macros  = sp.n_full;
+    const int q_tail         = sp.q_tail;
+    const int n_owned_padded = sp.n_owned;   // [/AF]
     if (n_owned_padded <= 0) return;
 
     int max_chunk_rows = static_cast<int>(static_cast<size_t>(ch.cap) / SMQA_KVIDX_PACK_BYTES);
     if (max_chunk_rows < 1) max_chunk_rows = 1;
 
-    int c_base[16], c_rows[16], c_dual[16];
-    int n_chunks = 0;
-    for (int off = 0; off < n_owned_padded; ) {
-        int cr = std::min(max_chunk_rows, n_owned_padded - off);
-        uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(cr) * SMQA_KVIDX_PACK_BYTES);
-        c_base[n_chunks] = off;
-        c_rows[n_chunks] = cr;
-        c_dual[n_chunks] = (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
-        off += cr;
-        n_chunks++;
-    }
+    const SeqChunks ck(n_owned_padded, max_chunk_rows);   // [AF:SEQ_PART] no fixed-size chunk table
+    const int n_chunks = ck.count();
+    auto c_dual = [&](int c) {
+        const uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(ck.rows(c)) * SMQA_KVIDX_PACK_BYTES);
+        return (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
+    };   // [/AF]
 
     auto do_pack = [&](int c) {
-        int grid = std::min(c_rows[c], 128);
+        int grid = std::min(ck.rows(c), 128);
         rdma_smqa_kv_idx_ag_pack_kernel<<<grid, 160, 0, stream>>>(
             ch, qkv_owned, qkv_stride, kv_col_offset, idx_k_norm_owned,
             kv_cache, idx_cache, page_table,
-            c_base[c], c_rows[c], T, start_pos, n_full_macros, q_tail, static_cast<uint32_t>(c));
+            ck.base(c), ck.rows(c), T, start_pos, n_full_macros, q_tail, static_cast<uint32_t>(c));
     };
     auto do_unpack = [&](int c, int fin) {
-        int grid = std::min(64, std::max(1, (c_rows[c] + 7) / 8));
+        int grid = std::min(64, std::max(1, (ck.rows(c) + 7) / 8));
         rdma_smqa_kv_idx_ag_unpack_kernel<<<grid, 256, 0, stream>>>(
             ch, kv_cache, idx_cache, page_table,
-            c_base[c], c_rows[c], T, start_pos, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
+            ck.base(c), ck.rows(c), T, start_pos, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
     };
 
     if (n_chunks == 1) {
         do_pack(0);
-        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual[0]);
+        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual(0));
         do_unpack(0, 0);
     } else {
         int pre_end = std::min(2, n_chunks - 1);
         for (int c = 0; c < pre_end; ++c) do_pack(c);
         for (int c = 0; c < n_chunks; ++c) {
-            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual[c]);
+            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual(c));
             do_unpack(c, (c == n_chunks - 1) ? c : -1);
             if (c + 2 < n_chunks - 1) {
                 do_pack(c + 2);
@@ -6068,46 +6098,42 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
     cudaStream_t stream)
 {
     if (q_slice_rows <= 0 || T_eff <= 0) return;
+    RdmaUse use(ch, "smqa_kv_idx_allgather_contiguous", stream); // [AF:RDMA_ORDER] [/AF]
     const int n_full_macros = 0;
 
     int max_chunk_rows = static_cast<int>(static_cast<size_t>(ch.cap) / SMQA_KVIDX_PACK_BYTES);
     if (max_chunk_rows < 1) max_chunk_rows = 1;
 
-    int c_base[16], c_rows[16], c_dual[16];
-    int n_chunks = 0;
-    for (int off = 0; off < q_slice_rows; ) {
-        int cr = std::min(max_chunk_rows, q_slice_rows - off);
-        uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(cr) * SMQA_KVIDX_PACK_BYTES);
-        c_base[n_chunks] = off;
-        c_rows[n_chunks] = cr;
-        c_dual[n_chunks] = (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
-        off += cr;
-        n_chunks++;
-    }
+    const SeqChunks ck(q_slice_rows, max_chunk_rows);   // [AF:SEQ_PART] no fixed-size chunk table
+    const int n_chunks = ck.count();
+    auto c_dual = [&](int c) {
+        const uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(ck.rows(c)) * SMQA_KVIDX_PACK_BYTES);
+        return (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
+    };   // [/AF]
 
     auto do_pack = [&](int c) {
-        int grid = std::min(c_rows[c], 128);
+        int grid = std::min(ck.rows(c), 128);
         rdma_smqa_kv_idx_ag_pack_kernel<<<grid, 160, 0, stream>>>(
             ch, qkv_owned, qkv_stride, kv_col_offset, idx_k_norm_owned,
             kv_cache, idx_cache, page_table,
-            c_base[c], c_rows[c], T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c));
+            ck.base(c), ck.rows(c), T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c));
     };
     auto do_unpack = [&](int c, int fin) {
-        int grid = std::min(64, std::max(1, (c_rows[c] + 7) / 8));
+        int grid = std::min(64, std::max(1, (ck.rows(c) + 7) / 8));
         rdma_smqa_kv_idx_ag_unpack_kernel<<<grid, 256, 0, stream>>>(
             ch, kv_cache, idx_cache, page_table,
-            c_base[c], c_rows[c], T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
+            ck.base(c), ck.rows(c), T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
     };
 
     if (n_chunks == 1) {
         do_pack(0);
-        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual[0]);
+        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual(0));
         do_unpack(0, 0);
     } else {
         int pre_end = std::min(2, n_chunks - 1);
         for (int c = 0; c < pre_end; ++c) do_pack(c);
         for (int c = 0; c < n_chunks; ++c) {
-            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual[c]);
+            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual(c));
             do_unpack(c, (c == n_chunks - 1) ? c : -1);
             if (c + 2 < n_chunks - 1) {
                 do_pack(c + 2);
@@ -6133,7 +6159,8 @@ void launch_wide_write_read1_owned(
     __nv_bfloat16* out1_owned,
     int T, int D, int num_streams, float eps,
     int rank, int n_full_macros, int q_tail,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int world)
 {
     const int n_owned_padded = n_full_macros * 128 + q_tail;
     if (T <= 0 || n_owned_padded <= 0) return;
@@ -6141,13 +6168,13 @@ void launch_wide_write_read1_owned(
         wide_write_dual_read_owned_vec4_kernel<false><<<n_owned_padded, 256, 0, stream>>>(
             wide_streams, in_owned, write_logit, retention_logit, max_forget,
             read1_logit, norm1_weight, out1_owned, nullptr, nullptr, nullptr,
-            T, D, num_streams, eps, rank, n_full_macros, q_tail);
+            T, D, num_streams, eps, rank, n_full_macros, q_tail, world);
         return;
     }
     wide_write_dual_read_owned_kernel<false><<<n_owned_padded, 256, 0, stream>>>(
         wide_streams, in_owned, write_logit, retention_logit, max_forget,
         read1_logit, norm1_weight, out1_owned, nullptr, nullptr, nullptr,
-        T, D, num_streams, eps, rank, n_full_macros, q_tail);
+        T, D, num_streams, eps, rank, n_full_macros, q_tail, world);
 }
 
 void launch_wide_write_dual_read_owned(
@@ -6164,7 +6191,8 @@ void launch_wide_write_dual_read_owned(
     __nv_bfloat16* out2_owned,
     int T, int D, int num_streams, float eps,
     int rank, int n_full_macros, int q_tail,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int world)
 {
     const int n_owned_padded = n_full_macros * 128 + q_tail;
     if (T <= 0 || n_owned_padded <= 0) return;
@@ -6174,12 +6202,12 @@ void launch_wide_write_dual_read_owned(
             wide_write_dual_read_owned_vec4_kernel<true><<<n_owned_padded, 256, 0, stream>>>(
                 wide_streams, in_owned, write_logit, retention_logit, max_forget,
                 read1_logit, norm1_weight, out1_owned, read2_logit, norm2_weight, out2_owned,
-                T, D, num_streams, eps, rank, n_full_macros, q_tail);
+                T, D, num_streams, eps, rank, n_full_macros, q_tail, world);
         } else {
             wide_write_dual_read_owned_vec4_kernel<false><<<n_owned_padded, 256, 0, stream>>>(
                 wide_streams, in_owned, write_logit, retention_logit, max_forget,
                 read1_logit, norm1_weight, out1_owned, nullptr, nullptr, nullptr,
-                T, D, num_streams, eps, rank, n_full_macros, q_tail);
+                T, D, num_streams, eps, rank, n_full_macros, q_tail, world);
         }
         return;
     }
@@ -6187,12 +6215,12 @@ void launch_wide_write_dual_read_owned(
         wide_write_dual_read_owned_kernel<true><<<n_owned_padded, 256, 0, stream>>>(
             wide_streams, in_owned, write_logit, retention_logit, max_forget,
             read1_logit, norm1_weight, out1_owned, read2_logit, norm2_weight, out2_owned,
-            T, D, num_streams, eps, rank, n_full_macros, q_tail);
+            T, D, num_streams, eps, rank, n_full_macros, q_tail, world);
     } else {
         wide_write_dual_read_owned_kernel<false><<<n_owned_padded, 256, 0, stream>>>(
             wide_streams, in_owned, write_logit, retention_logit, max_forget,
             read1_logit, norm1_weight, out1_owned, nullptr, nullptr, nullptr,
-            T, D, num_streams, eps, rank, n_full_macros, q_tail);
+            T, D, num_streams, eps, rank, n_full_macros, q_tail, world);
     }
 }
 
@@ -6205,19 +6233,20 @@ void launch_wide_write_only_owned(
     int T, int D, int num_streams,
     int rank, int n_full_macros, int q_tail,
     cudaStream_t stream,
-    const __nv_bfloat16* in_owned_b)
+    const __nv_bfloat16* in_owned_b,
+    int world)
 {
     const int n_owned_padded = n_full_macros * 128 + q_tail;
     if (T <= 0 || n_owned_padded <= 0) return;
     if (use_rdma_wide_vec4(D)) {
         wide_write_only_owned_vec4_kernel<<<n_owned_padded, 256, 0, stream>>>(
             wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
-            T, D, num_streams, rank, n_full_macros, q_tail);
+            T, D, num_streams, rank, n_full_macros, q_tail, world);
         return;
     }
     wide_write_only_owned_kernel<<<n_owned_padded, 256, 0, stream>>>(
         wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
-        T, D, num_streams, rank, n_full_macros, q_tail);
+        T, D, num_streams, rank, n_full_macros, q_tail, world);
 }
 
 void launch_rdma_gdp_owner_wo_a8_rs(
@@ -6234,10 +6263,11 @@ void launch_rdma_gdp_owner_wo_a8_rs(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    const int n_full_macros  = T / 512;
-    const int rem_rows       = T % 512;
-    const int q_tail         = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
-    const int n_owned_padded = n_full_macros * 128 + q_tail;
+    RdmaUse use(ch, "gdp_owner_wo_a8_rs", stream); // [AF:RDMA_ORDER] [/AF]
+    const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
+    const int n_full_macros  = sp.n_full;
+    const int q_tail         = sp.q_tail;
+    const int n_owned_padded = sp.n_owned;   // [/AF]
     if (n_owned_padded <= 0) return;
 
     const size_t q_bytes_sz = static_cast<size_t>(n_owned_padded) * GDP_OWNER_WO_PACK_BYTES;
@@ -6286,21 +6316,20 @@ void launch_rdma_wide_local_ag_a8(
     cudaEvent_t last_pack_event,
     const __nv_bfloat16* in_owned_b)
 {
+    RdmaUse use(ch, "wide_local_ag_a8", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
         if (split_event != nullptr) cudaEventRecord(split_event, stream);
         if (last_pack_event != nullptr) cudaEventRecord(last_pack_event, stream);
         return;
     }
     const bool do_read2     = (read2_logit != nullptr && norm2_weight != nullptr && out2_owned != nullptr);
-    const int n_full_macros = T / 512;
-    const int rem_rows      = T % 512;
-    const int q_tail        = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
-    const int n_macros      = n_full_macros + ((q_tail > 0) ? 1 : 0);
+    const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
+    const int n_macros      = sp.n_macros();   // [/AF]
     const size_t a8_row_b   = static_cast<size_t>(D) + static_cast<size_t>(D >> 7) * sizeof(float) + 16ULL;
 
-    auto m_row_base = [&](int m) { return m * 512; };
-    auto m_own_base = [&](int m) { return m * 128; };
-    auto m_q_rows   = [&](int m) { return (m < n_full_macros) ? 128 : q_tail; };
+    auto m_row_base = [&](int m) { return sp.row_base(m); };
+    auto m_own_base = [&](int m) { return sp.own_base(m); };
+    auto m_q_rows   = [&](int m) { return sp.q_rows(m); };
     auto m_dual     = [&](int m) {
         uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(m_q_rows(m)) * a8_row_b);
         return (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
@@ -6400,19 +6429,18 @@ void launch_rdma_wide_local_ag_bf16(
     cudaEvent_t split_event,
     const __nv_bfloat16* in_owned_b)
 {
+    RdmaUse use(ch, "wide_local_ag_bf16", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
         if (split_event != nullptr) cudaEventRecord(split_event, stream);
         return;
     }
     const bool do_read2     = (read2_logit != nullptr && norm2_weight != nullptr && out2_owned != nullptr);
-    const int n_full_macros = T / 512;
-    const int rem_rows      = T % 512;
-    const int q_tail        = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
-    const int n_macros      = n_full_macros + ((q_tail > 0) ? 1 : 0);
+    const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
+    const int n_macros      = sp.n_macros();   // [/AF]
 
-    auto m_row_base = [&](int m) { return m * 512; };
-    auto m_own_base = [&](int m) { return m * 128; };
-    auto m_q_rows   = [&](int m) { return (m < n_full_macros) ? 128 : q_tail; };
+    auto m_row_base = [&](int m) { return sp.row_base(m); };
+    auto m_own_base = [&](int m) { return sp.own_base(m); };
+    auto m_q_rows   = [&](int m) { return sp.q_rows(m); };
     auto m_dual     = [&](int m) {
         uint32_t nb = static_cast<uint32_t>(m_q_rows(m)) * static_cast<uint32_t>(D) * static_cast<uint32_t>(sizeof(__nv_bfloat16));
         return (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
@@ -6494,10 +6522,11 @@ void launch_rdma_shortcut_allgather(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    const int n_full_macros  = T / 512;
-    const int rem_rows       = T % 512;
-    const int q_tail         = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
-    const int n_owned_padded = n_full_macros * 128 + q_tail;
+    RdmaUse use(ch, "shortcut_allgather", stream); // [AF:RDMA_ORDER] [/AF]
+    const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
+    const int n_full_macros  = sp.n_full;
+    const int q_tail         = sp.q_tail;
+    const int n_owned_padded = sp.n_owned;   // [/AF]
     if (n_owned_padded <= 0) return;
 
     const size_t row_bytes = static_cast<size_t>(L) * sizeof(__nv_bfloat16) +
@@ -6506,73 +6535,68 @@ void launch_rdma_shortcut_allgather(
     if (max_chunk_rows > 512) max_chunk_rows = 512; // 512 * 3152B = 1.539 MiB <= 2 MiB RDMA_SLOT_CAP
 
     // Compute chunk list (<= 4 chunks for T <= 8192)
-    int c_base[16], c_rows[16], c_dual[16];
-    int n_chunks = 0;
-    for (int off = 0; off < n_owned_padded; ) {
-        int cr = std::min(max_chunk_rows, n_owned_padded - off);
-        uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(cr) * row_bytes);
-        c_base[n_chunks] = off;
-        c_rows[n_chunks] = cr;
-        c_dual[n_chunks] = (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
-        off += cr;
-        n_chunks++;
-    }
+    const SeqChunks ck(n_owned_padded, max_chunk_rows);   // [AF:SEQ_PART] no fixed-size chunk table
+    const int n_chunks = ck.count();
+    auto c_dual = [&](int c) {
+        const uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(ck.rows(c)) * row_bytes);
+        return (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
+    };   // [/AF]
 
     // Pipelined 2-in-flight AG across distinct RDMA slots (<= 4 chunks), with strict pre-final-chunk barrier:
     // Every chunk 0..n_chunks-2 is waited & unpacked BEFORE posting the final chunk n_chunks-1!
     // That provably drains all slots 0..n_chunks-2 across all ranks before the call completes (zero slot races).
     if (n_chunks == 1) {
-        int grid = std::min(c_rows[0], 64);
+        int grid = std::min(ck.rows(0), 64);
         rdma_shortcut_ag_pack_kernel<<<grid, 256, 0, stream>>>(
             ch, latent_owned, topk_ids_owned, topk_wt_owned,
             latent_full, topk_ids_full, topk_wt_full,
-            c_base[0], c_rows[0], T, L, top_k, n_full_macros, q_tail, 0u);
-        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual[0]);
+            ck.base(0), ck.rows(0), T, L, top_k, n_full_macros, q_tail, 0u);
+        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, c_dual(0));
         rdma_shortcut_ag_unpack_kernel<<<grid, 256, 0, stream>>>(
             ch, latent_full, topk_ids_full, topk_wt_full,
-            c_base[0], c_rows[0], T, L, top_k, n_full_macros, q_tail, 0u, 0);
+            ck.base(0), ck.rows(0), T, L, top_k, n_full_macros, q_tail, 0u, 0);
     } else {
         // Pre-post up to 2 leading chunks (0 .. min(1, n_chunks-2))
         int next_post = 0;
         int pre_end = std::min(2, n_chunks - 1);
         for (; next_post < pre_end; ++next_post) {
-            int grid = std::min(c_rows[next_post], 64);
+            int grid = std::min(ck.rows(next_post), 64);
             rdma_shortcut_ag_pack_kernel<<<grid, 256, 0, stream>>>(
                 ch, latent_owned, topk_ids_owned, topk_wt_owned,
                 latent_full, topk_ids_full, topk_wt_full,
-                c_base[next_post], c_rows[next_post], T, L, top_k, n_full_macros, q_tail,
+                ck.base(next_post), ck.rows(next_post), T, L, top_k, n_full_macros, q_tail,
                 static_cast<uint32_t>(next_post));
         }
         // Drain chunks 0 .. n_chunks-2, keeping 2 in flight where possible
         for (int c = 0; c < n_chunks - 1; ++c) {
-            int grid = std::min(c_rows[c], 64);
-            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual[c]);
+            int grid = std::min(ck.rows(c), 64);
+            rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual(c));
             rdma_shortcut_ag_unpack_kernel<<<grid, 256, 0, stream>>>(
                 ch, latent_full, topk_ids_full, topk_wt_full,
-                c_base[c], c_rows[c], T, L, top_k, n_full_macros, q_tail,
+                ck.base(c), ck.rows(c), T, L, top_k, n_full_macros, q_tail,
                 static_cast<uint32_t>(c), -1);
             if (next_post < n_chunks - 1) {
-                int pgrid = std::min(c_rows[next_post], 64);
+                int pgrid = std::min(ck.rows(next_post), 64);
                 rdma_shortcut_ag_pack_kernel<<<pgrid, 256, 0, stream>>>(
                     ch, latent_owned, topk_ids_owned, topk_wt_owned,
                     latent_full, topk_ids_full, topk_wt_full,
-                    c_base[next_post], c_rows[next_post], T, L, top_k, n_full_macros, q_tail,
+                    ck.base(next_post), ck.rows(next_post), T, L, top_k, n_full_macros, q_tail,
                     static_cast<uint32_t>(next_post));
                 next_post++;
             }
         }
         // Final chunk posted ONLY after all earlier chunks 0..n_chunks-2 finished unpack!
         int last = n_chunks - 1;
-        int lgrid = std::min(c_rows[last], 64);
+        int lgrid = std::min(ck.rows(last), 64);
         rdma_shortcut_ag_pack_kernel<<<lgrid, 256, 0, stream>>>(
             ch, latent_owned, topk_ids_owned, topk_wt_owned,
             latent_full, topk_ids_full, topk_wt_full,
-            c_base[last], c_rows[last], T, L, top_k, n_full_macros, q_tail,
+            ck.base(last), ck.rows(last), T, L, top_k, n_full_macros, q_tail,
             static_cast<uint32_t>(last));
-        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(last), c_dual[last]);
+        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(last), c_dual(last));
         rdma_shortcut_ag_unpack_kernel<<<lgrid, 256, 0, stream>>>(
             ch, latent_full, topk_ids_full, topk_wt_full,
-            c_base[last], c_rows[last], T, L, top_k, n_full_macros, q_tail,
+            ck.base(last), ck.rows(last), T, L, top_k, n_full_macros, q_tail,
             static_cast<uint32_t>(last), last);
     }
 }
@@ -6587,6 +6611,7 @@ void launch_rdma_dsa_topk_allgather(
     cudaStream_t stream)
 {
     if (n_rounds <= 0 || rounds == nullptr || topk <= 0) return;
+    RdmaUse use(ch, "dsa_topk_allgather", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t elem_sz   = use_u16 ? sizeof(uint16_t) : sizeof(int32_t);
     const size_t row_bytes = static_cast<size_t>(topk) * elem_sz;
 
@@ -6708,6 +6733,7 @@ void launch_rdma_allreduce_f32(
     cudaStream_t stream)
 {
     if (count == 0) return;
+    RdmaUse use(ch, "allreduce_f32", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t max_elems = static_cast<size_t>(ch.cap) / sizeof(float);
     size_t off = 0;
     while (off < count) {
@@ -6729,6 +6755,7 @@ void launch_rdma_gather_rows_f32_to_root(
     cudaStream_t stream)
 {
     if (T <= 0 || cols_local <= 0) return;
+    RdmaUse use(ch, "gather_rows_f32_to_root", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t row_bytes = static_cast<size_t>(cols_local) * sizeof(float);
     if (row_bytes > static_cast<size_t>(ch.cap)) {
         std::fprintf(stderr, "[rdma] Fatal: gather_rows_f32 row_bytes (%zu) > slot cap (%u)\n", row_bytes, ch.cap);
@@ -6756,6 +6783,7 @@ void launch_rdma_coalesced_allreduce_bf16(
     cudaStream_t stream)
 {
     if (count_a == 0 && count_b == 0) return;
+    RdmaUse use(ch, "coalesced_allreduce_bf16", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t total_bytes = (count_a + count_b) * sizeof(__nv_bfloat16);
     if ((count_a & 7) != 0 || (count_b & 7) != 0 || total_bytes > static_cast<size_t>(ch.cap)) {
         launch_rdma_allreduce_bf16(ch, a_io, a_io, count_a, stream);
@@ -6775,6 +6803,7 @@ void launch_rdma_broadcast_bytes(
     cudaStream_t stream)
 {
     if (nbytes == 0) return;
+    RdmaUse use(ch, "broadcast_bytes", stream); // [AF:RDMA_ORDER] [/AF]
     uint8_t* p = static_cast<uint8_t*>(buf);
     const size_t max_chunk = static_cast<size_t>(ch.cap);
     size_t off = 0;
@@ -6799,6 +6828,7 @@ void launch_rdma_sharded_argmax_f32(
     cudaStream_t stream)
 {
     if (T <= 0 || cols_local <= 0) return;
+    RdmaUse use(ch, "sharded_argmax_f32", stream); // [AF:RDMA_ORDER] [/AF]
     const int global_col_offset = ch.rank * cols_local;
     dim3 g(32, T);
     rdma_local_argmax_tile_kernel<<<g, 256, 0, stream>>>(
@@ -6817,6 +6847,7 @@ void launch_rdma_dist_global_max_f32(
     cudaStream_t stream)
 {
     if (T <= 0 || cols_local <= 0) return;
+    RdmaUse use(ch, "dist_global_max_f32", stream); // [AF:RDMA_ORDER] [/AF]
     const int global_col_offset = ch.rank * cols_local;
     dim3 g(32, T);
     rdma_local_argmax_tile_kernel<<<g, 256, 0, stream>>>(
@@ -6837,6 +6868,7 @@ void launch_rdma_dist_draft_allgather(
     cudaStream_t stream)
 {
     if (B_d <= 0) return;
+    RdmaUse use(ch, "dist_draft_allgather", stream); // [AF:RDMA_ORDER] [/AF]
     rdma_dist_draft_allgather_kernel<<<1, 256, 0, stream>>>(
         ch, local_pairs, local_cnts, row_prop_slots,
         B_d, max_local_k, sparse_max_k, arena_ids, arena_probs, arena_counts);
@@ -6855,14 +6887,16 @@ void launch_rdma_dist_verify_gather(
     int32_t* out_tile_best_id,
     float* out_single_lgt,
     float* out_target_lgt,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int max_pairs)
 {
     if (R <= 0) return;
+    RdmaUse use(ch, "dist_verify_gather", stream); // [AF:RDMA_ORDER] [/AF]
     rdma_dist_verify_gather_kernel<<<1, 256, 0, stream>>>(
         ch, local_summaries, local_pairs, local_pair_cnt, single_owner_per_row,
         R, tile_stride, sparse_max_k,
         out_tile_z_in, out_tile_z_out, out_tile_best_key, out_tile_best_id,
-        out_single_lgt, out_target_lgt);
+        out_single_lgt, out_target_lgt, max_pairs);
 }
 
 void launch_rdma_fused_allreduce_wide_residual(
@@ -6891,6 +6925,7 @@ void launch_rdma_fused_allreduce_wide_residual(
     const RdmaFitqA8Out* fitq_a8_out)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "fused_allreduce_wide_residual", stream); // [AF:RDMA_ORDER] [/AF]
     const bool has_extra = (extra_update != nullptr);
     const bool has_moe   = (moe_latent_io != nullptr && L > 0);
     const bool do_a8     = (fitq_a8_out != nullptr && fitq_a8_out->a8_q != nullptr);
@@ -7001,6 +7036,7 @@ void launch_rdma_post_moe_proj(
     cudaStream_t stream)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "post_moe_proj", stream, RdmaOrder::POST); // [AF:RDMA_ORDER] [/AF]
     const size_t nbytes = static_cast<size_t>(T) * (static_cast<size_t>(L_local) * sizeof(__nv_bfloat16) +
                                                     static_cast<size_t>(E_local) * sizeof(float));
     if ((L_local & 7) != 0 || (E_local & 3) != 0 || nbytes > static_cast<size_t>(ch.cap)) {
@@ -7020,6 +7056,7 @@ void launch_rdma_wait_unpack_moe_proj(
     bool use_flat)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "wait_unpack_moe_proj", stream, RdmaOrder::RECEIVE); // [AF:RDMA_ORDER] [/AF]
     if (use_flat && ch.world <= 4) {
         rdma_wait_unpack_moe_proj_flat_kernel<<<1, 512, 0, stream>>>(ch, latent_full, router_full, T, L_local, E_local);
     } else {
@@ -7040,6 +7077,7 @@ void launch_rdma_ar_ag_add2_rmsnorm(
     uint32_t pf_bytes)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "ar_ag_add2_rmsnorm", stream); // [AF:RDMA_ORDER] [/AF]
     const int D_local = D / ch.world;
     const size_t total_bytes = static_cast<size_t>(T) * static_cast<size_t>(D + D_local) * sizeof(__nv_bfloat16);
     if ((D % (ch.world * 8)) != 0 || total_bytes > static_cast<size_t>(ch.cap)) {
@@ -7064,6 +7102,7 @@ void launch_rdma_ag_rmsnorm(
     uint32_t pf_bytes)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "ag_rmsnorm", stream); // [AF:RDMA_ORDER] [/AF]
     const int D_local = D / ch.world;
     const size_t nbytes = static_cast<size_t>(T) * static_cast<size_t>(D_local) * sizeof(__nv_bfloat16);
     if ((D % (ch.world * 8)) != 0 || nbytes > static_cast<size_t>(ch.cap)) {
@@ -7088,6 +7127,7 @@ void launch_rdma_ar_rmsnorm(
     uint32_t pf_bytes)
 {
     if (T <= 0) return;
+    RdmaUse use(ch, "ar_rmsnorm", stream); // [AF:RDMA_ORDER] [/AF]
     const size_t nbytes = static_cast<size_t>(T) * static_cast<size_t>(D) * sizeof(__nv_bfloat16);
     if ((D & 7) != 0 || D > 6144 || nbytes > static_cast<size_t>(ch.cap)) {
         std::fprintf(stderr, "[rdma] Fatal: ar_rmsnorm invalid (T=%d D=%d bytes=%zu cap=%u)\n",

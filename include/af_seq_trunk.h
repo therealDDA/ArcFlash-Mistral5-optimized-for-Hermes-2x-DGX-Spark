@@ -1,0 +1,98 @@
+#pragma once
+// Sequence-parallel prefill trunk for two ranks (AF_TP2_SEQ_TRUNK). Implementation in src/af/seq_trunk.cu.
+//
+// The upstream two-rank path all-reduces every mixer and FFN output, then both ranks run the wide residual, the norms, the
+// router, routed_down and routed_up on all rows. Here a rank owns every second block of 128 rows (af_seq_part.h):
+//   * the wide residual stream is only valid on owned rows, its update is fused with the reduce-scatter
+//   * what the next projection needs of the other rows arrives as FITQ A8 (5,824 bytes per row instead of 11,264)
+//   * router, top-k, routed_down and decay/beta run on owned rows, an all-gather distributes the results
+//   * routed_up runs on this rank's half of the latent columns and is added to the shared expert before the reduction
+// Mixers, experts and shared experts keep the tensor-parallel split of upstream, so no additional weights are resident
+// except the full decay/beta matrices (160 x 5632 BF16 per GDP layer).
+
+#include "af_seq_plan.h"
+#include "nc_rdma.h"
+#include "nc_types.h"
+
+#include <cublasLt.h>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace nc {
+
+// Engine scratch the trunk works in. Nothing is allocated for it: B = max_batch, all sizes are those of allocate_scratchpads.
+struct SeqTrunkBufs {
+    int            max_batch        = 0;
+    __nv_bfloat16* normed_a         = nullptr;   // [B, D]  A8 set of the running stage, or BF16 rows for an SMQA mixer
+    __nv_bfloat16* normed_b         = nullptr;   // [B, D]  first half: owned rows of the MoE input, second half: owned rows of the mixer input
+    __nv_bfloat16* mixer_out        = nullptr;   // [B, D]
+    __nv_bfloat16* shared_out       = nullptr;   // [B, D]
+    __nv_bfloat16* gdp_qkv_gate     = nullptr;   // [B, wqkv_gate.N]
+    __nv_bfloat16* gdp_dec_beta     = nullptr;   // [B, w_decay_beta.N]
+    __nv_bfloat16* gdp_norm_out     = nullptr;   // [B, gdp_out]  owned decay/beta, top-k ids and weights
+    size_t         gdp_norm_out_bytes = 0;
+    __nv_bfloat16* smqa_qkv         = nullptr;   // [B, wqkv.N]
+    __nv_bfloat16* idx_kw_raw       = nullptr;   // [B, idx_wk_wproj.N]
+    float*         router_logits    = nullptr;   // [B, experts]
+    int32_t*       topk_ids         = nullptr;   // [B, top_k]
+    float*         topk_weights     = nullptr;   // [B, top_k]
+    __nv_bfloat16* latent_in        = nullptr;   // [B, L]
+    __nv_bfloat16* latent_o         = nullptr;   // [B, L]
+    __nv_bfloat16* latent_n         = nullptr;   // [B, L]  owned rows of latent_in
+    __nv_bfloat16* moe_inter        = nullptr;   // expert hidden activations, free for weight expansions once the experts are done
+    size_t         moe_inter_bytes  = 0;
+    float*         moe_accum_f32    = nullptr;
+    __nv_bfloat16* moe_x_grouped    = nullptr;
+    __nv_bfloat16* moe_o_grouped    = nullptr;
+    int32_t*       moe_gather_idx   = nullptr;
+    float*         moe_gather_wt    = nullptr;
+    __nv_bfloat16* w_dequant        = nullptr;
+    size_t         w_dequant_bytes  = 0;
+};
+
+struct SeqTrunkStreams { cudaStream_t main = nullptr, moe = nullptr, rdma = nullptr; };
+
+class SeqTrunk {
+public:
+    // Runs the mixer of block bi on all T rows and leaves this rank's part of the sum in `out`, main stream only.
+    // precomputed: the projections of `normed` (gdp_qkv_gate and gdp_dec_beta, or smqa_qkv and idx_kw_raw) are already there.
+    using Mixer = std::function<void(int bi, const __nv_bfloat16* normed, int T, __nv_bfloat16* out, bool precomputed)>;
+    // Sums a BF16 buffer over both ranks in place.
+    using AllReduce = std::function<void(__nv_bfloat16* buf, size_t count, cudaStream_t stream)>;
+    // Debug marks: in front of all work of block bi, and right behind the launch of its mixer.
+    using Mark = std::function<void(int bi, bool mixer_launched)>;
+
+    SeqTrunk() = default;
+    ~SeqTrunk();
+    SeqTrunk(const SeqTrunk&) = delete;
+    SeqTrunk& operator=(const SeqTrunk&) = delete;
+
+    // Why the trunk cannot run with this model and scratch, or an empty string. Looks at shapes and modes only, so both
+    // ranks get the same answer for the same model.
+    static std::string refusal(const ModelWeights& w, const SeqTrunkBufs& b, int world);
+
+    void init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pairs, int unit_stripes);
+    bool ready() const { return ready_; }
+
+    // All blocks of the model on T >= SEQ_MIN_ROWS rows. On entry `wide` holds the embeddings of all rows and normed_a the
+    // mixer input of block 0, both valid on the main stream. On return the main stream waits for everything that was launched.
+    // out_final (nullable) receives the final normalised hidden state of all rows.
+    void run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTrunkStreams& st, cublasLtHandle_t lt, int T,
+             __nv_bfloat16* wide, __nv_bfloat16* out_final, const Mixer& mixer, const AllReduce& allreduce, const Mark& mark = {});
+
+private:
+    SeqTrunkBufs b_{};
+    bool         ready_ = false;
+    int          stripe_pairs_ = 4, unit_stripes_ = 2;
+    SeqSlots     slots_{0, 0, 0, 0, 0};
+    __nv_bfloat16 *own_a_ = nullptr, *own_b_ = nullptr, *own_db_ = nullptr, *own_latent_ = nullptr;
+    int32_t*     own_ids_ = nullptr;
+    float*       own_wts_ = nullptr;
+    // a_: rows for the FFN complete per stripe, y_: FFN output of a unit, n_: rows for the next mixer complete per stripe
+    std::vector<cudaEvent_t> a_, y_, n_;
+    cudaEvent_t mixed_ = nullptr, experts_ = nullptr, latent_ = nullptr, db_ = nullptr, db_all_ = nullptr;
+    cudaEvent_t short_ = nullptr, short_all_ = nullptr, done_ = nullptr;
+};
+
+} // namespace nc

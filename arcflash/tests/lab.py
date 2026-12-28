@@ -22,6 +22,9 @@ WORKER = "tester@worker.invalid"
 KNOBS = """
 AF_KNOB(AF_LOG_KNOBS, BOOT, FIX, 0, 1, 0, 1, "print knobs")
 AF_KNOB(AF_KV_SPLIT, BOOT, DECODE_NUM, 0, 0, 0, 2, "split pool")
+AF_KNOB(AF_KV_SPLIT_DECODE, GRAPH, DECODE_NUM, 1, 1, 0, 1, "decode of the split pool")
+AF_RULE("AF_KV_SPLIT=1", "AF_KV_SPLIT=1 is not supported")
+AF_RULE("AF_KV_SPLIT=2 AF_KV_SPLIT_DECODE=1", "AF_KV_SPLIT_DECODE=1 is not part of this build")
 AF_KNOB(AF_MOE_M128, GRAPH, PREFILL_NUM, 0, 0, 0, 4, "prefill change")
 AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "same bits")
 AF_KNOB(AF_ORDERED_UPLOAD, RUNTIME, FIX, 0, 1, 0, 1, "a fix")

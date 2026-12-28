@@ -193,7 +193,7 @@ $AB run stack --arms max
 ### 7. One part off at a time
 
 ```bash
-RUNTIME=no-m128,no-train,no-early,no-pipe2,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-yield,no-order
+RUNTIME=no-m128,no-train,no-early,no-pipe2,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-order
 $AB run ablation --arms $RUNTIME --budget 180
 ```
 

@@ -151,6 +151,7 @@ void NemoChonkEngine::af_run_admin() {
             }
             // Stored prefixes were computed with the old numerics. Dropping them is simpler and safer than telling them apart.
             clear = af_apply_set(job.set.data(), job.set.size());
+            af_update_mode_tag();
             af_set_epoch(epoch);
             for (int r = 1; r < tp_.world() && tp_.active(); ++r) {
                 uint64_t theirs = 0;
@@ -166,7 +167,7 @@ void NemoChonkEngine::af_run_admin() {
                 for (PrefixCheckpoint* p : {&s.prompt_ckpt, &s.gen_ckpt}) if (p->len > 0) { p->len = 0; p->tokens.clear(); ++cleared; }
             }
             if (paged_kv_enabled_) {
-                kv_used_tokens_.store(static_cast<int64_t>(kv_pool_.used_page_count()) * KV_PAGE_TOKENS, std::memory_order_relaxed);
+                kv_used_tokens_.store(static_cast<int64_t>(kv_pool_.used_page_count()) * kv_pool_.page_tokens(), std::memory_order_relaxed);
             }
         }
         job.reply = same ? "{\"ok\":true," + knob_state() + ",\"cleared\":" + std::to_string(cleared) + "}\n"
@@ -204,6 +205,7 @@ bool NemoChonkEngine::af_worker_command(const TpCmdHeader& hdr, const std::vecto
     std::vector<AfKnobWire> w(payload.size() / sizeof(AfKnobWire));
     if (!w.empty()) std::memcpy(w.data(), payload.data(), w.size() * sizeof(AfKnobWire));
     af_apply_set(w.data(), w.size());
+    af_update_mode_tag();
     af_set_epoch(static_cast<uint32_t>(hdr.b));
     const uint64_t digest = af_digest();
     tp_.send_to_master(&digest, sizeof(digest));

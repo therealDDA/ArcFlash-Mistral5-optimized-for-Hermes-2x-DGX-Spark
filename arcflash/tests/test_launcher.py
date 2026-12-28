@@ -42,7 +42,7 @@ class Launcher(unittest.TestCase):
         self.assertIn("--strict-model", want["http"])
         self.ok(lab.start())
         self.assertIn("up: turbo, 4194304 tokens, 8 slots", lab.out)
-        self.assertIn("knobs that can change tokens: AF_KV_SPLIT=2 (DECODE_NUM)\n", lab.out)
+        self.assertIn("knobs that can change tokens: AF_KV_SPLIT=2 (DECODE_NUM), AF_KV_SPLIT_DECODE=0 (DECODE_NUM)\n", lab.out)
         runs = lab.runs()
         self.assertEqual([n for n, _ in runs], [1, 0], "rank 1 starts first")
         self.assertEqual(runs[0][1], want["r1"], "the live command of rank 1 differs from the dry run")

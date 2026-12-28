@@ -3,7 +3,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <string>
+#include <vector>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -39,6 +41,48 @@ int main() {
     CHECK(af_find("AF_NOPE") == -1);
     CHECK(!af_set(AfKnob::AF_LOG_KNOBS, 99));
     CHECK(af_set(AfKnob::AF_LOG_KNOBS, 1) && af(AF_LOG_KNOBS) == 1);
+
+    // Numeric mode tag: one bit per PREFILL_NUM knob, none in upstream's mode
+    CHECK(af_prefill_num_bits() == 0);
+    uint32_t seen = 0;
+    for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
+        const auto k = static_cast<AfKnob>(i);
+        const int64_t was = af_get(k);
+        CHECK(af_set(k, af_info(k).off == af_info(k).hi ? af_info(k).lo : af_info(k).hi));
+        const uint32_t bits = af_prefill_num_bits();
+        const bool one = bits != 0 && (bits & (bits - 1)) == 0 && (bits & seen) == 0 && bits < (1u << AF_PREFILL_TAG_BITS);
+        CHECK(af_info(k).numerics == AfNum::PREFILL_NUM ? one : bits == 0);
+        seen |= bits;
+        af_set(k, was);
+    }
+
+    // Rules: every one names knobs that exist, can apply, and is silent for the defaults
+    unsetenv("AF_NEUTRAL");
+    CHECK(af_load_env() == 0 && af_rule_refusal().empty());
+    int n_rules = 0;
+    const AfRule* rules = af_rules(n_rules);
+    CHECK(n_rules > 0);
+    for (int i = 0; i < n_rules; ++i) {
+        std::string unknown;
+        af_rule_applies(rules[i].when, &unknown);
+        CHECK(unknown.empty());
+        std::vector<std::string> set;
+        std::istringstream words(rules[i].when);
+        for (std::string w; words >> w;) {
+            const size_t eq = w.find('=');
+            const bool   differs = w[eq - 1] == '!';
+            set.push_back(w.substr(0, eq - (differs ? 1 : 0)));
+            setenv(set.back().c_str(), differs ? "1" : w.substr(eq + 1).c_str(), 1);   // every "differs from" is a "differs from 0"
+            CHECK(!differs || w.substr(eq + 1) == "0");
+        }
+        CHECK(af_load_env() == 0 && af_rule_applies(rules[i].when) && !af_rule_refusal().empty());
+        for (const std::string& n : set) unsetenv(n.c_str());
+    }
+    CHECK(af_load_env() == 0 && af_rule_refusal().empty());
+    std::string unknown;
+    CHECK(!af_rule_applies("AF_LOG_KNOBS=1 AF_NOPE=1", &unknown) && unknown == "AF_NOPE");
+    CHECK(af_rule_applies("AF_KV_SPLIT=2", nullptr, [](AfKnob k) { return k == AfKnob::AF_KV_SPLIT ? 2 : af_get(k); }));
+    CHECK(af_rule_applies("AF_LOG_KNOBS=1") && !af_rule_applies("AF_LOG_KNOBS!=1") && !af_rule_applies("AF_LOG_KNOBS=1 AF_KV_SPLIT!=0"));
     std::printf(fails ? "af knobs: %d failures\n" : "af knobs: ok\n", fails);
     return fails ? 1 : 0;
 }

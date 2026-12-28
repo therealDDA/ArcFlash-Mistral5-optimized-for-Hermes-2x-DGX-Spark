@@ -1,3 +1,4 @@
+# Modified for ArcFlash (2026), see NOTICE.
 # NemoChonk-Nano-95B-A7B-Preview Custom CUDA 13 Engine
 # Targets both NVIDIA RTX PRO 6000 Blackwell (sm_120a) and DGX Spark GB10 (sm_121a).
 #
@@ -122,6 +123,13 @@ $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 $(AF_HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp $(patsubst src/af/%.cpp,$(BUILD_DIR)/af_%.cpp.o,$(AF_CPP_SRCS)) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $(filter %.cpp,$^) $(filter %.o,$^) -o $@
 
+# ArcFlash GPU tests with a main() of their own, linked with all engine objects: `make TARGET=spark build/af/rdma_fault` builds
+# tests/af/rdma_fault.cu
+$(BUILD_DIR)/af/%: tests/af/%.cu $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ)
+	mkdir -p $(@D)
+	$(NVCC) $(NVCCFLAGS) -MF $@.d -c $< -o $@.o
+	$(NVCC) $(GENCODE) $@.o $(filter %.o,$^) -o $@ $(LDFLAGS)
+
 test-host: $(HOST_TESTS) $(AF_HOST_TESTS)
 	@set -e; for t in $^; do echo "$$t"; ./$$t; done
 
@@ -131,6 +139,6 @@ test: test-host $(BUILD_DIR)/test_kernels
 clean:
 	rm -rf $(BUILD_DIR)
 
--include $(wildcard $(BUILD_DIR)/*.d)
+-include $(wildcard $(BUILD_DIR)/*.d $(BUILD_DIR)/af/*.d)
 
 .PHONY: all test test-host clean

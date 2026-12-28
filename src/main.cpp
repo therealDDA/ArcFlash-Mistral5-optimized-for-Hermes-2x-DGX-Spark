@@ -1,21 +1,30 @@
+// Modified for ArcFlash (2026), see NOTICE.
+#include "af_knobs.h"
+#include "af_line_reader.h"
 #include "nc_config.h"
 #include "nc_engine.h"
 #include "nc_shm_ring.h"
+#include "af_cpu.h"
+#include "af_knobs.h"
+#include "af_peer.h"
 #include "nc_weights.h"
 #include "af_log.h"
 #include "af_op_ring.h" // Modified for ArcFlash (2026), see NOTICE.
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/epoll.h>
@@ -142,6 +151,7 @@ bool extract_json_images(const std::string& line, nc_shm_ring_t* shm_ring, std::
 }
 
 bool send_all(int fd, const std::string& s) {
+    if (nc::af_peer_failed()) return false; // [AF:AF_PEER_WATCH] blocking writer (off by default): no results of a lost run
     size_t sent = 0;
     while (sent < s.size()) {
         ssize_t n = send(fd, s.data() + sent, s.size() - sent, MSG_NOSIGNAL);
@@ -208,6 +218,7 @@ public:
         c->buf.reserve(4096);
         {
             std::lock_guard<std::mutex> lk(map_mu_);
+            if (failed_) c->dead.store(true, std::memory_order_release); // [AF:AF_PEER_WATCH]
             conns_[fd] = c;
             pending_add_.push_back(c);
         }
@@ -215,12 +226,26 @@ public:
         return c;
     }
 
+    // [AF:GRACEFUL_STOP] waits until every finished reply has left
+    void af_flush(int ms) {
+        for (int i = 0; i < ms / 10; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(map_mu_);
+                if (conns_.empty()) return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    // [/AF]
+
     bool enqueue(const std::shared_ptr<Conn>& c, const char* data, size_t len, bool is_eof) {
         if (!c || c->dead.load(std::memory_order_acquire)) return false;
         bool need_wake = false;
+        int  fd;                               // [AF:AF_PEER_WATCH] read under c->mu: close_conn() writes it
         {
             std::lock_guard<std::mutex> lk(c->mu);
             if (c->dead.load(std::memory_order_relaxed)) return false;
+            fd = c->fd;
             size_t queued = c->buf.size() - c->off;
             if (!is_eof && queued + len > MAX_QUEUE_BYTES) {
                 c->dead.store(true, std::memory_order_release);
@@ -239,14 +264,47 @@ public:
         if (need_wake) {
             {
                 std::lock_guard<std::mutex> lk(map_mu_);
-                dirty_fds_.push_back(c->fd);
+                dirty_fds_.push_back(fd);
             }
             wake();
         }
         return !c->dead.load(std::memory_order_acquire);
     }
 
+    // [AF:AF_PEER_WATCH] The other rank is lost. Every open request gets one last line, and enqueue() refuses all further
+    // tokens because the connection counts as dead: the GPU is about to produce meaningless ones. A finished answer that is
+    // still in the buffer goes out as it is, because this process ends before the writer thread may get to it.
+    void fail_all(const std::string& line) {
+        std::vector<std::shared_ptr<Conn>> open;
+        {
+            std::lock_guard<std::mutex> lk(map_mu_);
+            failed_ = true;
+            for (auto& kv : conns_) open.push_back(kv.second);
+        }
+        for (auto& c : open) {
+            std::lock_guard<std::mutex> lk(c->mu);
+            if (c->fd < 0 || c->dead.load(std::memory_order_acquire)) continue;
+            if (!c->eof_after_flush) {
+                c->dead.store(true, std::memory_order_release);
+                c->buf.append(line);
+            }
+            while (c->off < c->buf.size()) {
+                const ssize_t n = send(c->fd, c->buf.data() + c->off, c->buf.size() - c->off, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (n <= 0) break;
+                c->off += static_cast<size_t>(n);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(map_mu_);
+            for (auto& kv : conns_) dirty_fds_.push_back(kv.first); // the writer thread closes them, so clients stop waiting
+        }
+        wake();
+    }
+    // [/AF]
+
 private:
+    bool failed_ = false; // [AF:AF_PEER_WATCH] guarded by map_mu_
+
     void wake() {
         if (wake_fd_ >= 0) {
             uint64_t one = 1;
@@ -264,6 +322,7 @@ private:
             if (it != conns_.end() && it->second == c) conns_.erase(it);
         }
         if (c) {
+            std::lock_guard<std::mutex> lk(c->mu); // [AF:AF_PEER_WATCH] fail_all() sends from another thread
             c->dead.store(true, std::memory_order_release);
             if (c->registered) {
                 epoll_ctl(ep_fd_, EPOLL_CTL_DEL, fd, nullptr);
@@ -392,6 +451,59 @@ private:
     std::vector<int> dirty_fds_;
 };
 
+// [AF:ADMIT] last line of a request that ended without a full reply. The engine's messages need no escaping.
+std::string af_error_line(const nc::GenerationStats& stats) { return "{\"error\":\"" + stats.error + "\"}\n"; }
+// [/AF]
+
+// [AF:GRACEFUL_STOP]
+int g_af_stop_fd = -1;
+extern "C" void af_on_stop_signal(int) {
+    const int saved = errno;
+    const uint64_t one = 1;
+    ssize_t r = write(g_af_stop_fd, &one, sizeof(one));
+    (void)r;
+    errno = saved;
+}
+// Waits for SIGTERM or SIGINT on a thread of its own, because a handler may do little more than write to the eventfd.
+class AfStopWatch {
+public:
+    explicit AfStopWatch(std::function<void()> on_stop) {
+        if (!af(AF_GRACEFUL_STOP) || (g_af_stop_fd = eventfd(0, EFD_CLOEXEC)) < 0) return;
+        thread_ = std::thread([this, on_stop] {
+            uint64_t v = 0;
+            while (read(g_af_stop_fd, &v, sizeof(v)) < 0 && errno == EINTR) {}
+            if (done_) return;
+            on_stop();
+            // Rank 0 waits for ever in a collective when rank 1 has ended first
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(af(AF_STOP_SEC));
+            while (!done_) {
+                if (af(AF_STOP_SEC) > 0 && std::chrono::steady_clock::now() > end) {
+                    std::fprintf(stderr, "[daemon] Not stopped after %d s, ending the process\n", static_cast<int>(af(AF_STOP_SEC)));
+                    std::_Exit(128 + SIGTERM);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+        struct sigaction sa {};
+        sa.sa_handler = af_on_stop_signal;
+        sa.sa_flags = SA_RESTART | static_cast<int>(SA_RESETHAND);  // a second signal ends the process at once
+        sigaction(SIGTERM, &sa, nullptr);
+        sigaction(SIGINT, &sa, nullptr);
+    }
+    ~AfStopWatch() {
+        if (!thread_.joinable()) return;
+        std::signal(SIGTERM, SIG_DFL);
+        std::signal(SIGINT, SIG_DFL);
+        done_ = true;
+        af_on_stop_signal(0);
+        thread_.join();
+    }
+private:
+    std::atomic<bool> done_{false};
+    std::thread thread_;
+};
+// [/AF]
+
 void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock_path) {
     std::signal(SIGPIPE, SIG_IGN);
     unlink(sock_path.c_str());
@@ -427,8 +539,22 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     }();
     AsyncIpcWriter async_writer;
     const bool use_async = env_async_ipc && async_writer.ok();
+    // [AF:AF_PEER_WATCH]
+    const nc::OnPeerFailure on_peer_failure([&async_writer](const std::string&) {
+        async_writer.fail_all("{\"error\":\"the engine lost its other rank and has to be started again\"}\n");
+    });
+    // [/AF]
     std::printf("[daemon] IPC writer mode: %s\n", use_async ? "nonblocking epoll async" : "legacy blocking");
     std::fflush(stdout);
+
+    // [AF:GRACEFUL_STOP]
+    std::atomic<int> af_readers{0};  // detached reader threads that still use this frame
+    AfStopWatch af_stop_watch([&] {
+        std::printf("[daemon] Stopping: ending sessions and storing their prefixes\n");
+        engine.af_request_stop(stop_flag);
+        ::shutdown(srv, SHUT_RDWR);  // accept() returns
+    });
+    // [/AF]
 
     // Dedicated acceptor thread: handles /health immediately and dispatches generation requests
     // concurrently into the continuous-batching scheduler (zero head-of-line blocking!).
@@ -438,10 +564,18 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
             if (cli < 0) continue;
 
             // Spawn lightweight reader thread so large prompt uploads never block accept() or /health!
+            ++af_readers; // [AF:GRACEFUL_STOP] [/AF]
             std::thread([&, cli]() {
+                // [AF:GRACEFUL_STOP]
+                struct Leave { std::atomic<int>& n; ~Leave() { --n; } } af_leave{af_readers};
+                // [/AF]
                 std::string req;
                 char buf[8192];
-                while (true) {
+                // [AF:LINE_READER]
+                const bool af_reader = af(AF_LINE_READER) != 0;
+                if (af_reader) nc::read_request_line([cli](char* p, size_t n) { return read(cli, p, n); }, req);
+                // [/AF]
+                while (!af_reader) { // [AF:LINE_READER] true upstream [/AF]
                     ssize_t n = read(cli, buf, sizeof(buf));
                     if (n <= 0) break;
                     req.append(buf, static_cast<size_t>(n));
@@ -476,8 +610,15 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"prefix_cache_queries\":" << m.prefix_cache_queries
                        << ",\"mtp_drafted_total\":" << m.mtp_drafted_total
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
-                       << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
-                       << "}\n";
+                       << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted;
+                    // [AF:AF_KV_SPLIT]
+                    if (m.kv_split) {
+                        os << ",\"kv_split\":" << m.kv_split << ",\"kv_page_tokens\":" << m.kv_page_tokens
+                           << ",\"kvs_gathers_total\":" << m.kvs_gathers << ",\"kvs_gathers_ahead_total\":" << m.kvs_gathers_ahead
+                           << ",\"kvs_messages_total\":" << m.kvs_messages << ",\"kvs_bundles_total\":" << m.kvs_bundles;
+                    }
+                    // [/AF]
+                    os << "}\n";
                     send_all(cli, os.str());
                     close(cli);
                     return;
@@ -533,7 +674,15 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         int n = std::snprintf(tmp, sizeof(tmp), "{\"token\":%d}\n", tok);
                         return async_writer.enqueue(conn, tmp, static_cast<size_t>(n), false);
                     };
+                    creq.cancelled = [conn] { return conn->dead.load(std::memory_order_acquire); }; // [AF:CANCEL_PROBE] [/AF]
                     creq.on_done = [&async_writer, conn, forced](const nc::GenerationStats& stats) {
+                        // [AF:ADMIT]
+                        if (!stats.error.empty()) {
+                            const std::string e = af_error_line(stats);
+                            async_writer.enqueue(conn, e.data(), e.size(), true);
+                            return;
+                        }
+                        // [/AF]
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")
@@ -559,7 +708,17 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         std::string msg = "{\"token\":" + std::to_string(tok) + "}\n";
                         return send_all(cli, msg);
                     };
+                    // [AF:CANCEL_PROBE]
+                    creq.cancelled = [cli] { pollfd p{cli, 0, 0}; return poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)) != 0; };
+                    // [/AF]
                     creq.on_done = [cli, forced](const nc::GenerationStats& stats) {
+                        // [AF:ADMIT]
+                        if (!stats.error.empty()) {
+                            send_all(cli, af_error_line(stats));
+                            close(cli);
+                            return;
+                        }
+                        // [/AF]
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
                              << (forced ? ",\"tool_header\":true" : "")
@@ -590,6 +749,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     // Main thread owns the GPU continuous-batching scheduler loop!
     engine.run_concurrent_scheduler(stop_flag);
     accept_thread.join();
+    // [AF:GRACEFUL_STOP] a reader stuck on a silent client must not keep the process alive
+    for (int i = 0; i < 100 && af_readers > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    async_writer.af_flush(2000);
+    // [/AF]
     close(srv);
     if (shm_ring) nc_shm_ring_destroy(shm_ring);
 }
@@ -676,6 +839,14 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 1;
     }
+
+    // [AF:AF_RDMA_CPU_FENCE] before the first thread exists, because threads inherit the mask of their creator
+    if (rt.tp_world > 1 && af(AF_RDMA_CPU_FENCE) != 0) {
+        const int cpu = nc::af_proxy_cpu();
+        const bool ok = nc::af_cpu_fence(cpu);
+        std::printf("[af] %s %s for the RDMA proxy.\n", ok ? "Reserved" : "Could not reserve", nc::af_describe_cpu(cpu).c_str());
+    }
+    // [/AF]
 
     sp.greedy = (sp.temperature <= 1e-6f);
 
