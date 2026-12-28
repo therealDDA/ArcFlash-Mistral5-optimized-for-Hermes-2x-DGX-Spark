@@ -92,6 +92,7 @@ esac
             i = p.stdout.index(f"[dry-run rank {r} on")
             theirs[r] = shlex.split(p.stdout[i:].splitlines()[1])
         self.assertEqual(lab.start("upstream", "--dry-run"), 0, lab.out)
+        self.assertNotIn("--strict-model", lab.out)
         ours = {}
         for r, head in (("1", "[rank 1 on"), ("0", "[rank 0 on")):
             ours[r] = shlex.split(lab.out[lab.out.index(head):].splitlines()[1])

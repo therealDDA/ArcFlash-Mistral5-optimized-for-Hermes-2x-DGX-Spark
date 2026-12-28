@@ -39,6 +39,7 @@ class Launcher(unittest.TestCase):
         planner = os.path.exists(f"{lab.repo}/tools/memplan.py")
         self.assertIn("source: " + ("memplan" if planner else "built-in estimate"), lab.out)
         want = self.shown()
+        self.assertIn("--strict-model", want["http"])
         self.ok(lab.start())
         self.assertIn("up: turbo, 4194304 tokens, 8 slots", lab.out)
         self.assertIn("knobs that can change tokens: AF_KV_SPLIT=2 (DECODE_NUM)\n", lab.out)
@@ -328,7 +329,8 @@ class Launcher(unittest.TestCase):
         lab = self.lab
         text = open(f"{lab.repo}/arcflash/local.sh").read()
         write(f"{lab.repo}/arcflash/local.sh", text + "API_KEY='sk-secret value'\nNC_TEST_NOTE='two words'\nNCCL_DEBUG=\n")
-        self.ok(lab.start("--dry-run", "AF_AR_TRAIN=1", env={"NC_SOME_TOKEN": "hidden"}))
+        self.ok(lab.start("--dry-run", "AF_AR_TRAIN=1", "AF_MODEL_CHECK=0", env={"NC_SOME_TOKEN": "hidden"}))
+        self.assertNotIn("--strict-model", lab.out)
         self.assertNotIn("sk-secret", lab.out)
         self.assertNotIn("hidden", lab.out)
         cmds = self.shown()

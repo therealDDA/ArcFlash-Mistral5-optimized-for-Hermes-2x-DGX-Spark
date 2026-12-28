@@ -86,6 +86,7 @@ LAUNCH: dict[str, Setting] = dict([
     _s("AF_HOST", "str", "0.0.0.0", "HTTP address"),
     _s("AF_PORT", "int", 8888, "HTTP port", 1, 65535),
     _s("AF_HTTP_WORKERS", "int", 2, "HTTP processes", 1, 16),
+    _s("AF_MODEL_CHECK", "bool", 1, "refuse requests that name another model than AF_MODEL_NAME (off in neutral mode)"),
     _s("AF_PYTHON", "str", "", "python with the server's packages, default: .venv, then python3"),
     # engine and containers
     _s("AF_ENGINE", "str", "", "engine id (12 hex digits) or folder, default: newest build of this source tree"),
@@ -117,6 +118,18 @@ LAUNCH: dict[str, Setting] = dict([
        choices=("warn", "stop", "off")),
     _s("AF_WATCHDOG", "bool", 1, "watch the pair after a start"),
     _s("AF_DRY_RUN", "bool", 0, "print the plan and the commands, change nothing"),
+    # the other model that takes turns with this one on AF_PORT, only read by arcflash/swap.sh
+    _s("AF_OTHER_NAME", "str", "", "short name of the other model, as in arcflash/swap.sh NAME"),
+    _s("AF_OTHER_MODEL_ID", "str", "", "its model name in the API"),
+    _s("AF_OTHER_HEALTH", "str", "http://127.0.0.1:8888/health", "its health address, the port has to be AF_PORT"),
+    _s("AF_OTHER_START", "str", "", "command that starts it on both nodes"),
+    _s("AF_OTHER_STOP", "str", "", "command that stops it on both nodes"),
+    _s("AF_OTHER_CONTAINERS", "str", "", "names of its containers on both nodes, with spaces between them"),
+    _s("AF_OTHER_FILES", "str", "", "files and folders it needs on this machine, with : between them"),
+    _s("AF_OTHER_WORKER_FILES", "str", "", "the same for rank 1"),
+    _s("AF_OTHER_HOLD", "str", "", "command that keeps units and timers from starting it until the next boot"),
+    _s("AF_OTHER_RELEASE", "str", "", "command that undoes AF_OTHER_HOLD"),
+    _s("AF_OTHER_TIMEOUT", "int", 1200, "seconds until it has to answer", 30, 86400),
 ])
 
 # Set by the launcher when the engine knows them. They compare the two ranks and report progress, they do not touch the model.

@@ -39,6 +39,7 @@ af_build_cmds() {
           "${x0[@]}" "$AF_IMAGE" "${w0[@]}" /opt/nemochonk/bin/nemochonk_engine --rank 0 "${args[@]}" --serve-socket "$af_sock")
   HTTP_CMD=("$af_python" "$af_state/app/server/http_server.py" --socket "$af_sock" --model-dir "$AF_MODEL_DIR"
             --model-name "$AF_MODEL_NAME" --host "$AF_HOST" --port "$AF_PORT" --workers "$AF_HTTP_WORKERS")
+  if [[ "$AF_MODEL_CHECK" == 1 && "$(af_json "$af_plan" 'print(int(d["neutral"]))')" == 0 ]]; then HTTP_CMD+=(--strict-model); fi
 }
 
 # A path below this user's home, seen from the worker, whose home can be elsewhere.
