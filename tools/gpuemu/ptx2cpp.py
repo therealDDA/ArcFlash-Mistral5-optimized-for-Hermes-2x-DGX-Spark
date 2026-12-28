@@ -1447,12 +1447,11 @@ class Entry:
         self.labels_seen = set()
         lines = []
         # Lanes of a warp only need to wait for each other in front of a shared load when some of them could still
-        # have to execute an earlier shared store. Inside a basic block that is known statically.
-        aligned = False
+        # have to execute an earlier shared store.
+        quiet = self.quiet_loads(seq)
         for rec in seq:
             if rec[0] == 'label':
                 self.labels_seen.add(rec[1])
-                aligned = False
                 lines.append('%s:;' % cname(rec[1]))
                 continue
             self.scopes, pred, opc, ops = rec
@@ -1464,21 +1463,72 @@ class Entry:
                 raise Unsupported('%s   [instruction %d: %s]' % (e, self.pc, text[:300]))
             except (KeyError, IndexError, ValueError, TypeError, AssertionError) as e:
                 raise Unsupported('%s %r   [instruction %d: %s]' % (type(e).__name__, e, self.pc, text[:300]))
-            q = opc.split('.')
-            if q[0] == 'ld' and 'shared' in q:
-                if aligned:
-                    c = c.replace('lds<', 'ldsq<')
-                elif not pred:
-                    aligned = True
-            elif (q[0] in ('st', 'atom', 'red') and 'global' not in q and 'local' not in q and 'param' not in q) or q[0] in ('cp', 'bra', 'brx', 'ret', 'exit'):
-                aligned = False
-            elif not pred and (q[:2] == ['bar', 'sync'] or q[0] in ('mma', 'ldmatrix') or (q[0] in ('shfl', 'vote') or q[:3] == ['bar', 'warp', 'sync']) and ops[-1] == '-1'):
-                aligned = True
+            if self.pc in quiet:
+                c = c.replace('lds<', 'ldsq<')
             if pred:
                 c = 'if (%s) { %s }' % (self.psrc(pred), c)
             lines.append(c)
             self.pc += 1
         return self.emit(lines)
+
+    def quiet_loads(self, seq):
+        """Numbers of the shared loads that need no lockstep. Between two instructions that gather the whole warp a lane can
+        be anywhere in the code that is reachable from the first one without passing another one. When such a region writes no
+        shared memory, its loads see the same bytes in every order of the lanes. Inside a basic block a load is also quiet
+        behind a lockstep load or a gathering instruction, up to the next store."""
+        code, at = [], {}
+        for rec in seq:
+            if rec[0] == 'label':
+                at[rec[1]] = len(code)
+            else:
+                code.append((rec[1], rec[2].split('.'), rec[3]))
+        n, kind, succ, leaders = len(code), [], [], set(at.values())
+        for i, (pred, q, ops) in enumerate(code):
+            k, nx = '', [i + 1] if i + 1 < n else []
+            if q[0] == 'ld' and 'shared' in q:
+                k = 'load'
+            elif (q[0] in ('st', 'atom', 'red') and 'global' not in q and 'local' not in q and 'param' not in q) or q[0] == 'cp':
+                k = 'store'
+            elif not pred and (q[:2] == ['bar', 'sync'] or q[0] in ('mma', 'ldmatrix') or (q[0] in ('shfl', 'vote') or q[:3] == ['bar', 'warp', 'sync']) and ops[-1] == '-1'):
+                k = 'sync'
+            if q[0] in ('bra', 'brx'):
+                to = self.branch_tables.get(ops[1], []) if q[0] == 'brx' else ops[:1]
+                nx = (nx if pred else []) + [at[x] for x in to if at.get(x, n) < n]
+                leaders.add(i + 1)
+            elif q[0] in ('ret', 'exit') and not pred:
+                nx = []
+            kind.append(k); succ.append(nx)
+        quiet, loud, seen = set(), set(), set()
+        for s in [0] + [i + 1 for i in range(n) if kind[i] == 'sync']:
+            region, todo, stores, loads = set(), [s] if s < n else [], False, []
+            while todo:
+                i = todo.pop()
+                if i in region:
+                    continue
+                region.add(i)
+                if kind[i] == 'load':
+                    loads.append(i)
+                stores |= kind[i] == 'store'
+                if kind[i] != 'sync':
+                    todo += succ[i]
+            seen.update(loads)
+            if stores:
+                loud.update(loads)
+        quiet, aligned = seen - loud, False
+        for i in range(n):
+            q = code[i][1]
+            if i in leaders:
+                aligned = False
+            if kind[i] == 'load':
+                if aligned:
+                    quiet.add(i)
+                elif not code[i][0] and i not in quiet:
+                    aligned = True
+            elif kind[i] == 'store' or q[0] in ('bra', 'brx', 'ret', 'exit'):
+                aligned = False
+            elif kind[i] == 'sync':
+                aligned = True
+        return quiet
 
     def decl_reg(self, st, scopes):
         m = re.match(r'^\.reg\s+\.(\w+)\s+(.*)$', st, re.S)

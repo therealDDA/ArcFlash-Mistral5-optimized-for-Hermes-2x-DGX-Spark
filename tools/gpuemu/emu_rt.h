@@ -66,6 +66,7 @@ struct Warp {
     u32 wepoch;
     u32 ngrp;
     WGrp grp[32];
+    u32 low;                                 // rest of the parked group whose instruction is being executed
 };
 namespace emu { struct Grid; }
 struct Cta {
