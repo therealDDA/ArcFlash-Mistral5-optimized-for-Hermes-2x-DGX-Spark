@@ -10,13 +10,19 @@ Kinds: text     prose from the sentence templates below, exactly N tokens, start
        piece    the same without BOS and salt, to be appended to something
        chat     a writing task with notes, about N tokens, in the chat format
        needle   about N tokens of prose in the chat format with NEEDLES at DEPTHS and a question that asks for all of them
+       code     a message of about N tokens that begins with a code word of its own and ends with the request to repeat it. "word" is the
+                number of the code word, "common": [N, seed] puts N tokens in front that other messages share, "colour": "red" adds a
+                picture of one colour and asks for its name too. The result is then {"ids", "images": [[height, width, [r, g, b]]]}
        source   the first N tokens of this repository's own text and code, for the score test
 """
 from __future__ import annotations
 
 import argparse
+import array
+import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
 import random
@@ -26,6 +32,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SALT = 64
 NEEDLES = ("AMBER-COMPASS-4129", "TITANIUM-ORCHID-8472", "COBALT-FALCON-9134", "CRIMSON-VECTOR-6219")     # the four of upstream's test
 DEPTHS = (0.05, 0.35, 0.65, 0.95)
+CODE_A = ("SILVER", "BRONZE", "VELVET", "GRANITE", "MARBLE", "COPPER", "INDIGO", "SCARLET", "WALNUT", "IVORY", "EMERALD", "TOPAZ", "OLIVE", "CANVAS", "PEPPER", "MAPLE",
+          "CEDAR", "LINEN", "SAFFRON", "PEWTER")
+CODE_B = ("HARBOR", "LANTERN", "PARROT", "WINDOW", "GARDEN", "THUNDER", "SADDLE", "MEADOW", "ANCHOR", "BUTTON", "CASTLE", "DOLPHIN", "ENGINE", "FEATHER", "GLACIER", "HAMMER",
+          "ISLAND", "KETTLE", "LADDER", "MIRROR", "NEEDLE", "ORCHARD", "PENCIL", "RIBBON")
+COLOURS = {"red": (220, 20, 20), "green": (20, 170, 40), "blue": (20, 50, 220), "yellow": (250, 220, 20), "white": (255, 255, 255), "black": (0, 0, 0)}
+PICTURE = (336, 448)        # height and width, both whole numbers of 28 pixels
 
 WHO = ("the harbour master", "a retired surveyor", "the night librarian", "our eldest cousin", "the ferry pilot", "a botanist from the coast", "the clockmaker",
        "two apprentices", "the village baker", "a patient mechanic", "the orchestra's archivist", "an engineer on leave", "the lighthouse keeper", "a travelling teacher")
@@ -45,6 +57,12 @@ TASKS = ("a detailed history of how a small harbour town built its first lightho
          "a travel account of a slow journey along a canal", "a portrait of a village orchestra through one difficult season",
          "a careful description of a clockmaker's workshop and the people who visit it", "an essay on maps, and what they leave out",
          "a story about two neighbours who share a well", "a guide to walking in the hills in every season")
+
+
+def code_word(i: int) -> str:
+    """The same number gives the same word everywhere. All of them differ in both words or in the figures."""
+    i %= len(CODE_A) * len(CODE_B)
+    return f"{CODE_A[i % len(CODE_A)]}-{CODE_B[(i // len(CODE_A) + i) % len(CODE_B)]}-{1000 + i * 7919 % 9000}"
 
 
 def rng(seed: str) -> random.Random:
@@ -77,17 +95,26 @@ class Words:
     def encode_text(self, text):
         out = []
         for w in text.split():
-            t = 1000 + int.from_bytes(hashlib.sha256(w.encode()).digest()[:4], "big") % 120000
+            t = 1000 + int.from_bytes(hashlib.sha256(w.encode()).digest()[:4], "big") % 1000000000
             self.names[t] = w
             out.append(t)
         return out
 
-    def encode_chat(self, messages, reasoning_effort="none"):
-        return [1, 3, *self.encode_text(messages[-1]["content"]), 4], []
+    def empty_thinking_block(self):
+        return [5, 6]
 
+    def encode_chat(self, messages, reasoning_effort="low"):
+        ids, images = [1, 3], []
+        for part in messages[-1]["content"] if isinstance(messages[-1]["content"], list) else [{"type": "text", "text": messages[-1]["content"]}]:
+            if part["type"] == "text":
+                ids += self.encode_text(part["text"])
+            else:                                       # "picture:red" stands for a picture
+                ids += [10] * 12
+                images.append((*PICTURE, array.array("f", [c for v in COLOURS[part["image_url"]["url"].split(":")[1]] for c in [v / 255] * (PICTURE[0] * PICTURE[1])]).tobytes()))
+        return [*ids, 4], images
 
     def decode_ids(self, ids, skip_special=False):
-        for w in (*NEEDLES, "the"):
+        for w in (*NEEDLES, *COLOURS, *map(code_word, range(len(CODE_A) * len(CODE_B)))):
             self.encode_text(w)
         return " ".join(self.names.get(i, "?") for i in ids)
 
@@ -100,7 +127,49 @@ def pieces(tok, r: random.Random, n: int) -> list[int]:
     return out[:n]
 
 
-def build(tok, want: dict) -> list[int]:
+def direct(tok, content) -> tuple[list, list]:
+    """(token ids, pictures) of a message that is answered without thinking first, as the HTTP server sends it for reasoning_effort "none"."""
+    ids, images = tok.encode_chat([{"role": "user", "content": content}], reasoning_effort="low")
+    return [*ids, *tok.empty_thinking_block()], images
+
+
+def picture(tok, colour: str) -> dict:
+    if isinstance(tok, Words):
+        url = f"picture:{colour}"
+    else:
+        from PIL import Image
+        f = io.BytesIO()
+        Image.new("RGB", PICTURE[::-1], COLOURS[colour]).save(f, "PNG")
+        url = "data:image/png;base64," + base64.b64encode(f.getvalue()).decode()
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def one_colour(h: int, w: int, raw: bytes) -> list:
+    """The pixels as the engine gets them are 3 planes of floats. These pictures have one value per plane, which is all that is kept."""
+    a = array.array("f", raw)
+    out = []
+    for c in range(3):
+        plane = a[c * h * w:(c + 1) * h * w]
+        if len(plane) != h * w or max(plane) - min(plane) > 0.01:
+            raise SystemExit("the picture of one colour did not come out of the preprocessing with one value per plane")
+        out.append(plane[0])
+    return [h, w, out]
+
+
+def code(tok, want: dict, r: random.Random) -> list[int] | dict:
+    n, colour = want["tokens"], want.get("colour")
+    fill = lambda q, k: tok.decode_ids(pieces(tok, q, k)) if not isinstance(tok, Words) else " ".join(prose(q, k).split()[:k])
+    front = fill(rng(want["common"][1]), want["common"][0]) + "\n\n" if want.get("common") else ""
+    ask = "Repeat the code word exactly and nothing else." if not colour else "First repeat the code word exactly, then name the colour of the picture in one word. Write nothing else."
+    first = f"The code word is {code_word(want['word'])} .\n\n"
+    body = fill(r, n - 28) + "\n\n" if n > 40 else ""
+    if not colour:
+        return direct(tok, front + first + body + ask)[0]
+    ids, images = direct(tok, [{"type": "text", "text": front + first + body}, picture(tok, colour), {"type": "text", "text": ask}])
+    return {"ids": ids, "images": [one_colour(*x) for x in images]}
+
+
+def build(tok, want: dict) -> list[int] | dict:
     kind, n, r = want["kind"], want["tokens"], rng(want["seed"])
     if kind == "piece":
         return pieces(tok, r, n)
@@ -111,8 +180,8 @@ def build(tok, want: dict) -> list[int]:
         # The notes are different for every seed, the task decides what the reply is like.
         task = TASKS[want.get("topic", 0) % len(TASKS)]
         notes = tok.decode_ids(pieces(tok, r, max(8, n - 80))) if not isinstance(tok, Words) else prose(r, n - 40)
-        return tok.encode_chat([{"role": "user", "content": f"Notes from the archive:\n\n{notes}\n\nUsing the mood of these notes, write {task}. "
-                                 "Write at least 2,000 words of continuous prose without headings or lists."}], reasoning_effort="none")[0]
+        return direct(tok, f"Notes from the archive:\n\n{notes}\n\nUsing the mood of these notes, write {task}. Write at least 2,000 words of continuous prose "
+                           "without headings or lists.")[0]
     if kind == "needle":
         body = pieces(tok, r, n) if not isinstance(tok, Words) else None
         parts, at = [], 0
@@ -124,8 +193,9 @@ def build(tok, want: dict) -> list[int]:
             parts.append(f"\n\nImportant: secret code number {i} is {needle} . Remember it.\n\n")
             at = cut
         parts.append(tok.decode_ids(body[at:]) if body is not None else " ".join(words[at:]))
-        return tok.encode_chat([{"role": "user", "content": "".join(parts) + "\n\nThe text above contains four secret codes. List all four, in order, "
-                                 "one per line, and nothing else."}], reasoning_effort="none")[0]
+        return direct(tok, "".join(parts) + "\n\nThe text above contains four secret codes. List all four, in order, one per line, and nothing else.")[0]
+    if kind == "code":
+        return code(tok, want, r)
     if kind == "source":
         out: list[int] = [tok.bos_id]
         for name in ("README.md", "CHANGELOG.md", "server/http_server.py", "src/rdma_mesh.cpp", "src/engine.cu"):

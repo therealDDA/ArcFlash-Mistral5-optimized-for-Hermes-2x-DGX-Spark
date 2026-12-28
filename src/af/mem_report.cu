@@ -110,6 +110,9 @@ int NemoChonkEngine::af_shadow_step(int i) {
         if (af(AF_MEM_DEBT) != 0) {
             AfMemSetup s = af_mem_setup(weights_.rt, weights_.cfg);
             s.vision = has_vision_;
+            // What this engine does, which is less than the settings ask for when the arena or the streaming was refused
+            s.vis_alias    = af_sa_on_ && (af_sa_.features() & AF_AR_VIS) != 0;
+            s.vis_streamed = weights_.vision != nullptr && weights_.vision->af_stream != nullptr;
             const AfMemItems late = af_mem_late(s);
             af_shadow_cut_ = af_mem_sum(late);
             std::printf("[af-mem] rank %d: %.2f GiB kept free for later allocations (%s)\n", tp_.rank(), static_cast<double>(af_shadow_cut_) / GiB, af_mem_text(late).c_str());

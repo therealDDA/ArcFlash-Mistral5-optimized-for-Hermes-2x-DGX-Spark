@@ -39,7 +39,7 @@ struct Options {
     int ats = 0;                     // EMU_ATS          allow kernels to touch plain host memory
     int fadd_exact = 0;              // EMU_FADD         round | exact: sums of atomicAdd(float) do not depend on the order of the adds
     int order = 0;                   // EMU_ORDER        find conflicting work on streams without an order (emu_order.cpp)
-    std::string home, cache, manifest, cxxflags;
+    std::string home, cache, manifest, cxxflags, one_by_one;
 };
 extern Options& opt;
 

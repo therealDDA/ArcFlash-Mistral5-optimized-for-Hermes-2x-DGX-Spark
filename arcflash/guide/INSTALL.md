@@ -122,8 +122,10 @@ commands. `AF_PORT` has to be the port of the other model.
 - **Before the running model is touched**, both nodes are checked: every weight file complete and on the internal NVMe disk, engine and images present, settings,
   memory plan, ssh, `sudo`. The check also covers what the way back needs. Weights are never copied, moved or deleted.
 - **Requests in flight** get 60 seconds (`--drain SECONDS`). If some are left then, the swap stops there. `--force` cuts them off. Before the stop, no
-  request may be in flight for 15 seconds (`AF_SWAP_QUIET`), because a benchmark pauses between its requests. **A request that arrives between the last
-  look and the stop is cut off**, and its client gets a connection error: neither server is told to take no more requests.
+  request may be in flight for 15 seconds (`AF_SWAP_QUIET`), because a benchmark pauses between its requests. It looks once
+  a second. A request that is shorter than that is noticed when the health reply has `prompt_tokens_total` or `generation_tokens_total`, as the one of
+  ArcFlash has. **A request that arrives between the last look and the stop is cut off**, and its client gets a connection error: neither server is told to
+  take no more requests.
 - **A benchmark on the other model** is noticed by `AF_OTHER_BUSY`, a command that ends with 0 while one runs. The swap then refuses, also with `--force`.
   Only `--ignore-busy` goes on. The command sees programs on rank 0. For a benchmark that runs on another machine it needs a sign of its own, such as a file.
 - **From the stop on**, the swap runs without the terminal. Ctrl-C or a lost connection only end the display.

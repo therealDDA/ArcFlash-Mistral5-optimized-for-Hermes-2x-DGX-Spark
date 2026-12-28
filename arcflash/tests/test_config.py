@@ -44,6 +44,26 @@ class Resolve(unittest.TestCase):
         p = self.clean(**layers)
         self.assertIn("AF_SLOTS=3 from local is overridden by 1 (cli)", p["notes"])
 
+    def test_profile_and_neutral_use_the_same_order(self):
+        """They are looked up before the preset is loaded, by code of their own."""
+        profile = {"cli": {"AF_PROFILE": "sprint"}, "env": {"AF_PROFILE": "agents"}, "local": {"AF_PROFILE": "upstream"}}
+        neutral = {"cli": {"AF_NEUTRAL": "0"}, "env": {"AF_NEUTRAL": "1"}, "local": {"AF_NEUTRAL": "0"}}
+        for drop, want, on, src in ((), "sprint", 0, "cli"), (("cli",), "agents", 1, "env"), (("cli", "env"), "upstream", 0, "local"), (("cli", "env", "local"), "turbo", 0, "default"):
+            p = self.clean(**{k: v for k, v in profile.items() if k not in drop})
+            self.assertEqual((p["profile"], p["settings"]["AF_PROFILE"]), (want, {**p["settings"]["AF_PROFILE"], "value": want, "source": src}))
+            p = self.clean(**{k: v for k, v in neutral.items() if k not in drop})
+            self.assertEqual((p["neutral"], p["neutral_source"]), (on, src))
+
+    def test_lenient(self):
+        """For stop and status: the mistake is reported, and there is a value to go on with."""
+        bad = {"AF_SLOTS": "many", "AF_STOP_WAIT": "x", "AF_AR_TRAIN": "17", "AF_PORT": "8890"}
+        self.assertEqual(plan(local=bad)["settings"]["AF_STOP_WAIT"]["value"], "x")
+        p = plan(local=bad, lenient=True)
+        self.assertEqual(len(p["errors"]), 3)
+        got = {n: str(p["settings"][n]["value"]) for n in ("AF_SLOTS", "AF_STOP_WAIT", "AF_PORT")}
+        self.assertEqual(got, {"AF_SLOTS": str(C.LAUNCH["AF_SLOTS"].default), "AF_STOP_WAIT": str(C.LAUNCH["AF_STOP_WAIT"].default), "AF_PORT": "8890"})
+        self.assertEqual(str(p["knobs"]["AF_AR_TRAIN"]["value"]), "0")
+
     def test_knobs_use_the_same_order(self):
         p = self.clean(local={"AF_AR_TRAIN": "1"})
         self.assertEqual((p["knobs"]["AF_AR_TRAIN"]["value"], p["knobs"]["AF_AR_TRAIN"]["source"]), ("1", "local"))
@@ -189,6 +209,16 @@ class Presets(unittest.TestCase):
         self.assertEqual(p["knobs"]["AF_ORDERED_UPLOAD"]["value"], "0", "a fix is off in neutral mode")
         env = dict(C.rank_env(plan(cli={"AF_PROFILE": "upstream", "AF_AR_TRAIN": "1"}), 0, LINKS))
         self.assertEqual(env["AF_AR_TRAIN"], "1", "one knob on top of neutral, for single-knob runs")
+
+    def test_neutral_works_with_every_preset(self):
+        """--neutral is the first thing to try when an answer looks wrong. A 4M pool of the preset only fits as a split one."""
+        for name in C.preset_names(PRESETS):
+            p = plan(cli={"AF_NEUTRAL": "1", "AF_PROFILE": name})
+            self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"], dict(C.rank_env(p, 0, LINKS))["NC_KV_POOL_PAGES"]), ([], "1638400", "6400"), name)
+        self.assertTrue(any("instead of 4194304 from the preset" in n for n in plan(cli={"AF_NEUTRAL": "1"})["notes"]))
+        p = plan(cli={"AF_NEUTRAL": "1", "AF_KV_SPLIT": "2", "AF_KV_SPLIT_DECODE": "0"})
+        self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"]), ([], "4194304"))
+        self.assertTrue(plan(cli={"AF_NEUTRAL": "1"}, local={"AF_POOL_TOKENS": "4194304"})["errors"], "the user's own value is not replaced")
 
     def test_preset_files_are_data(self):
         with tempfile.TemporaryDirectory() as d:

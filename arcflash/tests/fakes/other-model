@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -IS
 """The other model of the swap tests: other-model start | stop, containers on both nodes and a server on FAKE_STATE/other_port.
 
-Files in FAKE_STATE change it: other_norun (the start fails), other_busy (requests in flight, or "benchmark"), other_vision (its state in health), other_watchdog (seconds after a stop until something
+Files in FAKE_STATE change it: other_norun (the start fails), other_busy (requests in flight, or "benchmark", "short", "served"), other_vision (its state in health), other_watchdog (seconds after a stop until something
 starts it again, unless the file hold exists), worker_dies (rank 1 is gone after the stop, for so many seconds, 0 = for good)."""
 import json
 import os
@@ -43,6 +43,8 @@ def later(what, seconds):
 
 
 class H(BaseHTTPRequestHandler):
+    looks = 1
+
     def log_message(self, *a):
         pass
 
@@ -54,10 +56,15 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
-        n = read("other_busy", "0")
-        if n == "benchmark":                # requests of one second with pauses of two
-            n = int(time.time() % 3 < 1)
-        self.reply({"data": [{"id": "Other-Model-1"}]} if self.path == "/v1/models" else {"status": "ok", "vision": read("other_vision", "ok"), "live": {"connections": int(n), "waiting": 0}})
+        n, live = read("other_busy", "0"), {"waiting": 0}
+        if n == "benchmark":                # short requests with pauses: every second look sees one
+            H.looks += self.path == "/health"
+            n = H.looks % 2
+        elif n == "short":                  # requests nobody ever sees in flight, only the counter moves
+            n, live["generation_tokens_total"] = 0, int(time.time())
+        elif n == "served":                 # a counter that stands still
+            n, live["generation_tokens_total"] = 0, 4711
+        self.reply({"data": [{"id": "Other-Model-1"}]} if self.path == "/v1/models" else {"status": "ok", "vision": read("other_vision", "ok"), "live": {"connections": int(n), **live}})
 
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))

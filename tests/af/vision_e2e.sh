@@ -12,7 +12,7 @@ box() {   # slot, count, command...
     "$SLOT" "$s" "$n" podman run --rm --entrypoint "" --memory ${EMU_MEM:-4g} --memory-swap ${EMU_MEM:-4g} --shm-size 256m --oom-score-adj 500 -v "$ROOT:/src" -v arcflash-m5-ccache:/ccache -v "${E2E_VOLUME:-arcflash-e2e}:/e2e" \
         -v "$ROOT/$B/meminfo.vision:/proc/meminfo:ro" -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=6G -w /src "${E2E_IMAGE:-localhost/arcflash-m5-dev:py}" "$@"
 }
-[[ -z $BUILD ]] || box build 3 /src/tools/tinymodel/run_e2e.sh --inside build "$B"
+[[ -z $BUILD ]] || box build 3 /src/tools/tinymodel/run_e2e.sh --inside build . "$B"
 box emu 2 bash -c '
     export EMU_HOME=/src/tools/gpuemu EMU_CACHE=/e2e/jit EMU_WORKERS=4 EMU_JIT_JOBS=2; B=$1; shift
     A="--dense-hidden 5632"   # 22 tiles per rank, the narrowest FFN that takes the fused path (the arena refuses others)

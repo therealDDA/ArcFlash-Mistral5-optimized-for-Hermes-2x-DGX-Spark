@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import signal
@@ -30,6 +31,7 @@ import matrix as mx  # noqa: E402
 import metrics  # noqa: E402
 import prompts  # noqa: E402
 import report  # noqa: E402
+import sheet  # noqa: E402
 import stats  # noqa: E402
 import suites  # noqa: E402
 
@@ -41,6 +43,9 @@ AF_KNOB(AF_NOTHING, RUNTIME, SAME_BITS, 0, 0, 0, 1, "no effect")
 AF_KNOB(AF_WIDE, RUNTIME, PREFILL_NUM, 0, 0, 0, 1, "8% prefill, other tokens")
 AF_KNOB(AF_BOOT, BOOT, SAME_BITS, 0, 0, 0, 1, "decode, needs a restart")
 AF_KNOB(AF_LANES, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "decode, other tokens")
+AF_KNOB(AF_ORDERED_UPLOAD, RUNTIME, FIX, 0, 1, 0, 1, "prompts are not mixed")
+AF_KNOB(AF_PREFILL_YIELD, RUNTIME, PREFILL_NUM, 0, 0, 0, 64, "pauses")
+AF_KNOB(AF_SESSION_DISK, BOOT, SAME_BITS, 0, 0, 0, 1, "session files")
 AF_SKNOB(AF_ORDER, BOOT, "a", "text")
 """
 
@@ -64,25 +69,73 @@ class Statistics(unittest.TestCase):
             self.assertAlmostEqual(e.percent, 5.0, places=9)
             self.assertAlmostEqual(e.spread, 3 * abs(drift), places=9)
             self.assertEqual(e.verdict, "WIN")
-            self.assertEqual(stats.combine([self.block(0, 60, 0.0, drift)]).verdict, "FLAT")
+            self.assertIn(stats.combine([self.block(0, 60, 0.0, drift)]).verdict, ("FLAT", "NOISY"))
+        self.assertEqual(stats.combine([self.block(0, 60, 0.0, 0.002)]).verdict, "FLAT")
 
     def test_two_percent_need_calm_controls(self):
         self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.003)]).verdict, "WIN")
-        self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.005)]).verdict, "FLAT")
+        self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.005)]).verdict, "NOISY", "2% that cannot be told from the machine are not nothing")
         self.assertEqual(stats.combine([self.block(0, 60, 0.02, 0.008)]).verdict, "NOISY")
         self.assertEqual(stats.combine([self.block(0, 60, -0.03, 0.003)]).verdict, "LOSS")
         self.assertEqual(stats.combine([self.block(0, 60, 0.008, 0.0)]).verdict, "FLAT", "below 1%")
+        self.assertEqual(stats.combine([self.block(0, 60, 0.0, 0.007)], 0.0).verdict, "NOISY", "controls 2.1% apart could hide 2%")
+
+    def test_an_effect_inside_the_control_spread_is_never_shown(self):
+        for effect in (0.012, 0.03, 0.08):
+            b, arms, a = self.block(0, 60, effect, 0.0)
+            for spread in (effect * 0.99, effect * 1.01):
+                e = stats.combine([(b, [(t, v + spread * (t - b[0]) / (a[0] - b[0])) for t, v in arms], (a[0], a[1] + spread))], 0.0)
+                self.assertAlmostEqual(e.effect, effect, places=9)
+                self.assertEqual(e.verdict, "WIN" if spread < effect else "NOISY", (effect, spread))
+
+    def test_controls_that_agree_by_luck(self):
+        """One block looks perfect, but elsewhere in the run equal visits differ by 1%."""
+        b = [self.block(0, 60, 0.02, 0.0)]
+        self.assertEqual(stats.combine(b).verdict, "WIN")
+        self.assertEqual(stats.combine(b, 0.01).verdict, "NOISY")
+        self.assertEqual(stats.combine(b * 3, 0.01).verdict, "WIN", "three blocks see more than one")
+        self.assertAlmostEqual(stats.typical([self.block(0, 60, 0.02, 0.001)]), 0.002, places=9, msg="median of 0.3% between the controls and 0.1% between the arm visits")
 
     def test_halves_have_to_agree(self):
         b, (x, y), a = self.block(0, 60, 0.0, 0.0)
-        e = stats.combine([(b, [(x[0], x[1] + 0.06), (y[0], y[1] - 0.01)], a)])
+        split = (b, [(x[0], x[1] + 0.06), (y[0], y[1] - 0.01)], a)
+        e = stats.combine([split], 0.0)
         self.assertGreater(e.effect, 0.02)
-        self.assertEqual(e.verdict, "FLAT")
+        self.assertEqual(e.verdict, "NOISY")
+        self.assertEqual(stats.combine([split, split], 0.0).verdict, "WIN", "with several blocks their means have to agree")
+        down = (b, [(x[0], x[1] - 0.01), (y[0], y[1] - 0.01)], a)
+        self.assertEqual(stats.combine([split, split, down], 0.0).verdict, "NOISY")
+
+    def rates(self, sigma, effect, blocks, arms=10, rounds=300):
+        """Shares of the verdicts when every visit varies by sigma, as in a run with this many arms"""
+        r, n = random.Random(f"{sigma}{effect}{blocks}"), {"WIN": 0, "LOSS": 0, "FLAT": 0, "NOISY": 0}
+        g = lambda e=0.0: e + r.gauss(0, sigma)
+        for _ in range(rounds):
+            run = [[((0, g()), [(1, g(effect)), (2, g(effect))], (3, g())) for _ in range(blocks)] for _ in range(arms)]
+            noise = stats.typical([b for a in run for b in a])
+            for a in run:
+                n[stats.combine(a, noise).verdict] += 1
+        return {k: v / rounds / arms for k, v in n.items()}
+
+    def test_how_often_the_verdicts_are_wrong(self):
+        for sigma in (0.003, 0.005, 0.01, 0.02):
+            for blocks in (1, 2, 3):
+                got = self.rates(sigma, 0.0, blocks)
+                self.assertLess(got["WIN"] + got["LOSS"], 0.03, f"a knob without effect, {sigma}, {blocks} blocks: {got}")
+                got = self.rates(sigma, 0.02, blocks)
+                self.assertLess(got["FLAT"] + got["LOSS"], 0.06, f"a knob that gives 2%, {sigma}, {blocks} blocks: {got}")
+        self.assertGreater(self.rates(0.003, 0.02, 1)["WIN"], 0.97)
+        self.assertGreater(self.rates(0.003, 0.0, 1)["FLAT"], 0.97)
+        wins = [self.rates(0.01, 0.02, n)["WIN"] for n in (1, 2, 3)]
+        self.assertEqual(wins, sorted(wins), "more blocks find more")
+        self.assertGreater(wins[2], wins[0] + 0.15)
 
     def test_untouched_cases_set_the_floor(self):
         e = lambda x: stats.combine([self.block(0, 60, x, 0.0)])
         got = stats.shown({"a": e(0.03), "b": e(0.06)}, {"c": e(-0.04)})
         self.assertEqual(got, {"a": "NOT SHOWN", "b": "WIN"})
+        wild = stats.combine([self.block(0, 60, -0.04, 0.03)])
+        self.assertEqual((wild.verdict, stats.shown({"a": e(0.03)}, {"c": wild})), ("NOISY", {"a": "WIN"}), "a case that varies by itself is no evidence")
 
     def test_bad_blocks(self):
         b, arms, a = self.block(0, 60, 0.0, 0.0)
@@ -225,7 +278,7 @@ class Matrices(unittest.TestCase):
     def test_plan_counts(self):
         m = self.load(arms={"a": {"env": {"AF_FAST": 1}}, "b": {"env": {"AF_NOTHING": 1}}, "c": {"env": {"AF_BOOT": 1}}}, suites=["prefill 100", "exact 100"])
         e = ab.estimate(m, m.arms)
-        self.assertEqual((e["visits"], e["starts"]), ((3 + 3 + 1) + (1 + 1 + 2) + (3 + 1) + (1 + 2), 1 + 4))
+        self.assertEqual((e["visits"], e["starts"]), (1 + (3 + 3 + 1) + (1 + 1 + 2) + (3 + 1) + (1 + 2), 1 + 4))
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -236,12 +289,18 @@ class FakePair(ab.Pair):
     captures: list = []
     lines: dict = {}
     children: list = []
+    asked: list = []
+    gone: list = []
+    stops: list = []
     engine = "engine-1"
 
     def settings(self, profile, env):
         python = f"{self.top}/python"
-        return {"registry": f"{self.top}/knobs.def", "engine_dir": self.top, "engine_id": self.engine, "state": self.top, "ok": True, "errors": [],
-                "settings": {"AF_PYTHON": python, "AF_MODEL_DIR": self.top},
+        self.asked.append(env.get("AF_ENGINE"))
+        if env.get("AF_ENGINE") in self.gone:
+            raise ab.Give("the launcher refuses the settings: no such engine")
+        return {"registry": f"{self.top}/knobs.def", "engine_dir": self.top, "engine_id": env.get("AF_ENGINE") or self.engine, "state": self.top, "ok": True, "errors": [],
+                "settings": {"AF_PYTHON": python, "AF_MODEL_DIR": self.top, "AF_SESSION_HOST_DIR": f"{self.top}/sessions", "AF_POOL_TOKENS": "131072", "AF_CTX": "1048576"},
                 "knobs": {k: env.get(k, v.default) for k, v in af_config.load_registry(f"{self.top}/knobs.def").items()}}
 
     def boot(self, profile, env, smoke):
@@ -250,6 +309,11 @@ class FakePair(ab.Pair):
         self.boots.append((env.get("AF_PROFILE", profile), {k: v for k, v in env.items() if k in reg and k not in af_config.BENCH_KNOBS}, smoke))
         if self.boots[-1][0] == "upstream":
             env = {**env, "AF_NEUTRAL": "1"}
+        else:
+            env = {**{k: str(v.default) for k, v in reg.items()}, **env}
+        for f in ("said", "exit_code"):
+            if os.path.exists(f"{self.top}/{f}"):
+                os.unlink(f"{self.top}/{f}")
         n = len(self.boots)
         sock = f"{self.top}/r{n}"
         os.mkdir(sock)
@@ -276,24 +340,95 @@ class FakePair(ab.Pair):
         self.captures.append(name)
         return os.path.join(self.out, name)
 
+    def node(self, what, *more):
+        """env.sh with one process for both ranks and a folder for each. The real one runs in test_launcher.py"""
+        p = self.children[-1] if self.children else None
+        if what == "ended":
+            code = 139
+            with contextlib.suppress(OSError):
+                with open(f"{self.top}/exit_code") as f:
+                    code = int(f.read())
+            if p is None:
+                return ["0 unknown x", "1 unknown x"]
+            try:
+                p.wait(1)
+            except subprocess.TimeoutExpired:
+                return ["0 running 0", "1 running 0"]
+            return ["0 exited 75 (it lost the other rank, start both again)", f"1 exited {code}"]
+        if what == "kill":
+            for _ in range(200):                    # in the middle of a file, also on a busy machine: hold the engine and look
+                p.send_signal(signal.SIGSTOP)
+                if any(x.split()[4] != "0" for x in self.files("list", f"{self.top}/sessions-check")):
+                    break
+                p.send_signal(signal.SIGCONT)
+                time.sleep(0.01)
+            FakePair.kill()
+        if what == "said":
+            with contextlib.suppress(OSError):
+                with open(f"{self.top}/said") as f:
+                    return [f"0 {x}" for x in f.read().splitlines()]
+        return self.files(*more) if what == "files" else []
+
+    @staticmethod
+    def files(what, folder, nth=1, rank=None, before="inf"):
+        out = []
+        for r in (0, 1) if rank is None else (int(rank),):
+            have = [(os.path.getsize(p), os.path.getmtime(p), p) for p in glob.glob(f"{folder}/rank{r}/*/*") if os.path.isfile(p)]
+            seg, half = [x for x in have if "/seg/" in x[2]], [x for x in have if "/seg/" not in x[2]]
+            old = sorted((x for x in seg if x[1] <= float(before)), reverse=True)
+            if what == "list":
+                out.append(f"files {r} {len(seg)} {sum(x[0] for x in seg)} {len(half)}")
+            elif what == "drop":
+                for x in have:
+                    os.unlink(x[2])
+            elif len(old) < int(nth):
+                out.append(f"{what} {r} none")
+            else:
+                size, _, p = old[int(nth) - 1]
+                with open(p, "r+b") as f:
+                    if what == "cut":
+                        f.truncate(size // 2)
+                    else:
+                        f.seek(size // 2)
+                        f.write(b"x" * 64)
+                out.append(f"{what} {r} {os.path.basename(p)} {size}")
+        return out
+
+    def stop(self):
+        t0, p = time.time(), self.children.pop()
+        p.terminate()
+        code = p.wait(30)
+        said = [x[2:] for x in self.node("said") if "stopping" in x]
+        self.stops.append(code)
+        return 0, ["stop 2026-01-01", f"rank0 ended {code} after {time.time() - t0:.0f} s", *(f"rank0 {x}" for x in said), f"rank1 ended {code} after 1 s", "both 2 s"]
+
     def sampler(self):
         pair = self
 
         class S(metrics.Sampler):
+            cooling = False
+
+            def hottest(self):
+                self.cooling = True
+                try:
+                    return super().hottest()
+                finally:
+                    self.cooling = False
+
             def between(self, t0, t1):
-                if t1 - t0 >= 9.9 and time.time() - t1 < 1:      # hottest()
+                if self.cooling:                    # one call of this is one visit, however long that takes on a busy machine
                     return []
                 pair.lines["n"] = pair.lines.get("n", 0) + 1
                 line = pair.lines.get(pair.lines["n"], "{} 8388608 61 2400 97 81 0x0 1")
-                return [metrics.parse(line.format(r), t0) for r in (0, 1)]
+                return [metrics.parse(line.format(r), t) for r in (0, 1) for t in (t0, t1)]
         return S(None)
 
     def guard_lines(self):
         return 0
 
 
-class Runs(unittest.TestCase):
-    """Whole runs: ab.py, real prompts, a real socket, an engine process that can crash."""
+class Bench(unittest.TestCase):
+    """Whole runs: ab.py, real prompts, a real socket, an engine process that can crash. test_checks.py uses it too."""
     SUITES = ["prefill 4096 16384", "decode c1 c4", "exact 100 2048 repeat turns", "needle 4096", "score 3000"]
 
     def setUp(self):
@@ -301,6 +436,7 @@ class Runs(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.addCleanup(FakePair.kill)
         FakePair.top, FakePair.boots, FakePair.captures, FakePair.lines, FakePair.engine = self.dir, [], [], {}, "engine-1"
+        FakePair.asked, FakePair.gone, FakePair.stops = [], [], []
         write(f"{self.dir}/knobs.def", KNOBS)
         write(f"{self.dir}/python", f'#!/bin/sh\nexec "{sys.executable}" "$@" --tokenizer words\n')
         os.chmod(f"{self.dir}/python", 0o755)
@@ -340,9 +476,25 @@ class Runs(unittest.TestCase):
     def order(res, kind=None):
         return [r["arm"] for _, r in sorted(res.visits.items()) if kind in (None, r["kind"])]
 
+    def ab(self, *args, expect=0):
+        """Another command of ab.py on the results"""
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+            code = ab.main(list(args), pair_class=FakePair)
+        self.assertEqual(code, expect, text.getvalue())
+        return text.getvalue()
+
+    def solo(self, *args, expect=0):
+        self.out = f"{self.dir}/out"
+        self.text = self.ab("solo", *args, "--cool", "60:0", "--out", self.out, expect=expect)
+
+
+class Runs(Bench):
     def test_order_switching_and_decisions(self):
         res = self.go(arms={**self.ARMS, **self.BOOT})
         self.assertEqual(self.order(res, "speed"), ["base", "fast", "fast", "base", "nothing", "nothing", "base", "base", "boot", "boot", "base"])
+        self.assertEqual([(i, r["arm"]) for i, r in sorted(res.visits.items()) if r["kind"] == "settle"], [(1, "base")], "the first round of the start that is shared is not counted")
+        self.assertNotIn(1, [i for b in res.state["blocks"] for i in (b["before"], *b["arms"], b["after"])])
         self.assertEqual(sorted(self.order(res, "check")), ["base"] * 4 + ["boot", "fast", "nothing"])
         self.assertEqual([b[1] for b in FakePair.boots], [{}, {}, {"AF_BOOT": "1"}, {"AF_BOOT": "1"}, {}], "one start for all runtime arms, a restart for every other visit")
         self.assertEqual([b[2] for b in FakePair.boots], [True, False, False, False, False], "one smoke test")
@@ -360,7 +512,7 @@ class Runs(unittest.TestCase):
 
     def test_blocks_alternate(self):
         res = self.go("--blocks", "2", "--suites", "prefill 4096")
-        self.assertEqual(self.order(res), "base fast fast base nothing nothing base nothing nothing base fast fast base".split())
+        self.assertEqual(self.order(res, "speed"), "base fast fast base nothing nothing base nothing nothing base fast fast base".split())
         self.assertEqual(res.effects("fast")[("prefill/4096", "tok_s")][2].blocks, 2)
 
     def test_slow_drift_is_removed_and_fast_drift_is_admitted(self):
@@ -374,7 +526,30 @@ class Runs(unittest.TestCase):
         self.sim(drift=0.04)
         res = self.go("--suites", "prefill 4096x3")
         self.assertEqual({res.decision(a)[0] for a in self.ARMS}, {"OPEN"}, self.text)
-        self.assertIn("the controls differ too much", self.text)
+        self.assertIn("this run cannot tell, add a block", self.text)
+
+    def test_first_round_of_an_engine_is_slow(self):
+        """As on the real machine. It must not become a control, or every arm behind it looks faster."""
+        self.sim(cold={"tokens": 38000, "by": -0.2}, effects={})
+        res = self.go("--suites", "prefill 4096 16384")
+        a, b, e = res.effects("fast")[("prefill/16384", "tok_s")]
+        self.assertAlmostEqual(a, b, delta=0.01 * a, msg=self.text)
+        self.assertEqual({res.decision(x)[0] for x in self.ARMS}, {"NO GAIN"}, self.text)
+        first = res.visits[1]
+        self.assertEqual(first["kind"], "settle")
+        self.assertLess(first["runs"][-1]["metrics"]["tok_s"], 0.95 * a, "the test shows nothing if the first round is as fast as the others")
+
+    def test_faster_here_and_perhaps_slower_there(self):
+        arms = {"mixed": {"env": {"AF_FAST": 1}, "touches": ["prefill/*", "decode/*"]}}
+        self.sim(effects={"AF_FAST": {"prefill": 0.05, "decode1": -0.03}})
+        res = self.go("--suites", "prefill 4096", "decode c1", "exact 100", arms=arms)
+        self.assertEqual(res.decision("mixed")[0], "MIXED", self.text)
+        last = res.visits[res.state["blocks"][0]["after"]]  # the same run, but the second control is 3% slower
+        next(x for x in last["runs"] if x["case"] == "decode/c1")["metrics"]["tok_s"] *= 0.97
+        last.pop("_medians", None)
+        what, why = res.decision("mixed")
+        self.assertEqual(what, "OPEN", why)
+        self.assertRegex(why, r"prefill/4096 \+5.0%, but perhaps worse, add a block: decode/c1 -\d")
 
     def test_drift_in_cases_the_arm_cannot_touch(self):
         self.sim(effects={"AF_FAST": {"prefill": 0.03, "decode1": -0.05}})
@@ -436,14 +611,16 @@ class Runs(unittest.TestCase):
 
     def test_sheet_has_a_row_per_knob(self):
         self.go(arms={**self.ARMS, "wide": {"env": {"AF_WIDE": 1}, "touches": ["prefill/*"]}})
-        text = io.StringIO()
-        with contextlib.redirect_stdout(text):
-            self.assertEqual(ab.main(["sheet", self.out]), 0)
-        rows = text.getvalue().split("\n\n")
-        self.assertEqual(len(rows), 4)
-        for want in (r"knob: +AF_WIDE=1\n", r"class: +PREFILL_NUM\n", r"speed: +prefill/4096 \+8.0%", r"quality: +tokens 0 of 4 equal, score/3000 \+0.00000, needle/4096 4/4\n", r"result: +KEEP"):
-            self.assertRegex(rows[2], want)
-        self.assertRegex(rows[1], r"(?s)class: +SAME_BITS\n.*speed: +nothing shown.*tokens 4 of 4 equal.*result: +NO GAIN")
+        rows = sheet.rows(sheet.Folders([self.out]), [])
+        self.assertEqual([(r["knob"], r["advice"]) for r in rows], [("AF_WIDE=1", "YOUR DECISION"), ("AF_FAST=1", "TURN ON"), ("AF_NOTHING=1", "LEAVE OFF")])
+        self.assertEqual((rows[0]["answers"], rows[0]["speed"][0]), ("yes, last digits while reading (PREFILL_NUM)", "reading 4K +8.0%, 16K +8.0%"))
+        self.assertEqual(rows[0]["quality"], [("ok", "same tokens in 0 of 4 replies, other ones are allowed here"), ("ok", "likelihood of a text unchanged"), ("ok", "hidden codes found: 4 of 4 in 4K")])
+        self.assertEqual((rows[2]["answers"], rows[2]["quality"][0], rows[2]["memory"]), ("no (SAME_BITS)", ("ok", "same tokens in 4 of 4 replies"), "8.0 and 8.0 GiB"))
+        self.assertRegex(rows[2]["speed"][0], r"^no change above \d.\d%: reading 4K, 16K$")
+        text = self.ab("sheet", self.out)
+        self.assertTrue(text.startswith("FAKE ENGINE. These numbers are made up"), text)
+        self.assertLessEqual(max(map(len, text.splitlines())), 220)
+        self.assertIn("1 your decision, 1 turn on, 1 leave off", text)
 
     def test_runtime_arm_on_top_of_one_that_needs_a_start(self):
         """Switching alone would measure the second knob without the first."""
@@ -471,7 +648,8 @@ class Runs(unittest.TestCase):
         self.assertEqual(res.exact("fast")["stable"], 0, self.text)
         self.assertEqual(res.decision("fast")[0], "OPEN", self.text)
         self.assertRegex(res.decision("fast")[1], r"prefill/4096 \+\d.*only 0 of 4 replies could be compared")
-        self.assertIn("(4 not comparable)", report.sheet([res]))
+        row = next(r for r in sheet.rows(sheet.Folders([self.out]), []) if r["knob"] == "AF_FAST=1")
+        self.assertEqual((row["quality"][0], row["advice"]), (("open", "same tokens in 0 of 0 replies (4 not comparable)"), "MEASURE AGAIN"))
 
     def test_one_crash_is_repeated_two_end_the_arm(self):
         self.sim(crash={"knob": "AF_FAST", "times": 1, "tokens": 300})
@@ -496,10 +674,12 @@ class Runs(unittest.TestCase):
         self.sim(crash={"knob": "base", "times": 1, "tokens": 200})
         res = self.go("--suites", "prefill 4096", "decode c1", "exact 100")
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
+        self.assertIn("rank 0 ended with code 75 (it lost the other rank, start both again), rank 1 ended with code 139", self.text)
         shutil.rmtree(self.out)
         self.sim(hang={"knob": "AF_NOTHING", "times": 1, "tokens": 700})
         res = self.go("--suites", "prefill 4096", "decode c1", "exact 100")
         self.assertIn("EngineStuck: no complete reply after 15 s", [r for r in res.visits.values() if "failed" in r][0]["failed"])
+        self.assertIn("rank 0 still runs, rank 1 still runs", self.text)
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "KEEP", "nothing": "NO GAIN"}, self.text)
 
     def test_control_that_always_crashes_ends_the_run(self):
@@ -531,12 +711,12 @@ class Runs(unittest.TestCase):
         self.assertEqual((res.state["failed"], res.state["blocks"]), ({}, []), "no knob is blamed")
 
     def test_disturbed_visits_are_repeated(self):
-        FakePair.lines = {2: "{} 8388608 88 2400 97 81 0x20 1", 4: "{} 8388608 61 2400 97 81 0x0 2", 6: "{} 8388608 61 2100 97 81 0x0 1"}
+        FakePair.lines = {3: "{} 8388608 88 2400 97 81 0x20 1", 5: "{} 8388608 61 2400 97 81 0x0 2", 7: "{} 8388608 61 2100 97 81 0x0 1"}
         res = self.go("--suites", "prefill 4096")
         text = "\n".join(x for r in res.visits.values() for x in r["disturbed"])
         for want in ("held back (software thermal)", "2 compute processes", "ran at 2100 MHz, in the control at 2400"):
             self.assertIn(want, text)
-        self.assertEqual(len(self.order(res)), 7 + 3)
+        self.assertEqual(len(self.order(res, "speed")), 7 + 3)
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "OPEN", "nothing": "NO GAIN"}, self.text)
         self.assertIn("Its tokens were not compared here: exact", res.decision("fast")[1])
         self.assertNotIn("NOTE", self.text)
@@ -547,6 +727,8 @@ class Runs(unittest.TestCase):
         self.assertIn("somebody else used it", self.text)
         self.assertIn("NOTE, disturbed in every attempt", self.text)
         self.assertEqual(self.order(res).count("fast"), 6, "two visits with two repeats each")
+        self.assertEqual({res.decision(a)[0] for a in self.ARMS}, {"OPEN"}, "numbers of a disturbed run decide nothing")
+        self.assertRegex(res.decision("fast")[1], r"^disturbed in every attempt, the engine read .* Measured all the same: prefill/4096 \+5.0%$")
 
     def test_stored_prefix_in_a_cold_test(self):
         self.sim(sticky=True)
@@ -572,11 +754,18 @@ class Runs(unittest.TestCase):
         self.swap(ab.Runner, "block", block)
         self.go("--suites", "prefill 4096", "exact 100", arms={**self.ARMS, **self.BOOT}, expect=130)
         before = {k: v["t0"] for k, v in report.Result(self.out).visits.items()}
-        FakePair.engine = "engine-2"
+        FakePair.engine = "engine-2"                    # a newer build. The run goes on with its own
+        FakePair.gone = ["engine-1"]
         self.go("--resume", self.out, expect=1)
-        self.assertIn("the run was started with engine engine-1, now engine-2 is selected", self.text)
-        FakePair.engine = "engine-1"
+        self.assertIn("no such engine", self.text)
+        FakePair.gone = []
+        for more in (("--arms", "fast"), ("--set", "AF_ENGINE=engine-2"), ("--suites", "quick"), ("--blocks", "2"), ("--restarts",)):
+            self.go("--resume", self.out, *more, expect=2)
+            self.assertIn("--resume goes on with the options of the first start", self.text)
+        del FakePair.asked[:]
         res = self.go("--resume", self.out)
+        self.assertEqual(set(FakePair.asked), {"engine-1"})
+        self.assertIn("engine engine-1", self.text)
         self.assertEqual([b["arm"] for b in res.state["blocks"]], ["fast", "nothing", "boot"])
         self.assertEqual({k: res.visits[k]["t0"] for k in before}, before, "old records are kept")
         self.assertEqual(self.order(res, "check").count("fast"), 1, "checks are not repeated")
@@ -641,14 +830,6 @@ class Runs(unittest.TestCase):
         self.assertEqual(by["decode/c2@6000"]["cached_tokens"], 2 * 4096)
         self.assertEqual(res.decision("nothing")[0], "NO GAIN", self.text)
 
-    def solo(self, *args, expect=0):
-        self.out = f"{self.dir}/out"
-        text = io.StringIO()
-        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
-            code = ab.main(["solo", *args, "--cool", "60:0", "--out", self.out], pair_class=FakePair)
-        self.text = text.getvalue()
-        self.assertEqual(code, expect, self.text)
-
     def test_solo(self):
         self.solo("turbo", "--suites", "long 20000", "decode c4", "mixed 20000", "--set", "AF_FAST=1")
         self.assertEqual(FakePair.boots, [("turbo", {"AF_FAST": "1"}, True)])
@@ -706,7 +887,7 @@ class ThroughTheLauncher(unittest.TestCase):
         self.lab = lab.Lab()
         self.addCleanup(self.lab.close)
         shutil.rmtree(self.lab.engine)
-        knobs = KNOBS + 'AF_KNOB(AF_LOG_KNOBS, BOOT, FIX, 0, 1, 0, 1, "print knobs")\nAF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "set by the launcher")\n'
+        knobs = KNOBS + 'AF_SKNOB(AF_SESSION_DIR, BOOT, "", "folder")\nAF_KNOB(AF_LOG_KNOBS, BOOT, FIX, 0, 1, 0, 1, "print knobs")\nAF_KNOB(AF_OP_RING, BOOT, SAME_BITS, 0, 0, 0, 1, "set by the launcher")\n'
         self.lab.engine = lab.make_dist(os.path.join(self.lab.repo, "arcflash/dist"), knobs=knobs)
         write(f"{self.lab.repo}/include/af_knobs.def", knobs)
         for r in (0, 1):
@@ -723,7 +904,7 @@ class ThroughTheLauncher(unittest.TestCase):
                 with open(x) as f:
                     self.text += f.read()[-3000:]
         self.assertEqual(p.returncode, expect, self.text)
-        got = sorted(glob.glob(f"{self.lab.repo}/arcflash/results/*/run.json"))
+        got = sorted(glob.glob(f"{self.lab.repo}/arcflash/results/*/state.json"))
         return report.Result(os.path.dirname(got[-1])) if got else None
 
     def matrix(self, arms, **d):
@@ -731,7 +912,7 @@ class ThroughTheLauncher(unittest.TestCase):
         return f"{self.lab.dir}/m.json"
 
     def test_run(self):
-        self.sim(crash={"knob": "AF_BOOT", "times": 1, "tokens": 400})
+        self.sim(crash={"knob": "AF_BOOT", "times": 1, "tokens": 400, "code": 75})
         m = self.matrix({"fast": {"env": {"AF_FAST": 1}, "touches": ["prefill/*"]}, "boot": {"env": {"AF_BOOT": 1}, "touches": ["decode/*"], "suites": ["prefill 16384", "decode c4"]}})
         self.ab("plan", m)
         self.assertIn("about", self.text)
@@ -740,6 +921,7 @@ class ThroughTheLauncher(unittest.TestCase):
         self.assertEqual(res.decision("fast")[0], "KEEP", self.text)
         self.assertRegex(self.text, r"visit \d+ \(boot\) was lost: EngineDown")
         lost = next(r for r in res.visits.values() if "failed" in r)
+        self.assertIn("rank 0 ended with code 75 (it lost the other rank, start both again), rank 1 still runs", lost["failed"])
         self.assertTrue(os.path.exists(f"{res.folder}/{lost['capture']}/summary.txt"), os.listdir(res.folder))
         rec = next(r for r in res.visits.values() if r["arm"] == "fast")
         self.assertEqual((rec["settings"]["AF_HOST"], rec["settings"]["AF_WATCHDOG"], rec["knobs"]["AF_FAST"]), ("127.0.0.1", "0", "1"))
@@ -753,6 +935,28 @@ class ThroughTheLauncher(unittest.TestCase):
         self.assertEqual({n for n, a in self.lab.runs() if "AF_BOOT=1" in a}, {0, 1})
         self.ab("report", res.folder, "--all")
         self.assertIn("ttft_ms", self.text)
+
+    def test_stop_check(self):
+        """The stop check with the real commands on both nodes: stop, exit codes, kill, damage, removal."""
+        folder = [f"{self.lab.state}/node{r}/home/.cache/arcflash-m5/sessions-check" for r in (0, 1)]
+        self.sim(disk={"write": 0.3})
+        self.ab("stop", "sprint", "--fill", "60000")
+        self.assertIn("PASSED: both ranks stopped by themselves", self.text)
+        self.assertRegex(self.text, r"stop with a full pool  \d+ s in all, rank 0 \d+ s with code 0, rank 1 \d+ s with code 0")
+        self.assertRegex(self.text, r"damaged by us          rank 0 rank0/seg/\S+ cut in half, rank 1 rank1/seg/\S+ 64 bytes changed")
+        self.assertIn("rank 0 [session] a stored prefix could not be read (damaged)", self.text)
+        self.assertEqual([f for d in folder for _, _, x in os.walk(d) for f in x], [])
+        self.assertTrue(all(os.path.isdir(d) for d in folder))
+        env = lambda *a: subprocess.run(["bash", f"{self.lab.repo}/arcflash/bench/env.sh", *a], env=self.lab.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        write(f"{self.lab.state}/node0/home/precious.afs", "x")
+        self.assertIn("refused 0", env("files", "drop", f"{self.lab.state}/node0/home"))
+        self.assertTrue(os.path.exists(f"{self.lab.state}/node0/home/precious.afs"), "only a folder with the name of the check")
+        self.assertEqual(env("ended").splitlines(), ["0 unknown x", "1 unknown x"])
+        for label, ends in ((None, 0), ("engine-1", 137)):          # a container that only has the same name is left alone
+            for r in (0, 1):
+                self.lab.container(r, "arcflash-m5", label=label)
+            self.assertEqual(env("kill").count("arcflash-m5 is not ours"), 0 if label else 2)
+            self.assertEqual([self.lab.containers(r)["arcflash-m5"]["State"]["ExitCode"] for r in (0, 1)], [ends, ends], label)
 
     def test_presets_and_interruption(self):
         self.sim()

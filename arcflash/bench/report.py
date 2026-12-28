@@ -24,12 +24,45 @@ def mid(rec) -> float:
 
 
 def medians(rec: dict) -> dict:
-    """{(case, metric): median over the repetitions}"""
-    out: dict = {}
-    for r in rec["runs"]:
-        for k, v in r["metrics"].items():
-            out.setdefault((r["case"], k), []).append(v)
-    return {k: stats.median(v) for k, v in out.items()}
+    """{(case, metric): median over the repetitions}, kept in the record because every table asks for it many times"""
+    if "_medians" not in rec:
+        out: dict = {}
+        for r in rec["runs"]:
+            for k, v in r["metrics"].items():
+                out.setdefault((r["case"], k), []).append(v)
+        rec["_medians"] = {k: stats.median(v) for k, v in out.items()}
+    return rec["_medians"]
+
+
+def talk(r: dict) -> str:
+    """One entry of crosstalk or paused in words."""
+    if "skipped" in r:
+        return f"not run, the engine said: {r['skipped']}"
+    if "shift" in r:
+        same = "the same reply" if r["differs_at"] is None else f"another reply from token {r['differs_at']} on (not proven either way)"
+        return (f"read with pauses {r['shift']:+.6f} nats per token over {r['rows']} tokens (undisturbed {r['mean_nll']:.4f}), largest {r['worst']:.3f}, top token differs in "
+                f"{100 * r['top_changed']:.2f}%, {same}. Short requests answered meanwhile: {r['during'][0]} and {r['during'][1]} of {r['of']}")
+    if "unread" not in r:
+        return f"{r['right']} of {r['asked']} prompts get their own code word when sent alone"
+    out = [f"{r['right']} of {r['asked']} replies have their own code word"]
+    if r["wrong"]:
+        out.append(f"{len(r['wrong'])} WRONG, prompts were mixed")
+    if r["other"]:
+        out.append(f"{len(r['other'])} of the right ones have other tokens than alone (not proven either way)")
+    if r["unread"]:
+        out.append(f"{r['unread']} not judged, wrong alone too")
+    if r.get("stored"):
+        out.append(f"{r['stored']} show nothing, their prompt was stored and not read again")
+    if r["left"]:
+        out.append(f"{r['left']} clients left halfway")
+    return ", ".join(out)
+
+
+def mixed(r: dict) -> str:
+    w = r["wrong"][0]
+    who = f"the word of request {w['whose']}" if w["whose"] else f"{w['got']!r}"
+    return (f"{r['case']}: PROMPTS MIXED, {len(r['wrong'])} of {r.get('asked', 2 * r.get('of', 0))} replies have a wrong code word. The first: burst {w['burst']}, request {w['request']} "
+            f"({w['tokens']} tokens) should say {w['want']} and has {who}")
 
 
 class Result:
@@ -42,7 +75,7 @@ class Result:
                 self.state = json.load(f)
         except (OSError, ValueError) as e:
             raise ReportError(f"{folder} holds no result: {e}") from None
-        self.visits = {}
+        self.visits, self._scores = {}, {}
         for p in sorted(glob.glob(os.path.join(folder, "visit-*.json"))):
             with open(p, encoding="utf-8") as f:
                 r = json.load(f)
@@ -56,8 +89,10 @@ class Result:
         return mine, [r for r in good if r["arm"] == BASE and mine and r["group"] == mine[-1]["group"]]
 
     def scores(self, run: dict) -> dict:
-        with open(os.path.join(self.folder, run["file"]), encoding="utf-8") as f:
-            return json.load(f)
+        if run["file"] not in self._scores:
+            with open(os.path.join(self.folder, run["file"]), encoding="utf-8") as f:
+                self._scores[run["file"]] = json.load(f)
+        return self._scores[run["file"]]
 
     def exact(self, arm: str) -> dict | None:
         """{"equal": n, "stable": n, "unstable": [...], "different": [(case, first differing token)]}"""
@@ -119,8 +154,39 @@ class Result:
                 out.append((run["case"], 100 * run["first_choice"] / run["rows"], 100 * k / n, max(AGREE_LIMIT, 300 * (p * (1 - p) * (1 / n + 1 / run["rows"])) ** 0.5)))
         return out
 
+    def talks(self, arm: str) -> list:
+        """[(entry of crosstalk or paused, those of its controls)]"""
+        mine, control = self.checks_of(arm)
+        return [(run, [r for c in control for r in c["runs"] if r["case"] == run["case"]]) for run in (mine[-1]["runs"] if mine else []) if run["suite"] in ("crosstalk", "paused")]
+
+    def unclear(self, arm: str) -> str:
+        """Why crosstalk or paused ran and shows nothing."""
+        for run, _ in self.talks(arm):
+            if run["case"].startswith("crosstalk/alone") and "skipped" not in run and 2 * run["right"] < run["asked"]:
+                return f"crosstalk shows nothing, only {run['right']} of {run['asked']} prompts{' with a picture' if run['case'].endswith('+image') else ''} get their own code word even when sent alone"
+            if 2 * (n := run.get("unread", 0) + run.get("stored", 0)) > run.get("asked", 0):
+                return f"{run['case']} shows nothing, {n} of {run['asked']} replies cannot be judged"
+            if "during" in run and not all(run["during"]) and any("paused" in suites.QUALITY_OF.get(c.split("=")[0], ()) for c in self.run["arms"][arm]["changes"]):
+                return f"{run['case']} shows nothing, no short request was answered while the prompt was being read"
+        return ""
+
+    @staticmethod
+    def pause_limit(control: list) -> float:
+        """Nats per token that pauses may cost in paused: twice what they cost the control, where that is more than the limit of score"""
+        return max([SCORE_LIMIT, *(2 * abs(r["shift"]) for r in control if "shift" in r)])
+
+    def cured(self, arm: str) -> str:
+        """The defect of the control that this arm does not have."""
+        bad = [r for _, ref in self.talks(arm) for r in ref if r.get("wrong")]
+        return f". The control mixes prompts, this arm does not: {len(bad[0]['wrong'])} of {bad[0].get('asked', 2 * bad[0].get('of', 0))} replies in {bad[0]['case']}" if bad else ""
+
     def check_failure(self, arm: str) -> str:
         same = self.run["arms"][arm]["same_bits"]
+        for run, ref in self.talks(arm):
+            if run.get("wrong"):
+                return mixed(run) + (". The control does it too" if any(r.get("wrong") for r in ref) else "")
+            if "skipped" in run and any("skipped" not in r for r in ref):
+                return f"{run['case']}: refused, but not by the control: {run['skipped']}"
         x = self.exact(arm)
         if same and x and x["different"]:
             case, at = x["different"][0]
@@ -134,16 +200,133 @@ class Result:
         for case, mine, control, limit in self.agree(arm):
             if mine < control - limit:
                 return f"{case}: {mine:.2f}% of the reply is the first choice of the prefill path, the control has {control:.2f}%, allowed are {limit:.1f} points less"
+        for run, ref in self.talks(arm):
+            if "shift" in run and abs(run["shift"]) > (limit := self.pause_limit(ref)):
+                return f"{run['case']}: read with pauses the text got {run['shift']:+.5f} nats per token {'less' if run['shift'] > 0 else 'more'} likely than undisturbed, allowed is {limit:.3g}"
         return ""
 
+    # ---- strict: bit by bit ----
+    @staticmethod
+    def crowded(case: str) -> bool:
+        """Requests that run together. Which of them share a step depends on when they arrive, so equal settings do not have to give equal bits. Other tokens
+        there say nothing about a knob, and the same tokens prove nothing."""
+        return case == "exact/eight" or "@" in case or case.startswith("crosstalk/") and not case.startswith("crosstalk/alone")
+
+    def change(self, x: dict, y: dict) -> str:
+        """The first number of a case that differs between two records, or nothing"""
+        if x["suite"] == "score":
+            a, b = self.scores(x), self.scores(y)
+            for key, what in (("nll", "likelihood"), ("top", "first choice")):
+                if d := [i for i, (p, q) in enumerate(zip(a[key], b[key])) if p != q]:
+                    return f"{x['case']}: the {what} of token {d[0] + 1} is {a[key][d[0]]!r} instead of {b[key][d[0]]!r}, {len(d)} of {len(a[key])} differ"
+            return ""
+        for i, (p, q) in enumerate(zip(x["tokens"], y["tokens"])):
+            if p != q:
+                return f"{x['case']}{f', reply {i + 1}' if len(x['tokens']) > 1 else ''}: other tokens from number {stats.first_difference(p, q)} on"
+        return ""
+
+    def against(self, group: str, visit: int) -> dict:
+        """{"same": [cases], "changed": ["what"], "crowded": {case: (replies with the tokens of the control, replies)}, "rounded": [scores with too few digits]}"""
+        control = {r["case"]: r for r in self.visits[self.state["strict"]["controls"][group][0]]["runs"]}
+        out: dict = {"same": [], "changed": [], "crowded": {}, "rounded": []}
+        for x in self.visits[visit]["runs"]:
+            a = control[x["case"]]
+            if x.get("wrong"):
+                out["changed"].append(mixed(x))
+            elif ("skipped" in x) != ("skipped" in a):
+                out["changed"].append(f"{x['case']}: " + (f"refused, but not with the knob off: {x['skipped']}" if "skipped" in x else f"runs, but not with the knob off: {a['skipped']}"))
+            elif "skipped" in x:
+                continue
+            elif self.crowded(x["case"]):
+                out["crowded"][x["case"]] = (sum(p == q for p, q in zip(x["tokens"], a["tokens"])), len(x["tokens"])) if "tokens" in x else (0, 0)
+            elif why := self.change(x, a):
+                out["changed"].append(why)
+            else:
+                out["rounded" if x["suite"] == "score" and x.get("digits", 6) < 9 else "same"].append(x["case"])
+        return out
+
+    def off_off(self, group: str) -> str:
+        """Why the two controls of a group do not agree, or nothing"""
+        ids = self.state["strict"]["controls"].get(group, [])
+        return next(iter(self.against(group, ids[0])["changed"] + self.against(group, ids[1])["changed"]), "") if len(ids) > 1 else ""
+
+    def unsteady(self, v: dict) -> str:
+        """What the control gave differently when it ran again beside this visit, or nothing"""
+        return next(iter(self.against(v["group"], v["again"])["changed"]), "") if v.get("again") else ""
+
+    def bits(self, v: dict) -> tuple[str, str]:
+        """(same, changed or broken, the first difference) of one visit of a strict run"""
+        if v["visit"] is None:
+            return "broken", f"the engine was lost twice: {v['lost']}"
+        rec = self.visits[v["visit"]]
+        if bad := rec["problems"] + rec["disturbed"]:
+            return "broken", bad[0]
+        changed = self.against(v["group"], v["visit"])["changed"]
+        return ("changed", changed[0]) if changed else ("same", "")
+
+    def proof(self, arm: str) -> tuple[str, str]:
+        """(PROVEN, DIFFERENT or NOT COMPARED, reason)"""
+        no, d, s = "NOT COMPARED", self.run["arms"][arm], self.state.get("strict")
+        if d.get("missing"):
+            return no, f"this engine has no {', '.join(d['missing'])}"
+        if s and (why := s["stop"] or self.off_off(d["group"])):
+            return no, f"the control does not repeat itself, {why}"
+        mine = sorted((v for v in s["visits"] if arm in v["arms"]), key=lambda v: len(v["arms"])) if s else []
+        if not mine:
+            return no, "not run yet"
+        v = mine[0]
+        more = [x for x in v["arms"] if x != arm]
+        what, why = self.bits(v)
+        if what == "changed" and (other := next(filter(None, map(self.unsteady, mine)), "")):
+            return no, f"the control gave other bits too when it ran again, {other}"
+        if what != "same" and more:
+            return no, f"one start together with {', '.join(more)} was not taken apart yet: {why}"
+        if what == "broken":
+            return no, why
+        if what == "changed":
+            return "DIFFERENT", why
+        small = lambda x: min((u for u in s["visits"] if x in u["arms"]), key=lambda u: len(u["arms"]))
+        for u in mine[1:]:
+            if self.bits(u)[0] != "same" and all(self.bits(small(x))[0] == "same" for x in u["arms"]):
+                return "DIFFERENT", f"only together with {', '.join(x for x in u['arms'] if x != arm)}: {self.bits(u)[1]}"
+        got = self.against(v["group"], v["visit"])
+        acts = lambda cases: [c for c in cases if suites.matches(c, d["touches"])]
+        if not acts(got["same"]):
+            if left := acts(got["rounded"]):
+                return no, f"it acts in {', '.join(left)}, where the engine prints rounded numbers"
+            if left := acts(got["crowded"]):
+                k, n = (sum(got["crowded"][c][i] for c in left) for i in (0, 1))
+                return no, f"it acts only where requests run together, and there not even equal settings have to give equal bits. {k} of {n} replies had the control's tokens, no prompts were mixed"
+            return no, "no case ran in which it acts"
+        return "PROVEN", (f"{len(got['same'])} case{'s' * (len(got['same']) != 1)} equal" + (f", in one start with {', '.join(more)}" if more else "") +
+                          (f". Rounded numbers in {', '.join(got['rounded'])}" if got["rounded"] else ""))
+
     # ---- speed ----
+    def blocks_of(self, arms) -> list:
+        """[(control before, arm visits, control after)] as records"""
+        return [(self.visits[b["before"]], [self.visits[i] for i in b["arms"]], self.visits[b["after"]]) for b in self.state["blocks"] if b["arm"] in arms and b["before"]]
+
+    @staticmethod
+    def points(use: list, case: str, metric: str, better: str) -> list | None:
+        """The blocks as numbers for stats.combine. None when a visit has no value for it"""
+        def pt(r):
+            v = medians(r).get((case, metric), 0)
+            return (mid(r), stats.log_better(v, better)) if v > 0 else None
+        out = [(pt(x), [pt(r) for r in rs], pt(y)) for x, rs, y in use]
+        return None if any(p is None for x, rs, y in out for p in (x, *rs, y)) else out
+
+    def noise(self, arm: str, case: str, metric: str, better: str) -> float:
+        """How much two visits with equal settings differ in this run. Visits after a restart vary more, so the two kinds are kept apart."""
+        kind = self.run["arms"][arm]["runtime"]
+        every = [p for b in self.blocks_of([a for a, d in self.run["arms"].items() if d["runtime"] == kind]) if (p := self.points([b], case, metric, better))]
+        return stats.typical([b for p in every for b in p])
+
     def effects(self, arm: str, every=False) -> dict:
         """{(case, metric): (control value, arm value, Effect)}"""
-        blocks = [b for b in self.state["blocks"] if b["arm"] == arm and b["before"]]
+        use = self.blocks_of([arm])
         out = {}
-        if not blocks:
+        if not use:
             return out
-        use = [(self.visits[b["before"]], [self.visits[i] for i in b["arms"]], self.visits[b["after"]]) for b in blocks]
         names = medians(use[0][0])
         for (case, metric) in names:
             suite = case.split("/")[0]
@@ -151,10 +334,9 @@ class Result:
             if better is None:
                 continue
             get = lambda r: medians(r)[(case, metric)]
-            if any(not get(r) > 0 for b in use for r in (b[0], *b[1], b[2])):
+            if (points := self.points(use, case, metric, better)) is None:
                 continue
-            pt = lambda r: (mid(r), stats.log_better(get(r), better))
-            e = stats.combine([(pt(x), [pt(r) for r in rs], pt(y)) for x, rs, y in use])
+            e = stats.combine(points, self.noise(arm, case, metric, better))
             c = [get(r) for b in use for r in (b[0], b[2])]
             m = [get(r) for b in use for r in b[1]]
             out[(case, metric)] = (sum(c) / len(c), sum(m) / len(m), e)
@@ -181,9 +363,15 @@ class Result:
             out.append((a, b))
         return out
 
+    def disturbances(self, arm: str) -> list:
+        """What disturbed a visit of its blocks in every attempt"""
+        return sorted({n for x, rs, y in self.blocks_of([arm]) for r in (x, *rs, y) for n in r["disturbed"]})
+
     def decision(self, arm: str) -> tuple[str, str]:
         """(word, reason). KEEP, NO GAIN, HURTS, MIXED, OPEN, PASSED or FAILED. An ablation turns parts off, there the first three are
         DROP, NO EFFECT and NEEDED and speak about the part. An arm that must not change anything is SAME or MOVED."""
+        if self.run.get("strict"):
+            return self.proof(arm)
         word, why = self.judge(arm)
         return ABLATION.get(word, word) if self.run.get("ablation") else word, why
 
@@ -195,11 +383,14 @@ class Result:
         mine = [b for b in self.state["blocks"] if b["arm"] == arm]
         if not mine:
             return "OPEN", "not measured yet"
+        why = self.unclear(arm)
         if not mine[0]["before"]:
-            return "PASSED", "only checks were asked for"
+            return ("OPEN", why) if why else ("PASSED", "only checks were asked for" + self.cured(arm))
         eff, ver = self.effects(arm), self.verdicts(arm)
         say = lambda v: [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {eff[(c, m)][2].percent:+.1f}%" for (c, m), x in ver.items() if x == v]
-        win, loss, noisy = say("WIN"), say("LOSS"), say("NOISY")
+        win, loss = say("WIN"), say("LOSS")
+        unclear = [(k, eff[k][2]) for k, x in ver.items() if x == "NOISY"]
+        noisy = [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {e.percent:+.1f}% where only more than {e.limit_percent:.1f}% counts" for (c, m), e in unclear]
         if "memory" in self.run["arms"][arm]["touches"] and (mem := self.memory(arm)):
             d = [b - a for a, b in mem]
             text = f"free memory {d[0]:+.2f} / {d[1]:+.2f} GiB"
@@ -207,6 +398,8 @@ class Result:
                 win.append(text)
             elif min(d) <= -MEMORY_STEP:
                 loss.append(text)
+        if notes := self.disturbances(arm):
+            return "OPEN", f"disturbed in every attempt, {notes[0]}" + (f". Measured all the same: {', '.join(win + loss)}" if win or loss else "")
         if win and loss:
             return "MIXED", "better: " + ", ".join(win) + "; worse: " + ", ".join(loss)
         if loss:
@@ -214,18 +407,23 @@ class Result:
         if win and (left := self.run["arms"][arm].get("untested")):
             return "OPEN", f"{', '.join(win)}. " + ("Its tokens were not compared here: exact" if self.run["arms"][arm]["same_bits"] else
                                                     f"It can change tokens and its quality was not tested here: {', '.join(left)}")
+        if win and why:
+            return "OPEN", f"{', '.join(win)}, but {why}"
+        if win and (worse := [t for t, (_, e) in zip(noisy, unclear) if e.effect < -stats.MIN_EFFECT]):
+            return "OPEN", f"{', '.join(win)}, but perhaps worse, add a block: {', '.join(worse)}"
         x = self.exact(arm)
         few = bool(self.run["arms"][arm]["same_bits"] and x and x["stable"] < len(x["unstable"]))
         text = f"only {x['stable']} of {x['stable'] + len(x['unstable'])} replies could be compared, because the control does not repeat itself" if few else ""
         if win:
             return ("OPEN", f"{', '.join(win)}, but {text}") if few else ("KEEP", ", ".join(win))
         if noisy:
-            return "OPEN", "the controls differ too much, add a block: " + ", ".join(noisy)
+            return "OPEN", "this run cannot tell, add a block: " + ", ".join(noisy)
         if not self.run["arms"][arm]["touches"]:
             moved = say("moved, not touched")
             return ("MOVED", "no speed should differ: " + ", ".join(moved)) if moved else ("OPEN", "no speed differs, but " + text) if few else ("SAME", "no speed differs")
         moved = say("NOT SHOWN")
-        return "NO GAIN", "cases it cannot change moved as much: " + ", ".join(moved) if moved else "nothing above 1% and twice the difference between the controls"
+        limit = max((eff[k][2].limit_percent for k, x in ver.items() if x == "FLAT"), default=0)
+        return "NO GAIN", "cases it cannot change moved as much: " + ", ".join(moved) if moved else f"no change above {limit:.1f}%, the smallest that this run can show"
 
 
 def fmt(v: float) -> str:
@@ -237,28 +435,54 @@ def grid(rows: list) -> str:
     return "\n".join("  " + "  ".join(str(c).ljust(w[i]) if i in (0, len(w) - 1) else str(c).rjust(w[i]) for i, c in enumerate(r)).rstrip() for r in rows)
 
 
+def strict_table(res: Result) -> str:
+    run, s = res.run, res.state.get("strict") or {"controls": {}, "stop": ""}
+    out = [f"{run['matrix']}  preset {run['profile']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}",
+           "No speed. PROVEN: every likelihood that was read and every token id that was written is the same as with the knob off, for one request at a time.",
+           "This holds for the cases that ran. While writing only the token ids are compared: a last digit that changes no token is not seen there.", ""]
+    pairs = [(k, res.off_off(k)) for k, ids in s["controls"].items() if len(ids) > 1]
+    if not pairs:
+        out.append("off against off: not run yet")
+    for k, why in pairs:
+        second = res.against(k, s["controls"][k][1])
+        base = next((d["base_env"] for d in run["arms"].values() if d["group"] == k), {})
+        out.append(f"off against off{''.join(f' {n}={v}' for n, v in base.items())}: " + (f"DIFFERENT, {why}" if why else f"equal in {len(second['same'] + second['rounded'])} cases" + (
+            f". Requests that run together: {sum(k for k, _ in second['crowded'].values())} of {sum(n for _, n in second['crowded'].values())} replies the same" if second["crowded"] else "")))
+    decided = {a: res.decision(a) for a in run["arms"]}
+    out += ["", *(f"  {a:<{max(map(len, run['arms']))}}  {w:<12}  {' '.join(f'{k}={v}' for k, v in run['arms'][a]['env'].items())}\n"
+                  f"  {'':<{max(map(len, run['arms']))}}  {'':<12}  {why}" for a, (w, why) in decided.items()), ""]
+    words = [w for w, _ in decided.values()]
+    out.append(", ".join(f"{words.count(w)} {w}" for w in ("PROVEN", "DIFFERENT", "NOT COMPARED")) + f" of {len(words)} arms")
+    out += [f"left out: {names}: {why}" for names, why in run.get("leaves_out", {}).items()]
+    return "\n".join(out)
+
+
 def table(res: Result, every=False) -> str:
+    if res.run.get("strict"):
+        return strict_table(res)
     run = res.run
     good = [r for r in res.visits.values() if r["arm"] == BASE and r["kind"] == "speed" and "failed" not in r and not r["problems"]]
     out = [f"{run['matrix']}  preset {run['profile']}{''.join(f' {k}={v}' for k, v in run['env'].items())}  engine {run['engine']}  {run['started']}"]
     if run.get("control_changes"):
         out.append("on in the control too, can change tokens: " + ", ".join(run["control_changes"]))
     decided = {a: res.decision(a) for a in run["arms"]}
+    if bad := [x for r in res.visits.values() if r["arm"] == BASE and r["kind"] == "check" for x in r["runs"] if x.get("wrong")]:
+        out.append(f"THE CONTROL MIXES PROMPTS. {mixed(bad[0])}")
     out.append("")
     out.append(grid([["arm", "result", "why"], *([a, *decided[a]] for a in run["arms"])]))
     for arm, d in run["arms"].items():
         eff, ver = res.effects(arm, every), res.verdicts(arm)
-        x, nd, sc, ag, mem = res.exact(arm), res.needles(arm), res.score(arm), res.agree(arm), res.memory(arm) if eff else None
-        if not (eff or x or nd or sc or ag):
+        x, nd, sc, ag, tk, mem = res.exact(arm), res.needles(arm), res.score(arm), res.agree(arm), res.talks(arm), res.memory(arm) if eff else None
+        if not (eff or x or nd or sc or ag or tk):
             continue
         out += ["", f"{arm}: {' '.join(f'{k}={v}' for k, v in d['env'].items())}{'' if not d['base_env'] else ', control with ' + ' '.join(f'{k}={v}' for k, v in d['base_env'].items())}"
                     f"  ({'one start' if d['runtime'] else 'restarts'})"]
         if d.get("changes"):
             out.append("  can change tokens: " + ", ".join(d["changes"]))
         if eff:
-            rows = [["case", "metric", "control", "arm", "change", "controls differ", "verdict"]]
+            rows = [["case", "metric", "control", "arm", "change", "controls differ", "counts above", "verdict"]]
             for (c, m), (a, b, e) in eff.items():
-                rows.append([c, m, fmt(a), fmt(b), f"{e.percent:+.1f}%", f"{e.spread_percent:.1f}%", ver.get((c, m), "")])
+                rows.append([c, m, fmt(a), fmt(b), f"{e.percent:+.1f}%", f"{e.spread_percent:.1f}%", f"{e.limit_percent:.1f}%", ver.get((c, m), "")])
             out.append(grid(rows))
         if x:
             t = f"  exact: {x['equal']} of {x['stable']} compared cases have the control's tokens"
@@ -271,10 +495,10 @@ def table(res: Result, every=False) -> str:
         out += [f"  {s['case']}: {s['mean']:+.6f} nats per token over {s['tokens']} tokens (control {s['control']:.4f}, its own noise {s['noise']:.6f}), largest {s['worst']:.3f}, "
                 f"top token differs in {100 * s['top_changed']:.2f}%" for s in sc]
         out += [f"  {c}: {a:.2f}% of the reply is the first choice of the prefill path, control {b:.2f}%" for c, a, b, _ in ag]
+        out += [f"  {r['case']}: {talk(r)}" + "".join(f"\n    control: {talk(q)}" for q in ref[:1]) for r, ref in tk]
         if mem:
             out.append("  lowest free memory: " + ", ".join(f"rank {i} {a:.2f} -> {b:.2f} GiB" for i, (a, b) in enumerate(mem)))
-        notes = sorted({n for b in res.state["blocks"] if b["arm"] == arm and b["before"] for i in (b["before"], *b["arms"], b["after"]) for n in res.visits[i]["disturbed"]})
-        out += [f"  NOTE, disturbed in every attempt: {n}" for n in notes]
+        out += [f"  NOTE, disturbed in every attempt: {n}" for n in res.disturbances(arm)]
         if any(r.get("smoke_failed") for r in res.visits.values() if r["arm"] == arm):
             out.append("  NOTE: the smoke test of the launcher failed")
     if len(good) > 1:
@@ -292,25 +516,6 @@ def table(res: Result, every=False) -> str:
     return "\n".join(out)
 
 
-def sheet(results: list) -> str:
-    """One row per arm: what somebody needs to decide on one knob. Speed holds the cases with a verdict, quality every check that ran."""
-    rows = [["knob", "class", "speed", "quality", "lowest free memory", "result"]]
-    for res in results:
-        for arm, d in res.run["arms"].items():
-            eff, ver, x = res.effects(arm), res.verdicts(arm), res.exact(arm)
-            speed = [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {eff[(c, m)][2].percent:+.1f}%" for (c, m), v in ver.items() if v in ("WIN", "LOSS")]
-            good = [f"tokens {x['equal']} of {x['stable']} equal" + (f" ({len(x['unstable'])} not comparable)" if x["unstable"] else "")] if x else []
-            good += [f"{s['case']} {s['mean']:+.5f}" for s in res.score(arm)] + [f"{c} {a:.1f}% ({b:.1f}%)" for c, a, b, _ in res.agree(arm)]
-            good += [f"{c} {f}/{of}" for c, f, _, of in res.needles(arm)] + [f"{s} NOT TESTED" for s in d.get("untested", [])]
-            kinds = [k for k in d.get("classes", []) if k != "SAME_BITS"] or (["SAME_BITS"] if d["same_bits"] else ["launch setting that can change tokens"])
-            mem = res.memory(arm) if eff else None
-            rows.append([" ".join(f"{k}={v}" for k, v in d["env"].items()) + (f" (with {' '.join(f'{k}={v}' for k, v in d['base_env'].items())})" if d["base_env"] else ""),
-                         "+".join(kinds), ", ".join(speed) or ("nothing shown" if eff else "not measured"), ", ".join(good) or "not tested",
-                         "" if mem is None else " / ".join(f"{b:.1f}" for _, b in mem) + " GiB", ": ".join(res.decision(arm))])
-    return "\n\n".join("\n".join(f"{h + ':':<20} {v}" for h, v in zip(rows[0], r) if v) for r in rows[1:]) + (
-        "\n\nscore: nats per token against the control, positive is worse. agree: replies that are the first choice of the prefill path, control in brackets")
-
-
 def show(res: Result, every=False) -> str:
     return table(res, every) if res.run["arms"] else solo(res)
 
@@ -325,6 +530,8 @@ def solo(res: Result) -> str:
         if len(rows) > 1:
             out.append(grid(rows))
         out += [f"  {r['case']}: {r['found']} of {r['of']} codes" for r in rec["runs"] if "found" in r]
+        out += [f"  {r['case']}: {talk(r)}" for r in rec["runs"] if r["suite"] in ("crosstalk", "paused")]
+        out += [f"  FAIL  {mixed(r)}" for r in rec["runs"] if r.get("wrong")]
         out += [f"  FAIL  {x}" for x in rec["problems"]] + [f"  NOTE  {x}" for x in rec["disturbed"]]
         out += [f"  free memory rank {k[-1]}, lowest of each quarter of the time: {', '.join(f'{x:.2f}' for x in v)} GiB" for k, v in (rec.get("memory") or {}).items()]
         if "failed" in rec:

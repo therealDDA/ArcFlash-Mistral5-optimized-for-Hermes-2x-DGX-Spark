@@ -182,7 +182,7 @@ class Lab:
                 "ARCFLASH_SYSFS": f"{node}/sys", "ARCFLASH_MEMINFO": f"{node}/meminfo", "ARCFLASH_ZONEINFO": "/dev/null", "ARCFLASH_DEV": f"{node}/dev",
                 "ARCFLASH_POLL": "0.2", "ARCFLASH_MEM_WAIT": "1", "ARCFLASH_HTTP_WAIT": "10", "LC_ALL": "C.UTF-8", "TMPDIR": self.dir, **extra}
 
-    def run(self, script, *args, env=None, timeout=90):
+    def run(self, script, *args, env=None, timeout=300):
         p = subprocess.run(["bash", os.path.join(self.repo, script), *args], env=self.env(**(env or {})), cwd=self.dir, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
         self.out = p.stdout

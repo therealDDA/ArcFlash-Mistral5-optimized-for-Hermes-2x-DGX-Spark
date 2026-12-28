@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What arcflash/swap.sh asks the shared port, and the record of the last swap. Talks only to the addresses it is given.
 
-  af_swap.py look URL HEALTH_URL                   key=value lines: up (0 or 1), models, busy (a number or unknown), health
+  af_swap.py look URL HEALTH_URL                   key=value lines: up (0 or 1), models, busy (a number or unknown), served, health
   af_swap.py ready URL HEALTH_URL MODEL SECONDS    0 once health, /v1/models and one short request work, else 1 and the last reason
   af_swap.py put FILE key=value...                 changes the record in one step
   af_swap.py get FILE key                          prints one value of it
@@ -45,6 +45,13 @@ def busy(h: dict) -> int | None:
     return None
 
 
+def served(h: dict) -> str:
+    """Tokens the server has read and written since its start: they show a request that came and went between two looks. Empty when it does not say."""
+    live = h.get("live")
+    n = [int(d[k]) for d in (h, live if isinstance(live, dict) else {}) for k in ("prompt_tokens_total", "generation_tokens_total") if isinstance(d.get(k), (int, float))]
+    return str(sum(n)) if n else ""
+
+
 def models(url: str) -> list[str]:
     return [m["id"] for m in call(url + "/v1/models")["data"]]
 
@@ -61,7 +68,7 @@ def look(url: str, health: str):
         pass
     n = busy(h)
     ok = h.get("status") == "ok"
-    print(f"up={int(ok and bool(names))}\nmodels={' '.join(names)}\nbusy={'unknown' if n is None else n}\nhealth={' '.join(str(h.get('status', 'no status')).split())[:200]}")
+    print(f"up={int(ok and bool(names))}\nmodels={' '.join(names)}\nbusy={'unknown' if n is None else n}\nserved={served(h)}\nhealth={' '.join(str(h.get('status', 'no status')).split())[:200]}")
 
 
 def reason(url: str, health: str, model: str) -> str:

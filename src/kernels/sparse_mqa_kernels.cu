@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "af_dsa_wide8.cuh"
 #include "af_knobs.h"
+#include "af_strict_sums.cuh"
 
 #include <cmath>
 #include <cuda_bf16.h>
@@ -6450,6 +6451,7 @@ void launch_dsa_indexer_score_topk(
 
     select_topk_radix_kernel<<<T, 256, 0, stream>>>(
         score_scratch, max_seq_len, topk_indices, T, start_pos, topk);
+    if (af_strict()) af_strict_topk_dense(score_scratch, max_seq_len, topk_indices, T, start_pos, topk, stream); // [AF:AF_STRICT_SUMS] [/AF]
 }
 
 void launch_dsa_indexer_score_topk_prefill(
@@ -6535,6 +6537,7 @@ void launch_dsa_indexer_score_topk_prefill(
                 dsa_prefill_dense_radix_reg_kernel<48><<<tb, 256, 0, stream>>>(
                     dense_scores, dense_stride, topk_sub, tb, sp, topk);
             }
+            if (af_strict()) af_strict_topk_dense(dense_scores, dense_stride, topk_sub, tb, sp, topk, stream); // [AF:AF_STRICT_SUMS] [/AF]
             continue;
         }
 
@@ -6651,6 +6654,10 @@ void launch_dsa_indexer_score_topk_prefill(
                     topk_sub, sp, topk, fast_limit, page_table);
             }
         }
+        if (af_strict()) { // [AF:AF_STRICT_SUMS]
+            af_strict_topk_cands({g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, DSA_CAND_CAP},
+                                 q_sub, w_sub, idx_k_cache, page_table, dsa_n_heads, topk_sub, tb, sp, topk, stream);
+        } // [/AF]
     }
 }
 
@@ -6944,6 +6951,10 @@ void launch_dsa_indexer_score_topk_lanes(
         dim3 topk_grid(batch.max_rows, batch.num_lanes);
         select_topk_radix_lanes_kernel<<<topk_grid, 256, 0, stream>>>(
             score_scratch, score_stride, topk_indices, batch, topk);
+        for (int l = 0; l < batch.num_lanes && af_strict(); ++l) { // [AF:AF_STRICT_SUMS]
+            af_strict_topk_dense(score_scratch + static_cast<int64_t>(batch.row0[l]) * score_stride, score_stride,
+                                 topk_indices + static_cast<int64_t>(batch.row0[l]) * topk, batch.rows[l], batch.start_pos[l], topk, stream);
+        } // [/AF]
     } else {
         for (int l = 0; l < batch.num_lanes; ++l) {
             int mv = batch.start_pos[l] + batch.rows[l];
@@ -7090,6 +7101,7 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         dsa_decode_finish_boundary_kernel<<<rgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
             g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
+        if (af_strict()) af_strict_topk_lanes(score_scratch, d_batch, num_lanes, max_rows, topk_indices, topk, stream); // [AF:AF_STRICT_SUMS] [/AF]
         return;
     }
 
@@ -7118,6 +7130,7 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             dsa_decode_finish_boundary_kernel<<<rgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
                 g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
+            if (af_strict()) af_strict_topk_lanes(score_scratch, d_batch, num_lanes, max_rows, topk_indices, topk, stream); // [AF:AF_STRICT_SUMS] [/AF]
             return;
         }
     } else {
@@ -7127,6 +7140,7 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     dim3 topk_grid(max_rows, num_lanes);
     select_topk_radix_lanes_dev_kernel<<<topk_grid, 256, 0, stream>>>(
         score_scratch, topk_indices, d_batch, topk);
+    if (af_strict()) af_strict_topk_lanes(score_scratch, d_batch, num_lanes, max_rows, topk_indices, topk, stream); // [AF:AF_STRICT_SUMS] [/AF]
 }
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(

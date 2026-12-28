@@ -17,6 +17,8 @@ constexpr int      AF_ARENA_PAUSE_ROWS = 2048;         // the same window with A
 constexpr uint64_t AF_ARENA_ALIGN      = 1ULL << 20;
 constexpr uint64_t AF_ARENA_GUARD      = 64ULL << 10;  // AF_SCRATCH_CANARY: guard bytes behind every buffer
 constexpr int      AF_ARENA_ITERS      = 3000;
+// The chunk sizes the phase table covers. With any other MAX_BATCH the engine keeps upstream's buffers, and so must the memory plan.
+constexpr bool     af_arena_rows_ok(int max_batch) { return max_batch >= 2048 && max_batch <= 32768 && max_batch % 256 == 0; }
 
 enum AfArenaFeature : uint32_t { AF_AR_BASE = 0, AF_AR_KVS = 1, AF_AR_EARLY = 2, AF_AR_SEQ = 4, AF_AR_VIS = 8, AF_AR_PAUSE = 16, AF_AR_ALL = 31 };
 enum AfArenaFlag : uint32_t { AF_AR_PLAIN = 0, AF_AR_PERSIST = 1, AF_AR_EXT = 2, AF_AR_EXCL = 4, AF_AR_SEQFULL = 8, AF_AR_PAUSED = 16 };
@@ -124,7 +126,9 @@ public:
     // ---- debug modes, after plan() + bind() or track() + analyse() ----
     // Registered bytes that no phase needs any more when `ph` starts: poison them. Overlap with a live buffer is left out.
     std::vector<AfRange> dead_ranges(AfPhase ph) const;
+    std::vector<AfRange> idle_ranges(AfPhase ph) const; // the part of dead_ranges() outside every buffer (and guard) in use during `ph`
     std::vector<AfRange> guards(AfPhase ph) const;      // guard bytes behind the buffers in use during `ph`
+    bool boundary(AfPhase ph) const { return prob_.stages[static_cast<size_t>(stage_of(ph))].boundary; }  // other commands run here
     bool follows(AfPhase from, AfPhase to) const;       // may `to` come directly after `from`?
 
     // Problem for the static table with the registered sizes.

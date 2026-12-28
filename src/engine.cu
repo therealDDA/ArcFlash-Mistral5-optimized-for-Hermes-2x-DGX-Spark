@@ -9,6 +9,7 @@
 #include "nc_prefill_chunk.h"
 #include "nc_weights.h"
 #include "af_multi_decide.cuh"
+#include "af_strict_sums.cuh"
 #include "af_multi_decide.h"
 #include "af_pf_quantum.h"
 #include "af_tap.h"
@@ -331,6 +332,7 @@ void SequenceState::free_all() {
 
 NemoChonkEngine::~NemoChonkEngine() {
     af_disk_.reset(); // [AF:SESSION_DISK] its threads use the streams, the pool and the listening socket [/AF]
+    af_strict_report(tp_.rank()); // [AF:AF_STRICT_SUMS] [/AF]
     if (tp_.active() && tp_.is_master()) {
         PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH] the workers hang up as soon as they have read this
         TpCmdHeader hdr{};
@@ -1268,6 +1270,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         // [AF:AF_FITQ_WS_LAZY] the two streams that run FITQ2 kernels get their sets before the shadows are sized and before any graph capture
         if (af(AF_FITQ_WS_LAZY) != 0) for (cudaStream_t s : {main_stream_, moe_stream_}) bind_fitq_workspace(s);
         // [/AF]
+        if (af_strict()) for (cudaStream_t s : {main_stream_, moe_stream_}) af_strict_prepare(s, weights_.cfg.moe_latent_dim); // [AF:AF_STRICT_SUMS] [/AF]
     }
 
     auto register_and_pack_lt = [&](LinearWeight& W, int fam_bit) -> size_t {
@@ -1978,15 +1981,17 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
         // 2. Partition T_long into causal-balanced contiguous <=512-row segments (1/TP DSA compute/rank).
         const bool use_u16 = (start_pos + T <= 65535);
-        // [AF:DSA_AG_PACK] [AF:DSA_AG_STREAM] positions of 65535 and more: send them as 16 + b bits (512-row rounds, which pack
-        // implies), and gather every round behind the scoring of the next one instead of all rounds after the last one
+        // [AF:DSA_AG_PACK] [AF:DSA_AG_STREAM] positions of 65535 and more: send them as 16 + b bits (pack, which implies
+        // stream), and gather every round behind the scoring of the next one instead of all rounds after the last one. The rounds keep
+        // the 256 rows of the 32-bit format: the scorer lists the positions in an order that depends on the rows per call, and the
+        // attention sums in that order.
         const bool af_pack   = !use_u16 && tp_.world() == 2 && af(AF_DSA_AG_PACK) != 0 && af_dsa_high_bits(int64_t(start_pos) + T) >= 0;
         const bool af_stream = !use_u16 && tp_.world() == 2 && (af_pack || af(AF_DSA_AG_STREAM) != 0);
         // [/AF]
         std::vector<int> seg_offs, seg_lens;
         std::vector<DsaSpRound> sp_rounds;
         if (tp_.world() == 2) {
-            build_dsa_sp_plan_tp2(T_long, tp_.rank(), use_u16 || af_pack, seg_offs, seg_lens, sp_rounds); // [AF:DSA_AG_PACK]
+            build_dsa_sp_plan_tp2(T_long, tp_.rank(), use_u16, seg_offs, seg_lens, sp_rounds);
         } else {
             build_dsa_sp_plan(T_long, tp_.rank(), use_u16, seg_offs, seg_lens, sp_rounds);
         }
@@ -3340,7 +3345,7 @@ void NemoChonkEngine::forward_trunk_range(
         // aliases moe_inter. The mixer expands weights in w_dequant [0, 82.5 MiB), routed_down goes above that.
         constexpr size_t af_early_wdq = 96ULL << 20;
         const bool af_moe_early =
-            af(AF_MOE_EARLY) != 0 && overlap_prefill_rdma && is_fitq2_moe && tp_.world() == 2 && T >= 2048 &&
+            af(AF_MOE_EARLY) != 0 && af_arena_allows(AF_AR_EARLY) && overlap_prefill_rdma && is_fitq2_moe && tp_.world() == 2 && T >= 2048 &&
             blk.spec.mixer == MixerType::GDP && !use_seq_prefill && !record_spec_snapshots &&
             blk.moe.experts.is_fitq2 && scratch_.w_dequant_bytes > af_early_wdq &&
             (blk.moe.routed_down_proj.mode == WeightQuantMode::BF16 || blk.moe.routed_down_proj.mode == WeightQuantMode::FITQ2) &&
@@ -5723,9 +5728,11 @@ void NemoChonkEngine::forward_trunk_range(
                 const bool lazy_wide_dense =
                     env_tp2_wide_lazy && is_fitq2_tp2_p2b && fuse_wide_dense && use_a8_dense_gdp;
 
-                NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, stripe0_ready_ev_, 0));
                 // [AF:AR_TRAIN]
                 const bool af_train_a = af_plan_a.n >= 2 && fuse_wide_dense && split_rows > 16 && rem_rows > 16;
+                if (!af_train_a) // [/AF]
+                NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, stripe0_ready_ev_, 0));
+                // [AF:AR_TRAIN]
                 for (int s = 0; af_train_a && s < af_plan_a.n; ++s) {
                     const int    r0  = af_plan_a.row_begin(s);
                     const size_t o_d = static_cast<size_t>(r0) * cfg.dim;
@@ -12676,6 +12683,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             sess.req.on_done(sess.stats);
         }
         active[s].reset();
+        af_strict_report(0); // [AF:AF_STRICT_SUMS] [/AF]
         int cnt = 0;
         for (int i = 0; i < num_slots; ++i) if (active[i]) cnt++;
         active_sessions_.store(cnt, std::memory_order_relaxed);
@@ -13536,6 +13544,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (cnt_decoding > 0) {
                     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                     double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vq0).count();
+                    q_ms = af_strict_ms(q_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
                     adm_credit_ms -= q_ms;
                 }
                 ran_adm_quantum = true;
@@ -13799,6 +13808,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (cnt_decoding > 0) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                 double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pq0).count();
+                q_ms = af_strict_ms(q_ms, use_pf_cur_v2 ? v2_pred_ms : step_blocks * pf_cursor.ema_block_ms); // [AF:AF_STRICT_SUMS] as predicted [/AF]
                 adm_credit_ms -= q_ms;
                 if (use_pf_cur_v2) {
                     double* cls_r_upd = slice_is_small ? pf_cls_r_small : pf_cls_r;
@@ -14033,7 +14043,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 auto t1 = std::chrono::steady_clock::now();
                 if (cnt_decoding > 0) {
-                    adm_credit_ms -= std::chrono::duration<double, std::milli>(t1 - t_pk0).count();
+                    adm_credit_ms -= af_strict_ms(std::chrono::duration<double, std::milli>(t1 - t_pk0).count(), 40.0); // [AF:AF_STRICT_SUMS] [/AF]
                 }
                 for (int l = 0; l < B_pf; ++l) {
                     int s = packed_slots[l];
@@ -14065,7 +14075,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 af_worked = true;
                 if (cnt_decoding > 0) {
                     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                    adm_credit_ms -= std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    adm_credit_ms -= af_strict_ms(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), 40.0); // [AF:AF_STRICT_SUMS]
                 }
             }
         }
@@ -14092,7 +14102,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 for (int s = 0; s < num_slots; ++s) {
                     if (!active[s] || active[s]->prefill_done || active[s]->vision_pending) continue;
                     const int rem = static_cast<int>(active[s]->req.prompt_ids.size()) - active[s]->prefill_pos;
-                    all.push_back({s, rem, std::chrono::duration<double>(now - active[s]->t_prefill_start).count()});
+                    all.push_back({s, rem, af_strict_ms(std::chrono::duration<double>(now - active[s]->t_prefill_start).count(), 0.0)}); // [AF:AF_STRICT_SUMS]
                     const int pages = !paged_kv_enabled_ ? 0
                         : pages_for_tokens(static_cast<int64_t>(active[s]->prefill_pos) + std::min(rem, KV_PAGE_TOKENS) + 2, kv_pool_.page_tokens())
                           - static_cast<int>(kv_pool_.slot_pages[s].size());
@@ -14132,6 +14142,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }();
             const bool use_balanced_pf = !use_cursor_now && env_prefill_balanced &&
                 (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
+            const bool af_balanced = !use_cursor_now && tp_.world() == 2 && remaining > chunk_sz && af(AF_BALANCED_CHUNKS) != 0; // [AF:BALANCED_CHUNKS] [/AF]
             if (use_balanced_pf && remaining > chunk_sz) {
                 int n_chunks = (remaining + chunk_sz - 1) / chunk_sz;
                 int target_end = pos + (remaining + n_chunks - 1) / n_chunks;
@@ -14142,8 +14153,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (aligned_end > prompt_len) aligned_end = prompt_len;
                 cur_len = std::max(1, aligned_end - pos);
-            } else if (!use_cursor_now && tp_.world() == 2 && remaining > chunk_sz && af(AF_BALANCED_CHUNKS) != 0) { // [AF:BALANCED_CHUNKS]
-                cur_len = af_balanced_chunk_len(pos, prompt_len, chunk_sz, sess.forced_ckpt_pos, KV_PAGE_TOKENS); // [/AF]
+            } else if (af_balanced) { // [AF:BALANCED_CHUNKS] only up to the next place where a checkpoint is cut
+                const int stop = af_first_stop(pos, prompt_len, {sess.forced_ckpt_pos, sess.af_turn_pos, sess.af_stable_stop});
+                cur_len = af_balanced_chunk_len(pos, prompt_len, chunk_sz, stop, KV_PAGE_TOKENS); // [/AF]
             } else if (use_cursor_now && use_pf_cur_v2 && env_pf_cur_lookahead &&
                        remaining > env_prefill_cursor_min_len) {
                 // Round 28 Bet 1: 3-Point Cliff-Robust Whole-Remainder Lookahead 256-Aligned Chunk Selector
@@ -14300,7 +14312,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (af(AF_TURN_CKPT) && paged_kv_enabled_ && cur_len > 0) {
                 if (pos < sess.af_stable_stop) af_target = sess.af_stable_stop;
                 int len = std::min(cur_len, af_target - pos);
-                if (!used_lookahead_plan && !use_balanced_pf && !use_pf_cur_v2) {
+                if (!used_lookahead_plan && !use_balanced_pf && !use_pf_cur_v2 && !af_balanced) {
                     len = next_prefill_chunk_len(pos, af_target, chunk_sz, sess.af_turn_pos);
                 } else if (pos < sess.af_turn_pos && pos + len > sess.af_turn_pos) {
                     len = sess.af_turn_pos - pos;
@@ -14383,6 +14395,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                 double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pq0).count();
+                q_ms = af_strict_ms(q_ms, use_pf_cur_v2 ? v2_pred_ms : step_blocks * init_blk_ms); // [AF:AF_STRICT_SUMS] as predicted [/AF]
                 adm_credit_ms -= q_ms;
                 if (use_pf_cur_v2) {
                     double* cls_r_upd = start_small_cursor ? pf_cls_r_small : pf_cls_r;
@@ -16467,6 +16480,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         auto t_prof_end = std::chrono::steady_clock::now();
         {
             double dec_ms = std::chrono::duration<double, std::milli>(t_prof_end - t_prof_0).count();
+            dec_ms = af_strict_ms(dec_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
             af_dec_ema_ms = af_pf_step_ema(af_dec_ema_ms, dec_ms); // [AF:AF_PF_CURSOR_TP2]
             if (env_adm_credit_pct >= 100) {
                 adm_credit_ms = std::max(adm_credit_ms, 1.0);
