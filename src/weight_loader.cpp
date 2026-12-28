@@ -2,7 +2,6 @@
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
-#include "af_knobs.h"
 #include "af_mem.h" // [AF:MEM]
 #include "af_vision_stream.h" // [/AF]
 
