@@ -82,8 +82,11 @@ bool NemoChonkEngine::af_prewarm_step() {
     c.af_prewarm_rows = want_rows;
     int32_t sids[8] = {}, pos[8] = {}, toks[8] = {};
     for (int b = 0; b < want_b; ++b) sids[b] = b;
-    // Same shortlist size as compute_pca_loc_k() in the scheduler: it is part of the graph key.
-    const int kloc = (want_b <= 2 && env_int("NC_PCA_K", 4096) > 2048 && env_int("NC_FITQ2_PCA_KLOC", 1024) >= 2048) ? 2048 : 1024;
+    // Same shortlist size as compute_pca_loc_k() in the scheduler, or no step finds the graph: it is part of the graph key.
+    const int want_k = (want_b <= 2 && env_int("NC_PCA_K", 4096) > 2048 && env_int("NC_FITQ2_PCA_KLOC", 1024) >= 2048) ? 2048 : 1024;
+    const auto& ph   = weights_.pca_draft_head;
+    const int tiles  = (ph.enabled && ph.tile_rows == 512) ? ph.vocab_local / 512 : 256;
+    const int kloc   = (tiles > 0) ? tiles * ((want_k >= tiles * 8) ? 8 : 4) : want_k;
     if (!run_fused_multi_spec_flash_graph(want_b, sids, pos, toks, want_long, weights_.lm_head_draft.data != nullptr, kloc, c)) {
         af_prewarm_next_ = INT_MAX; // this configuration never uses the graph
         return false;
