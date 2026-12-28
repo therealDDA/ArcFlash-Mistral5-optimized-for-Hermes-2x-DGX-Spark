@@ -148,7 +148,7 @@ struct Rank {
 
         void* low = nullptr; const size_t need = e->kvs_scratch_need();
         if (bound == 1) { CK(cudaMalloc(&low, need + 4096)); }
-        if (bound) { e->kvs_.cfg.scratch = KVS_SCRATCH_BOUND; e->kv_pool_.scratch_pages = 0; }
+        if (bound) e->kvs_use_caller_scratch();
         e->kv_pool_.allocate(su.pages, su.rt.max_slots, su.rt.max_seq_len, su.cfg.n_smqa_total_layers());
         e->slots_.resize(su.rt.max_slots);
         for (int i = 0; i < su.rt.max_slots; ++i) {
@@ -283,7 +283,7 @@ static void view_rank(int rank, RdmaMesh& mesh, const Wires& w, const char* name
 
     // Several lanes in one gather
     bk = bi = 0;
-    const int lane_starts[5][4] = {{1, 1, 1, 1}, {0, 2699, 512, 1023}, {4097, 2048, 0, 768}, {511, 257, 256, 1000}, {long_tokens - 9000, 2560, 505, 255}};
+    const int lane_starts[5][4] = {{1, 1, 1, 1}, {0, 2699, 512, 1023}, {4097, 2048, 0, 768}, {511, 257, 256, 1000}, {std::max(1700, long_tokens - 9000), 2560, 505, 255}};
     for (const auto& st : lane_starts) for (int li = 0; li < 2; ++li) {
         SpecLane ln[4]; SmqaLaneBatch a{}, c{}; a.num_lanes = c.num_lanes = 4; int row0 = 0;
         for (int l = 0; l < 4; ++l) { const int slot = (l + 1) & 3; ln[l].slot_id = slot; ln[l].start_pos = st[slot]; ln[l].rows = 1 + l % 3; ln[l].rows = std::min(ln[l].rows, len[slot] - st[slot]); ln[l].row0 = row0; row0 += ln[l].rows;
@@ -503,6 +503,7 @@ static void attention_rank(int rank, RdmaMesh& mesh, const Wires& w, const char*
     const size_t arn = 60000; auto *ar_in = dev<__nv_bfloat16>(arn), *ar_out = dev<__nv_bfloat16>(arn), *ar_ref = dev<__nv_bfloat16>(arn);
     CK(cudaMemsetAsync(ar_in, 0x3D, arn * 2, a.s())); launch_rdma_allreduce_bf16(mesh.dev(), ar_in, ar_ref, arn, a.s()); CK(cudaStreamSynchronize(a.s()));
 
+    const time_t t0 = time(nullptr);
     uint32_t salt = 1; std::map<std::string, long long> sums; int layer = 0, n_exact = 0, n_order = 0;
     // The candidate path of the prefill scorer (contexts above 12K tokens) keeps candidates in the order of atomics and breaks ties of the
     // last score in that order. EMU_KVS_COMPACT=1 uses it for all lengths. The replicated engine then runs twice for comparison.
@@ -520,8 +521,9 @@ static void attention_rank(int rank, RdmaMesh& mesh, const Wires& w, const char*
             for (auto& l : ln) take_pages(*k, l.slot_id, l.start_pos + l.rows);
             // The MoE of a decode step may still use the head of its buffer, also after the gather
             if (k == &b && e.kvs_.cfg.scratch == KVS_SCRATCH_MOE) CK(cudaMemsetAsync(e.scratch_.moe_o_grouped, 0x5A, KVS_MOE_SKIP_BYTES, e.moe_stream_));
-            if (k == &b && mode == AHEAD) {                                  // the block before the layer: gather, then its own collectives
-                e.kvs_prelaunch(layer, ln[0].slot_id, ln[0].start_pos, ln[0].rows);
+            if (k == &b && mode == AHEAD) {                                  // on rdma_stream_: a collective, the gather, another collective
+                launch_rdma_allreduce_bf16(mesh.dev(), ar_in, ar_out, arn, e.rdma_stream_);
+                if (salt & 1) e.kvs_prelaunch(layer, ln[0].slot_id, ln[0].start_pos, ln[0].rows); else e.kvs_gather_on_rdma_stream(layer, ln[0].slot_id, ln[0].start_pos, ln[0].rows);
                 launch_rdma_allreduce_bf16(mesh.dev(), ar_in, ar_out, arn, e.rdma_stream_);
             }
             if (k == &b && mode == OPEN) {                                   // the MoE projection exchange of a decode step is still open
@@ -566,10 +568,12 @@ static void attention_rank(int rank, RdmaMesh& mesh, const Wires& w, const char*
         // The output must depend on the history: a row of zeros or NaN would compare equal for the wrong reason
         std::vector<__nv_bfloat16> h((size_t)T * D); CK(cudaMemcpy(h.data(), ya, h.size() * 2, cudaMemcpyDeviceToHost)); int small = 0, odd = 0;
         for (int t = 0; t < T; ++t) { float mx = 0; for (int i = 0; i < D; ++i) { uint16_t u; std::memcpy(&u, &h[(size_t)t * D + i], 2); odd += (u & 0x7F80) == 0x7F80; mx = std::max(mx, std::fabs(__bfloat162float(h[(size_t)t * D + i]))); } small += mx < 1e-3f; }
+        if (rank == 0) { long long bad = 0; for (auto& v : sums) bad += v.second; std::fprintf(g_out, "    %5lld s %s: %d rows, %lld differences so far\n", (long long)(time(nullptr) - t0), what.c_str(), T, bad + small + odd); std::fflush(g_out); }
         sums["degenerate rows"] += small + odd; if (small + odd) std::fprintf(g_out, "    rank %d %s: %d rows near zero, %d values not finite\n", rank, what.c_str(), small, odd);
     };
 
-    for (int li = 0; li < 2; ++li) {
+    const char* nl = getenv("EMU_KVS_LAYERS"); const int n_layers = nl ? atoi(nl) : 2;
+    for (int li = 0; li < n_layers; ++li) {
         layer = li == 0 ? 0 : LY - 1; const std::string L = " layer " + std::to_string(layer);
         // Slot 0: prefill in chunks. 700 and 1300 rows are dense, 900 rows cross position 2048, 1100 and 520 rows are fully sparse.
         int pos = 0;

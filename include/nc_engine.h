@@ -265,11 +265,13 @@ private:
     void free_scratchpads();
     // [AF:AF_KV_SPLIT] defined in src/af/af_kv_split.cu
     bool   kvs_configure(const RuntimeConfig& rt);                  // knobs, rank agreement, refusals. Before the pool is allocated
+    void   kvs_use_caller_scratch();                                // after kvs_configure(), before the pool: kvs_attach() will supply the scratch
     size_t kvs_scratch_need() const;                                // bytes of a caller supplied gather scratch (0 with the split off)
     bool   kvs_attach(void* scratch, size_t scratch_bytes);         // after the scratchpads. The arguments are unused for "own"
     void   kvs_release();
     void   kvs_gather(int layer, const KvsLanes& ln, const int* slots, cudaStream_t stream);
     void   kvs_prelaunch(int layer, int slot, int start, int rows); // gather on rdma_stream_ behind the block before the layer
+    void   kvs_gather_on_rdma_stream(int layer, int slot, int start, int rows); // the same without looking at the knob, see af_kv_split.cuh
     void   kvs_wait_open_collective();
     KvsLayer kvs_layer(int layer, int slot, int start, int rows);   // history ready on main_stream_, returns what the kernels need
     bool   kvs_lanes_fit(const SpecLane* lanes, int num_lanes) const;
