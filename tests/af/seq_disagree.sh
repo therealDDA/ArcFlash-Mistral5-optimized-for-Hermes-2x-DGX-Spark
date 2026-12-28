@@ -22,7 +22,7 @@ on=AF_TP2_SEQ_TRUNK=1
 t "trunk on rank 0 only"          $on                               AF_TP2_SEQ_TRUNK=0 4096 4096 "AF_TP2_SEQ_TRUNK .* differs between the two ranks"
 t "other stripe size"             "$on AF_TP2_SEQ_STRIPE_PAIRS=2"   $on                4096 4096 "AF_TP2_SEQ_STRIPE_PAIRS .* differs between the two ranks"
 t "other MAX_BATCH, trunk off"    X=1                               X=1                4096 2048 "MAX_BATCH .* differs between the two ranks"
-t "MAX_BATCH too large, trunk off" X=1                              X=1                40000 40000 "MAX_BATCH=40000 is above"
+t "MAX_BATCH too large"           $on                               $on                40000 40000 "MAX_BATCH=40000 is above"
 t "MAX_BATCH no multiple of 256"  $on                               $on                4100 4100 "multiple of 256"
 t "no RDMA"                       "$on NC_RDMA_MESH=0"              "$on NC_RDMA_MESH=0" 4096 4096 "does not fit this model"
 exit $bad
