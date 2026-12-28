@@ -571,7 +571,7 @@ private:
     bool af_admit_front(int active_sessions, int owed_pages, std::vector<ConcurrentRequest>& ended);
     void af_match_prefix(ConcurrentRequest& req) const;  // engine.cu
     void af_wide_swap(int row0, int rows, bool back);    // rows of wide_streams to or from cursor_wide_streams, on both ranks
-    int  af_forget_sequence(const std::vector<int>& toks, const std::vector<ImageSpanKey>& spans);  // clears every stored prefix of this text
+    int  af_forget_sequence(const std::vector<int>& toks, const std::vector<ImageSpanKey>& spans);  // clears every stored prefix of this text, also on disk
     void af_end_queue(const char* why, std::vector<ConcurrentRequest>& ended);  // caller holds queue_mu_
     static AdmitLimits af_admit_limits(const KvPagePool& pool, int max_seq_len);
     // [/AF]
@@ -587,6 +587,7 @@ private:
     void af_disk_published(int idx);
     bool af_disk_due(int pos, int published) const;
     void af_disk_forget(PrefixCheckpoint& e);
+    void af_disk_forget_text(const std::vector<int>& toks, const std::vector<ImageSpanKey>& spans);  // deletes every stored prefix of this text
     void af_disk_round(int active_sessions, int owed_pages, uint64_t& lru);
     void af_disk_events(uint64_t& lru);
     bool af_disk_begin_write(int idx);

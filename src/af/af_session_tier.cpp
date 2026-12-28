@@ -94,6 +94,7 @@ struct SessionTier::Job {
     TierErr peer_err = TierErr::NONE;
     std::vector<Key16> bad_segs;  // of both ranks
     bool bad_ckpt = false;
+    bool unwanted = false;        // forget() came while it was being written
 
     std::mutex mu;  // the fields below
     std::condition_variable cv;
@@ -564,7 +565,7 @@ void SessionTier::finish(const JobPtr& j) {
     cv_.notify_all();
 }
 
-bool SessionTier::idle() const { std::lock_guard<std::mutex> lk(mu_); return jobs_.empty(); }
+bool SessionTier::idle() const { std::lock_guard<std::mutex> lk(mu_); return jobs_.empty() && drops_.empty(); }
 
 bool SessionTier::can_persist() const {
     if (!ready() || store_->broken()) return false;
@@ -687,6 +688,32 @@ std::vector<int64_t> SessionTier::resident(const CkptRef& ref, const std::vector
     return v;
 }
 
+std::vector<CkptRef> SessionTier::forget(const std::vector<int32_t>& tokens, const std::vector<SessSpan>& spans) {
+    const int n = static_cast<int>(tokens.size());
+    std::vector<Key16> keys;
+    extend_page_keys(tokens.data(), n, spans, cfg_.shape.page_tokens, keys);
+    Drop d;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& kv : jobs_) {
+            const Persist& w = kv.second->what;  // empty for a read
+            if (!w.tokens.empty() && w.tokens.size() <= tokens.size() && w.spans.size() <= spans.size() &&
+                std::equal(w.tokens.begin(), w.tokens.end(), tokens.begin()) && std::equal(w.spans.begin(), w.spans.end(), spans.begin())) kv.second->unwanted = true;
+        }
+        d.ckpts = index_.prefixes(keys, tokens.data(), n, spans);
+        if (d.ckpts.empty()) return {};
+        std::vector<Key16> pages_in;
+        for (const auto& c : d.ckpts) for (const auto& r : index_.get(c)->refs) pages_in.push_back(r.seg);
+        index_.remove(d.ckpts, d.segs);
+        for (const auto& s : pages_in) index_.condemn(s);  // other checkpoints may still have pages in them
+        drops_.push_back(d);
+    }
+    cv_.notify_all();
+    update_epoch();
+    say("%zu stored prefixes of a damaged text are deleted", d.ckpts.size());
+    return d.ckpts;
+}
+
 // The caller holds mu_
 void SessionTier::remember_pages(const std::vector<uint32_t>& phys, const std::vector<uint64_t>& uids, const std::vector<SegRef>& refs) {
     if (cfg_.dedup == 0) return;
@@ -777,7 +804,15 @@ void SessionTier::run_writer() {
         JobPtr j;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return stop_ || !writes_.empty(); });
+            cv_.wait(lk, [&] { return stop_ || !writes_.empty() || !drops_.empty(); });
+            if (!drops_.empty()) {  // also before the end, or the next start finds them again
+                const Drop d = drops_.front();
+                lk.unlock();
+                drop(d.ckpts, d.segs);
+                lk.lock();
+                drops_.pop_front();
+                continue;
+            }
             if (stop_) return;
             j = writes_.front();
             writes_.pop_front();
@@ -904,17 +939,19 @@ TierErr SessionTier::do_persist(const JobPtr& j) {
         }
         std::vector<CkptRef> old;
         std::vector<Key16> unused, gone;
-        // A restore may have found one of the shared segments damaged in the meantime. The caller holds mu_.
-        const auto intact = [&] {
-            return std::all_of(p.ckpt.refs.begin(), p.ckpt.refs.end(), [&](const SegRef& r) {
+        // In the meantime forget() may have come, or a restore may have found one of the shared segments damaged. The caller holds mu_.
+        const auto verdict = [&] {
+            if (j->unwanted) return TierErr::CANCELLED;
+            const bool intact = std::all_of(p.ckpt.refs.begin(), p.ckpt.refs.end(), [&](const SegRef& r) {
                 return index_.segment(r.seg) != nullptr || std::any_of(p.fresh.begin(), p.fresh.end(), [&](const SegMeta& s) { return s.id == r.seg; });
             });
+            return intact ? TierErr::NONE : TierErr::DAMAGED;
         };
-        if (err == TierErr::NONE) { std::lock_guard<std::mutex> lk(mu_); if (!intact()) err = TierErr::DAMAGED; }
+        if (err == TierErr::NONE) { std::lock_guard<std::mutex> lk(mu_); err = verdict(); }
         if (err == TierErr::NONE && store_->commit(p.ckpt.ref) != 0) err = TierErr::IO;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (err == TierErr::NONE && !intact()) err = TierErr::DAMAGED;  // during the commit, which is taken back below
+            if (err == TierErr::NONE) err = verdict();  // during the commit, which is taken back below
             if (err == TierErr::NONE) {
                 p.ckpt.committed = true;
                 index_.add(p.fresh, p.ckpt);

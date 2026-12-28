@@ -76,6 +76,7 @@ int NemoChonkEngine::af_prefix_target() const {
 // A row of the text was damaged. The recurrent state keeps NaN for good while later rows can look healthy again, so nobody knows since
 // when it was there. A prefix that stayed would fail every request that starts from it.
 int NemoChonkEngine::af_forget_sequence(const std::vector<int>& toks, const std::vector<ImageSpanKey>& spans) {
+    if (af_disk_) af_disk_forget_text(toks, spans);  // [AF:SESSION_DISK] first, it still knows what is being written [/AF]
     int n = 0;
     for (auto& e : global_prefixes_) {
         if (e.len <= 0 || e.tokens.size() > toks.size() || e.image_spans.size() > spans.size() ||

@@ -334,6 +334,18 @@ void NemoChonkEngine::af_disk_forget(PrefixCheckpoint& e) {
     if (!instead) ++d.missed;
 }
 
+// The files of a damaged text go too, or the same request would start from them again. Requests that wait for one of them are computed
+// from the beginning.
+void NemoChonkEngine::af_disk_forget_text(const std::vector<int>& toks, const std::vector<ImageSpanKey>& spans) {
+    AfSessionDisk& d = *af_disk_;
+    const std::vector<CkptRef> gone = d.tier->forget(toks, to_disk(spans));
+    for (size_t i = d.reads.size(); i-- > 0;) {  // clearing an entry takes its read out
+        if (d.reads[i].ready || std::find(gone.begin(), gone.end(), d.reads[i].ref) == gone.end()) continue;
+        clear_global_prefix_entry(global_prefixes_[static_cast<size_t>(d.reads[i].entry)]);
+        d.read_gone = AfSessionDisk::Clock::now();
+    }
+}
+
 // A prefix was stored in entry `idx`, or found there again. Does it go to disk?
 void NemoChonkEngine::af_disk_published(int idx) {
     if (!af_disk_ || af_disk_->off) return;

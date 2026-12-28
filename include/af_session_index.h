@@ -46,6 +46,8 @@ public:
     std::vector<CkptRef> users(const Key16& seg) const;
     // INTERMEDIATE checkpoints that the prompt with these keys goes past
     std::vector<CkptRef> superseded(const std::vector<Key16>& keys, const int32_t* tokens, int len, const std::vector<SessSpan>& spans) const;
+    // Every checkpoint that the text starts with, also those that are being read
+    std::vector<CkptRef> prefixes(const std::vector<Key16>& keys, const int32_t* tokens, int n, const std::vector<SessSpan>& spans) const;
     // Takes checkpoints out. `segs` receives the segments that nothing uses any more, which are taken out too.
     void remove(const std::vector<CkptRef>& ckpts, std::vector<Key16>& segs);
 

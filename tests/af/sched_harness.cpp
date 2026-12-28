@@ -902,6 +902,7 @@ static std::vector<Case>& cases() {
         {"-disk_first_life", nullptr, DISK, "", disk_first_life},
         {"disk_restart", "AF_SESSION_DISK=0", DISK, "every conversation starts from zero after a restart", disk_restart},
         {"disk_idle", nullptr, DISK "AF_SESSION_MIN_GAIN=1", "", disk_idle},
+        {"nan_disk", "TOY_GUARD=0", DISK, "the reply starts from a damaged prefix", nan_disk},
         {"disk_shared", nullptr, DISK, "", disk_shared},
         {"-disk_killed_in_prompt", nullptr, DISK, "", disk_killed_in_prompt},
         {"disk_long_prompt", "AF_SESSION_CKPT_EVERY=0", DISK "AF_SESSION_CKPT_EVERY=4096", "a long prompt starts from zero after a crash", disk_long_prompt},
