@@ -3070,7 +3070,10 @@ void NemoChonkEngine::forward_trunk_range(
         }
     }
 
-    af_phase(AfPhase::EMB, T); // [AF:MEM] phase marks of the scratch arena's debug modes, see include/af_arena.def [/AF]
+    // [AF:MEM] phase marks of the scratch arena's debug modes, see include/af_arena.def. A chunk in wide_streams that does not start at
+    // block 0 goes on after a pause (AF_PREFILL_YIELD)
+    af_phase(use_seq_tp2 ? AfPhase::QE : (start_block > 0 && wide_buf == scratch_.wide_streams) ? AfPhase::RES : AfPhase::EMB, T);
+    // [/AF]
     if (start_block == 0) {
         if (has_mm) {
             launch_embed_wide_init_mm(d_token_ids, d_img_embed_idx, weights_.tok_embeddings,
@@ -3267,10 +3270,6 @@ void NemoChonkEngine::forward_trunk_range(
             (bi + 1 < end_block) && (bi + 1 < n_blocks) &&
             (weights_.blocks[bi + 1].spec.mixer == MixerType::SPARSE_MQA) &&
             ((dense_prefill_mx8_mask_ & 2) == 0);
-        // [AF:AF_KV_SPLIT_PRELAUNCH] All collectives of this block run on rdma_stream_, after the gather. The next block always runs in
-        // this call (bi + 1 < end_block), so a gather is never left over at a cursor yield.
-        if (can_pipe_none_smqa) kvs_prelaunch(weights_.blocks[bi + 1].spec.smqa_idx, slot_idx, st.cur_pos, T);
-        // [/AF]
         const bool mixer_defer = defer_mixer_ar || overlap_prefill_moe || overlap_prefill_rdma ||
                                  can_pipe_dense_in || can_pipe_none_smqa || use_seq_prefill;
         const bool gdp_precomputed  = (precomputed_gdp_block == bi);
@@ -3281,6 +3280,10 @@ void NemoChonkEngine::forward_trunk_range(
         if (smqa_qp_active)   qp_smqa_ready_block = -1;
         // [AF:MEM] must stay in front of everything that starts work for this block
         if (af_dbg_ != 0) af_phase(af_mixer_phase(blk.spec.mixer == MixerType::GDP, gdp_precomputed || smqa_precomputed, can_pipe_none_smqa, overlap_prefill_rdma), T);
+        // [/AF]
+        // [AF:AF_KV_SPLIT_PRELAUNCH] All collectives of this block run on rdma_stream_, after the gather. The next block always runs in
+        // this call (bi + 1 < end_block), so a gather is never left over at a cursor yield.
+        if (can_pipe_none_smqa) kvs_prelaunch(weights_.blocks[bi + 1].spec.smqa_idx, slot_idx, st.cur_pos, T);
         // [/AF]
 
         // Round 23 Bet 2: Pre-compute can_qp_next_smqa & can_gdp_owner_wo BEFORE run_gdp_layer
@@ -6185,7 +6188,7 @@ void NemoChonkEngine::forward_trunk_range(
         }
     }
 
-    af_phase(end_block == n_blocks ? AfPhase::IDLE : AfPhase::YIELD, T); // [AF:MEM] [/AF]
+    af_phase(end_block == n_blocks ? AfPhase::IDLE : wide_buf == scratch_.wide_streams ? AfPhase::HOLD : AfPhase::YIELD, T); // [AF:MEM] [/AF]
     if (end_block == n_blocks) {
         st.cur_pos += T;
         // Round 4: Release prefill persisting L2 partition immediately after large prefill chunks so

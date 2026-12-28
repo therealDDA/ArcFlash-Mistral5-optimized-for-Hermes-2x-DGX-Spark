@@ -60,6 +60,8 @@ public:
     using Mixer = std::function<void(int bi, const __nv_bfloat16* normed, int T, __nv_bfloat16* out, bool precomputed)>;
     // Sums a BF16 buffer over both ranks in place.
     using AllReduce = std::function<void(__nv_bfloat16* buf, size_t count, cudaStream_t stream)>;
+    // Debug marks: in front of all work of block bi, and right behind the launch of its mixer.
+    using Mark = std::function<void(int bi, bool mixer_launched)>;
 
     SeqTrunk() = default;
     ~SeqTrunk();
@@ -77,7 +79,7 @@ public:
     // mixer input of block 0, both valid on the main stream. On return the main stream waits for everything that was launched.
     // out_final (nullable) receives the final normalised hidden state of all rows.
     void run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTrunkStreams& st, cublasLtHandle_t lt, int T,
-             __nv_bfloat16* wide, __nv_bfloat16* out_final, const Mixer& mixer, const AllReduce& allreduce);
+             __nv_bfloat16* wide, __nv_bfloat16* out_final, const Mixer& mixer, const AllReduce& allreduce, const Mark& mark = {});
 
 private:
     SeqTrunkBufs b_{};

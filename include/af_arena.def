@@ -79,7 +79,7 @@ AF_ABUF(vision_work,          0,    1,       0, VIS,  EXT|EXCL, "vision tower wo
 
 // --- between commands ---
 AF_APHASE(IDLE, BASE, "EMB QE MTPC VISE", "r:final_hidden", "a finished chunk waits for its MTP fill, first token or prefix publish")
-AF_APHASE(YIELD, BASE, "EMB VISY", "", "a paused prefill cursor keeps its streams in cursor_wide_streams, outside the arena")
+AF_APHASE(YIELD, BASE, "EMB QE VISY", "", "a paused prefill cursor keeps its streams in cursor_wide_streams, outside the arena. A new chunk follows when its request was cancelled")
 AF_APHASE(HOLD, PAUSE, "RES QR VISP", "r:wide_streams", "a paused chunk of any size, its first rows are parked in cursor_wide_streams while others run")
 AF_APHASE(EMB, BASE, "MGN MHN MEN SAN", "w:wide_streams w:normed_a w:normed_b", "embedding, or resume from the cursor, then the first wide read")
 AF_APHASE(RES, PAUSE, "MGN MHN MEN SAN", "r:wide_streams w:normed_a w:normed_b", "a held chunk continues")

@@ -126,7 +126,16 @@ void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat1
                                      /*defer_allreduce=*/true, precomputed);
             }
         },
-        [&](__nv_bfloat16* buf, size_t count, cudaStream_t stream) { tp_.allreduce_bf16_inplace(buf, count, stream, /*profile_ar=*/false); });
+        [&](__nv_bfloat16* buf, size_t count, cudaStream_t stream) { tp_.allreduce_bf16_inplace(buf, count, stream, /*profile_ar=*/false); },
+        // [AF:MEM] the history of a block behind one without FFN is gathered ahead
+        [&](int bi, bool mixer_launched) {
+            const auto& bl    = weights_.blocks;
+            const int   none  = bl[bi].spec.mixer == MixerType::SPARSE_MQA ? bi - 1 : bi;
+            const bool  early = (af_sa_.features() & AF_AR_KVS) != 0 && none >= 0 && none + 1 < static_cast<int>(bl.size()) &&
+                                bl[none].spec.ffn == FfnType::NONE && bl[none + 1].spec.mixer == MixerType::SPARSE_MQA;
+            af_phase_seq(bi, mixer_launched, T, early);
+        });
+        // [/AF]
 }
 
 } // namespace nc
