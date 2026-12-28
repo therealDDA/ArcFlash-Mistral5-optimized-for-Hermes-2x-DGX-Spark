@@ -25,10 +25,12 @@ class CodeWords(unittest.TestCase):
         case = suites.expand(["crosstalk 8 24 prefix image quit queued"])[0]
         ids = {k: prompts.build(t, w) for k, w in case.wants.items()}
         words = {t.encode_text(prompts.code_word(w["word"]))[0]: k for k, w in case.wants.items() if "word" in w}
-        self.assertEqual(len(words), 8 + 24 + 8 + 8)
+        self.assertEqual(len(words), 8 + 24 + 8 + 8 + 2, "and the request before prefix and the long prompt of queued")
         for k, p in ids.items():
             p = p if isinstance(p, list) else p["ids"]
-            self.assertEqual([words[i] for i in p if i in words], [k] if "opener" not in k else [], k)
+            self.assertEqual([words[i] for i in p if i in words], [k], k)
+            self.assertEqual(p[-2:], t.empty_thinking_block(), "the reply begins without thinking, or its few tokens would not reach the code word")
+        self.assertGreater(len(ids["crosstalk/opener"]), 16384 + 1024, "longer than one chunk of the engine")
         a, b = ids["crosstalk/8+prefix/0"], ids["crosstalk/8+prefix/1"]
         self.assertGreaterEqual(next(i for i, (x, y) in enumerate(zip(a, b)) if x != y), suites.COMMON, "the common part comes first")
         (h, w, colour), = ids["crosstalk/8+image/1"]["images"]
@@ -56,10 +58,11 @@ class Crosstalk(test_ab.Bench):
         res = self.go("--suites", self.ALL)
         self.assertEqual(res.decision("nothing"), ("PASSED", "only checks were asked for"), self.text)
         got = {r["case"]: (r["asked"], r["right"], r.get("left", 0), len(r.get("wrong", []))) for r, _ in res.talks("nothing")}
-        self.assertEqual(got, {"crosstalk/alone": (36, 36, 0, 0), "crosstalk/8": (24, 24, 0, 0), "crosstalk/12": (36, 36, 0, 0), "crosstalk/8+prefix": (24, 24, 0, 0),
-                               "crosstalk/8+quit": (16, 16, 8, 0), "crosstalk/8+image": (24, 24, 0, 0), "crosstalk/8+queued": (24, 24, 0, 0)}, self.text)
+        self.assertEqual(got, {"crosstalk/alone": (29, 29, 0, 0), "crosstalk/alone+image": (8, 8, 0, 0), "crosstalk/8": (24, 24, 0, 0), "crosstalk/12": (36, 36, 0, 0),
+                               "crosstalk/8+prefix": (24, 24, 0, 0), "crosstalk/8+quit": (16, 16, 8, 0), "crosstalk/8+image": (24, 24, 0, 0),
+                               "crosstalk/8+queued": (27, 27, 0, 0)}, self.text)
         self.assertTrue(all(not r["problems"] and not r["disturbed"] for r in res.visits.values()), self.text)
-        self.assertGreater(self.entry(res, "nothing", "crosstalk/8+prefix")["cached_tokens"], 2048, "the common part is stored once")
+        self.assertEqual(self.entry(res, "nothing", "crosstalk/8+prefix")["cached_tokens"], 24 * 2048, "the common part is stored before every burst, so each prompt is read in two pieces")
         self.assertIn("crosstalk/8+quit: 16 of 16 replies have their own code word, 8 clients left halfway", self.text)
         self.assertEqual([f for f in os.listdir(suites.SHM) if f.startswith("nc_img_ab_")], [], "the pictures are gone")
 
@@ -83,12 +86,13 @@ class Crosstalk(test_ab.Bench):
 
     def test_the_defect_of_upstreams_engine(self):
         """The control is an engine without any ArcFlash command. Its defect is shown, and the arm with the correction is not blamed for it."""
-        self.sim(mixed=["-AF_ORDERED_UPLOAD"])
+        self.sim(mixed=["-AF_ORDERED_UPLOAD"], in_pieces=True)
         res = self.go("--suites", "crosstalk 8 24 prefix quit", profile="upstream", suites=["exact 100"], arms={"sprint": {"env": {"AF_PROFILE": "sprint"}}})
         self.assertEqual([b[0] for b in FakePair.boots], ["upstream", "upstream", "sprint"])
-        self.assertRegex(self.text, r"THE CONTROL MIXES PROMPTS. crosstalk/8: PROMPTS MIXED, \d+ of 24")
-        self.assertRegex(" ".join(res.decision("sprint")), r"^PASSED only checks were asked for. The control mixes prompts, this arm does not: \d+ of 24 replies in crosstalk/8$")
+        self.assertRegex(self.text, r"THE CONTROL MIXES PROMPTS. crosstalk/8\+prefix: PROMPTS MIXED, \d+ of 24")
+        self.assertRegex(" ".join(res.decision("sprint")), r"^PASSED only checks were asked for. The control mixes prompts, this arm does not: \d+ of 24 replies in crosstalk/8\+prefix$")
         shutil.rmtree(self.out)
+        self.sim(mixed=["-AF_ORDERED_UPLOAD"])
         self.solo("upstream", "--suites", "crosstalk 8", expect=1)
         self.assertRegex(self.text, r"FAIL  crosstalk/8: PROMPTS MIXED, \d+ of 24")
         shutil.rmtree(self.out)

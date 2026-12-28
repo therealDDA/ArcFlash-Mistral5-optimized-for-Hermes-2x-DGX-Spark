@@ -53,6 +53,7 @@ OVERHEAD = 35               # estimate per visit: cooling, clearing, warm-up
 STRICT_OVERHEAD = 15        # the same without cooling
 RETRIES = 2                 # repeats of a disturbed visit
 WARM_LIMIT = 300            # seconds for each step of the warm-up
+TINY = 8                    # prompts at a time that push the stored ones out, of twice as many tokens
 # Settings of every benchmark start: no visitors from outside, no watchdog that restarts behind our back.
 BENCH_ENV = {"AF_HOST": "127.0.0.1", "AF_WATCHDOG": "0", **af_config.BENCH_KNOBS}
 
@@ -220,6 +221,7 @@ class Runner:
         self.live = None            # the running engine: {"boot", "arm", "fresh", "checked", "health", "knobs"}
         self.last_control = None    # (record, group) of the latest usable control visit
         self.t0 = time.time()
+        self.tiny = 0               # tiny prompts sent by forget()
 
     # ---- small things ----
     def save(self):
@@ -276,6 +278,19 @@ class Runner:
         if self.live["admin"]:
             ec.command(self.sock, "clear_prefixes", 200)
 
+    def forget(self) -> int:
+        """clear() for a check that asks the same prompt twice. Returns the prompt tokens that it took: upstream's engine has no command for it, but it
+        keeps only its last AF_PREFIX_ENTRIES prefixes, so that many tiny prompts push the others out."""
+        if self.live["admin"]:
+            self.clear()
+            return 0
+        n = int(self.live["boot"]["plan"]["settings"].get("AF_PREFIX_ENTRIES", {}).get("value") or 16) + TINY
+        for _ in range(0, n, TINY):
+            at = [100 + TINY * (self.tiny + i) % 16000 for i in range(TINY)]
+            self.tiny += TINY
+            ec.drive(self.sock, [ec.Stream(self.prompts["warm/prefill"][k:k + 2 * TINY], 1) for k in at], WARM_LIMIT)
+        return 2 * TINY * len(range(0, n, TINY)) * TINY
+
     def cool(self):
         limit, target = self.opts.get("cool_s", 60), self.opts.get("cool_c", 60)
         end = time.time() + limit
@@ -329,7 +344,7 @@ class Runner:
                 warm = self.warm(cases)
                 self.clear()
                 t0 = time.time()
-                ctx = suites.Context(self.sock, self.prompts, self.decoder.decode, self.say, self.clear)
+                ctx = suites.Context(self.sock, self.prompts, self.decoder.decode, self.say, self.forget)
                 live["fresh"] = False
                 live["checked"] |= kind in ("check", "strict")
                 for c in cases:

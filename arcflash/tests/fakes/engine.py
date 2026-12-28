@@ -11,7 +11,10 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20, "code": 75}        hang       the same, but it only stops answering
   cold      {"tokens": 30000, "by": -0.2}: slower until the engine has read this many prompt tokens
   sticky    clear_prefixes forgets nothing                              foreign    prompt tokens of somebody else per request
-  mixed     ["AF_X", "-AF_Y"]: with X on or with Y off, every third request that is admitted while others wait gets the prompt of the next one
+  mixed     ["AF_X", "-AF_Y"]: with X on or with Y off, every third request that is admitted while others wait gets the prompt of the next one.
+            Not when its whole prompt is stored, because then nothing of it is read
+  in_pieces true: `mixed` acts only on a prompt that is read in more than one piece, as in upstream's issue 38: a part of it is stored or it
+            is longer than a chunk
   yield     "AF_X" answers short requests between the chunks of a long prompt. Such a prompt gets {"paused": {"nll": 0.01, "tokens": 5}}: worse
             likelihoods, other tokens from number 5 on
   noise     1e-6: likelihoods that differ by this from run to run, while AF_STRICT_SUMS is off or, with "restless", always
@@ -26,6 +29,8 @@ A reply begins with the code word of its prompt ("The code word is X") and the c
 
 With AF_SESSION_DISK=1 every prompt also goes to a file per rank below AF_SESSION_HOST_DIR, with a sum behind it. This one process writes those of both ranks.
 
+The last 16 prompts are stored as a whole, as in upstream's engine. Their state is what was read, also when that was the prompt of another request.
+
 FAKE_STATE/health.json replaces the health reply. One request is prefilled at a time, the others get a token between its chunks."""
 import array
 import hashlib
@@ -39,7 +44,7 @@ import time
 
 STATE = os.environ["FAKE_STATE"]
 ENV = json.loads(os.environ.get("FAKE_ENV") or "{}")
-BLOCK, CHUNK = 2048, 16384
+BLOCK, CHUNK, ENTRIES = 2048, 16384, 16
 NEEDLES = ("AMBER-COMPASS-4129", "TITANIUM-ORCHID-8472", "COBALT-FALCON-9134", "CRIMSON-VECTOR-6219")
 
 
@@ -197,6 +202,7 @@ class Engine:
         self.pending, self.lanes, self.jobs = [], [], []
         self.coming = 0         # connections whose line has not been read yet
         self.store = set()
+        self.whole = {}         # the prompts read last, as a whole: key -> (what the reply begins with, their blocks). Theirs are all the blocks in store
         self.said = []          # (length, key) of the prompts answered last
         self.now = 0.0          # simulated seconds
         self.epoch = self.prompt = self.cached = self.generated = self.met = 0
@@ -416,15 +422,21 @@ class Engine:
             k = n
         else:
             stored = None
+        t0 = self.now
         r.update(cached=k * BLOCK, key=hashlib.sha256(array.array("i", ids).tobytes()).hexdigest(), say=[])
+        again, _ = self.whole.pop(r["key"], (None, 0)) if r["conn"] and not r["colours"] else (None, 0)
+        if again is not None and not self.disk:
+            r["cached"] = len(ids)
+            self.spend(0.001)
         found = [c for c in CODES if c in ids]
         if len(found) == len(CODES):
             r["say"] = found[any(self.on(x) for x in SIM.get("blind", [])):]
         else:
-            r["say"] = stored or ([] if SIM.get("deaf") else code_of(r.get("mixed") or ids) + r["colours"])
+            mixed = r.get("mixed") if not SIM.get("in_pieces") or 0 < r["cached"] < len(ids) or len(ids) > CHUNK else None
+            r["say"] = stored or again or ([] if SIM.get("deaf") else code_of(mixed or ids) + r["colours"])
         self.prompt += len(ids) + SIM.get("foreign", 0)
         self.cached += r["cached"]
-        at, t0 = r["cached"], self.now
+        at = r["cached"]
         while at < len(ids):
             n = min(CHUNK, len(ids) - at)
             self.spend(n / self.speed("prefill"))
@@ -435,7 +447,10 @@ class Engine:
                     r["paused"] = True
                     self.prefill(self.admit())
         r["ms"], r["first"] = 1000 * (self.now - t0), self.now
-        self.store.update(have)
+        self.whole[r["key"]] = (r["say"], have)
+        while len(self.whole) > ENTRIES:
+            del self.whole[next(iter(self.whole))]
+        self.store = {h for _, x in self.whole.values() for h in x}
         if self.disk:
             self.disk.put([h for i, h in enumerate(have) if (i + 1) * BLOCK < len(ids)], r["say"])
         self.emit(r)
@@ -468,6 +483,7 @@ class Engine:
                         j["cleared"] = 0 if SIM.get("sticky") else len(self.store)
                         if not SIM.get("sticky"):
                             self.store.clear()
+                            self.whole.clear()
                         j["done"].set()
                     self.jobs.clear()
                     continue
