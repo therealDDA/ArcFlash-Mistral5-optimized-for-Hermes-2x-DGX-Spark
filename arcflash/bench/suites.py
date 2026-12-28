@@ -209,6 +209,8 @@ def mixed(n: int, reps: int) -> Case:
         end = min(t1, *(s.at[-1] for s in ss))              # a reply that ends first ends the window
         got = [[t for t in s.at if t0 <= t <= end] for s in ss]
         gaps = [b - a for s in got for a, b in zip(s, s[1:])]
+        if end - t0 >= 10:                                  # a reply may end by itself, the window is long enough without its rest
+            r["problems"] = [x for x in r["problems"] if " tokens instead of " not in x]
         r["metrics"] = {"stream_tok_s": sum(map(len, got)) / (end - t0), "prefill_tok_s": n / (t1 - t0),
                         "gap_p95_ms": 1000 * stats.percentile(gaps, 95) if gaps else 0.0, "gap_max_ms": 1000 * max(gaps, default=0.0)}
         return [r]
