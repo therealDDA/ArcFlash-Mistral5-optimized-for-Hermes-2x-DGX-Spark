@@ -14,21 +14,33 @@
   agree     N clients write greedy replies, then every token is compared with the first choice of the prefill path for the same text.
             Judges decoding where replies cannot be repeated bit by bit. 4@65536: with prompts of that length
   long      one prompt of N tokens with four codes, then eight clients of an eighth of the pool each
+  crosstalk N short requests at the same moment, 25 to 3,000 tokens long, three times. Each has a code word of its own that its reply has to
+            repeat. A wrong code word means that prompts were mixed. Every prompt is sent alone too, to compare the tokens.
+            With the first N also: prefix (2,560 common tokens), quit (every third client leaves halfway), image (each with a picture of
+            one colour to name), queued (they arrive in a fixed order while a prompt of 16,384 tokens is being read)
+  paused    a cold prompt of N tokens, undisturbed and with six short requests that arrive while it is being read: the likelihood of a
+            fixed text and a greedy reply, both compared between the two (needs AF_SCORE=1)
 
 prefill, decode, mixed, late, fanout and sessions measure speed and run in every visit. The others are checks and run once per arm.
+crosstalk needs nothing but ordinary requests, so it can judge upstream's engine too.
 """
 from __future__ import annotations
 
+import array
 import fnmatch
 import hashlib
+import os
 import re
+import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
 import engine_client as ec
 import stats
+from prompts import COLOURS, code_word
 
 # For time estimates only: 131,105 tokens in 45.7 s, 50.2 and 111.7 tok/s are published by upstream, 140 is an assumption.
 PREFILL_TOK_S = 2877.0
@@ -46,16 +58,19 @@ DEFAULTS = {
     "score": "65536 16384@3",
     "agree": "1 8",
     "long": "1000000",
+    "crosstalk": "8 24 prefix quit image queued",
+    "paused": "32768 131072",
 }
 SPEED = ("prefill", "decode", "mixed", "late", "fanout", "sessions")
-CHECKS = ("exact", "needle", "score", "agree", "long")
-COMMANDS = ("score", "agree")       # need the socket commands of ArcFlash
-# What has to be tested before a knob that can change tokens is called good
+CHECKS = ("exact", "needle", "score", "agree", "long", "crosstalk", "paused")
+COMMANDS = ("score", "agree", "paused")     # need the socket commands of ArcFlash
+# What has to be tested before a knob that can change tokens is called good, by class and for knobs that need more than their class
 QUALITY = {"PREFILL_NUM": ("score", "needle"), "DECODE_NUM": ("agree",)}
+QUALITY_OF = {"AF_PREFILL_YIELD": ("paused",), "AF_PF_CURSOR_TP2": ("paused",), "AF_PF_QUANTUM_FRAC": ("paused",)}
 SETS = {     # names for several suites
     "quick": ["prefill 32768x2 131072x1", "decode c1x2 c4x1 c8x1"],
     "checks": ["exact 100 2048 2049 16385 32801 repeat turns", "needle 32768"],
-    "full": ["prefill", "decode", "mixed", "late", "fanout", "sessions", "exact", "needle", "score", "agree"],
+    "full": ["prefill", "decode", "mixed", "late", "fanout", "sessions", "exact", "needle", "score", "agree", "crosstalk", "paused"],
 }
 # The numbers a verdict is made from: name of the metric and which direction is better
 MAIN = {"prefill": [("tok_s", "higher")], "decode": [("tok_s", "higher")], "mixed": [("stream_tok_s", "higher"), ("prefill_tok_s", "higher")],
@@ -64,6 +79,12 @@ MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("user_tok_s", "higher"), 
         "mixed": [("gap_p95_ms", "lower")], "late": [], "fanout": [("median_ttft_ms", "lower"), ("computed", "lower")], "sessions": [("computed", "lower")]}
 
 PREFIX, TAIL = 14848, 1000
+KINDS = ("prefix", "quit", "image", "queued")                   # of crosstalk
+SIZES = (25, 1500, 60, 3000, 150, 2100, 400, 900)               # its prompts, short ones next to long ones
+BURSTS, COMMON, OPENER, REPLY = 3, 2560, 16384, 32
+SHORTS = 6                                                      # requests that disturb a prompt in paused
+END = 2                                                         # the token that ends a reply. The engine goes on behind it, that part says nothing
+SHM = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()        # the engine's containers see the first one
 
 
 def decode_seconds(n: int, tokens: int) -> float:
@@ -78,6 +99,7 @@ class Context:
     prompts: dict
     decode_text: Callable[[list], list]
     warn: Callable[[str], None] = print
+    clear: Callable[[], None] = lambda: None        # forgets the stored prefixes, where the engine can do that
 
 
 @dataclass
@@ -380,6 +402,163 @@ def long(n: int) -> Case:
     return case
 
 
+def pace(n: int) -> float:
+    """Seconds between the short requests of paused, so that they spread over the time the prompt takes."""
+    return n / PREFILL_TOK_S / (SHORTS + 1)
+
+
+def ended(ids: list) -> list:
+    return ids[:ids.index(END)] if END in ids else ids
+
+
+def settle(c, seconds=60.0):
+    """Waits for what clients that left still have running, or the next count of the engine would be wrong."""
+    end = time.time() + seconds
+    while time.time() < end and (h := ec.health(c.sock)) and (h.get("active_sessions") or h.get("pending_requests")):
+        time.sleep(0.05)
+
+
+def colours_in(text: str) -> list:
+    return [w for w in COLOURS if w in re.findall("[a-z]+", text.lower())]
+
+
+def crosstalk(names: list) -> Case:
+    counts = [int(x) for x in names if x.isdigit()]
+    plans = [(n, "") for n in counts] + [(counts[0], k) for k in KINDS if k in names]
+    label = lambda n, kind: f"crosstalk/{n}" + (f"+{kind}" if kind else "")
+    source = lambda n, kind: label(n, kind if kind in ("prefix", "image") else "")          # quit and queued send the prompts of the plain case
+    sources = {source(*p): p[0] for p in plans}
+    wants, words, colours = {}, {}, {}
+    for src, n in sources.items():
+        for i in range(n):
+            k = f"{src}/{i}"
+            wants[k] = {"kind": "code", "tokens": SIZES[i % len(SIZES)], "seed": k, "word": len(words)}
+            words[k] = code_word(len(words))
+            if src.endswith("+prefix"):
+                wants[k]["common"] = [COMMON, src]
+            if src.endswith("+image"):
+                colours[k] = wants[k]["colour"] = list(COLOURS)[i % len(COLOURS)]
+    if any(k == "queued" for _, k in plans):
+        wants |= {f"crosstalk/opener/{b}": {"kind": "text", "tokens": OPENER, "seed": f"crosstalk/opener/{b}"} for b in range(BURSTS)}
+
+    def stream(c, key, files):
+        p = c.prompts[key]
+        if isinstance(p, list):
+            return ec.Stream(p, REPLY)
+        images = []
+        for h, w, colour in p["images"]:
+            files.append(os.path.join(SHM, f"nc_img_ab_{uuid.uuid4().hex}.f32"))
+            with open(files[-1], "wb") as f:
+                for v in colour:
+                    f.write(array.array("f", [v]).tobytes() * (h * w))
+            images.append({"height": h, "width": w, "path": files[-1]})
+        return ec.Stream(p["ids"], REPLY, images=images)
+
+    def burst(c, kind, keys, b, files):
+        ss = [stream(c, k, files) for k in keys]
+        if kind == "quit":
+            for j, s in enumerate(ss):
+                if j % 3 == b % 3:
+                    s.leave = 3 * (j // 3 % 2)                      # while its prompt waits or is read, or after three tokens
+        if kind == "queued":
+            first = ec.Stream(c.prompts[f"crosstalk/opener/{b}"], 1)
+            due = lambda j: lambda: first.over or time.perf_counter() - first.sent > 0.3 + 0.02 * j
+            ec.drive(c.sock, [first], case.limit, later=[(s, due(j)) for j, s in enumerate(ss)])
+            return ss, [first]
+        ec.drive(c.sock, ss, case.limit)
+        if kind == "quit":
+            settle(c)
+        return ss, []
+
+    def run(c, rep):
+        files, alone, skipped, bursts = [], {}, {}, {}
+        try:
+            c.clear()
+            for src, n in sources.items():
+                try:
+                    for i in range(n):
+                        alone[f"{src}/{i}"] = ec.ask(c.sock, stream(c, f"{src}/{i}", files), case.limit)
+                except ec.Refused as e:
+                    if not src.endswith("+image"):
+                        raise
+                    skipped[src] = str(e)
+            for n, kind in plans:
+                src = source(n, kind)
+                if src in skipped:
+                    continue
+                for b in range(BURSTS):
+                    c.clear()
+                    keys = [f"{src}/{(i + 3 * b) % n}" for i in range(n)]
+                    bursts.setdefault((n, kind), []).append((keys, *burst(c, kind, keys, b, files)))
+        finally:
+            for f in files:
+                if os.path.exists(f):
+                    os.unlink(f)
+        replies = [*alone.values(), *(s for x in bursts.values() for _, ss, _ in x for s in ss)]
+        said = dict(zip(map(id, replies), c.decode_text([ended(s.tokens) for s in replies])))
+        every = list(words.values())
+        # A prompt that the model answers wrongly on its own cannot show anything
+        good = {k: words[k] in said[id(s)] for k, s in alone.items()}
+        named = {k: k in colours and colours_in(said[id(s)]) == [colours[k]] for k, s in alone.items()}
+        out = [{**result("crosstalk/alone", list(alone.values()), False), "tokens": [s.tokens for s in alone.values()], "asked": len(alone), "right": sum(good.values())}]
+        for (n, kind), x in bursts.items():
+            stay = [(b, j, k, s) for b, (keys, ss, _) in enumerate(x) for j, (k, s) in enumerate(zip(keys, ss)) if s.leave is None]
+            gone = [s for _, ss, _ in x for s in ss if s.leave is not None]
+            first = [s for _, _, more in x for s in more]
+            r = {**result(label(n, kind), [s for *_, s in stay], False), "tokens": [s.tokens for *_, s in stay], "asked": len(stay), "right": 0, "unread": 0, "left": len(gone),
+                 "maybe_tokens": sum(len(s.body["prompt_ids"]) for s in gone), "wrong": [], "other": []}
+            r["prompt_tokens"] += sum(s.done["prompt_tokens"] for s in first)
+            for b, j, k, s in stay:
+                text, at = said[id(s)], {"burst": b + 1, "request": j + 1, "tokens": len(s.body["prompt_ids"])}
+                foreign = [w for w in every if w in text and w != words[k]]
+                if foreign or good[k] and words[k] not in text or named[k] and colours_in(text) != [colours[k]]:
+                    whose = next((i + 1 for i, q in enumerate(x[b][0]) if words[q] in foreign), None)
+                    r["wrong"].append({**at, "want": words[k] + (f" {colours[k]}" if named[k] else ""), "got": text[:120], "whose": whose})
+                elif not good[k]:
+                    r["unread"] += 1
+                else:
+                    r["right"] += 1
+                    if ended(s.tokens) != ended(alone[k].tokens):
+                        r["other"].append({**at, "at": stats.first_difference(ended(s.tokens), ended(alone[k].tokens))})
+            out.append(r)
+        return out + [{"case": label(n, kind), "problems": [], "metrics": {}, "prompt_tokens": 0, "skipped": skipped[source(n, kind)]} for n, kind in plans if source(n, kind) in skipped]
+    each = lambda n, kind: sum(SIZES[i % len(SIZES)] + (COMMON if kind == "prefix" and not i else 0) for i in range(n)) / PREFILL_TOK_S
+    seconds = sum(each(*p) + decode_seconds(1, REPLY) * p[0] for p in {source(*p): p for p in plans}.values())
+    seconds += sum(BURSTS * (each(*p) + decode_seconds(8, p[0] * REPLY) / 8 + (OPENER / PREFILL_TOK_S if p[1] == "queued" else 0)) for p in plans)
+    case = Case("crosstalk", "crosstalk", 1, seconds + 5, run, wants)
+    return case
+
+
+def paused(n: int, _reps=1) -> Case:
+    name = f"paused/{n}"
+
+    def run(c, rep):
+        runs, keys = [], [f"{name}/short/{k}" for k in range(SHORTS)]
+        for make in (lambda: ec.Command("score", ids=c.prompts[f"score/{n}"], top=True, seconds=case.limit), lambda: ec.Stream(c.prompts[f"{name}/text"], 128)):
+            for disturb in (False, True):
+                c.clear()
+                big = make()
+                short = [ec.Stream(c.prompts[k], 64) for k in keys] if disturb else []
+                due = lambda k: lambda: big.over or time.perf_counter() - big.sent > (k + 1) * pace(n)
+                ec.drive(c.sock, [big], case.limit, later=[(s, due(k)) for k, s in enumerate(short)])
+                runs.append((big, short, sum(s.first < (big.first or big.ended) for s in short)))
+        (a, _, _), (b, s1, d1), (x, _, _), (y, s2, d2) = runs
+        texts = c.decode_text([ended(s.tokens) for s in s1 + s2])
+        d = [q - p for p, q in zip(a.done["nll"], b.done["nll"])]
+        r = result(name, [x, y, *s1, *s2], cold=False)
+        r["prompt_tokens"] += 2 * n
+        r.update(rows=len(d), mean_nll=sum(a.done["nll"]) / len(d), shift=sum(d) / len(d), worst=max(map(abs, d)), from_row=next((i for i, v in enumerate(d) if v), None),
+                 top_changed=sum(p != q for p, q in zip(a.done["top"], b.done["top"])) / len(d), tokens=[x.tokens, y.tokens],
+                 differs_at=stats.first_difference(ended(x.tokens), ended(y.tokens)), during=[d1, d2], of=SHORTS,
+                 wrong=[{"burst": 1 + i // SHORTS, "request": 1 + i % SHORTS, "tokens": len(s.body["prompt_ids"]), "want": code_word(i % SHORTS), "got": t[:120], "whose": None}
+                        for i, (s, t) in enumerate(zip(s1 + s2, texts)) if code_word(i % SHORTS) not in t])
+        return [r]
+    wants = {f"score/{n}": {"kind": "source", "tokens": n, "seed": "score"}, f"{name}/text": {"kind": "text", "tokens": n, "seed": f"{name}/text"}}
+    wants |= {f"{name}/short/{k}": {"kind": "code", "tokens": 200, "seed": f"{name}/short/{k}", "word": k} for k in range(SHORTS)}
+    case = Case("paused", name, 1, 4 * n / PREFILL_TOK_S + 2 * decode_seconds(1, 128) + 2 * SHORTS * decode_seconds(1, 64) + 5, run, wants)
+    return case
+
+
 # ---- parsing ----------------------------------------------------------------------------------------------------------------------------
 def expand(specs: list) -> list[Case]:
     """["prefill 32768x2", "decode", "quick"] -> cases. A suite named twice takes the cases of the first entry only once each."""
@@ -392,10 +571,12 @@ def expand(specs: list) -> list[Case]:
         if suite not in DEFAULTS:
             raise ValueError(f"unknown suite {suite!r}, known: {', '.join([*DEFAULTS, *SETS])}")
         words = (rest or DEFAULTS[suite]).split()
-        if suite == "exact":
-            if bad := [w for w in words if not (w.isdigit() or w in ("repeat", "turns", "eight"))]:
-                raise ValueError(f"exact: unknown case {bad[0]!r}")
-            cases = [exact(words)]
+        if suite in ("exact", "crosstalk"):
+            if bad := [w for w in words if not (w.isdigit() or w in (("repeat", "turns", "eight") if suite == "exact" else KINDS))]:
+                raise ValueError(f"{suite}: unknown case {bad[0]!r}")
+            if suite == "crosstalk" and (not words[0].isdigit() or any(w.isdigit() and not 2 <= int(w) <= 64 for w in words)):
+                raise ValueError("crosstalk: begins with the number of requests at a time, 2 to 64")
+            cases = [exact(words) if suite == "exact" else crosstalk(words)]
         else:
             items = []
             for w in words:
@@ -408,7 +589,7 @@ def expand(specs: list) -> list[Case]:
             elif suite == "long":
                 cases = [long(i[0]) for i in items]
             else:
-                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "fanout": fanout, "sessions": sessions, "score": score, "agree": agree}[suite](*i) for i in items]
+                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "fanout": fanout, "sessions": sessions, "score": score, "agree": agree, "paused": paused}[suite](*i) for i in items]
         for c in cases:
             out.setdefault(c.name, c)
     return list(out.values())

@@ -42,6 +42,8 @@ AF_KNOB(AF_NOTHING, RUNTIME, SAME_BITS, 0, 0, 0, 1, "no effect")
 AF_KNOB(AF_WIDE, RUNTIME, PREFILL_NUM, 0, 0, 0, 1, "8% prefill, other tokens")
 AF_KNOB(AF_BOOT, BOOT, SAME_BITS, 0, 0, 0, 1, "decode, needs a restart")
 AF_KNOB(AF_LANES, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "decode, other tokens")
+AF_KNOB(AF_ORDERED_UPLOAD, RUNTIME, FIX, 0, 1, 0, 1, "prompts are not mixed")
+AF_KNOB(AF_PREFILL_YIELD, RUNTIME, PREFILL_NUM, 0, 0, 0, 64, "pauses")
 AF_SKNOB(AF_ORDER, BOOT, "a", "text")
 """
 
@@ -304,6 +306,8 @@ class FakePair(ab.Pair):
         self.boots.append((env.get("AF_PROFILE", profile), {k: v for k, v in env.items() if k in reg and k not in af_config.BENCH_KNOBS}, smoke))
         if self.boots[-1][0] == "upstream":
             env = {**env, "AF_NEUTRAL": "1"}
+        else:
+            env = {**{k: str(v.default) for k, v in reg.items()}, **env}
         n = len(self.boots)
         sock = f"{self.top}/r{n}"
         os.mkdir(sock)
@@ -355,8 +359,8 @@ class FakePair(ab.Pair):
         return 0
 
 
-class Runs(unittest.TestCase):
-    """Whole runs: ab.py, real prompts, a real socket, an engine process that can crash."""
+class Bench(unittest.TestCase):
+    """Whole runs: ab.py, real prompts, a real socket, an engine process that can crash. test_checks.py uses it too."""
     SUITES = ["prefill 4096 16384", "decode c1 c4", "exact 100 2048 repeat turns", "needle 4096", "score 3000"]
 
     def setUp(self):
@@ -404,6 +408,20 @@ class Runs(unittest.TestCase):
     def order(res, kind=None):
         return [r["arm"] for _, r in sorted(res.visits.items()) if kind in (None, r["kind"])]
 
+    def ab(self, *args, expect=0):
+        """Another command of ab.py on the results"""
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+            code = ab.main(list(args), pair_class=FakePair)
+        self.assertEqual(code, expect, text.getvalue())
+        return text.getvalue()
+
+    def solo(self, *args, expect=0):
+        self.out = f"{self.dir}/out"
+        self.text = self.ab("solo", *args, "--cool", "60:0", "--out", self.out, expect=expect)
+
+
+class Runs(Bench):
     def test_order_switching_and_decisions(self):
         res = self.go(arms={**self.ARMS, **self.BOOT})
         self.assertEqual(self.order(res, "speed"), ["base", "fast", "fast", "base", "nothing", "nothing", "base", "base", "boot", "boot", "base"])
@@ -738,14 +756,6 @@ class Runs(unittest.TestCase):
         self.assertGreater(by["sessions/2"]["cached_tokens"], 6 * 10000)
         self.assertEqual(by["decode/c2@6000"]["cached_tokens"], 2 * 4096)
         self.assertEqual(res.decision("nothing")[0], "NO GAIN", self.text)
-
-    def solo(self, *args, expect=0):
-        self.out = f"{self.dir}/out"
-        text = io.StringIO()
-        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
-            code = ab.main(["solo", *args, "--cool", "60:0", "--out", self.out], pair_class=FakePair)
-        self.text = text.getvalue()
-        self.assertEqual(code, expect, self.text)
 
     def test_solo(self):
         self.solo("turbo", "--suites", "long 20000", "decode c4", "mixed 20000", "--set", "AF_FAST=1")

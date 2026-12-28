@@ -11,6 +11,14 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20}        hang       the same, but it only stops answering
   cold      {"tokens": 30000, "by": -0.2}: slower until the engine has read this many prompt tokens
   sticky    clear_prefixes forgets nothing                              foreign    prompt tokens of somebody else per request
+  mixed     ["AF_X", "-AF_Y"]: with X on or with Y off, every third request that is admitted while others wait gets the prompt of the next one
+  yield     "AF_X" answers short requests between the chunks of a long prompt. Such a prompt gets {"paused": {"nll": 0.01, "tokens": 5}}: worse
+            likelihoods, other tokens from number 5 on
+  noise     1e-6: likelihoods that differ by this from run to run, while AF_STRICT_SUMS is off or, with "restless", always
+
+  deaf      code words are not repeated                                 no_vision  requests with pictures are refused
+
+A reply begins with the code word of its prompt ("The code word is X") and the colour of its picture.
 
 FAKE_STATE/health.json replaces the health reply. One request is prefilled at a time, the others get a token between its chunks."""
 import array
@@ -37,8 +45,35 @@ def load(name, default):
 
 
 SIM = load("sim.json", {})
-word = lambda w: 1000 + int.from_bytes(hashlib.sha256(w.encode()).digest()[:4], "big") % 120000      # as prompts.Words
+COLOURS = {"red": (220, 20, 20), "green": (20, 170, 40), "blue": (20, 50, 220), "yellow": (250, 220, 20), "white": (255, 255, 255), "black": (0, 0, 0)}
+
+
+word = lambda w: 1000 + int.from_bytes(hashlib.sha256(w.encode()).digest()[:4], "big") % 1000000000      # as prompts.Words
 CODES = [word(w) for w in NEEDLES]
+ASKED = [word(w) for w in ("code", "word", "is")]
+
+
+def code_of(ids):
+    """The token behind "The code word is", or nothing"""
+    i = -1
+    while True:
+        try:
+            i = ids.index(ASKED[0], i + 1)
+        except ValueError:
+            return []
+        if ids[i:i + 3] == ASKED and i + 3 < len(ids):
+            return [ids[i + 3]]
+
+
+def colour_of(image):
+    """The name of the colour of a picture, from the file that the client left"""
+    a, n = array.array("f"), image["height"] * image["width"]
+    with open(image["path"], "rb") as f:
+        a.frombytes(f.read())
+    if len(a) != 3 * n:
+        raise ValueError("size")
+    rgb = [255 * a[i * n] for i in range(3)]
+    return min(COLOURS, key=lambda c: sum((x - y) ** 2 for x, y in zip(COLOURS[c], rgb)))
 
 
 def number(s):
@@ -60,7 +95,7 @@ class Engine:
         self.store = set()
         self.said = []          # (length, key) of the prompts answered last
         self.now = 0.0          # simulated seconds
-        self.epoch = self.prompt = self.cached = self.generated = 0
+        self.epoch = self.prompt = self.cached = self.generated = self.met = 0
 
     # ---- what the knobs do ----
     def on(self, name):
@@ -116,7 +151,7 @@ class Engine:
             return d
         finally:
             with self.lock:
-                if d is not None and "prompt_ids" in d:
+                if d is not None and "prompt_ids" in d and not (d.get("images") and SIM.get("no_vision")):
                     d["request"] = self.queue(d, c)
                 self.coming -= 1
                 self.lock.notify_all()
@@ -130,6 +165,8 @@ class Engine:
                 self.send(c, self.command(d))
             elif "health" in d:
                 self.send(c, self.health())
+            elif d.get("images") and SIM.get("no_vision"):
+                self.send(c, {"error": "this model has no vision tower"})
             else:
                 self.finish(d["request"])
 
@@ -141,7 +178,8 @@ class Engine:
             pass
 
     def queue(self, d, c):
-        r = {"ids": d["prompt_ids"], "max": d.get("max_tokens", 512), "conn": c, "done": threading.Event(), "n": 0, "score": d.get("score"), "sent": self.now}
+        r = {"ids": d["prompt_ids"], "max": d.get("max_tokens", 512), "conn": c, "done": threading.Event(), "n": 0, "score": d.get("score"), "sent": self.now,
+             "colours": [word(colour_of(x)) for x in d.get("images", [])]}
         self.pending.append(r)
         return r
 
@@ -182,8 +220,11 @@ class Engine:
             if r["cached"]:
                 return no(f"{r['cached']} prompt tokens came from a stored prefix")
             add = sum(v for k, v in SIM.get("nll", {}).items() if self.on(k))
-            nll = [round((i * 7919 % 1000) / 250 + add, 6) for i in range(len(d["ids"]) - 1)]
-            return {"ok": True, "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": self.first_choices(d["ids"])}
+            add += SIM.get("paused", {}).get("nll", 0) if r.get("paused") else 0
+            if x := SIM.get("noise") if SIM.get("restless") or not self.on("AF_STRICT_SUMS") else 0:
+                add += x * (1 + time.time_ns() % 97)
+            nll = [round((i * 7919 % 1000) / 250 + add, 9) for i in range(len(d["ids"]) - 1)]
+            return {"ok": True, "digits": 9, "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": self.first_choices(d["ids"])}
         return no(f"unknown command {name}")
 
     # ---- scheduler ----
@@ -204,6 +245,8 @@ class Engine:
         if i < len(r["say"]):
             return r["say"][i]
         salt = "".join(k for k, at in SIM.get("tokens", {}).items() if self.on(k) and (i >= at if at >= 1 else i % round(1 / at) == 1))
+        if r.get("paused") and i >= SIM.get("paused", {}).get("tokens", 1 << 30):
+            salt += "paused"
         if SIM.get("wobble") == "always" or SIM.get("wobble") and len(self.lanes) > 1:
             salt += str(time.time_ns())
         return self.word(r["key"], i, salt)
@@ -262,6 +305,8 @@ class Engine:
         found = [c for c in CODES if c in ids]
         if len(found) == len(CODES):
             r["say"] = found[any(self.on(x) for x in SIM.get("blind", [])):]
+        else:
+            r["say"] = [] if SIM.get("deaf") else code_of(r.get("mixed") or ids) + r["colours"]
         self.prompt += len(ids) + SIM.get("foreign", 0)
         self.cached += r["cached"]
         at, t0 = r["cached"], self.now
@@ -271,9 +316,23 @@ class Engine:
             at += n
             if at < len(ids):
                 self.step()
+                while self.on(SIM.get("yield")) and self.pending and len(self.lanes) < self.slots:
+                    r["paused"] = True
+                    self.prefill(self.admit())
         r["ms"], r["first"] = 1000 * (self.now - t0), self.now
         self.store.update(have)
         self.emit(r)
+
+    def admit(self):
+        with self.lock:
+            r = self.pending.pop(0)
+            self.lanes.append(r)
+            if self.pending and any(not self.on(k[1:]) if k[0] == "-" else self.on(k) for k in SIM.get("mixed", [])):
+                self.met += 1
+                if self.met % 3 == 0:
+                    r["mixed"] = self.pending[0]["ids"]
+        r["n"] = 0
+        return r
 
     def run(self):
         while True:
@@ -295,11 +354,7 @@ class Engine:
                         j["done"].set()
                     self.jobs.clear()
                     continue
-                r = None
-                if self.pending and len(self.lanes) < self.slots:
-                    r = self.pending.pop(0)
-                    self.lanes.append(r)
-                    r["n"] = 0
+                r = self.admit() if self.pending and len(self.lanes) < self.slots else None
             if r is None:
                 self.step()
             elif any(self.on(k) for k in SIM.get("refuse", [])) and r["conn"]:

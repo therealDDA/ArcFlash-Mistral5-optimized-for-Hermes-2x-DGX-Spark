@@ -164,7 +164,7 @@ class Prompts:
 
 def width(c: suites.Case) -> int:
     """How many clients a case has at once, for the warm-up."""
-    return {"decode": lambda: int(c.name.split("/c")[1].split("@")[0]), "fanout": lambda: int(c.name.split("/")[1]), "mixed": lambda: 3}.get(c.suite, lambda: 1)()
+    return {"decode": lambda: int(c.name.split("/c")[1].split("@")[0]), "fanout": lambda: int(c.name.split("/")[1]), "mixed": lambda: 3, "crosstalk": lambda: 8}.get(c.suite, lambda: 1)()
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -287,7 +287,7 @@ class Runner:
                 warm = self.warm(cases)
                 self.clear()
                 t0 = time.time()
-                ctx = suites.Context(self.sock, self.prompts, self.decoder.decode, self.say)
+                ctx = suites.Context(self.sock, self.prompts, self.decoder.decode, self.say, self.clear)
                 live["fresh"] = False
                 live["checked"] |= kind == "check"
                 for c in cases:
@@ -329,8 +329,10 @@ class Runner:
                 rec["disturbed"].append("the knobs changed during the visit")
             self.same_hardware(rec, compare)
             seen = int(h1.get("prompt_tokens_total") or 0) - int(h0.get("prompt_tokens_total") or 0)
-            if h1 and not rec["problems"] and seen != (sent := warm + sum(r["prompt_tokens"] for r in rec["runs"])):
-                rec["disturbed"].append(f"the engine read {seen} prompt tokens, the benchmark sent {sent}: somebody else used it")
+            if h1 and not rec["problems"]:
+                sent = warm + sum(r["prompt_tokens"] for r in rec["runs"])
+                if not sent <= seen <= sent + sum(r.get("maybe_tokens", 0) for r in rec["runs"]):         # clients that left count or not
+                    rec["disturbed"].append(f"the engine read {seen} prompt tokens, the benchmark sent {sent}: somebody else used it")
             self.split_scores(rec, path)
             write_json(path, rec)
             for x in rec["problems"] + rec["disturbed"]:
@@ -372,6 +374,8 @@ class Runner:
             self.say(f"    {r['case']:<16} {k} {v:,.1f}")
         elif "found" in r:
             self.say(f"    {r['case']:<16} {r['found']} of {r['of']} codes")
+        elif r["suite"] in ("crosstalk", "paused"):
+            self.say(f"    {r['case']:<16} {report.talk(r)}")
 
     # ---- blocks ----
     def control(self, group, cases) -> dict:
@@ -704,7 +708,7 @@ def solo(a, ap, pair_class) -> int:
         return 130
     res = report.Result(out)
     print("\n" + report.show(res))
-    return 0 if all("failed" not in r and not r["problems"] for r in res.visits.values()) else 1
+    return 0 if all("failed" not in r and not r["problems"] and not any(x.get("wrong") for x in r["runs"]) for r in res.visits.values()) else 1
 
 
 def plan_or_run(a, ap, pair_class) -> int:

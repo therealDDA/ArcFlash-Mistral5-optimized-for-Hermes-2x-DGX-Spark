@@ -61,6 +61,7 @@ class Arm:
         """Suites that a knob of its class needs and this arm does not run."""
         have = {c.suite for c in suites.expand(self.specs)}
         need = [s for k, v in suites.QUALITY.items() if any(k in c for c in self.changes) for s in v] + ["exact"] * self.same_bits
+        need += [s for k, v in suites.QUALITY_OF.items() if any(c.startswith(k + "=") for c in self.changes) for s in v]
         return [s for s in dict.fromkeys(need) if s not in have]
 
     @property

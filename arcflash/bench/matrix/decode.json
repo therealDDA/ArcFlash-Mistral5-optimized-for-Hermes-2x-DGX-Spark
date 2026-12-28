@@ -17,8 +17,8 @@
   "b8-wide": {"env": {"AF_MULTI_B8_TP2": 1, "AF_LMHEAD_M32": 1, "AF_MOE_CHUNK_BOUND": 1, "AF_MULTI_B8_CLIFF_US": 1500}, "touches": ["decode/c4", "decode/c8"], "about": "with the two kernels for more than 16 rows"},
   "wide8": {"env": {"AF_DSA_WIDE8": 1}, "touches": ["decode/*@131072", "decode/*@65536"], "about": "index scorer that reads the index once per lane", "suites": ["decode c1@131072x2 c4@65536x1 c1x1", "exact 2049 16385", "needle 131072", "agree 1@131072 4@65536"]},
   "shared8": {"env": {"AF_DSA_SHARED8": 1}, "touches": ["decode/c4@65536"], "about": "lanes with common pages score them once", "suites": ["decode c4@65536x2 c1@131072x1", "exact 2049 16385"], "after": ["wide8"]},
-  "cursor": {"env": {"AF_PF_CURSOR_TP2": 1}, "touches": ["mixed/*", "late/*"], "about": "larger prefill slices beside decoding", "suites": ["mixed 65536x2", "late 65536x1", "decode c4x1", "needle 32768", "score 65536 16384@3"]},
-  "cursor-25": {"env": {"AF_PF_QUANTUM_FRAC": 25}, "touches": ["mixed/*", "late/*"], "about": "shorter slices", "suites": ["mixed 65536x2", "late 65536x1", "decode c4x1", "needle 32768", "score 16384@3"], "after": ["cursor"]},
-  "cursor-100": {"env": {"AF_PF_QUANTUM_FRAC": 100}, "touches": ["mixed/*", "late/*"], "about": "longer slices", "suites": ["mixed 65536x2", "late 65536x1", "decode c4x1", "needle 32768", "score 16384@3"], "after": ["cursor"]}
+  "cursor": {"env": {"AF_PF_CURSOR_TP2": 1}, "touches": ["mixed/*", "late/*"], "about": "larger prefill slices beside decoding", "suites": ["mixed 65536x2", "late 65536x1", "decode c4x1", "needle 32768", "score 65536 16384@3", "paused"]},
+  "cursor-25": {"env": {"AF_PF_QUANTUM_FRAC": 25}, "touches": ["mixed/*", "late/*"], "about": "shorter slices", "suites": ["mixed 65536x2", "late 65536x1", "decode c4x1", "needle 32768", "score 16384@3", "paused 32768"], "after": ["cursor"]},
+  "cursor-100": {"env": {"AF_PF_QUANTUM_FRAC": 100}, "touches": ["mixed/*", "late/*"], "about": "longer slices", "suites": ["mixed 65536x2", "late 65536x1", "decode c4x1", "needle 32768", "score 16384@3", "paused 32768"], "after": ["cursor"]}
  }
 }
