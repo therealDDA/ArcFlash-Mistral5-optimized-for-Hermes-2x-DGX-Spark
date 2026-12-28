@@ -221,6 +221,9 @@ def main():
     val = 1 if fast != "AF_HEALTH" else 0
     k = line(r, {"af": "knobs", "set": {fast: val}})
     check("change", k["ok"] and k["epoch"] == 1 and k["digest"] != h0["af_digest"], k)
+    if not k["ok"]:
+        r.stop()
+        return result()                                 # nothing below means anything then
     want = f'[af] knobs changed, rank %d "epoch":1,"digest":"{k["digest"]}" {fast}={val}'
     time.sleep(0.5)
     check("both ranks report it", all(want % n in text(r, n) for n in (0, 1)))
