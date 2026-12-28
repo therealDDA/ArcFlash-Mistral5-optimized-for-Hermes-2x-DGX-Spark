@@ -415,7 +415,7 @@ class Launcher(unittest.TestCase):
             self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/memguard.pid"))
 
     def test_interrupted_stop_is_a_whole_stop(self):
-        """Ctrl-C while an engine drains ends the waiting. It may refuse new requests by then, so the pair cannot simply be left alone."""
+        """Ctrl-C or a lost terminal while an engine drains ends the waiting. It may refuse new requests by then, so the pair cannot simply be left alone."""
         import signal
         import subprocess
         lab = self.lab
@@ -444,15 +444,16 @@ class Launcher(unittest.TestCase):
             lab.flag(f"node{r}/slow_stop", "2")
         busy = json.dumps({"status": "ok", "active_sessions": 1})
         self.ok(lab.start("--no-smoke"))
-        for script, args, code, want in (("stop-arcflash.sh", (), 0, "stopped"), ("start-arcflash.sh", ("--no-smoke",), 130, "The old pair is down and nothing was started")):
+        for sig, script, args, code, want in ((signal.SIGINT, "stop-arcflash.sh", (), 0, "stopped"),
+                                              (signal.SIGHUP, "start-arcflash.sh", ("--no-smoke",), 130, "The old pair is down and nothing was started")):
             lab.flag("health.json", busy)
             lab.forget()
             p = go(script, *args)
             until(p, "active session(s)")
-            os.killpg(p.pid, signal.SIGINT)
+            os.killpg(p.pid, sig)
             for r in (0, 1):                                    # and again while each of the ranks is being stopped
                 stopping(r)
-                os.killpg(p.pid, signal.SIGINT)
+                os.killpg(p.pid, sig)
             out, _ = p.communicate(timeout=60)
             self.assertEqual(p.returncode, code, out)
             self.assertIn("the stop goes on", out)
