@@ -13889,6 +13889,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
 
+                // [AF:SCORE] in front of the drafter pass, which overwrites final_hidden on rank 1
+                for (int l = 0; l < B_pf; ++l) {
+                    auto& rq = active[packed_slots[l]]->req;
+                    if (rq.af_score) af_score_rows(rq, pf_lanes[l].start_pos, pf_lanes[l].row0, pf_lanes[l].rows);
+                }
+                // [/AF]
+
                 // Mixed cold + partial-hit MTP cache-only update (handles 1-token cold prompts & saved prev_chunk_h!)
                 if (max_mtp_k > 0) {
                     std::vector<int> h_mtp_tokens;
@@ -13953,7 +13960,6 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     auto& st = slots_[s];
                     int pos = pf_lanes[l].start_pos;
                     int rem = pf_lanes[l].rows;
-                    if (sess.req.af_score) af_score_rows(sess.req, pos, pf_lanes[l].row0, rem); // [AF:SCORE] [/AF]
                     const __nv_bfloat16* last_h =
                         scratch_.final_hidden + static_cast<size_t>(pf_lanes[l].row0 + rem - 1) * D;
                     NC_CUDA_CHECK(cudaMemcpyAsync(
