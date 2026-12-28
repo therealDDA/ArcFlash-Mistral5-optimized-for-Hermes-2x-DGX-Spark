@@ -238,20 +238,8 @@ void kvs_stop_on_error(const KvsDevice& d) {
 bool NemoChonkEngine::kvs_configure(const RuntimeConfig& rt) {
     const auto& cfg = weights_.cfg;
     KvsWire mine;
-    KvsConfig& c = mine.cfg;
-    c.split      = static_cast<int32_t>(af(AF_KV_SPLIT));
-    c.decode     = static_cast<int32_t>(af(AF_KV_SPLIT_DECODE));
-    c.prelaunch  = static_cast<int32_t>(af(AF_KV_SPLIT_PRELAUNCH));
-    c.check      = static_cast<int32_t>(af(AF_KV_SPLIT_CHECK));
-    const std::string where = af_str(AF_KV_SPLIT_SCRATCH);
-    c.scratch      = where == "own" ? KVS_SCRATCH_OWN : where == "moe" ? KVS_SCRATCH_MOE : -1;
-    const int64_t ut = af(AF_KV_SPLIT_UNION_TOKENS);
-    c.union_tokens = ut > 0 ? static_cast<int32_t>(ut) : rt.max_seq_len;
-    c.pool_pages   = std::max(0, kvs_env("NC_KV_POOL_PAGES", 0));
-    c.slots        = std::max(1, std::min(32, rt.max_slots));
-    c.max_seq_len  = rt.max_seq_len;
-    c.max_batch    = rt.max_batch_tokens;
-    c.batched      = kvs_env("NC_USE_BATCHED_SMQA", 1) != 0 ? 1 : 0;
+    mine.cfg = kvs_config(rt.max_seq_len, rt.max_slots, rt.max_batch_tokens);
+    const KvsConfig& c = mine.cfg;
 
     // Always exchanged between two ranks, also with the split off: a knob that did not reach the worker must not go unnoticed.
     if (tp_.active() && tp_.world() == KVS_WORLD) {

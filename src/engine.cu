@@ -904,6 +904,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         rt_eff.enable_sharded_lm_head = want_shard && tp_.rdma_active();
     }
 
+    // [AF:KNOBS] the AF_RULE lines of include/af_knobs.def, the launcher checks the same ones
+    if (const std::string why = af_rule_refusal(); !why.empty()) {
+        std::fprintf(stderr, "[engine] Refusing to start: %s.\n", why.c_str());
+        return false;
+    }
+    // [/AF]
     if (!seq_configure(rt)) return false;   // [AF:SEQ_TRUNK] [/AF]
     // [AF:AF_MEM_ADMIT]
     af_mem_mark("connected");
@@ -958,7 +964,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         paged_kv_enabled_ = true;
     }
 
-    if (!kvs_configure(rt)) return false; // [AF:AF_KV_SPLIT] [/AF]
+    // [AF:AF_KV_SPLIT]
+    if (!kvs_configure(rt)) return false;
+    if (af_arena_wanted()) kvs_use_caller_scratch();   // the history lies in kvs_hist of include/af_arena.def, not in a second buffer
+    // [/AF]
 
     const auto& cfg = weights_.cfg;
     const int tp = rt.tp_world;
@@ -1215,7 +1224,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     af_mem_mark("state"); // [AF:AF_MEM_REPORT] [/AF]
     allocate_scratchpads();
     // [AF:AF_KV_SPLIT]
-    if (!kvs_attach(reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES, kvs_scratch_need())) return false;
+    if (!kvs_attach(kvs_.cfg.scratch == KVS_SCRATCH_BOUND ? scratch_.kvs_hist : reinterpret_cast<uint8_t*>(scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES,
+                    kvs_scratch_need())) return false;
     // [/AF]
     if (!seq_attach()) return false;        // [AF:SEQ_TRUNK] [/AF]
     af_mem_mark("scratch"); // [AF:AF_MEM_REPORT] [/AF]

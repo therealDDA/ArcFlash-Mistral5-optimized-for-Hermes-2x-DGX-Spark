@@ -136,6 +136,8 @@ struct KvsWire {
     KvsConfig cfg;
 };
 
+// The settings of this process: AF_ knobs, NC_KV_POOL_PAGES and NC_USE_BATCHED_SMQA
+KvsConfig kvs_config(int max_seq_len, int max_slots, int max_batch);
 // Name of the first setting that differs, or an empty string. Two engines with the split off always agree.
 std::string kvs_first_difference(const KvsWire& a, const KvsWire& b);
 

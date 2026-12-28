@@ -120,6 +120,8 @@ void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat1
                 run_gdp_layer(blk.gdp, blk.spec.gdp_idx, normed, rows, /*record_spec_snapshots=*/false, out, slot_idx,
                               /*defer_allreduce=*/true, precomputed);
             } else {
+                // [AF:AF_KV_SPLIT] not gathered ahead (AF_KV_SPLIT_PRELAUNCH=0): now, but still behind the shortcut all-gather, which may be open [/AF]
+                if (kvs_.on && kvs_.ready_layer < 0) kvs_gather_on_rdma_stream(blk.spec.smqa_idx, slot_idx, st.cur_pos, rows);
                 run_sparse_mqa_layer(blk.smqa, blk.spec.smqa_idx, normed, rows, st.cur_pos, out, slot_idx,
                                      /*defer_allreduce=*/true, precomputed);
             }
