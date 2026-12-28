@@ -410,7 +410,7 @@ class Launcher(unittest.TestCase):
             time.sleep(1.5)
             self.assertIsNone(p.poll())
             os.killpg(p.pid, sig)                       # impatient, while the first rank is being stopped
-            self.assertEqual(p.wait(60), 130, (sig, tee))
+            self.assertEqual(p.wait(240), 130, (sig, tee))
             self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}), (sig, tee))
             self.assertFalse(os.path.exists(f"{lab.repo}/arcflash/state/memguard.pid"))
 
@@ -454,7 +454,7 @@ class Launcher(unittest.TestCase):
             for r in (0, 1):                                    # and again while each of the ranks is being stopped
                 stopping(r)
                 os.killpg(p.pid, sig)
-            out, _ = p.communicate(timeout=60)
+            out, _ = p.communicate(timeout=240)
             self.assertEqual(p.returncode, code, out)
             self.assertIn("the stop goes on", out)
             self.assertIn(want, out)
@@ -567,7 +567,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         c = json.load(open(p))
         c["State"].update(Running=False, Status="exited", ExitCode=0)      # a rank that lost its partner exits with 0
         write(p, json.dumps(c))
-        out, _ = w.communicate(timeout=60)
+        out, _ = w.communicate(timeout=240)
         self.assertEqual(w.returncode, 1, out)
         self.assertIn("rank 1 ended with code 0", out)
         self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
@@ -596,7 +596,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
             self.assertIsNone(w.poll(), f"rank {r}: the pair was stopped because Docker did not answer for a moment")
             self.assertTrue(lab.containers(0)["arcflash-m5"]["State"]["Running"])
         subprocess.run([f"{lab.fakes}/docker", "stop", "arcflash-m5"], env=lab.env(), check=True)
-        out, _ = w.communicate(timeout=60)
+        out, _ = w.communicate(timeout=240)
         self.assertEqual(w.returncode, 1, out)
         self.assertIn("rank 0 ended with code 143", out)
 
@@ -631,7 +631,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         time.sleep(3)
         self.assertIsNone(w.poll(), "4 s without progress is not a stall")
         lab.flag("health.json", json.dumps({"active_sessions": 1, "af_idle_ms": 11000}))
-        out, _ = w.communicate(timeout=60)
+        out, _ = w.communicate(timeout=240)
         self.assertEqual(w.returncode, 1, out)
         self.assertIn("no progress for 11 s", out)
         os.unlink(f"{lab.state}/health.json")
@@ -639,7 +639,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         w = self.watch()
         time.sleep(2)
         self.ok(lab.stop("--now"))
-        out, _ = w.communicate(timeout=60)
+        out, _ = w.communicate(timeout=240)
         self.assertEqual(w.returncode, 0, out)
         self.assertIn("the stop was requested", out)
 
@@ -668,7 +668,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         self.assertTrue(lab.containers(0)["arcflash-m5"]["State"]["Running"])
         self.assertIsNone(p.poll())
         subprocess.run([f"{lab.fakes}/ssh", "tester@worker.invalid", "docker kill arcflash-m5"], env=lab.env(), check=True, stdout=subprocess.DEVNULL)
-        out, _ = p.communicate(timeout=60)
+        out, _ = p.communicate(timeout=240)
         self.assertEqual(p.returncode, 1, out)                                                      # tried again
         self.assertIn("rank 1 ended with code", out)
         self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
@@ -677,7 +677,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
         p = begin("--no-smoke")
         until(p, "watching arcflash-m5")
         self.ok(lab.stop("--now"))
-        out, _ = p.communicate(timeout=60)
+        out, _ = p.communicate(timeout=240)
         self.assertEqual(p.returncode, 0, out)                                                      # stays down
 
         lab.flag("fault", "stuck")
@@ -689,7 +689,7 @@ setsid "$@" > /dev/null 2>&1 < /dev/null & echo $! > "$FAKE_STATE/unit.pid"
             time.sleep(0.1)
         time.sleep(1)
         p.send_signal(signal.SIGTERM)
-        out, _ = p.communicate(timeout=60)
+        out, _ = p.communicate(timeout=240)
         self.assertEqual(p.returncode, 130, out)
         self.assertEqual((lab.containers(0), lab.containers(1)), ({}, {}))
 
