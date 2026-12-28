@@ -17,6 +17,8 @@
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <thread>
 #include <time.h>
@@ -113,6 +115,12 @@ static std::map<u64, Alloc>& g_allocs = *new std::map<u64, Alloc>();           /
 static u64 g_bump = 1 << 20;
 static size_t g_live = 0;
 
+// EMU_RACE: the last store and the last load of every 4 bytes of device memory, only valid within one launch.
+// w: launch 16 | CTA 20 | barrier interval 14 | thread 10 | bytes 4      r: launch 16 | CTA 20 | interval 14 | warp 5 | several warps 1 | several CTAs 1 | 3 | bytes 4
+struct GCell { u64 w, r; };
+constexpr u64 GFLAG = 0x8000;
+static GCell* g_gshadow = nullptr;
+
 static void arena_init() {
     auto rsv = [](size_t n) {
         void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -123,6 +131,7 @@ static void arena_init() {
     emu_arena = (u8*)(((u64)a + (2 << 20) - 1) & ~((2ull << 20) - 1));
     emu_pg = rsv(ARENA >> 16); emu_fine = rsv(ARENA >> 3);
     if (opt.track_init) emu_initmap = rsv(ARENA >> 3);
+    if (opt.race) g_gshadow = (GCell*)rsv(ARENA * (sizeof(GCell) / 4));
 }
 bool in_arena(const void* p) { return (u64)p - (u64)emu_arena < ARENA; }
 
@@ -246,11 +255,16 @@ static inline u32 pick_lane(Cta* c, u32 r, u32 from) {
     u32 n = (u32)(rnd(c->rng) % __builtin_popcount(r)); while (n--) r &= r - 1; return __builtin_ctz(r);
 }
 // Lanes parked at a lockstep point run only when no other lane of the warp can, smallest instruction index first.
-// This is the usual model of SIMT reconvergence: whoever is behind catches up before the others go on.
+// This is the usual model of SIMT reconvergence: whoever is behind catches up before the others go on. All lanes that wait
+// at the chosen instruction execute it before another one is chosen, else a lane that takes a loop back edge would get
+// ahead of the rest of its group.
 static inline Thr* pick_next(Warp* w, u32 r, u32 from) {
     u32 n = r & ~w->soft; if (EMU_LIKELY(n)) return w->t + pick_lane(w->c, n, from);
-    u32 best = ~0u, m = 0; for (u32 x = r; x; x &= x - 1) { u32 l = __builtin_ctz(x), pc = w->t[l].pc; if (pc < best) { best = pc; m = 0; } if (pc == best) m |= 1u << l; }
-    u32 l = pick_lane(w->c, m, from); w->soft &= ~(1u << l); return w->t + l;
+    u32 m = w->low & r;
+    if (!m) {
+        u32 best = ~0u; for (u32 x = r; x; x &= x - 1) { u32 l = __builtin_ctz(x), pc = w->t[l].pc; if (pc < best) { best = pc; m = 0; } if (pc == best) m |= 1u << l; }
+    }
+    u32 l = pick_lane(w->c, m, from); w->low = m & ~(1u << l); w->soft &= ~(1u << l); return w->t + l;
 }
 static inline void switch_out(Thr* t) {
     Warp* w = t->w; Cta* c = t->c; u32 r = w->ready & ~w->spun; void* dst;
@@ -258,8 +272,12 @@ static inline void switch_out(Thr* t) {
     emu_ctx_switch(&t->sp, dst);
 }
 extern "C" void emu_lockstep(Thr* t, u32 pc) { t->pc = pc; Warp* w = t->w; if (w->ready == 1u << t->lane) return; w->soft |= 1u << t->lane; switch_out(t); }
+// A store a thread has not fenced yet, or a flag it has seen without acquiring, concerns every thread it synchronises with
+struct Order { u32 f = 0, q = 0; u64 a = 0; void get(const Thr& x) { if (x.unfenced) f = x.unfenced; if (x.unacquired) q = x.unacquired, a = x.unacq_a; } void put(Thr& x) const { if (f) x.unfenced = f; if (q) x.unacquired = q, x.unacq_a = a; } };
+static void merge_order(Thr* t, u32 set) { Order o; for (u32 m = set; m; m &= m - 1) o.get(t[__builtin_ctz(m)]); if (o.f | o.q) for (u32 m = set; m; m &= m - 1) o.put(t[__builtin_ctz(m)]); }
 static void bar_release(Cta* c) {
     c->bar_arrived = 0; c->progress++; c->bar_epoch++;
+    if (c->race && c->coop) { Order o; for (u32 i = 0; i < c->nthr; i++) o.get(c->thr[i]); if (o.f | o.q) for (u32 i = 0; i < c->nthr; i++) o.put(c->thr[i]); }
     for (u32 i = 0; i < c->nwarp; i++) { Warp* w = &c->warps[i]; w->ready |= w->bar_mask; w->bar_mask = 0; w->wepoch++; }
 }
 // 0: finished, 1: every runnable thread is polling, 2: aborted (deadlock with non-fatal errors)
@@ -284,7 +302,7 @@ static int cta_run(Cta* c) {
 }
 
 // readers of each 4 shared bytes, stored behind the writer cells
-struct RaceRead { u32 epoch, warps; };
+struct RaceRead { u32 epoch, mask, warps; };
 static RaceRead* race_reads(Cta* c) { return (RaceRead*)(c->race + c->cap_smem / 4 + 4); }
 struct CtaPool { std::mutex mu; std::vector<Cta*> free_; } g_pool;
 static Cta* cta_get(u32 nthr, u32 ssize) {
@@ -316,12 +334,14 @@ static Cta* cta_start(Grid* g, u32 idx) {
     c->g = g; c->ctaid[0] = idx % g->g.x; c->ctaid[1] = idx / g->g.x % g->g.y; c->ctaid[2] = idx / g->g.x / g->g.y;
     c->nctaid[0] = g->g.x; c->nctaid[1] = g->g.y; c->nctaid[2] = g->g.z; c->ntid[0] = g->b.x; c->ntid[1] = g->b.y; c->ntid[2] = g->b.z;
     c->nthr = c->live = nthr; c->nwarp = (nthr + 31) / 32; c->bar_arrived = 0; c->bar_epoch = 1; c->progress = 0; c->ssize = ssize; c->stall_us = 0; c->cur = nullptr;
+    c->gkey = g->race_id && idx < (1u << 20) ? (u64)g->race_id << 48 | (u64)idx << 28 : 0; c->coop = ki->flags >> 1 & 1; c->atomics = 0;
     c->rng = opt.seed * 0x9E3779B97F4A7C15ull + idx * 0xD1B54A32D192ED03ull + 1;
     if (ssize) { memset(c->sm, opt.poison ? POISON_SHM : 0, ssize); memset(c->sms, SM_UNINIT, ssize); }
     if (c->race) { memset(c->race, 0, (ssize / 4 + 1) * sizeof(RaceCell)); memset(race_reads(c), 0, (ssize / 4 + 1) * sizeof(RaceRead)); }
+    if (opt.order) { if (!c->foot) c->foot = new FootLine[64]; for (int i = 0; i < 64; i++) c->foot[i].page = ~0ull; }
     for (u32 w = 0; w < c->nwarp; w++) {
         Warp* W = &c->warps[w]; u32 n = std::min(32u, nthr - 32 * w);
-        W->t = &c->thr[32 * w]; W->c = c; W->id = w; W->n = n; W->live = W->ready = n == 32 ? ~0u : (1u << n) - 1; W->spun = W->soft = 0;
+        W->t = &c->thr[32 * w]; W->c = c; W->id = w; W->n = n; W->live = W->ready = n == 32 ? ~0u : (1u << n) - 1; W->spun = W->soft = W->low = 0;
         W->bar_mask = 0; W->wepoch = 1; W->ngrp = 0;
     }
     for (u32 i = 0; i < nthr; i++) {
@@ -329,7 +349,7 @@ static Cta* cta_start(Grid* g, u32 idx) {
         t->w = &c->warps[i >> 5]; t->c = c; t->lane = i & 31; t->lin = i; t->pc = 0; t->P = g->params.data();
         t->tid[0] = i % g->b.x; t->tid[1] = i / g->b.x % g->b.y; t->tid[2] = i / g->b.x / g->b.y;
         t->sm = c->sm; t->sms = c->sms; t->ssize = ssize; t->polled = 0; t->cp_open = 0; t->cp_done = 0; t->cp_n = 0; t->spins = 0; t->poll_i = 0;
-        memset(t->poll_a, 0, sizeof t->poll_a); t->wsync_epoch = 0;
+        memset(t->poll_a, 0, sizeof t->poll_a); t->wsync_epoch = 0; t->unfenced = t->unacquired = 0; t->unacq_a = 0;
         // stack colouring: without it every fiber's hot frame would map to the same cache sets
         u64* sp = (u64*)(c->stacks + (size_t)(i + 1) * STACK_BYTES - 64 - (i * 1088 & 0x3fc0)); sp = (u64*)((u64)sp & ~63ull); sp -= 20;
         memset(sp, 0, 160); sp[1] = (u64)&emu_fiber_tramp; sp[2] = (u64)t; sp[3] = (u64)ki->fn; t->sp = sp;
@@ -436,6 +456,9 @@ void grid_submit(std::shared_ptr<Grid> g) {
     if (g->b.n() == 0 || g->b.n() > 1024) die("invalid block size in %s", describe_kernel(g->k).c_str());
     if (ssize > 232448) die("%s needs %u bytes of shared memory, GB10 has 232448 per SM", describe_kernel(g->k).c_str(), ssize);
     g->cap = residency(*g, ssize); g->t0 = now_ns();
+    if (opt.race) {                                              // launch numbers wrap after 65535: forget everything then, a launch that still runs only loses reports
+        static std::atomic<u32> next{0}; do { g->race_id = ++next & 0xffff; if (!g->race_id) madvise(g_gshadow, ARENA * (sizeof(GCell) / 4), MADV_DONTNEED); } while (!g->race_id);
+    }
     if (opt.cta_order) {
         static std::atomic<u64> salt{0}; u64 s = opt.seed * 0x9E3779B97F4A7C15ull + 77 + ++salt;
         g->order.resize(g->ncta); for (u32 i = 0; i < g->ncta; i++) g->order[i] = opt.cta_order == 1 ? (u32)g->ncta - 1 - i : i;
@@ -550,6 +573,7 @@ u8* module_var(Module* m, const EmuGVar& v) {
     mark_init(p, v.size); return m->vars[v.name] = p;
 }
 
+static int env_i(const char* n, int d) { const char* e = getenv(n); return e && *e ? atoi(e) : d; }
 static void kernel_hash(Kernel* k) { if (k->hash.empty()) k->hash = hash_text(g_toolhash + normalize(k->unit)); }
 static bool exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
 static std::string jit_command(Kernel* k) {
@@ -559,6 +583,15 @@ static std::string jit_command(Kernel* k) {
            " && mv '" + b + tag + ".so' '" + b + ".so' && mv '" + b + tag + ".ptx' '" + b + ".ptx' && " + (getenv("EMU_KEEP_CPP") ? "mv '" + b + tag + ".cpp' '" + b + ".cpp'" : "rm -f '" + b + tag + ".cpp'");
 }
 static int run_cmd(const std::string& c) { if (opt.verbose > 1) std::fprintf(stderr, "[gpuemu] %s\n", c.c_str()); int r = std::system(c.c_str()); return WIFEXITED(r) ? WEXITSTATUS(r) : 255; }
+// Translates a kernel unless another process has done it. The ranks of one engine share the cache and need the same kernels
+// at the same time. Returns 0, the exit code, or -1 when the other process is still busy with it and wait is false.
+static int translate(Kernel* k, bool wait) {
+    std::string so = opt.cache + "/" + k->hash + ".so"; if (exists(so)) return 0;
+    int fd = open((opt.cache + "/" + k->hash + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (fd >= 0 && flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)) && !wait) { close(fd); return -1; }
+    int r = exists(so) ? 0 : run_cmd(jit_command(k)); if (fd >= 0) close(fd);
+    return r;
+}
 static void prewarm() {
     if (opt.manifest.empty()) return;
     std::ifstream f(opt.manifest); std::set<std::string> want; std::string s; while (std::getline(f, s)) want.insert(s);
@@ -567,16 +600,17 @@ static void prewarm() {
     if (todo.empty()) return;
     std::sort(todo.begin(), todo.end(), [](Kernel* a, Kernel* b) { return a->unit.size() > b->unit.size(); });
     u64 t0 = now_ns(); std::atomic<size_t> nx{0}; std::atomic<int> bad{0}; std::vector<std::thread> th;
-    for (int i = 0; i < std::max(1, opt.jit_jobs); i++) th.emplace_back([&] { for (size_t j; (j = nx++) < todo.size();) if (run_cmd(jit_command(todo[j]))) bad++; });
+    for (int i = 0; i < std::max(1, opt.jit_jobs); i++) th.emplace_back([&] { for (size_t j; (j = nx++) < 2 * todo.size();) if (translate(todo[j % todo.size()], j >= todo.size()) > 0) bad++; });
     for (auto& t : th) t.join();
     std::fprintf(stderr, "[gpuemu] translated %zu kernels in %.1f s%s\n", todo.size(), (now_ns() - t0) / 1e9, bad ? " (with failures, reported when they are launched)" : "");
 }
 void Kernel::load() {
     std::call_once(g_prewarm_once, prewarm);
+    if (env_i("EMU_TRANSLATE_ONLY", 0)) { std::fflush(stdout); std::fflush(stderr); std::_Exit(0); }
     std::lock_guard<std::mutex> l(mu); if (info) return;
     kernel_hash(this); std::string so = opt.cache + "/" + hash + ".so";
     if (!exists(so)) {
-        u64 t0 = now_ns(); int r = run_cmd(jit_command(this)); if (r) die("translation of %s failed (exit %d)", describe_kernel(this).c_str(), r);
+        u64 t0 = now_ns(); int r = translate(this, true); if (r) die("translation of %s failed (exit %d)", describe_kernel(this).c_str(), r);
         if (opt.verbose) std::fprintf(stderr, "[gpuemu] jit %s %.2f s\n", short_name.c_str(), (now_ns() - t0) / 1e9);
     }
     void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL); if (!h) die("dlopen: %s", dlerror());
@@ -613,9 +647,9 @@ static void summary() {
         size_t n = all.size(); all.insert(g_used_names.begin(), g_used_names.end());
         if (all.size() != n) { std::string t = opt.manifest + "." + std::to_string(getpid()); { std::ofstream f(t); for (auto& s : all) f << s << "\n"; } rename(t.c_str(), opt.manifest.c_str()); }
     }
+    if (opt.order) order_summary();
     if (n_errors) { std::fprintf(stderr, "[gpuemu] %llu checker errors\n", (unsigned long long)n_errors.load()); std::fflush(stderr); std::_Exit(97); }
 }
-static int env_i(const char* n, int d) { const char* e = getenv(n); return e && *e ? atoi(e) : d; }
 static int env_pick(const char* n, std::initializer_list<const char*> v, int d) {
     const char* e = getenv(n); if (!e || !*e) return d; int i = 0; for (auto* x : v) { if (!strcmp(x, e)) return i; i++; } die("bad value %s=%s", n, e);
 }
@@ -626,12 +660,12 @@ void core_init() {
         opt.cta_order = env_pick("EMU_CTA_ORDER", {"fwd", "rev", "rand"}, 0); opt.thr_order = env_pick("EMU_THREAD_ORDER", {"fwd", "rev", "rand"}, 0);
         opt.streams = env_pick("EMU_STREAMS", {"eager", "async", "lazy", "rand"}, 0); opt.fatal = !env_pick("EMU_ON_ERROR", {"abort", "continue"}, 0);
         opt.warn_uninit = env_pick("EMU_UNINIT", {"off", "warn", "error"}, 1); opt.poison = env_i("EMU_POISON", 1); opt.track_init = env_i("EMU_TRACK_INIT", 0); opt.race = env_i("EMU_RACE", 0); opt.fair = env_pick("EMU_WARPS", {"run", "fair"}, 0);
-        opt.verbose = env_i("EMU_VERBOSE", 0); opt.profile = env_i("EMU_PROFILE", 0); opt.hang_sec = env_i("EMU_HANG_SEC", 120); opt.devices = env_i("EMU_DEVICES", 1); opt.jit_jobs = env_i("EMU_JIT_JOBS", 4); opt.ats = env_i("EMU_ATS", 0); opt.lockstep = env_pick("EMU_LOCKSTEP", {"off", "cp", "full"}, 2);
+        opt.verbose = env_i("EMU_VERBOSE", 0); opt.profile = env_i("EMU_PROFILE", 0); opt.hang_sec = env_i("EMU_HANG_SEC", 120); opt.devices = env_i("EMU_DEVICES", 1); opt.jit_jobs = env_i("EMU_JIT_JOBS", 4); opt.ats = env_i("EMU_ATS", 0); opt.lockstep = env_pick("EMU_LOCKSTEP", {"off", "cp", "full"}, 2); opt.order = env_i("EMU_ORDER", 0);
         const char* r = getenv("EMU_RESIDENCY"); if (r && strcmp(r, "hw")) { opt.hw_residency = 0; opt.max_resident = atoi(r); }
         const char* h = getenv("EMU_HOME"); if (h) opt.home = h; else { Dl_info di{}; dladdr((void*)&core_init, &di); std::string p = di.dli_fname ? di.dli_fname : "."; opt.home = p.substr(0, p.rfind('/')); }
         const char* c = getenv("EMU_CACHE"); opt.cache = c ? c : "/tmp/gpuemu-cache"; run_cmd("mkdir -p '" + opt.cache + "'"); const char* m = getenv("EMU_MANIFEST"); if (m) opt.manifest = m;
         opt.cxxflags = "-O1 -std=c++17 -march=native -shared -fPIC -fwrapv -fno-strict-aliasing -fno-exceptions -fno-rtti -fno-math-errno -ffp-contract=off -fno-trapping-math -fno-stack-protector -fno-asynchronous-unwind-tables -w -Wframe-larger-than=100000 -Werror=frame-larger-than=100000 -Wl,--unresolved-symbols=ignore-all";
-        if (opt.track_init) opt.cxxflags += " -DEMU_TRACK_INIT"; if (opt.race) opt.cxxflags += " -DEMU_RACE"; if (opt.lockstep == 2) opt.cxxflags += " -DEMU_LOCKSTEP_FULL"; if (const char* x = getenv("EMU_CXXFLAGS")) opt.cxxflags += std::string(" ") + x;
+        if (opt.track_init) opt.cxxflags += " -DEMU_TRACK_INIT"; if (opt.race) opt.cxxflags += " -DEMU_RACE"; if (opt.order) opt.cxxflags += " -DEMU_ORDER"; if (opt.lockstep == 2) opt.cxxflags += " -DEMU_LOCKSTEP_FULL"; if (const char* x = getenv("EMU_CXXFLAGS")) opt.cxxflags += std::string(" ") + x;
         struct sigaction st{}; st.sa_handler = [](int) { if (!g_watching) std::_Exit(124); g_term = 1; }; sigaction(SIGTERM, &st, nullptr);
         g_toolhash = hash_text(slurp(opt.home + "/emu_rt.h") + slurp(opt.home + "/ptx2cpp.py") + opt.cxxflags);
         if (slurp(opt.home + "/ptx2cpp.py").empty()) die("cannot find ptx2cpp.py in %s (set EMU_HOME)", opt.home.c_str());
@@ -649,7 +683,7 @@ using namespace emu;
 extern "C" {
 void emu_gfault(Thr* t, u64 a, u32 n, u32 kind, u32 pc) {
     t->pc = pc; const char* op = (kind & 15) == FK_LOAD ? "load" : (kind & 15) == FK_STORE ? "store" : "atomic";
-    if (kind & FK_UNINIT) { if (warn_once(t, pc, kind)) report(0, "uninitialised device memory: %u byte %s, %s\n    %s", n, op, describe_addr(a).c_str(), where(t, pc).c_str()); return; }
+    if (kind & FK_UNINIT) { if (warn_once(t, pc, kind)) report(opt.warn_uninit == 2, "uninitialised device memory: %u byte %s, %s\n    %s", n, op, describe_addr(a).c_str(), where(t, pc).c_str()); return; }
     if (kind & FK_ALIGN) report(1, "misaligned %u byte global %s at 0x%llx\n    %s", n, op, (unsigned long long)a, where(t, pc).c_str());
     else report(1, "invalid %u byte global %s: %s\n    %s", n, op, describe_addr(a).c_str(), where(t, pc).c_str());
 }
@@ -678,7 +712,7 @@ void emu_poll(Thr* t, u64 a, u64 v, u32 pc) {
 void emu_spin(Thr* t) { t->polled = 0; t->w->spun |= 1u << t->lane; switch_out(t); }
 
 // Pending warp level operations of a warp live in grp[0 .. ngrp), one entry per distinct member mask.
-static void complete(Warp* w, WGrp* g, u32 set) { WGrp x = *g; *g = w->grp[--w->ngrp]; w->ready |= set; w->wepoch++; w->c->progress++; x.fn(w, set, x.aux); }
+static void complete(Warp* w, WGrp* g, u32 set) { WGrp x = *g; *g = w->grp[--w->ngrp]; w->ready |= set; w->wepoch++; w->c->progress++; if (w->c->race && w->c->coop) merge_order(w->t, set); x.fn(w, set, x.aux); }
 void emu_warp_sync(Thr* t, u32 pc, u32 mask, void (*fn)(Warp*, u32, const void*), void* slot, const void* aux) {
     Warp* w = t->w; u32 bit = 1u << t->lane; t->pc = pc;
     if (EMU_UNLIKELY(!(mask & bit))) { report(1, "warp operation executed by lane %u which is not in its member mask %08x\n    %s", t->lane, mask, where(t, pc).c_str()); return; }
@@ -721,8 +755,11 @@ void emu_cp_async(Thr* t, u32 dst, u64 src, u32 size, u32 srcsize, u32 pc) {
         if (src & (size - 1)) { emu_gfault(t, src, size, FK_LOAD | FK_ALIGN, pc); return; }
         if (EMU_UNLIKELY(!gvalid(src, srcsize))) { emu_gfault(t, src, srcsize, FK_LOAD, pc); return; }
         if (emu_initmap) for (u32 i = 0; i < srcsize; i++) { u64 o = src + i - (u64)emu_arena; if (!(emu_initmap[o >> 3] >> (o & 7) & 1)) { emu_gfault(t, src, srcsize, FK_LOAD | FK_UNINIT, pc); break; } }
+        if (opt.order) for (u32 i = 0; i < srcsize; i += 4) { FootLine& f = t->c->foot[((src + i) >> 12) & 63]; if (f.page != (src + i) >> 12) emu_foot_page(t->c, (src + i) >> 12); u32 w = ((src + i) & 4095) >> 2; __atomic_fetch_or(&f.bits[w >> 6], 1ull << (w & 63), __ATOMIC_RELAXED); }
+        if (t->c->race) for (u32 i = 0; i < srcsize; i += 4) emu_grace(t, src + i, std::min(4u, srcsize - i), nullptr, pc);
         memcpy(e->data, (const void*)src, srcsize); if (srcsize == size) e->src = (const u8*)src;
     }
+    emu_race_check(t, dst, size, 1, pc);                         // the bytes may arrive from now on, the wait is only the latest moment
     memset(t->sms + dst, SM_PENDING, size);
 }
 void emu_cp_commit(Thr* t) { t->cp_open++; }
@@ -739,19 +776,67 @@ void emu_cp_wait(Thr* t, u32 keep, u32 pc) {
 // Shared memory races: a word written by another thread may only be read (or overwritten) after a synchronisation that
 // covers both threads: any warp level rendezvous inside one warp, a CTA barrier otherwise.
 void emu_race_check(Thr* t, u32 a, u32 n, u32 store, u32 pc) {
-    Cta* c = t->c; if (!c->race || n < 4) return;
-    const u32 wbit = 1u << (t->lin >> 5); const u16 me = (u16)(t->lin + 1);
+    Cta* c = t->c; if (!c->race) return;
+    const u32 wbit = 1u << (t->lin >> 5); const u16 me = (u16)(t->lin + 1); const u32 by = n >= 4 ? 15 : ((1u << n) - 1) << (a & 3);
     auto say = [&](const char* what, u32 x, const char* how, u32 who) {
         if (warn_once(t, pc, 0x2000 | store)) report(opt.race > 1, "shared memory race: %s of 0x%x %s %u in the same barrier interval\n    %s", what, x, how, who, where(t, pc).c_str());
     };
     for (u32 x = a & ~3u; x < a + n; x += 4) {
         RaceCell* r = &c->race[x >> 2]; RaceRead* q = race_reads(c) + (x >> 2);
-        if (r->w_tid && r->w_tid != me && r->w_epoch == c->bar_epoch && (((r->w_tid - 1) ^ t->lin) >> 5 || r->w_wepoch == (u16)t->w->wepoch))
+        if (r->w_tid && r->w_tid != me && (r->w_mask & by) && r->w_epoch == c->bar_epoch && (((r->w_tid - 1) ^ t->lin) >> 5 || r->w_wepoch == (u16)t->w->wepoch))
             say(store ? "write" : "read", x, "written by thread", r->w_tid - 1);
-        if (q->epoch != c->bar_epoch) *q = {c->bar_epoch, 0};
-        if (store) { if (u32 o = q->warps & ~wbit) say("write", x, "that was read by warp", __builtin_ctz(o)); *r = {c->bar_epoch, me, (u16)t->w->wepoch}; }
-        else q->warps |= wbit;
+        if (q->epoch != c->bar_epoch || (!store && q->mask != by)) *q = {c->bar_epoch, by, 0};       // one set of bytes per word is remembered, the latest
+        if (store) {
+            if (u32 o = q->mask & by ? q->warps & ~wbit : 0) say("write", x, "that was read by warp", __builtin_ctz(o));
+            const bool same = r->w_epoch == c->bar_epoch && r->w_tid == me && r->w_wepoch == (u16)t->w->wepoch; *r = {c->bar_epoch, me, (u16)t->w->wepoch, same ? r->w_mask | by : by};
+        } else q->warps |= wbit;
     }
+}
+
+// Global memory races inside one launch. Two CTAs, or two warps of one CTA without a barrier in between, touch the same bytes and at least one of
+// them stores a new value (storing what is already there is harmless, unless somebody else stores something different). CTAs that wait for each
+// other through flags may be ordered in ways this check does not see and are only compared within their CTA. After a global atomic of its own a CTA
+// may know that others are done, so a store after a load, or a load after a store, of another CTA no longer counts. Two stores still do.
+void emu_grace(Thr* t, u64 a, u32 n, const void* val, u32 pc) {
+    Cta* c = t->c; const u64 key = c->gkey, ep = (u64)(c->bar_epoch & 0x3fff) << 14, wep = (u64)(c->bar_epoch & 0xfff) << 16; const bool cross = !c->coop && !c->atomics, silent = val && !memcmp((const void*)a, val, n);
+    if (val) { if (!silent) t->unfenced = pc + 1; }
+    else if (EMU_UNLIKELY(t->unacquired) && c->coop && !(a < t->unacq_a + 8 && t->unacq_a < a + n) && warn_once(t, pc, 0x4000))
+        report(opt.race > 1, "data is read after a flag was polled without .acquire and without a fence: %s\n    %s", describe_addr(a).c_str(), (where(t, pc) + "\n    flag: " + ins_text(c->g->k, t->unacquired - 1)).c_str());
+    if (!key) return;
+    auto say = [&](u64 x, const char* how, u64 cta, const char* what, u32 who, bool same) {
+        if (warn_once(t, pc, 0x3000 | (val != nullptr) | same << 1)) report(opt.race > 1, "global memory race: %s of %u bytes in %s %s CTA %llu, %s %u%s\n    %s", val ? "write" : "read", n, describe_addr(x).c_str(), how, (unsigned long long)cta, what, who, same ? ", in the same barrier interval" : ", nothing orders the two",
+            where(t, pc).c_str());
+    };
+    // w: launch 16 | CTA 20 | barrier interval 12 | a flag 1 | store changed nothing 1 | thread 10 | bytes 4.  r: launch 16 | CTA 20 | interval 14 | warp 5 | several warps 1 | several CTAs 1 | - 3 | bytes 4
+    const u32 warp = t->lin >> 5; constexpr u64 WE = 0xfff0000, RE = 0xfffc000, SILENT = 0x4000;
+    for (u32 i = 0; i < n; i += 4) {
+        GCell* g = &g_gshadow[(a + i - (u64)emu_arena) >> 2]; const u64 m = n >= 4 ? 15 : ((1u << n) - 1) << (a & 3);
+        const u64 w = __atomic_load_n(&g->w, __ATOMIC_RELAXED), r = __atomic_load_n(&g->r, __ATOMIC_RELAXED);
+        const u32 wt = (u32)(w >> 4) & 1023, rw = (u32)(r >> 9) & 31; const bool wseen = w >> 48 == key >> 48 && (w & m) && !(w & GFLAG);
+        if (silent) { if (!wseen) __atomic_store_n(&g->w, key | wep | SILENT | (u64)t->lin << 4 | m, __ATOMIC_RELAXED); continue; }
+        if (wseen && (val || !(w & SILENT))) {
+            if ((w ^ key) >> 28) { if (cross || (val && !c->coop)) say(a + i, "written by", w >> 28 & 0xfffff, "thread", wt, false); }
+            else if ((w & WE) == wep && wt >> 5 != warp) say(a + i, "written by", w >> 28 & 0xfffff, "thread", wt, true);
+        }
+        if (val) {
+            if (r >> 48 == key >> 48 && (r & m)) {
+                if ((r ^ key) >> 28 || (r & 128)) { if (cross) say(a + i, "read by", r >> 28 & 0xfffff, "warp", rw, false); }
+                else if ((r & RE) == ep && (rw != warp || (r & 256))) say(a + i, "read by", r >> 28 & 0xfffff, "warp", rw, true);
+            }
+            u64 nw = key | wep | (u64)t->lin << 4 | m; if ((w ^ nw) >> 4 == 0) nw |= w & 15;
+            __atomic_store_n(&g->w, nw, __ATOMIC_RELAXED);
+        } else {
+            u64 nr = key | ep | (u64)warp << 9 | m;
+            if (r >> 48 == key >> 48 && (r & 15) == m) { if ((r ^ key) >> 28 || (r & 128)) nr |= 128; if (!((r ^ key) >> 28) && (r & RE) == ep && (rw != warp || (r & 256))) nr |= 256; }
+            if (nr != r) __atomic_store_n(&g->r, nr, __ATOMIC_RELAXED);
+        }
+    }
+}
+// The stores that raise flags (.release, .relaxed, .volatile, atomics) are remembered, so that a poll that never had to wait is judged like one that did
+void emu_flag_store(Thr* t, u64 a) { if (const u64 key = t->c->gkey) __atomic_store_n(&g_gshadow[(a - (u64)emu_arena) >> 2].w, key | GFLAG | (u64)t->lin << 4 | 15, __ATOMIC_RELAXED); }
+bool emu_flag_other(Thr* t, u64 a) { const u64 key = t->c->gkey, w = key ? __atomic_load_n(&g_gshadow[(a - (u64)emu_arena) >> 2].w, __ATOMIC_RELAXED) : 0; return (w & GFLAG) && w >> 48 == key >> 48 && (w ^ key) >> 28; }
+void emu_unfenced(Thr* t, u64 a, u32 pc) {
+    if (warn_once(t, pc, 0x5000)) report(opt.race > 1, "%s is written to tell others about earlier stores, but no fence or .release covers those\n    %s", describe_addr(a).c_str(), (where(t, pc) + "\n    store: " + ins_text(t->c->g->k, t->unfenced - 1)).c_str());
 }
 
 // ---- warp operations ----

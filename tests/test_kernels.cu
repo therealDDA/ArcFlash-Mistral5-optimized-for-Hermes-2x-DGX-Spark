@@ -27,7 +27,7 @@ namespace {
 
 int g_failed = 0;
 
-static bool g_bench = true;  // --no-bench clears it: skips every microbenchmark block, checks stay
+static bool g_bench = true;  // --no-bench clears it: skips the expensive microbenchmark blocks, never a check
 
 void check_pass(const char* name, bool ok, double metric, const char* unit = "max_err") {
     if (ok) {
@@ -7196,6 +7196,7 @@ void test_flash_r2_prefill_kernels(cudaStream_t stream) {
         check_dsa_case(12288, 1, "Flash R2 3A: 8H Persistent-K DSA Prefill Exact Repair Parity (forced bad tau)");
 
         // Quick standalone timing at sp=12288, T=256 (old vs new)
+        if (g_bench) {
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0); cudaEventCreate(&e1);
         cudaEventRecord(e0, stream);
@@ -7213,6 +7214,7 @@ void test_flash_r2_prefill_kernels(cudaStream_t stream) {
         std::printf("  [Bench 38A] 8H DSA (T=%d, sp=12288): old_tc=%.3f ms vs persist_fp8=%.3f ms (%.2fx)\n",
                     T_SUB, ms_old, ms_new, ms_old / std::max(1e-4f, ms_new));
         cudaEventDestroy(e0); cudaEventDestroy(e1);
+        }
 
         cudaFree(d_idx); cudaFree(d_qfp8); cudaFree(d_w); cudaFree(d_sc);
         cudaFree(d_tk_ref); cudaFree(d_tk_pf); cudaFree(d_tk_rep);
@@ -7377,7 +7379,7 @@ void test_flash_r2_prefill_kernels(cudaStream_t stream) {
                    rel_s < 5e-3, rel_s, "rel_l2");
 
         // Standalone T=4096 10-head GDP timing: macro=4 vs macro=8 vs macro=16!
-        {
+        if (g_bench) {
             constexpr int TB = 4096;
             __nv_bfloat16 *dq = nullptr, *do_b = nullptr, *ddb = nullptr;
             NC_CUDA_CHECK(cudaMalloc(&dq, static_cast<size_t>(TB) * CONV_DIM * 2));
@@ -7610,6 +7612,7 @@ void test_flash_r2_prefill_kernels(cudaStream_t stream) {
             if (rel > max_rel) max_rel = rel;
 
             // Timing benchmark (36-layer equivalent in ms/cycle)
+            if (g_bench) {
             for (int w = 0; w < 5; ++w) launch_moe_mxfp4_latent(dx, dids, dwts, exp, di, dacc, dout, T, 16.0f, stream);
             NC_CUDA_CHECK(cudaStreamSynchronize(stream));
             cudaEvent_t e0, e1;
@@ -7627,6 +7630,7 @@ void test_flash_r2_prefill_kernels(cudaStream_t stream) {
             std::printf("  [Bench 38E H=1792 E=512 T=%2d uniq=%3d (light=%2d heavy=%2d)] %.3f ms/L (36L=%.2f ms/cyc, rel=%.2e)\n",
                         T, n_uniq, n_light, n_heavy, per_l, per_l * 36.0f, rel);
             cudaEventDestroy(e0); cudaEventDestroy(e1);
+            }
             cudaFree(dx); cudaFree(di); cudaFree(dout); cudaFree(dref);
             cudaFree(dids); cudaFree(dwts); cudaFree(dacc);
         }
@@ -7782,6 +7786,7 @@ void test_flash_r2_prefill_kernels(cudaStream_t stream) {
         if (h_win[h_descs[1].out_win_idx] != h_pairs[1 * K_LOC].id) ok_p1 = false;
 
         // Benchmark local PCA-256 (TILE=512, K_LOC=1024) latency on GB10 for B_d=1 (3 steps = 1 cycle)!
+        if (g_bench) {
         for (int w = 0; w < 5; ++w) {
             launch_pca_draft_dist_local(d_h, 1, pca, lm, d_descs, K_LOC, d_proj, d_sids, d_slgt, d_pairs, d_cnts, d_pslots, stream);
         }
@@ -7799,6 +7804,7 @@ void test_flash_r2_prefill_kernels(cudaStream_t stream) {
         std::printf("  [Bench 38F TP=4 PCA-256 TILE=512 K_loc=1024 B_d=1] %.3f ms/step (3x=%.2f ms/cyc)\n",
                     pms / 50.0f, 3.0f * pms / 50.0f);
         cudaEventDestroy(pe0); cudaEventDestroy(pe1);
+        }
 
         check_pass("Flash R3 P1: TP=4 Sharded PCA-256 TILE=512 + Single-Hop Global Finalize Parity (stoch/greedy/min_p=0)",
                    ok_p1 && max_prob_err < 1e-12, max_prob_err, "max_prob_err");
@@ -7810,7 +7816,7 @@ void test_flash_r2_prefill_kernels(cudaStream_t stream) {
     }
 
     // 38G. Production Flash-422B TP=4 Track A BF16 MoE Prefill Benchmark (E=512, H_local=1792, L=1536, T=8192)
-    {
+    if (g_bench) {
         constexpr int E = 512, H = 1792, L = 1536, TOP_K = 10, T = 8192;
         constexpr int SLOTS = T * TOP_K;
         const size_t w1_d_sz = static_cast<size_t>(E) * H * (L / 2);
@@ -13580,7 +13586,7 @@ static void test_fitq2_round27_kernels(cudaStream_t stream) {
 }
 
 // --suites a,b*  runs only the suites whose name (without the "test_" prefix) matches one of the comma separated
-// fnmatch patterns, --list prints the names, --no-bench skips the microbenchmarks. Default: everything.
+// fnmatch patterns, --list prints the names, --no-bench skips the expensive microbenchmarks. Default: everything.
 static const char* g_suites = nullptr;
 static bool g_list = false;
 
