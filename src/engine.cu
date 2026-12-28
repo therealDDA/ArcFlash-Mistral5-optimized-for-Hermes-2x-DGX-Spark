@@ -12797,8 +12797,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     // [/AF]
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
-        // [AF:ADMIN] knob changes and the like run between requests. Queued requests wait for them
-        if (af_admin_.pending() && std::none_of(active.begin(), active.end(), [](const auto& a) { return a != nullptr; })) af_run_admin();
+        // [AF:ADMIN] knob changes and the like run between requests. Queued requests wait for them, but a reply that was requeued by
+        // AF_PARK has begun and goes on first, with the knobs and the prefix it started with
+        if (af_admin_.pending() && std::none_of(active.begin(), active.end(), [](const auto& a) { return a != nullptr; })) {
+            std::unique_lock<std::mutex> lk(queue_mu_);
+            const bool begun = std::any_of(pending_queue_.begin(), pending_queue_.end(), [](const auto& r) { return r.af_q.parked != nullptr; });
+            lk.unlock();
+            if (!begun) af_run_admin();
+        }
         // [/AF]
         // 1. Admit pending requests into free slots with Mistral Hybrid Prefix Affinity!
         {
@@ -12807,7 +12813,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             for (int s = 0; s < num_slots; ++s) if (active[s]) n_active++;
 
             // [AF:AF_GRAPH_PREWARM] Idle: capture graphs one by one until a request arrives
-            while (n_active == 0 && max_mtp_k > 0 && pending_queue_.empty() && !stop_flag.load(std::memory_order_relaxed)) {
+            while (n_active == 0 && max_mtp_k > 0 && pending_queue_.empty() && !af_admin_.pending() && !stop_flag.load(std::memory_order_relaxed)) {
                 lk.unlock();
                 const bool more = af_prewarm_step();
                 lk.lock();
@@ -16457,6 +16463,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
     }
 
+    af_admin_.close(af_error_reply("shutting_down: the engine is stopping")); // [AF:ADMIN] nobody runs a command from here on [/AF]
     // [AF:GRACEFUL_STOP] store what is finished, and tell every client
     if (af(AF_GRACEFUL_STOP)) {
         for (int s = 0; s < num_slots; ++s) {
