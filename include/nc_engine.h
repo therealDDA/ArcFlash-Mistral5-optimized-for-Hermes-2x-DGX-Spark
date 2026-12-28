@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "af_cycle_trace.h" // [AF:AF_CYCLE_TRACE] [/AF]
 #include "af_page_plan.h"
 #include "af_sched_policy.h"
 #include "af_upload_ring.h"
@@ -880,6 +881,11 @@ private:
         std::vector<void*> host_allocs;
         size_t total_bytes           = 0;
     } scratch_;
+    // [AF:AF_CYCLE_TRACE]
+    afcycle::Trace af_cycle_;
+    void af_cycle_peer(int batch, int graph);
+    void af_cycle_flush();
+    // [/AF]
     using Scratchpad = Scratch;
 
     // [AF:MEM]

@@ -240,6 +240,8 @@ class Entry:
             if r[2]:
                 return (('U(%s)' if r[1] == 32 else 'L(%s)') % r[0], r[1])
             return (r[0], r[1])
+        if op == '%globaltimer':
+            return ('emu_globaltimer_ns()', 64)
         if op in SREG:
             return (SREG[op], 32)
         im = self.imm_bits(op)
@@ -1590,6 +1592,11 @@ class Entry:
         if self.soft_ftz:
             o.append('#define EMU_SOFT_FTZ 1')
         o.append('#include "emu_rt.h"')
+        if '%globaltimer' in self.body:
+            # Monotone host nanoseconds for instrumentation. Never use as a GPU latency estimate.
+            o.append('#include <time.h>')
+            o.append('static inline u64 emu_globaltimer_ns() { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); '
+                     'return (u64)t.tv_sec * 1000000000ULL + t.tv_nsec; }')
         o.append('#define EMU_INVNEG32(x) ((s32)(x) < 0 ? ~(x) : (x))')
         o.append('#define EMU_INVNEG64(x) ((s64)(x) < 0 ? ~(x) : (x))')
         gv = sorted(self.gvars, key=lambda k: self.gvars[k])

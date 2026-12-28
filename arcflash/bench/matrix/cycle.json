@@ -1,0 +1,11 @@
+{
+ "name": "cycle",
+ "about": "Decode trace overhead on max. Retain both rank logs for tools/af_cycle.py --peer. The layers arm adds per-block overlap probes.",
+ "profile": "max",
+ "env": {"NC_STEP_PROFILE": 1, "AF_CYCLE_TRACE": 0},
+ "suites": ["decode c1x4 c4x3 c8x1", "exact 100 2049", "crosstalk 4"],
+ "arms": {
+  "trace": {"env": {"AF_CYCLE_TRACE": 1}, "touches": ["decode/*"]},
+  "layers": {"env": {"AF_CYCLE_TRACE": 2}, "touches": ["decode/*"]}
+ }
+}
