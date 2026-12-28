@@ -66,6 +66,16 @@ def ask(r, body):
     return out
 
 
+def begin(r, body):
+    """A request in the background, once it has given three tokens"""
+    out = {"tokens": [], "at": []}
+    t = threading.Thread(target=e2e.ask, args=(r.sock, body, out))
+    t.start()
+    while len(out["tokens"]) < 3 and t.is_alive():
+        time.sleep(0.01)
+    return t, out
+
+
 def text(r, k):
     return open(r.log(k), errors="replace").read()
 
@@ -207,22 +217,14 @@ def main():
     # waiting for idle
     hot = ask(r, dict(bodies[1]))
     check("a repeated prompt uses the stored prefix", hot["done"]["cached_tokens"] > 0 and hot["tokens"] == ref[1], hot["done"]["cached_tokens"])
-    slow = {"tokens": [], "at": []}
-    t = threading.Thread(target=e2e.ask, args=(r.sock, e2e.req(p.make(40, 60), 120), slow))
-    t.start()
-    while len(slow["tokens"]) < 3 and t.is_alive():
-        time.sleep(0.01)
-    d0 = line(r, {"af": "drain", "seconds": 0.1})
+    t, slow = begin(r, e2e.req(p.make(40, 60), 120))
     e = line(r, {"af": "clear_prefixes", "seconds": 0.1})
-    busy = t.is_alive()
-    check("not idle in time", busy and d0["idle"] is False and not e["ok"] and "not idle" in e["error"], (d0, e))
+    check("not idle in time", t.is_alive() and not e["ok"] and "not idle" in e["error"], e)
     e = line(r, {"af": "clear_prefixes", "seconds": 600})
     t.join()
     check("waits for the running request", e["ok"] and "done" in slow and len(slow["tokens"]) > 3, e)
-    check("drain", line(r, {"af": "drain", "seconds": 60}) == {"ok": True, "idle": True, "refusing": d0["refusing"]}, d0)
-    if not d0["refusing"]:
-        cold = ask(r, dict(bodies[1]))
-        check("prefixes are gone, tokens stay", cold["done"]["cached_tokens"] == 0 and cold["tokens"] == ref[1])
+    cold = ask(r, dict(bodies[1]))
+    check("prefixes are gone, tokens stay", cold["done"]["cached_tokens"] == 0 and cold["tokens"] == ref[1])
 
     # the ring
     for q_ in r.p:
@@ -242,6 +244,18 @@ def main():
     os.kill(r.p[1].pid, signal.SIGCONT)
     check("health answers while the worker hangs and shows no progress", h["active_sessions"] + h["pending_requests"] > 0 and h["af_idle_ms"] > 1000, h["af_idle_ms"])
     t.join(300)
+
+    # Last, because an engine that can refuse requests does not take any again
+    t, slow = begin(r, e2e.req(p.make(42, 60), 120))
+    d = line(r, {"af": "drain", "seconds": 0.1})
+    check("drain waits no longer than asked", t.is_alive() and d["ok"] and d["idle"] is False, d)
+    late = {"tokens": [], "at": []}
+    if d["refusing"]:
+        e2e.ask(r.sock, e2e.req(p.make(43, 20), 4), late)
+        check("a new request is refused", not late["tokens"], late)
+    d2 = line(r, {"af": "drain", "seconds": 600})
+    t.join()
+    check("drain lets the running request finish", d2 == {**d, "idle": True} and "done" in slow and len(slow["tokens"]) > 3, d2)
     codes = r.stop()
     bad = [l for n in (0, 1) for l in e2e.checker_lines(r.log(n))[0]]
     check("no checker error", not bad, codes if not bad else bad[:3])
