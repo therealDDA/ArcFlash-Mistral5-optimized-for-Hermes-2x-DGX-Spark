@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 
 namespace nc {
 
@@ -170,7 +171,9 @@ void launch_kvs_expand_write_table(const uint32_t* r_table, uint32_t* w_table, i
 }
 
 int launch_kvs_history_gather(const RdmaDevChannel& ch, const KvsDevice& d, int layer, const KvsLanes& lanes, cudaStream_t stream) {
-    RdmaUse use(ch, "kvs_history_gather", stream);
+    // The first chunk of a prompt has no history. Nothing is sent then, so main_stream_ must not wait for a collective of another stream
+    std::optional<RdmaUse> use;
+    if (lanes.bundles > 0) use.emplace(ch, "kvs_history_gather", stream);
     af_kvs_union_table_kernel<<<lanes.n, 256, 0, stream>>>(
         lanes, d.u_kv, d.u_idx, d.table_stride, d.kv_view, d.idx_view, static_cast<uint32_t>(layer) * static_cast<uint32_t>(d.layer_pages()),
         static_cast<uint32_t>(d.capacity), d.rank, d.list_src, d.list_dst);
