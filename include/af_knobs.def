@@ -88,8 +88,6 @@ AF_KNOB(AF_KV_SPLIT_UNION_TOKENS, BOOT, SAME_BITS, 0, 0, 0, 4194304, "with AF_KV
 AF_KNOB(AF_KV_SPLIT_CHECK, BOOT, SAME_BITS, 0, 0, 0, 1, "with AF_KV_SPLIT=2: compare page tables between the ranks before every gather and poison the dump page (slow)")
 AF_SKNOB(AF_KV_SPLIT_SCRATCH, BOOT, "own", "with AF_KV_SPLIT=2: own = gather scratch behind the pool, moe = inside the routed MoE buffer (saves about 320 MB)")
 AF_RULE("AF_KV_SPLIT=1", "AF_KV_SPLIT=1 is not supported. Use 2 (rows and index split across both ranks) or 0 (replicated)")
-// Goes away together with KVS_QP_DECODE_READY = false (include/af_kv_split.h), tests/test_af_kv_split.cpp compares the two.
-AF_RULE("AF_KV_SPLIT=2 AF_KV_SPLIT_DECODE=1", "AF_KV_SPLIT_DECODE=1 (query parallel decode) is not part of this build. Set AF_KV_SPLIT_DECODE=0")
 AF_RULE("AF_KV_SPLIT=2 AF_KV_SPLIT_SCRATCH=moe AF_SCRATCH_ARENA!=0", "AF_KV_SPLIT_SCRATCH=moe lies in a buffer that AF_SCRATCH_ARENA shares with others. Use AF_KV_SPLIT_SCRATCH=own")
 AF_RULE("AF_KV_SPLIT=2 AF_KV_SPLIT_SCRATCH=moe AF_SCRATCH_POISON!=0", "AF_KV_SPLIT_SCRATCH=moe lies in a buffer that AF_SCRATCH_POISON overwrites. Use AF_KV_SPLIT_SCRATCH=own")
 // --- trunk ---

@@ -284,6 +284,14 @@ private:
     bool   kvs_lanes_fit(const SpecLane* lanes, int num_lanes) const;
     void   kvs_lanes(int layer, const SpecLane* lanes, SmqaLaneBatch& idx_batch, SmqaLaneBatch& kv_batch);
     void   kvs_unsupported(const char* path) const;                 // aborts when the split is on
+    void   kvs_poll() const { if (kvs_.on) kvs_stop_on_error(kvs_.dev); } // aborts when a kernel has found the ranks out of step
+    // Query parallel decode (af_kvs_decode.cuh): kvs_qp_begin() once per emitter call, then kvs_qp_layer() in place of the index,
+    // K/V and attention kernels of every SMQA layer. Both do nothing with the split off, kvs_qp_layer() then returns false.
+    void   kvs_qp_attach();
+    void   kvs_qp_begin(const SmqaLaneBatch* d_batch, int num_lanes, int total_rows, bool long_ctx);
+    bool   kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows, int total_rows, bool long_ctx);
+    bool   kvs_qp_takes(int rows) const { return kvs_.on && kvs_.cfg.decode != 0 && rows <= KVS_QP_ROWS && kvs_.ready_layer < 0; }
+    bool   kvs_qp_lanes(int layer, const SpecLane* lanes, int num_lanes, int total_rows); // the same for a call outside a graph
     // [/AF]
     // [AF:MEM] scratch arena and its debug modes, src/af/mem_arena.cu
     std::string af_arena_refusal() const;                   // why the arena table does not fit this configuration, or ""

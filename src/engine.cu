@@ -1926,6 +1926,13 @@ void NemoChonkEngine::run_sparse_mqa_layer(
     const int dsa_q       = cfg.dsa_q_dim();
     const int dsa_kw      = cfg.dsa_kw_dim();
 
+    // [AF:AF_KV_SPLIT_DECODE] the short tail of a prompt and single MTP rows go without a copy of the history as well
+    if (kvs_qp_takes(T) && start_pos > 0 && !precomputed_qkv) {
+        const SpecLane lane{slot_idx, 0, T, start_pos};
+        run_sparse_mqa_layer_lanes(smqa, cache_layer_idx, normed_in, &lane, 1, T, out, defer_allreduce);
+        return;
+    }
+    // [/AF]
     auto& st = slots_[slot_idx];
     uint8_t* kv_cache  = st.smqa_kv_cache  + static_cast<size_t>(cache_layer_idx) * static_cast<size_t>(st.kv_layer_stride_rows) * SPARSE_MQA_FP8_ROW_BYTES;
     uint8_t* idx_cache = st.smqa_idx_cache + static_cast<size_t>(cache_layer_idx) * idx_cache_bytes_for_rows(st.kv_layer_stride_rows);
@@ -2345,6 +2352,10 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
         return e ? (std::atoi(e) != 0) : true;
     }();
 
+    // [AF:AF_KV_SPLIT_DECODE] up to 32 rows without copying the history
+    if (kvs_qp_lanes(cache_layer_idx, lanes, num_lanes, total_rows)) {
+    } else
+    // [/AF]
     if (env_batched_smqa && num_lanes > 1 && num_lanes <= SmqaLaneBatch::MAX_LANES && kvs_lanes_fit(lanes, num_lanes)) { // [AF:AF_KV_SPLIT] fit [/AF]
         SmqaLaneBatch batch{};
         batch.num_lanes  = num_lanes;
@@ -6491,7 +6502,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     int num_lanes, int max_rows, int total_rows, bool long_ctx,
     const SmqaLaneBatch* d_smqa_batch)
 {
-    if (!KVS_QP_DECODE_READY) kvs_unsupported("emit_trunk_dev_kernels_flash_tp"); // [AF:AF_KV_SPLIT_DECODE] [/AF]
+    kvs_qp_begin(d_smqa_batch, num_lanes, total_rows, long_ctx); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const int tp           = weights_.rt.tp_world;
     const int n_blocks     = static_cast<int>(weights_.blocks.size());
@@ -6661,6 +6672,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                              main_stream_, dsa_kw);
             launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            if (!kvs_qp_layer(blk.spec.smqa_idx, d_smqa_batch, num_lanes, max_rows, total_rows, long_ctx)) { // [AF:AF_KV_SPLIT_DECODE] [/AF]
             if (long_ctx) {
                 launch_dsa_indexer_prep_and_cache_lanes_dev(
                     scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
@@ -6682,6 +6694,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 scratch_.smqa_qkv, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx,
                 scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
                 long_ctx, total_rows, attn_h_loc);
+            } // [AF:AF_KV_SPLIT_DECODE] [/AF]
             launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         }
@@ -6920,7 +6933,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
 void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch, bool use_pca)
 {
-    if (!KVS_QP_DECODE_READY) kvs_unsupported("emit_mtp_dev_kernels_flash_tp"); // [AF:AF_KV_SPLIT_DECODE] [/AF]
+    kvs_qp_begin(d_smqa_batch, B_d, B_d, long_ctx); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
     const auto& smqa = mtp.smqa;
@@ -7008,6 +7021,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
                      scratch_.idx_k_norm, B_d, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
     launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
+    if (!kvs_qp_layer(cache_idx, d_smqa_batch, B_d, 1, B_d, long_ctx)) { // [AF:AF_KV_SPLIT_DECODE] [/AF]
     if (long_ctx) {
         launch_dsa_indexer_prep_and_cache_lanes_dev(
             scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
@@ -7029,6 +7043,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
         scratch_.smqa_qkv, d_smqa_batch, B_d, 1, cache_idx,
         scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
         long_ctx, B_d, attn_h_loc);
+    } // [AF:AF_KV_SPLIT_DECODE] [/AF]
     launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
 
@@ -12827,6 +12842,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     // [/AF]
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
+        kvs_poll(); // [AF:AF_KV_SPLIT] [/AF]
         // [AF:ADMIN] knob changes and the like run between requests. Queued requests wait for them, but a reply that was requeued by
         // AF_PARK has begun and goes on first, with the knobs and the prefix it started with
         if (af_admin_.pending() && std::none_of(active.begin(), active.end(), [](const auto& a) { return a != nullptr; })) {
@@ -16545,6 +16561,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
             std::printf("[tp] Worker rank %d lost master connection; exiting.\n", tp_.rank());
             break;
         }
+        kvs_poll(); // [AF:AF_KV_SPLIT] [/AF]
         TpOp op = static_cast<TpOp>(hdr.op);
         if (op == TpOp::SHUTDOWN) {
             PeerWatch::get().expect_close(); // [AF:AF_PEER_WATCH] rank 0 hangs up next

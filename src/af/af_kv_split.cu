@@ -221,22 +221,21 @@ int kvs_env(const char* name, int def) {
     return e ? std::atoi(e) : def;
 }
 
-[[noreturn]] void kvs_fatal(int rank, const char* what, long long a = 0, long long b = 0, long long c = 0) {
+} // namespace
+
+[[noreturn]] void kvs_fatal(int rank, const char* what, long long a, long long b, long long c) {
     std::fprintf(stderr, "[kv-split] Fatal on rank %d: %s (%lld, %lld, %lld)\n", rank, what, a, b, c);
     std::fflush(stderr);
     std::abort();
 }
 
-// Errors are written by the GPU some time after the launch. Every later gather looks at them, so a disagreement of the ranks stops
-// the engine within one layer instead of producing plausible but wrong text.
 void kvs_stop_on_error(const KvsDevice& d) {
     const volatile uint32_t* e = d.h_err;
-    if (e[0] == KVS_ERR_NONE) return;
+    if (e == nullptr || e[0] == KVS_ERR_NONE) return;
     kvs_fatal(d.rank, e[0] == KVS_ERR_PEER_LIST ? "the ranks gathered different bundles (layer, first entry, peer header)"
+                    : e[0] == KVS_ERR_PEER_ROWS ? "the ranks decoded different rows (peer message and layer, own message and layer, peer row count)"
                                                 : "page tables are inconsistent (layer, page, bundle)", e[1], e[2], e[3]);
 }
-
-} // namespace
 
 bool NemoChonkEngine::kvs_configure(const RuntimeConfig& rt) {
     const auto& cfg = weights_.cfg;
@@ -351,10 +350,13 @@ bool NemoChonkEngine::kvs_attach(void* scratch, size_t scratch_bytes) {
                 kvs_.cfg.scratch == KVS_SCRATCH_OWN ? "own" : kvs_.cfg.scratch == KVS_SCRATCH_MOE ? "moe" : "bound",
                 pages * (KV_PAGE_BYTES + INDEXER_PAGE_BYTES) / (1024.0 * 1024.0), kvs_.cfg.union_tokens, one_table ? 1 : 2, kvs_.cfg.check);
     std::fflush(stdout);
+    if (kvs_.cfg.decode) kvs_qp_attach();
     return true;
 }
 
 void NemoChonkEngine::kvs_release() {
+    if (kvs_.qp.block) cudaFree(kvs_.qp.block);
+    kvs_.qp = KvsDecode{};
     if (kvs_.d_tables) cudaFree(kvs_.d_tables);
     if (kvs_.dev.h_err) cudaFreeHost(kvs_.dev.h_err);
     if (kvs_.go_ev) cudaEventDestroy(kvs_.go_ev);

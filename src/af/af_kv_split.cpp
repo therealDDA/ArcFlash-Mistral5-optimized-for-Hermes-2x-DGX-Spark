@@ -69,10 +69,10 @@ std::string kvs_refusal(const KvsConfig& c, const KvsFacts& f) {
     }
     if (c.scratch < KVS_SCRATCH_OWN || c.scratch > KVS_SCRATCH_BOUND) return "AF_KV_SPLIT_SCRATCH must be own or moe";
     if (c.decode != 0) {
-        if (!KVS_QP_DECODE_READY) {
-            return "AF_KV_SPLIT_DECODE=1 (query parallel decode) is not part of this build. Set AF_KV_SPLIT_DECODE=0";
-        }
         if (!f.decode_split_k) return "AF_KV_SPLIT_DECODE=1 needs the split K attention kernels, remove NC_DECODE_ATTN_SPLITK=0";
+        if (f.rdma_cap < kvs_qp_bytes_1(KVS_QP_ROWS, true) || f.rdma_cap < kvs_qp_bytes_2(KVS_QP_ROWS)) {
+            return "AF_KV_SPLIT_DECODE=1 needs RDMA slots of " + num(static_cast<long long>(kvs_qp_bytes_2(KVS_QP_ROWS))) + " bytes";
+        }
     }
     return {};
 }

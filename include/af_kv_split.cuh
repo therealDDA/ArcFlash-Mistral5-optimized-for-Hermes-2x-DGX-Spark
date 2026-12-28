@@ -1,5 +1,6 @@
 #pragma once
-// AF_KV_SPLIT=2, device side: page table expansion, union tables and the history gather over RDMA. Concepts are in af_kv_split.h.
+// AF_KV_SPLIT=2, device side: page table expansion, union tables and the history gather over RDMA. Concepts are in af_kv_split.h, the
+// query parallel decode path is in af_kvs_decode.cuh.
 
 #include "af_kv_split.h"
 #include "nc_rdma.h"
@@ -56,8 +57,14 @@ struct KvsDevice {
     uint8_t* idx_layer(int l) const;
 };
 
-// h_err[0]: 0 = fine, otherwise one of these. h_err[1..3]: layer, first list entry of the message, detail.
-enum KvsError : uint32_t { KVS_ERR_NONE = 0, KVS_ERR_PEER_LIST = 1, KVS_ERR_TABLE = 2 };
+// h_err[0]: 0 = fine, otherwise one of these. h_err[1..3]: see kvs_stop_on_error().
+enum KvsError : uint32_t { KVS_ERR_NONE = 0, KVS_ERR_PEER_LIST = 1, KVS_ERR_TABLE = 2, KVS_ERR_PEER_ROWS = 3 };
+
+[[noreturn]] void kvs_fatal(int rank, const char* what, long long a = 0, long long b = 0, long long c = 0);
+// Errors are written by the GPU some time after the launch. Every gather, every eager decode layer, every scheduler round of rank 0 and
+// every command of the worker look at them, so a disagreement of the ranks stops the engine within one step instead of producing
+// plausible but wrong text.
+void kvs_stop_on_error(const KvsDevice& d);
 
 // Largest number of page pairs in one message of `cap` bytes, after the 16 byte trailer
 int kvs_pages_per_message(size_t cap);
@@ -72,12 +79,11 @@ int launch_kvs_history_gather(const RdmaDevChannel& ch, const KvsDevice& d, int 
 // AF_KV_SPLIT_CHECK: compares bank W with bank R, then fills the dump page of the layer with NaN keys and values.
 void launch_kvs_check_tables(const KvsDevice& d, int layer, const KvsLanes& lanes, const uint32_t* const* w_tables, cudaStream_t stream);
 
-// Query parallel decode (AF_KV_SPLIT_DECODE=1) is not part of this build. What it finds here:
+// Which table a kernel gets:
 //   - Readers of own rows use bank R (KvPagePool::slot_bundles_dev) with the pool layer pointer, local rows and kvs_n_local(). Writers
 //     use bank W (slot_table_dev, also in SmqaLaneBatch::page_table) with global positions.
 //   - Both flash emitters record dec_unpack_ev_ behind the MoE projection exchange and set KvsState::open_ev. The mixer calls
 //     kvs_wait_open_collective() before its first exchange on main_stream_.
-//   - KVS_QP_DECODE_READY = true lifts the startup refusal and the aborts at the top of both emitters.
 
 // For other paths that call run_sparse_mqa_layer:
 //   - The gather runs in line on main_stream_, so no collective may be open on another stream at that moment. A path whose collectives all
@@ -87,11 +93,29 @@ void launch_kvs_check_tables(const KvsDevice& d, int layer, const KvsLanes& lane
 //   - A scratch arena calls kvs_use_caller_scratch() before the pool is allocated and passes its buffer to kvs_attach(). AF_KV_SPLIT_SCRATCH
 //     = moe must not reach an arena, because the history would then lie in a buffer that the arena counts as free.
 
+// Buffers of the query parallel decode path, allocated at startup (about 0.8 MiB). One layer uses them at a time, on main_stream_.
+struct SmqaLaneBatch;
+struct KvsRows;
+struct KvsDecode {
+    KvsRows*       rows    = nullptr;             // the rows of the current graph or layer call
+    SmqaLaneBatch* batch   = nullptr;             // lane batch of the eager path. Graphs bring their own
+    uint32_t*      own_ord = nullptr;             // [KVS_QP_ROWS, KVS_TOPK] score ordinals of the local top-K list, 0 = no entry
+    int32_t*       sel     = nullptr;             // [KVS_QP_ROWS, KVS_TOPK] own part of the global top K, local rows
+    int32_t*       n_sel   = nullptr;             // [KVS_QP_ROWS]
+    uint4*         q_peer  = nullptr;             // [KVS_QP_ROWS, KVS_HEADS * KVS_HEAD_DIM] BF16 queries of the peer's heads
+    float*         o_part  = nullptr;             // partial softmax states, shared with the replicated path (DsaDecodeParts)
+    float*         m_part  = nullptr;
+    float*         l_part  = nullptr;
+    int            sm_count = 48;
+    void*          block   = nullptr;
+};
+
 // State of the split inside the engine
 struct KvsState {
     bool        on = false;
     KvsConfig   cfg;
     KvsDevice   dev;
+    KvsDecode   qp;
     cudaEvent_t go_ev = nullptr, done_ev = nullptr;
     // One gather that was started ahead of its layer
     int         ready_layer = -1, ready_slot = -1, ready_start = 0, ready_rows = 0;
