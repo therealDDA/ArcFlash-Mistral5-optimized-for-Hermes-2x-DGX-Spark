@@ -72,8 +72,8 @@ class Resolve(unittest.TestCase):
     def test_knobs_that_can_change_tokens_are_named(self):
         """No preset turns one on silently. The launcher prints the note at every start."""
         p = self.clean(cli={"AF_MOE_M128": "2", "AF_AR_TRAIN": "4"})
-        self.assertEqual(p["can_change"], ["AF_KV_SPLIT=2 (DECODE_NUM)", "AF_KV_SPLIT_DECODE=0 (DECODE_NUM)", "AF_MOE_M128=2 (PREFILL_NUM)"])
-        self.assertIn("can change tokens: AF_KV_SPLIT=2 (DECODE_NUM), preset, AF_KV_SPLIT_DECODE=0 (DECODE_NUM), preset, AF_MOE_M128=2 (PREFILL_NUM), cli", p["notes"])
+        self.assertEqual(p["can_change"], ["AF_KV_SPLIT=2 (DECODE_NUM)", "AF_MOE_M128=2 (PREFILL_NUM)"])
+        self.assertIn("can change tokens: AF_KV_SPLIT=2 (DECODE_NUM), preset, AF_MOE_M128=2 (PREFILL_NUM), cli", p["notes"])
         for profile in ("sprint", "upstream"):
             p = self.clean(cli={"AF_PROFILE": profile})
             self.assertEqual((p["can_change"], [n for n in p["notes"] if "tokens:" in n]), ([], []), profile)
@@ -131,8 +131,8 @@ AF_RULE("AF_SESSION_DISK!=0 AF_KV_TXN=0", "AF_SESSION_DISK=1 needs the fixes")
         p = self.clean(reg=reg, cli={"AF_SESSION_DISK": "1", "AF_KV_TXN": "1"})
         self.assertIn(("AF_SESSION_DIR", "/sessions"), C.rank_env(p, 1, LINKS))
         self.clean(reg=reg, cli={"AF_VISION_ARENA_ALIAS": "1", "AF_SCRATCH_ARENA": "1"})
-        self.errors("not part of this build", cli={"AF_KV_SPLIT_DECODE": "1"})
-        self.clean(cli={"AF_PROFILE": "sprint", "AF_KV_SPLIT_DECODE": "1"})
+        self.errors("not part of this build", cli={"AF_MOE_M128": "4"})
+        self.clean(cli={"AF_PROFILE": "sprint", "AF_MOE_M128": "4"})
         for line, why in (('AF_RULE("AF_NOPE=1", "x")', "not declared"), ('AF_RULE("AF_KV_SPLIT", "x")', "cannot read the condition"),
                           ('AF_RULE("AF_KV_SPLIT=x", "x")', "cannot read the integer"), ("AF_RULE(AF_KV_SPLIT=1)", "cannot parse")):
             with self.assertRaisesRegex(C.ConfigError, why):
@@ -145,10 +145,11 @@ AF_RULE("AF_SESSION_DISK!=0 AF_KV_TXN=0", "AF_SESSION_DISK=1 needs the fixes")
 
     def test_graph_knobs_without_graphs(self):
         reg = C.parse_registry(KNOBS + 'AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "x")')
-        idle = [w for w in plan(reg=reg, cli={"AF_GRAPH_PREWARM": "1"})["warnings"] if "without graphs" in w]
+        idle = [w for w in plan(reg=reg, cli={"AF_GRAPH_PREWARM": "1", "AF_KV_SPLIT_DECODE": "0"})["warnings"] if "without graphs" in w]
         self.assertEqual(len(idle), 1)
         self.assertTrue(idle[0].endswith("no effect: AF_GRAPH_PREWARM"))
-        self.assertFalse(any("without graphs" in w for w in plan(reg=reg, cli={"AF_PROFILE": "sprint", "AF_GRAPH_PREWARM": "1"})["warnings"]))
+        for more in ({}, {"AF_PROFILE": "sprint"}):
+            self.assertFalse(any("without graphs" in w for w in plan(reg=reg, cli={"AF_GRAPH_PREWARM": "1", **more})["warnings"]), more)
 
 
 class Presets(unittest.TestCase):
@@ -196,7 +197,7 @@ class Presets(unittest.TestCase):
         old = C.parse_registry('AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "x")')
         p = plan(reg=old)
         self.assertEqual(p["errors"], ["preset turbo needs AF_KV_SPLIT, which this engine does not have"])
-        self.assertEqual(p["skipped"], ["AF_KV_SPLIT_DECODE"])
+        self.assertEqual(p["skipped"], [])
         p = plan(reg=old, cli={"AF_PROFILE": "sprint"})
         self.assertEqual((p["errors"], p["skipped"]), ([], ["AF_KV_SPLIT"]))
         self.assertEqual(plan(reg={}, cli={"AF_PROFILE": "upstream"})["errors"], [])
@@ -216,7 +217,7 @@ class Presets(unittest.TestCase):
             p = plan(cli={"AF_NEUTRAL": "1", "AF_PROFILE": name})
             self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"], dict(C.rank_env(p, 0, LINKS))["NC_KV_POOL_PAGES"]), ([], "1638400", "6400"), name)
         self.assertTrue(any("instead of 4194304 from the preset" in n for n in plan(cli={"AF_NEUTRAL": "1"})["notes"]))
-        p = plan(cli={"AF_NEUTRAL": "1", "AF_KV_SPLIT": "2", "AF_KV_SPLIT_DECODE": "0"})
+        p = plan(cli={"AF_NEUTRAL": "1", "AF_KV_SPLIT": "2"})
         self.assertEqual((p["errors"], p["settings"]["AF_POOL_TOKENS"]["value"]), ([], "4194304"))
         self.assertTrue(plan(cli={"AF_NEUTRAL": "1"}, local={"AF_POOL_TOKENS": "4194304"})["errors"], "the user's own value is not replaced")
 
@@ -246,7 +247,7 @@ class Environment(unittest.TestCase):
     def test_defaults_are_not_sent(self):
         env = dict(C.rank_env(plan(), 0, LINKS))
         self.assertNotIn("AF_AR_TRAIN", env)
-        self.assertEqual({k for k in env if k.startswith("AF_")} - set(C.SUPPORT_KNOBS), {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE"})
+        self.assertEqual({k for k in env if k.startswith("AF_")} - set(C.SUPPORT_KNOBS), {"AF_KV_SPLIT"})
 
     def test_support_knobs(self):
         reg = C.parse_registry(KNOBS + 'AF_KNOB(AF_HEALTH, BOOT, SAME_BITS, 0, 0, 0, 1, "x")\n')
