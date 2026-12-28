@@ -222,9 +222,11 @@ public:
     bool enqueue(const std::shared_ptr<Conn>& c, const char* data, size_t len, bool is_eof) {
         if (!c || c->dead.load(std::memory_order_acquire)) return false;
         bool need_wake = false;
+        int  fd;                               // [AF:AF_PEER_WATCH] read under c->mu: close_conn() writes it
         {
             std::lock_guard<std::mutex> lk(c->mu);
             if (c->dead.load(std::memory_order_relaxed)) return false;
+            fd = c->fd;
             size_t queued = c->buf.size() - c->off;
             if (!is_eof && queued + len > MAX_QUEUE_BYTES) {
                 c->dead.store(true, std::memory_order_release);
@@ -243,7 +245,7 @@ public:
         if (need_wake) {
             {
                 std::lock_guard<std::mutex> lk(map_mu_);
-                dirty_fds_.push_back(c->fd);
+                dirty_fds_.push_back(fd);
             }
             wake();
         }
@@ -251,7 +253,8 @@ public:
     }
 
     // [AF:AF_PEER_WATCH] The other rank is lost. Every open request gets one last line, and enqueue() refuses all further
-    // tokens because the connection counts as dead: the GPU is about to produce meaningless ones.
+    // tokens because the connection counts as dead: the GPU is about to produce meaningless ones. A finished answer that is
+    // still in the buffer goes out as it is, because this process ends before the writer thread may get to it.
     void fail_all(const std::string& line) {
         std::vector<std::shared_ptr<Conn>> open;
         {
@@ -261,12 +264,22 @@ public:
         }
         for (auto& c : open) {
             std::lock_guard<std::mutex> lk(c->mu);
-            if (c->fd < 0 || c->eof_after_flush || c->dead.load(std::memory_order_acquire)) continue; // answered already
-            c->dead.store(true, std::memory_order_release);
-            c->buf.append(line);
-            ssize_t n = send(c->fd, c->buf.data() + c->off, c->buf.size() - c->off, MSG_NOSIGNAL | MSG_DONTWAIT);
-            (void)n;
+            if (c->fd < 0 || c->dead.load(std::memory_order_acquire)) continue;
+            if (!c->eof_after_flush) {
+                c->dead.store(true, std::memory_order_release);
+                c->buf.append(line);
+            }
+            while (c->off < c->buf.size()) {
+                const ssize_t n = send(c->fd, c->buf.data() + c->off, c->buf.size() - c->off, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (n <= 0) break;
+                c->off += static_cast<size_t>(n);
+            }
         }
+        {
+            std::lock_guard<std::mutex> lk(map_mu_);
+            for (auto& kv : conns_) dirty_fds_.push_back(kv.first); // the writer thread closes them, so clients stop waiting
+        }
+        wake();
     }
     // [/AF]
 
@@ -290,6 +303,7 @@ private:
             if (it != conns_.end() && it->second == c) conns_.erase(it);
         }
         if (c) {
+            std::lock_guard<std::mutex> lk(c->mu); // [AF:AF_PEER_WATCH] fail_all() sends from another thread
             c->dead.store(true, std::memory_order_release);
             if (c->registered) {
                 epoll_ctl(ep_fd_, EPOLL_CTL_DEL, fd, nullptr);
@@ -454,7 +468,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     AsyncIpcWriter async_writer;
     const bool use_async = env_async_ipc && async_writer.ok();
     // [AF:AF_PEER_WATCH]
-    nc::PeerWatch::get().on_failure([&async_writer](const std::string&) {
+    const nc::OnPeerFailure on_peer_failure([&async_writer](const std::string&) {
         async_writer.fail_all("{\"error\":\"the engine lost its other rank and has to be started again\"}\n");
     });
     // [/AF]

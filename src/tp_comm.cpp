@@ -164,6 +164,7 @@ bool TpCommunicator::start_peer_watch() {
     c.fds     = tp_rank_ == 0 ? worker_fds_ : std::vector<int>{master_fd_};
     c.exit_ms = static_cast<int>(af(AF_PEER_EXIT_MS));
     c.ack_ms  = static_cast<unsigned>(af(AF_RDMA_STALL_MS));
+    c.close_ms = c.ack_ms;
     c.release_gpu = [this]() {
         std::lock_guard<std::mutex> l(mesh_mu_);
         if (rdma_mesh_) rdma_mesh_->release_gpu();

@@ -43,12 +43,16 @@ uint64_t RdmaGuard::first_missing(uint64_t next_seq, int* peer, int* rail) const
     return 0;
 }
 
-RdmaGuard::Verdict RdmaGuard::tick(int64_t now, uint64_t next_seq, const Send& send) {
+RdmaGuard::Verdict RdmaGuard::tick(int64_t now_ms, uint64_t next_seq, const Send& send) {
+    if (last_tick_ >= 0) clock_ms_ += std::clamp<int64_t>(now_ms - last_tick_, 0, lim_.probe_ms);
+    last_tick_ = now_ms;
+    const int64_t now = clock_ms_;
+    if (next_seq != idle_seq_) { idle_seq_ = next_seq; idle_ms_ = now; }
     for (int p = 0; p < v_.world; ++p) {
         if (p == v_.rank) continue;
         const uint64_t q = load(v_.probe[p]);
         if (q == answered_[p]) continue;
-        const uint64_t id = q & 0x3FFFFFULL;
+        const uint64_t id = q & ID_MASK;
         if (send(p, 0, true, MARK | (id << 40) | ((next_seq - 1) & SEQ_MASK))) answered_[p] = q;
     }
 
@@ -62,29 +66,26 @@ RdmaGuard::Verdict RdmaGuard::tick(int64_t now, uint64_t next_seq, const Send& s
         posted_ms_ = -1;
         first_id_  = ask_id_ + 1;
     }
-    if (s == 0) return Verdict::OK;
+    if (s == 0) return testing_ && lim_.stall_ms > 0 && now - idle_ms_ >= lim_.stall_ms ? Verdict::STALLED : Verdict::OK;
     rail_ = rail;
     const int64_t waited = now - since_ms_;
     if (waited < lim_.probe_ms) return Verdict::OK;
 
     if (now - asked_ms_ >= lim_.probe_ms) {
-        const uint32_t id = (ask_id_ + 1) & 0x3FFFFFu;
         bool sent = true;
-        for (int r = 0; r < v_.rails; ++r) sent = send(peer, r, false, MARK | id) && sent;
-        if (sent) ask_id_ = id;
+        for (int r = 0; r < v_.rails; ++r) sent = send(peer, r, false, MARK | ((ask_id_ + 1) & ID_MASK)) && sent;
+        if (sent) ++ask_id_;
         asked_ms_ = now;
     }
     const uint64_t w  = load(v_.reply[peer]);
-    const uint32_t id = static_cast<uint32_t>((w >> 40) & 0x3FFFFFULL);
-    if ((w & MARK) != 0 && w != reply_seen_ && id >= first_id_) {
+    if ((w & MARK) != 0 && w != reply_seen_ && current(w)) {
         reply_seen_  = w;
         heard_ms_    = now;
         peer_posted_ = w & SEQ_MASK;
         if (peer_posted_ < s) posted_ms_ = -1;
         else if (posted_ms_ < 0) posted_ms_ = now;
     }
-    // A flag on the other rail can still be on its way: RC repeats a lost packet for up to about 4 s before it gives up.
-    if (posted_ms_ >= 0 && now - posted_ms_ >= 10 * lim_.probe_ms) return Verdict::LOST;
+    if (posted_ms_ >= 0 && now - posted_ms_ >= std::max(RETRY_MS, 10 * lim_.probe_ms)) return Verdict::LOST;
     if (lim_.silent_ms > 0 && now - heard_ms_ >= lim_.silent_ms) return Verdict::SILENT;
     const bool started = floor_ == 0 || peer_posted_ > floor_;
     if (lim_.stall_ms > 0 && waited >= lim_.stall_ms && started) return Verdict::STALLED;
@@ -107,12 +108,12 @@ void RdmaGuard::release(uint64_t next_seq, bool old_phase) const {
     }
 }
 
-std::string RdmaGuard::status(int64_t now) const {
-    if (stall_seq_ == 0) return "no collective is waiting";
-    std::string t = "collective " + std::to_string(stall_seq_) + " has waited " + std::to_string(now - since_ms_) +
+std::string RdmaGuard::status() const {
+    if (stall_seq_ == 0) return "no new collective for " + std::to_string(clock_ms_ - idle_ms_) + " ms, the last one was " + std::to_string(idle_seq_ - 1);
+    std::string t = "collective " + std::to_string(stall_seq_) + " has waited " + std::to_string(clock_ms_ - since_ms_) +
                     " ms for rank " + std::to_string(peer_) + " rail " + std::to_string(rail_);
-    if (reply_seen_ != 0 && ((reply_seen_ >> 40) & 0x3FFFFFULL) >= first_id_)
-        t += ", which last answered " + std::to_string(now - heard_ms_) + " ms ago and has posted " + std::to_string(peer_posted_);
+    if (reply_seen_ != 0 && current(reply_seen_))
+        t += ", which last answered " + std::to_string(clock_ms_ - heard_ms_) + " ms ago and has posted " + std::to_string(peer_posted_);
     else
         t += ", which has not answered";
     return t;

@@ -363,9 +363,10 @@ struct RdmaMesh::Impl {
         va_start(ap, fmt);
         std::vsnprintf(b, sizeof(b), fmt, ap);
         va_end(ap);
-        if (!bad.load(std::memory_order_acquire)) std::fprintf(stderr, "[rdma] Rank %d %s\n", rank, b);
+        const bool first = !bad.load(std::memory_order_acquire);
+        if (guard_on) fail(b);                           // before the message: stderr may be a pipe that nobody reads any more
+        if (first) std::fprintf(stderr, "[rdma] Rank %d %s\n", rank, b);
         if (!guard_on) std::abort();
-        fail(b);
     }
     // [/AF]
 
@@ -548,7 +549,7 @@ struct RdmaMesh::Impl {
         if (v == RdmaGuard::Verdict::OK) return;
         fatal("%s: %s", v == RdmaGuard::Verdict::LOST ? "a message of the peer never arrived"
                       : v == RdmaGuard::Verdict::SILENT ? "the peer does not answer" : "the peer makes no progress",
-              guard.status(ms).c_str());
+              guard.status().c_str());
     }
 
     // The proxy ends up here when the peer is lost. Closing the queue pairs first keeps late data out and shows the peer an
@@ -1136,7 +1137,13 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
 
     // State 5: Start CPU RDMA proxy thread & barrier before running self-tests
     impl_->stop.store(false, std::memory_order_release);
-    impl_->init_guard(); // [AF:AF_PEER_WATCH]
+    // [AF:AF_PEER_WATCH] A rank without a guard answers no probe and would look dead after AF_RDMA_SILENT_MS: all or none.
+    impl_->init_guard();
+    if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, impl_->guard_on) && impl_->guard_on) {
+        impl_->guard_on = false;
+        std::fprintf(stderr, "[af] Rank %d: AF_PEER_WATCH=0 on another rank. RDMA probes are off here, too.\n", rank);
+    }
+    // [/AF]
     impl_->proxy_thread = std::thread([this]() { impl_->proxy_main(); });
     if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, true)) {
         shutdown();

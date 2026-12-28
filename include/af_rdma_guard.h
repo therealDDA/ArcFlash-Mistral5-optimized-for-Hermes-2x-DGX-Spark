@@ -10,6 +10,13 @@
 //   * the peer has posted this message  it was lost or its rails do not match ours: LOST
 //   * the peer has not posted it yet    a slow peer: wait, up to stall_ms. Without limit before its first collective
 //   * no answer at all                  the peer process is stopped or its proxy died: SILENT after silent_ms
+//
+// During the start-up self tests stall_ms also limits the time without any doorbell. A kernel can wait for a message before its
+// own rank posts one, so that nothing shows here that it waits, while the peer has left the tests after a wrong result or a
+// failure of its own.
+//
+// All limits count on a clock of its own that advances by at most probe_ms per tick. If this process is the one that was
+// stopped (SIGSTOP, a frozen container or virtual machine), the time it missed says nothing about the peer.
 
 #include <cstdint>
 #include <functional>
@@ -47,7 +54,7 @@ public:
     void init(const View& v, const Limits& l);
     // The self tests are over and `posted` collectives have run. From now on STALLED needs a peer that has posted at least one
     // more: until then it may still be loading weights, which has no useful upper limit.
-    void set_limits(const Limits& l, uint64_t posted) { lim_ = l; stall_seq_ = 0; floor_ = posted; }
+    void set_limits(const Limits& l, uint64_t posted) { lim_ = l; stall_seq_ = 0; floor_ = posted; testing_ = false; }
 
     // next_seq is the collective whose doorbell the proxy waits for, so next_seq - 1 was the last one posted.
     Verdict tick(int64_t now_ms, uint64_t next_seq, const Send& send);
@@ -61,18 +68,27 @@ public:
     uint64_t follow(uint64_t next_seq) const;
     void     release(uint64_t next_seq, bool old_phase) const;
 
-    std::string status(int64_t now_ms) const;            // one line about the collective that is stuck
+    std::string status() const;                          // one line about the collective that is stuck
 
 private:
     // Probe and reply words can never look like a collective number: bit 62 is always set.
     static constexpr uint64_t MARK = 1ULL << 62, SEQ_MASK = (1ULL << 40) - 1ULL;
+    static constexpr uint64_t ID_MASK = 0x3FFFFFULL;
+    // RC repeats a lost packet for up to about 4 s before it gives up. Until then a missing flag can still arrive.
+    static constexpr int64_t RETRY_MS = 5000;
+    // Does this reply belong to the current wait? A word carries the low 22 bits of the number of its probe, 48 days of them.
+    bool current(uint64_t w) const { return ask_id_ - ((ask_id_ - (w >> 40)) & ID_MASK) >= first_id_; }
 
     View     v_;
     Limits   lim_;
     uint64_t answered_[RANKS]{};
     uint64_t stall_seq_ = 0, reply_seen_ = 0, peer_posted_ = 0, floor_ = 0;
-    uint32_t ask_id_ = 0, first_id_ = 0;
+    uint64_t ask_id_ = ID_MASK + 1, first_id_ = 0;
+    uint64_t idle_seq_ = 0;                              // next_seq of the last tick, and since when it has been the same
+    int64_t  idle_ms_ = 0;
+    bool     testing_ = true;                            // until set_limits()
     int      peer_ = -1, rail_ = -1;
+    int64_t  last_tick_ = -1, clock_ms_ = 0;             // now_ms of the last tick; time that this process has seen pass
     int64_t  since_ms_ = 0, asked_ms_ = 0, heard_ms_ = 0, posted_ms_ = -1;
 };
 
