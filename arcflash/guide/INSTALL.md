@@ -102,6 +102,33 @@ server and sends a few requests. The first start takes the longest, because the 
 `arcflash/systemd/arcflash-m5.service` is a user unit. Its first lines are the commands to install it. It starts the pair, watches it, and
 restarts both ranks when one of them dies or the engine stops making progress. It does not retry when a check fails.
 
+## 8. Two models on one port
+
+When the two Sparks normally serve another model, `arcflash/swap.sh` lets both take turns on the same address. Clients only change the model name.
+
+```bash
+arcflash/swap.sh status              # what serves, what runs on both nodes, how the last swap ended
+arcflash/swap.sh mistral --dry-run   # every check and every step, changes nothing
+arcflash/swap.sh mistral             # the other model leaves, ArcFlash comes
+arcflash/swap.sh other               # and back
+```
+
+The other model is described by the `AF_OTHER_` lines in `arcflash/local.sh`: the commands that start and stop it, its health address, its name in the API, its
+containers, images and files. The example file has values for a DeepSeek recipe. Confirm each one on the machine, [CLUSTER_DAY.md](CLUSTER_DAY.md) has the
+commands. `AF_PORT` has to be the port of the other model.
+
+- **Before the running model is touched**, both nodes are checked: every weight file complete and on the internal NVMe disk, engine and images present, settings,
+  memory plan, ssh, `sudo`. The check also covers what the way back needs. Weights are never copied, moved or deleted.
+- **Requests in flight** get 60 seconds (`--drain SECONDS`). If some are left then, the swap stops there. `--force` cuts them off. A request that arrives
+  in the moment between that check and the stop is cut off too.
+- **From the stop on**, the swap runs without the terminal. Ctrl-C or a lost connection only end the display.
+- **The new model counts as up** when health, `/v1/models` and one short request work. If not, it is stopped on both nodes and the old model is started again.
+- **At boot** nothing changes: the model that started at boot before still does. Do not enable `arcflash-m5.service` next to it.
+- **After a swap to ArcFlash** the watchdog stops both ranks when one dies, but nothing starts a model again. Run `arcflash/swap.sh other`, or start one by hand.
+- The prefix files in `~/.cache/tensorfold-spill` and `~/.cache/dsv41-tensorfold-spill` are cleared on both nodes, except their dotfiles.
+
+A request with another model name gets a 404 that names the loaded model. `AF_MODEL_CHECK=0` turns this off, and the preset `upstream` never has it.
+
 ## Remove
 
 `./stop-arcflash.sh --all` removes the containers, the NFS helper and its volume. What stays: `~/.cache/arcflash-m5` on both nodes (engines

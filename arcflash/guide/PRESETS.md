@@ -52,6 +52,15 @@ in [RESULTS.md](RESULTS.md).
 `quality` refuses `PREFILL_NUM` and `DECODE_NUM`, with one exception. The split pool is needed for 4,194,304 tokens, and it adds partial sums from two
 ranks, which can change the last bits. For upstream's exact arithmetic use `AF_KV_SPLIT=0 AF_POOL_TOKENS=1638400`.
 
+Every start ends with the line `knobs that can change tokens`, with the names and classes of those that are on, and `arcflash/config.sh` says where each one
+comes from. In the presets they are:
+
+| Preset | Switches that can change tokens |
+|---|---|
+| `upstream`, `sprint` | none |
+| `turbo`, `agents`, `quality` | `AF_KV_SPLIT` |
+| `max` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_CURSOR_TP2`, `AF_PREFILL_YIELD`, `AF_TP2_SEQ_TRUNK` |
+
 ## Try one switch
 
 ```bash

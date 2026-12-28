@@ -39,15 +39,32 @@ class Texts(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(REPO, "licenses", n)), n)
         self.assertIn(BASE, notice)
 
+    PRESETS = os.path.join(REPO, "arcflash/presets")
+
+    def known(self):
+        """Settings, the engine's switches, and those of the presets until that work is merged"""
+        return set(C.LAUNCH) | set(C.load_registry(os.path.join(REPO, "include/af_knobs.def"))) | {
+            n for p in C.preset_names(self.PRESETS) for n in C.load_preset(self.PRESETS, p).values}
+
+    def test_guide_lists_what_can_change_tokens(self):
+        """The table in PRESETS.md against the real presets, for the switches that this tree has"""
+        reg = C.load_registry(os.path.join(REPO, "include/af_knobs.def"))
+        text = read("arcflash/guide/PRESETS.md")
+        rows = {p: set(re.findall(r"AF_[A-Z0-9_]+", b)) for a, b in re.findall(r"^\| (`.*?`) \| (.*) \|$", text[text.index("| Preset | Switches that"):], re.M)
+                for p in re.findall(r"`(\w+)`", a)}
+        self.assertEqual(set(rows), set(C.preset_names(self.PRESETS)))
+        for p, names in rows.items():
+            plan = C.resolve({"AF_PROFILE": p}, {}, {"AF_WORKER": "user@worker.invalid", "AF_MODEL_DIR": "/m"}, reg, self.PRESETS)
+            self.assertEqual(names & set(reg), {x.split("=")[0] for x in plan["can_change"]}, p)
+
     def test_credited_switches_exist(self):
         """A row in CREDITS.md names the switch an idea became. The name has to be in the registry, or in max.conf until that work is merged."""
-        known = set(C.LAUNCH) | set(C.load_registry(os.path.join(REPO, "include/af_knobs.def")))
-        known |= {n for p in C.preset_names(os.path.join(REPO, "arcflash/presets")) for n in C.load_preset(os.path.join(REPO, "arcflash/presets"), p).values}
+        known = self.known()
         text = read("CREDITS.md")
         self.assertLessEqual(set(re.findall(r"`(AF_[A-Z0-9_]+)", text)) - {"AF_"}, known | {"AF_MOE_CHASE"})
 
     def test_guide_names_real_settings(self):
-        known = set(C.LAUNCH) | set(C.load_registry(os.path.join(REPO, "include/af_knobs.def"))) | {"AF_NEUTRAL", "AF_MOE_M128", "AF_TP2_SEQ_TRUNK", "AF_KV_SPLIT"}
+        known = self.known() | {"AF_NEUTRAL"}
         d = os.path.join(REPO, "arcflash/guide")
         for p in [".github/README.md"] + ["arcflash/guide/" + n for n in sorted(os.listdir(d))]:
             text = read(p)

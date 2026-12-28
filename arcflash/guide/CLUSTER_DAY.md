@@ -6,6 +6,29 @@ gives the reasons for the order. Every time below is an **estimate**, computed f
 Everything runs on rank 0 in the folder of this repository, inside `tmux`. Rank 1 is reached with the `AF_WORKER` of `arcflash/local.sh`.
 A gate that says **no-go** ends the day at the last good state: go to [Back](#back).
 
+## To confirm on the machine
+
+Only read, and only after the people who use the running model have agreed to it. The answers complete the `AF_OTHER_` lines of `arcflash/local.sh`
+(examples in `arcflash/local.sh.example`), and `arcflash/swap.sh` relies on them. Do nothing below this block while one answer is missing.
+
+```bash
+W=user@spark-2                                    # rank 1
+both() { bash -c "$1"; ssh -n "$W" "$1"; }        # the same command on both nodes
+```
+
+| Question | Command | Goes to |
+|---|---|---|
+| Which recipe does the switch command start, the one that runs now or an older one? | `cat "$(command -v spark-model)"` and compare the folder in it with `docker inspect -f '{{.Name}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}} {{range .Mounts}}{{.Source}} {{end}}' $(docker ps -q)` | `AF_OTHER_START`, `AF_OTHER_FILES` |
+| Which containers and images belong to it? | `both 'docker ps --format "{{.Names}} {{.Image}}"'` | `AF_OTHER_CONTAINERS`, `AF_OTHER_IMAGES` |
+| What restarts it? | `both 'systemctl list-units --type=service,timer --state=active --no-legend; systemctl --user list-units --type=service,timer --state=active --no-legend; crontab -l; docker inspect -f "{{.Name}} restart={{.HostConfig.RestartPolicy.Name}}" $(docker ps -q)'` | `AF_OTHER_HOLD`, `AF_OTHER_RELEASE` |
+| Which command stops it so that it stays down? | `systemctl cat UNIT` for each unit found above: `Restart=always` brings it back after a plain stop of the containers, `ExecStop=` shows the way that is meant | `AF_OTHER_STOP` |
+| Does `sudo` work without a password for these commands? | `sudo -n -l` | a password means: the swap cannot use them |
+| What is free on the internal NVMe disk of both nodes? | `both 'lsblk -o NAME,TRAN,SIZE,MOUNTPOINT; df -h ~; du -sh ~/models/* 2>/dev/null'` | the next question |
+| May both models stay on the internal disk? | the owner decides. ArcFlash needs about 185 GiB on each node, and 40 GiB have to stay free | without a yes: no copy, no day |
+| What does the other server say to a wrong model name? | `curl -s http://127.0.0.1:8888/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "not-loaded", "max_tokens": 1, "messages": [{"role": "user", "content": "Hi"}]}'`, one short request to the running model | if it answers, clients with a wrong name do not notice a swap |
+
+`arcflash/swap.sh status` and `arcflash/swap.sh mistral --dry-run` check most of this again without changing anything.
+
 ## Values for this day
 
 Paste this into every new shell. Adapt the first three lines.
@@ -30,7 +53,7 @@ Allow half a day, mostly for copying. Read the operating notes of these machines
 | a | On the build machine: `make test-host` and `arcflash/tests/run.sh` for the exact commit | both pass |
 | b | `$AB check` | every line says `ok`, and none says `not in this engine` |
 | c | Build both engines, see below | two ids are written down |
-| d | Weights and `nc_pca256.bin` on both nodes, about 185 GiB each: [INSTALL.md](INSTALL.md), section 2 | `df -h ~` leaves 40 GiB on both |
+| d | `both 'df -h ~'` first, on **both** nodes, then weights and `nc_pca256.bin`, about 185 GiB each: [INSTALL.md](INSTALL.md), section 2 | 225 GiB free on both before the copy, 40 GiB after it |
 | e | `arcflash/local.sh` holds `AF_PORT=8890` | clients of the other model never meet this server |
 | f | `./start-arcflash.sh --check` | the only `FAIL` lines are the other model's container and the memory it uses |
 | g | Write down how the other model runs, see below | the files are in `$DAY` |
@@ -80,10 +103,10 @@ Set the two ids first: `U=...` (upstream) and `A=...` (this build), then `echo "
 | 3 | Upstream against this build with every knob off | 35 min | 1:10 |
 | 4 | The corrections | 30 min | 1:40 |
 | 5 | Split pool with 4,194,304 tokens | 75 min | 2:55 |
-| 6 | Everything on | 30 min | 3:25 |
-| 7 | One part off at a time | 3:00 h | 6:25 |
-| 8 | Soak | 105 min | 8:10 |
-| 9 | Break it | 30 min | 8:40 |
+| 6 | Everything on | 50 min | 3:45 |
+| 7 | One part off at a time | 3:00 h | 6:45 |
+| 8 | Soak | 105 min | 8:30 |
+| 9 | Break it | 30 min | 9:00 |
 | 10 | Decide | | |
 
 **Half a day**: steps 0 to 6, then [Back](#back). Add 10 minutes for that at the end of every plan.
@@ -157,10 +180,11 @@ line `lowest free memory` stays at 3.0 GiB or more on both ranks.
 ### 6. Everything on
 
 ```bash
-$AB run full --arms max --suites quick checks
+$AB run stack --arms max
 ```
 
-**Go** if `max` is not `FAILED`. The table says how much there is to gain in total. Compare with the goals in [RESULTS.md](RESULTS.md).
+**Go** if `max` is not `FAILED`. The table says how much there is to gain in total, and what it does to the answers. Compare with the goals in
+[RESULTS.md](RESULTS.md).
 **If it fails**, skip step 7 and find the part with the matrix of each stream, in this order: `moe`, `trunk`, `seq`, `decode`, `sessions`, `mem`.
 
 ### 7. One part off at a time
@@ -177,7 +201,7 @@ The result speaks about the part that was off: `NEEDED` earns its place, `NO EFF
 Then test the reduced set together, because gains do not add up:
 
 ```bash
-$AB run full --arms max --suites quick checks --set max:AF_...=0        # one --set for every part that was dropped
+$AB run stack --arms max --set max:AF_...=0        # one --set for every part that was dropped, 50 minutes more
 ```
 
 **Go** if this is not slower than step 6.
@@ -213,8 +237,24 @@ answers correctly. **No-go** means: do not leave it running unattended.
 
 ### 10. Decide
 
-The owner decides what serves tonight. To keep this build, set `AF_PROFILE`, `AF_ENGINE` and the accepted knobs in `arcflash/local.sh` and install the unit of
-[INSTALL.md](INSTALL.md), section 7. Moving it to port 8888 is a separate decision. Otherwise go back.
+The owner decides what serves tonight, and decides on **every knob on its own**. Steps 6 and 7 look at the whole set, so they do not replace that. One knob at
+a time against `sprint` takes about 18 hours in all, which is two or three nights:
+
+| Matrix | `kv` | `moe` | `trunk` | `seq` | `decode` | `sessions` | `mem` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Hours | 2.7 | 2.1 | 1.9 | 2.2 | 5.5 | 1.6 | 2.4 |
+
+```bash
+$AB run moe                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
+$AB sheet arcflash/results/FOLDER...              # the page for the decision: one block per knob
+```
+
+The sheet gives the class, the speed, the quality checks with their numbers, the lowest free memory and the result of each knob. A knob that can change tokens is
+never `KEEP` when a quality check of its class did not run. Accepted knobs go into `arcflash/local.sh`, and every start prints those that can change tokens.
+
+To let this build take turns with the other model on port 8888, go [Back](#back) first, then set `AF_PORT=8888`, `AF_PROFILE` and `AF_ENGINE` in
+`arcflash/local.sh` and use the [swap command](INSTALL.md#8-two-models-on-one-port). The other model stays the one that starts at boot. Do not install
+the unit of INSTALL.md, section 7, in that case.
 
 ## Back
 
@@ -229,6 +269,9 @@ until curl -sf "$OLD_URL/health"; do sleep 10; done
 models "$OLD_URL" | diff - "$DAY/before-model.txt" && echo same model
 both 'docker ps --format "{{.Names}} {{.Image}} {{.Status}}"'                     # compare with before.txt
 ```
+
+Once ArcFlash is on port 8888 and `arcflash/local.sh` has the confirmed `AF_OTHER_` lines, one command does all of this and checks it:
+`arcflash/swap.sh other`. It ends with 0, or it says what to do. `arcflash/swap.sh status` shows what serves.
 
 1. If `./stop-arcflash.sh` fails: `both 'docker rm -f arcflash-m5'`.
 2. If an image was built on rank 0 today: `sudo systemctl restart docker` before `$OLD_START`.
@@ -262,7 +305,10 @@ In the tables:
 - `NOT SHOWN`: cases that this knob cannot touch moved just as much, so it was the machine.
 - `exact`: tokens of greedy replies. Knobs of class `SAME_BITS` have to give all of them. `Not judged` means that the control did not repeat
   itself, which is normal with several clients.
-- `score`: nats per token, positive is worse. The limit for knobs that may change rounding is 0.002, a first guess to be corrected after the first runs.
+- `score`: nats per token of a fixed text, positive is worse. The limit for knobs that may change rounding is 0.002, a first guess to be corrected after
+  the first runs. `score/16384@3` is the same while other clients decode.
+- `agree`: how many tokens of greedy replies are also the first choice of the prefill path, for the arm and in brackets for the control. It finds a decode path
+  that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
 - `lowest free memory` per rank. Below 3 GiB a preset is not fit to serve.
 - `NOTE, disturbed in every attempt`: heat, another process or another client. Do not use that row.
 - `settings of all KEEP arms` is a candidate, not a result, until it ran as one arm.

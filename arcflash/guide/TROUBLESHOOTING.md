@@ -18,6 +18,18 @@ Start with `arcflash/status.sh`, then `arcflash/fleet-doctor.py`. Both only read
 
 The systemd unit does not retry after 2, 3 and 4.
 
+## Exit codes of swap.sh
+
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | the wanted model serves | |
+| 2 | refused, nothing was touched | read the lines marked `FAIL` |
+| 10 | the new model failed, the old one serves again | the reason is in the last lines and in `arcflash/state/swap.txt` |
+| 20 | the new model failed, the old one did not come back: **no model serves** | run the printed commands. `arcflash/swap.sh status` prints them again until a model serves |
+| 130 | Ctrl-C or a lost terminal after the stop | the swap goes on, look at `arcflash/swap.sh status` |
+
+`status` ends with 0 when a model serves and with 1 when none does. `INTERRUPTED` means that the swap itself was ended, for example by a power loss.
+
 ## Common failures
 
 | Message | Cause |
@@ -28,6 +40,8 @@ The systemd unit does not retry after 2, 3 and 4.
 | `different ArcFlash knobs` | the ranks got different settings. That is a defect in the launcher, please report it with a capture |
 | `rank 1 needs N GiB with a large image` | something else uses memory on that node, or the preset is too large. As a warning the start goes on, because one part of the plan is an estimate until the first good start has measured it (saved in `arcflash/state/memory-plan.json`). As an error it stops before anything is touched |
 | `foreign GPU container NAME` | a container that computes on the GPU or holds more than 8 GiB. Dashboards that only read the GPU are listed, but do not block a start |
+| `The model ... is not loaded. This server has ...` (404) | the client asks for another model. Change the name in the client, or `arcflash/swap.sh` changes the model. `AF_MODEL_CHECK=0` answers any name |
+| `something started NAME during the swap` | a unit, a timer or a watchdog of the other model. Find it with `systemctl list-units` and stop it in `AF_OTHER_HOLD` |
 | `unknown setting AF_...` | a typing error, or a switch that this engine build does not have |
 | memory guard lines `trigger=hard` or `sustained` | free memory went below the floor and the guard stopped the engine before the whole machine would freeze. Use a smaller pool, fewer prefix entries, or a larger `AF_RESERVE_GIB` |
 

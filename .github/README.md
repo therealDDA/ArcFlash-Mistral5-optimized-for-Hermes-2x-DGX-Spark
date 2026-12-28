@@ -43,6 +43,7 @@ The API answers on port 8888. `./start-arcflash.sh --dry-run` prints the exact c
 arcflash/status.sh            # both ranks, memory, engine, HTTP
 arcflash/switch.sh agents     # another preset
 arcflash/fleet-doctor.py      # compares the two nodes
+arcflash/swap.sh status       # another model takes turns with this one on the same port
 ./stop-arcflash.sh
 ```
 
@@ -63,7 +64,7 @@ arcflash/fleet-doctor.py      # compares the two nodes
 
 | | |
 |---|---|
-| [INSTALL.md](../arcflash/guide/INSTALL.md) | cables, weights, building on a Spark or elsewhere, systemd |
+| [INSTALL.md](../arcflash/guide/INSTALL.md) | cables, weights, building on a Spark or elsewhere, systemd, two models on one port |
 | [PRESETS.md](../arcflash/guide/PRESETS.md) | settings, presets, single-switch runs |
 | [FIRST_DAY.md](../arcflash/guide/FIRST_DAY.md) | the order in which to try a new build on hardware |
 | [CLUSTER_DAY.md](../arcflash/guide/CLUSTER_DAY.md) | benchmark day on a pair that serves another model: commands, gates, the way back, reading A/B results |
