@@ -1,6 +1,6 @@
 {
  "name": "neutral",
- "about": "this source tree with every knob off against an engine built from upstream",
+ "about": "this source tree with every knob off, except the correction of issue 49, against an engine built from upstream",
  "profile": "upstream",
  "suites": ["quick", "exact"],
  "arms": {

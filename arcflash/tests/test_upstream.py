@@ -112,8 +112,9 @@ esac
             x, y = env_of(theirs[r]), env_of(ours[r])
             # Upstream orders the adapters by device number on each node, ArcFlash by subnet. Both agree on this fixture. They differ on
             # purpose when the nodes number their ports differently (tests/test_links.py, crossed cables).
-            # Two additions: the marker for neutral mode, and the prefix entry count written out (16 is the engine's own default).
-            self.assertEqual((y.pop("AF_NEUTRAL"), y.pop("NC_PREFIX_GLOBAL_LRU")), ("1", "16"))
+            # Three additions: the marker for neutral mode, the one correction that the preset keeps, and the prefix entry count written out
+            # (16 is the engine's own default).
+            self.assertEqual((y.pop("AF_NEUTRAL"), y.pop("AF_MULTI_K4_ROWFIX"), y.pop("NC_PREFIX_GLOBAL_LRU")), ("1", "1", "16"))
             self.assertEqual(x, y, f"environment of rank {r}")
             flags = lambda c: {(c[i], c[i + 1]) for i, v in enumerate(c) if v in ("--gpus", "--network", "--shm-size", "--cap-add", "--ulimit")}
             self.assertEqual(flags(theirs[r]), flags(ours[r]))

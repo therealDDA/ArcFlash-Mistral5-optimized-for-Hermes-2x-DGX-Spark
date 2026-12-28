@@ -211,6 +211,25 @@ class Presets(unittest.TestCase):
         env = dict(C.rank_env(plan(cli={"AF_PROFILE": "upstream", "AF_AR_TRAIN": "1"}), 0, LINKS))
         self.assertEqual(env["AF_AR_TRAIN"], "1", "one knob on top of neutral, for single-knob runs")
 
+    def test_row_fix_of_the_baseline(self):
+        """Without it the preset for baselines can give wrong text, because this engine survives the damage that crashes upstream's."""
+        sent = lambda p: {k: v for k, v in C.rank_env(p, 0, LINKS) if k in REG}
+        warned = lambda p: any("AF_MULTI_K4_ROWFIX=0" in w for w in p["warnings"])
+        base = {"AF_PROFILE": "upstream"}
+        p = plan(cli=base)
+        self.assertEqual((p["errors"], sent(p), warned(p)), ([], {"AF_MULTI_K4_ROWFIX": "1"}, False), "the only knob of a neutral start")
+        self.assertEqual((p["neutral"], p["can_change"]), (1, []))
+        old = plan(reg={}, cli=base)
+        self.assertEqual((old["errors"], old["skipped"], warned(old)), ([], ["AF_MULTI_K4_ROWFIX"], False), "an unmodified upstream engine")
+        self.assertTrue(warned(plan(cli={**base, "AF_MULTI_K4_ROWFIX": "0"})))
+        self.assertTrue(warned(plan(cli={"AF_MULTI_K4_ROWFIX": "0"})), "with any preset")
+        self.assertFalse(warned(plan()), "on by default")
+        self.assertFalse(warned(plan(cli={**base, "AF_MULTI_K4_ROWFIX": "0", "AF_SLOTS": "1"})), "the step for one slot computes every row")
+        neutral = plan(cli={"AF_NEUTRAL": "1"})
+        self.assertEqual((sent(neutral), warned(neutral)), ({}, True), "--neutral means every knob, and says what that costs")
+        fixed = plan(cli={"AF_NEUTRAL": "1", "AF_MULTI_K4_ROWFIX": "1"})
+        self.assertEqual((sent(fixed), warned(fixed)), ({"AF_MULTI_K4_ROWFIX": "1"}, False))
+
     def test_neutral_works_with_every_preset(self):
         """--neutral is the first thing to try when an answer looks wrong. A 4M pool of the preset only fits as a split one."""
         for name in C.preset_names(PRESETS):

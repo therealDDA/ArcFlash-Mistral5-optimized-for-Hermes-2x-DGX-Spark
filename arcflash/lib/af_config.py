@@ -478,10 +478,11 @@ def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], preset
 
     skipped, dropped = [], []
     pvals = {}
+    exceptions = preset.values.get("AF_NEUTRAL") == "1"         # a preset that is neutral itself names the knobs it wants all the same
     for k, v in preset.values.items():
         if k in LAUNCH or k == "AF_NEUTRAL" or not k.startswith("AF_"):
             pvals[k] = v
-        elif neutral == "1":
+        elif neutral == "1" and not exceptions:
             dropped.append(k)
         elif k in registry:
             pvals[k] = v
@@ -691,6 +692,9 @@ def _validate(plan, preset, registry, need_pair):
         warn("AF_KV_SPLIT_DECODE=0 decodes without graphs, so these have no effect: " + ", ".join(idle))
     if knob_on(plan, "AF_TP2_SEQ_TRUNK") and knob_on(plan, "AF_PREFILL_YIELD"):     # idle_chunk_path in include/af_sched_policy.h
         warn("AF_PREFILL_YIELD has no effect with AF_TP2_SEQ_TRUNK=1, which runs every idle chunk whole")
+    if "AF_MULTI_K4_ROWFIX" in registry and not knob_on(plan, "AF_MULTI_K4_ROWFIX") and int(val(plan, "AF_SLOTS")) > 1 and val(plan, "AF_MTP") != "0":
+        warn("AF_MULTI_K4_ROWFIX=0 with several slots: replies that run together can contain wrong text (upstream's issue 49, where upstream's "
+             "own engine crashes). Set AF_MULTI_K4_ROWFIX=1, also with --neutral, or AF_SLOTS=1")
     if val(plan, "AF_NCCL_CHANNELS") != "4":
         warn("AF_NCCL_CHANNELS differs from upstream's 4")
 

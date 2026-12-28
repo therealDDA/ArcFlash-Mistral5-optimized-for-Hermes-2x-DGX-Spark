@@ -182,6 +182,9 @@ upstream's engine is free of it.
 $AB run neutral --set AF_ENGINE=$U --set arcflash:AF_ENGINE=$A
 ```
 
+Our side has every switch off except `AF_MULTI_K4_ROWFIX` ([PRESETS.md](PRESETS.md) says why). The control does not have that correction and can crash
+when several sampled replies run together. That is its issue 49 and no fault of the test: start the command again.
+
 **Go** if both hold:
 
 1. `arcflash` is `SAME`, and `exact` says that all judged cases have the control's tokens.

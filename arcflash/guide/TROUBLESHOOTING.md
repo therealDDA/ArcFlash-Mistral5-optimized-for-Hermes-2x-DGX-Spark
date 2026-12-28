@@ -78,7 +78,12 @@ With the watchdog on (`AF_WATCHDOG=1`, default) this happens by itself: when a r
 
 ## Wrong or strange text
 
-1. `./start-arcflash.sh --neutral` starts with every ArcFlash switch off, and with upstream's pool of 1,638,400 tokens when the preset needs the split
-   pool. If the problem stays, it is in the original engine or in the weights.
+1. `./start-arcflash.sh --neutral AF_MULTI_K4_ROWFIX=1` starts with every other ArcFlash switch off, and with upstream's pool of 1,638,400 tokens when
+   the preset needs the split pool. If the problem stays, it is in the original engine or in the weights. Leave `AF_MULTI_K4_ROWFIX` on: without it the
+   original engine's own defect (its issue 49) can put wrong text into replies that run together.
 2. `./start-arcflash.sh --verify-weights` compares every weight file on both nodes.
 3. If neutral is right, turn switches back on in halves.
+
+A reply that ends with the error `numeric_fault` was stopped on purpose. The model state behind its next token was damaged (NaN), and the engine would
+have gone on with meaningless tokens. Only that request ends, and nothing that was stored for its text is used again. The log of rank 0 has the slot, the
+position and the row (`NaN guard:`). Send the request again. If the error comes back, or often, do the three steps above and report it with the log lines.
