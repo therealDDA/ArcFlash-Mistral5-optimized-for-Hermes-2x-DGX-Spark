@@ -423,11 +423,22 @@ static void disk_rotation() {
             const auto r = b.submit(a);
             b.wait({r});
             b.expect(a, *r);
-            usleep(30000);  // with no pause at all, prefixes leave a pool this small before they are written
+            // With no pause at all, prefixes leave a pool this small before they are written. The idle engine has to write them by itself.
+            int waiting = 1;
+            for (int k = 0; k < 12000 && waiting > 0; ++k) {  // a minute, for a disk with other users
+                usleep(5000);
+                std::lock_guard<std::mutex> l(b.e->queue_mu_);
+                waiting = 0;
+                for (const auto& e : b.e->global_prefixes_) waiting += e.af_disk == DiskCopy::WANTED || e.af_disk == DiskCopy::WRITING;
+            }
+            const TierStats d = disk_stats(b);
+            CHECK(waiting == 0, "%d prefixes are not written by an idle engine. %d jobs, %llu writes, %llu failed", waiting, d.jobs, (unsigned long long)d.writes,
+                  (unsigned long long)d.write_failures);
             if (round > 0) { asked += static_cast<long>(a.prompt.size()); cached += r->st.cached_tokens; best += static_cast<long>(stable[c].size()); }
         }
     }
     const TierStats s = disk_stats(b);
+    CHECK(s.write_failures == 0, "%llu failed", (unsigned long long)s.write_failures);
     b.finish();
     std::printf("  %d clients, %d entries and %d pages in RAM: %ld of %ld prompt tokens came from a stored prefix, at best %ld. Disk: %llu checkpoints, "
                 "%.0f MB per rank, %llu read, %llu failed, %d left RAM too early\n", clients, static_cast<int>(b.e->global_prefixes_.size()), b.e->kv_pool_.page_capacity, cached,
