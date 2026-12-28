@@ -108,7 +108,8 @@ bool ignored_env(const std::string& name) {
                           "NC_RDMA_PROXY_CPU", "NC_RDMA_HCAS", "NC_RDMA_HOP_TS", "NC_STREAM_PRIO", "NC_ASYNC_IPC", "NC_ADMISSION_CREDIT_PCT",
                           "NC_PREFILL_QUANTUM_MS", "NC_PACKED_COALESCE_MS", "NC_DUMP_MTP_H", "NC_DUMP_MTP_H_MAX", "NC_ALLOW_LOCAL_IMAGES",
                           "NC_ALLOW_REMOTE_IMAGES", "NC_MAX_BODY_BYTES", "NC_MAX_IMAGE_BYTES", "NC_DEFAULT_MAX_TOKENS", "NC_MAX_OUTPUT_TOKENS",
-                          "NC_DEFAULT_REASONING_EFFORT", "NC_THINKING_BUDGET", "NC_IPC_TIMEOUT", "NC_DIRECT_PREFIX_CACHE", "NC_HTTP_WORKER_ID"}) {
+                          "NC_DEFAULT_REASONING_EFFORT", "NC_THINKING_BUDGET", "NC_IPC_TIMEOUT", "NC_DIRECT_PREFIX_CACHE", "NC_HTTP_WORKER_ID",
+                          "NC_DROP_OLD_REASONING"}) {
         if (name == n) return true;
     }
     for (const char* w : {"KEY", "TOKEN", "SECRET", "PASSW", "CREDENTIAL"}) if (name.find(w) != std::string::npos) return true;

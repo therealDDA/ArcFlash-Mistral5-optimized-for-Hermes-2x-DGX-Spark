@@ -389,6 +389,20 @@ class Launcher(unittest.TestCase):
         self.ok(self.lab.start("--check"), 1)
         self.assertIn("No module named 'mistral_common'", self.lab.out)
 
+    def test_tokenizer_package_too_old_for_the_model(self):
+        """The server would go on with a replacement tokenizer and other prompts, so this ends the start"""
+        self.lab.flag("old_tokenizer")
+        self.ok(self.lab.start(), 2)
+        self.assertRegex(self.lab.out, r"FAIL +http.*cannot read .*tekken.json: .*Unknown version: v15")
+        self.assertEqual(self.lab.runs(), [])
+
+    def test_reasoning_of_earlier_turns(self):
+        """Kept, except where the start stands for upstream or the owner says so"""
+        for args, want in (([], None), (["AF_PROFILE=upstream"], "1"), (["AF_PROFILE=upstream", "NC_DROP_OLD_REASONING=0"], "0"), (["NC_DROP_OLD_REASONING=1"], "1")):
+            self.ok(self.lab.start(*args))
+            with open(f"{self.lab.state}/http") as f:
+                self.assertEqual(json.load(f)["drop"], want, args)
+
     def begin(self, *args, **kw):
         """A start in the background, in its own session as under a terminal"""
         import subprocess

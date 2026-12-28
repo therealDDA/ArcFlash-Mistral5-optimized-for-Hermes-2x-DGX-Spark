@@ -318,10 +318,15 @@ af_check_python() {
     if [[ -x "$af_root/.venv/bin/python" ]]; then af_python="$af_root/.venv/bin/python"; else af_python="$(command -v python3)"; fi
   fi
   [[ "$af_offline" != 1 ]] || return 0
-  if PYTHONPATH="$af_root/server" timeout 60 "$af_python" -c 'import numpy, PIL, mistral_common, tekken_tokenizer' > /dev/null 2> "$af_tmp/py.err"; then
-    af_check PASS http "$af_python has the server's packages"
-  else
+  if ! PYTHONPATH="$af_root/server" timeout 60 "$af_python" -c 'import numpy, PIL, mistral_common, tekken_tokenizer' > /dev/null 2> "$af_tmp/py.err"; then
     af_check FAIL http "$af_python cannot run the server: $(tail -n 1 "$af_tmp/py.err"). See guide/INSTALL.md"
+  # An old mistral-common cannot read this model's tokenizer. The server then goes on with a simple replacement, and only the answers get worse.
+  elif ! PYTHONPATH="$af_root/server" timeout 60 "$af_python" -c 'import sys
+from tekken_tokenizer import TekkenTokenizer
+sys.exit(TekkenTokenizer(sys.argv[1])._mc_tok is None)' "$AF_MODEL_DIR" > "$af_tmp/py.out" 2> "$af_tmp/py.err"; then
+    af_check FAIL http "mistral-common of $af_python cannot read $AF_MODEL_DIR/tekken.json: $(cat "$af_tmp/py.out" "$af_tmp/py.err" | tail -n 1). Install 'mistral-common[opencv]>=1.13.1', see guide/INSTALL.md"
+  else
+    af_check PASS http "$af_python has the server's packages and reads the model's tokenizer"
   fi
 }
 
@@ -620,6 +625,11 @@ af_start_http() {
       export "$n=$v"
       setenv+=("--setenv=$n")          # without a value, so a key never shows up in a process list
     done
+    # Neutral means upstream's prompts as well: its server leaves the reasoning of earlier turns out.
+    if [[ " ${names[*]} " != *" NC_DROP_OLD_REASONING "* && "$(af_json "$af_plan" 'print(int(d["neutral"]))')" == 1 ]]; then
+      export NC_DROP_OLD_REASONING=1
+      setenv+=(--setenv=NC_DROP_OLD_REASONING)
+    fi
     if af_systemd_user; then
       systemd-run --user --quiet --collect --unit="$AF_CONTAINER-http" "${setenv[@]}" --property="StandardOutput=file:$log_file" \
         --property="StandardError=file:$log_file" "${HTTP_CMD[@]}" 9>&-

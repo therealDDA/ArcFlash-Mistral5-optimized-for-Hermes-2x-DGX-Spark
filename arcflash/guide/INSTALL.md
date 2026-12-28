@@ -47,8 +47,10 @@ On rank 0, in this folder:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install numpy pillow 'mistral-common[opencv]' huggingface_hub
+.venv/bin/pip install numpy pillow 'mistral-common[opencv]>=1.13.1' huggingface_hub
 ```
+
+Keep the version number: with the newest numpy, `pip` otherwise picks 1.9.1, which cannot read this model's tokenizer. The start checks it.
 
 Another environment works too, set `AF_PYTHON` in `arcflash/local.sh`.
 

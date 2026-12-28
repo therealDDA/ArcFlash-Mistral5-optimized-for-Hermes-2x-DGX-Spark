@@ -21,6 +21,17 @@ An idea is listed only when it is in the code. No source file of these projects 
 | [PlusTen-AI/Mistral-5-Flash-TP2](https://github.com/PlusTen-AI/Mistral-5-Flash-TP2) @ `49b57c5f`, Apache-2.0 | K/V rows split between the ranks by position, owner = bit 8 of the position, so that both ranks scan half of the index | `AF_KV_SPLIT=2` |
 | same | both ranks compare a digest of their settings, and a watch for stalled steps | `AF_LOG_KNOBS`, `AF_STALL_SEC` |
 
+## Fixes from open pull requests of NemoChonk-Engine
+
+Not merged upstream when they were taken over (December 28, 2026).
+
+| Pull request | By | Here |
+|---|---|---|
+| [#42](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/42) | MiaDash Agent | taken over: earlier reasoning stays in the prompt, so that a follow-up finds its stored prefix. `NC_DROP_OLD_REASONING=1` drops it as upstream does |
+| [#51](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/51) | Alexbob0 | taken over: router scores that are not numbers cannot name an expert outside the table. Its row count is not used, because `AF_MULTI_K0` allows lanes with a single row |
+
+`AF_MULTI_K4_ROWFIX`, `AF_STOP_CATCHUP` and `AF_ORDERED_UPLOAD` were written here before we saw the pull requests that correct the same faults: #46, #47 and #43.
+
 ## Launcher
 
 | Source | Used for |
