@@ -5,7 +5,7 @@
 //   eager  run at submission, host waits (default)
 //   async  ready ops run concurrently, as on the device
 //   lazy   nothing runs before a synchronising call, which then runs only what it depends on
-//   rand   like lazy, plus random ready ops at every call (EMU_SEED)
+//   rand   like lazy, plus random ready ops at every call (EMU_SEED), and everything that is ready while the host makes no calls
 // lazy and rand are legal but hostile schedules: work ordered by luck instead of by an event shows up as wrong data.
 #include "emu_cuda.h"
 
@@ -43,6 +43,7 @@ struct Rt {
     std::set<CUstream_st*> streams;
     std::vector<std::shared_ptr<Op>> pending;                 // submitted, not done (lazy / rand / async)
     std::deque<std::shared_ptr<Op>> fnq; std::condition_variable fnq_cv; int fn_threads = 0, fn_idle = 0;
+    u64 calls = 0; bool idle = false;                         // rand: number of runtime calls, the host makes none at the moment
     u64 rng = 1; int next_stream = 1; std::map<void*, const char*> host_allocs;
 };
 Rt& rt() { static Rt* r = [] { core_init(); auto* x = new Rt(); x->rng = opt.seed * 0x9E3779B97F4A7C15ull | 1; return x; }(); return *r; }
@@ -77,7 +78,7 @@ void finish(const std::shared_ptr<Op>& op) {
     op->t1 = now_ns(); op->state = Op::DONE; activity++;
     auto it = std::find(r.pending.begin(), r.pending.end(), op); if (it != r.pending.end()) r.pending.erase(it);
     op->deps.clear(); auto fn = std::move(op->fn); op->fn = nullptr; auto g = std::move(op->grid);
-    for (auto& w : op->waiters) if (--w->ndep == 0 && opt.streams == 1 && w->state == Op::WAITING) start_async_locked(w);
+    for (auto& w : op->waiters) if (--w->ndep == 0 && (opt.streams == 1 || r.idle) && w->state == Op::WAITING) start_async_locked(w);
     drop.swap(op->waiters); r.cv.notify_all(); l.unlock();
 }
 void fn_worker() {
@@ -110,9 +111,22 @@ std::shared_ptr<Op> random_ready() {
     for (auto& p : r.pending) if (p->state == Op::WAITING && p->ndep == 0) v.push_back(p);
     return v.empty() ? nullptr : v[rnd(r.rng) % v.size()];
 }
+// rand: a GPU goes on when the host does something else, or waits in a kernel for another rank. After 20 ms without a call and without a finished
+// operation everything that is ready runs as in async mode, until the next call. Without this two processes can wait for each other for ever.
+void idle_main() {
+    auto& r = rt(); u64 calls = 0, act = 0; int n = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5)); std::lock_guard<std::mutex> l(r.mu);
+        if (r.idle || calls != r.calls || act != activity) { calls = r.calls; act = activity; n = 0; continue; }
+        if (++n < 4) continue;
+        r.idle = true; std::vector<std::shared_ptr<Op>> v; for (auto& p : r.pending) if (p->state == Op::WAITING && p->ndep == 0) v.push_back(p);
+        for (auto& p : v) start_async_locked(p);
+    }
+}
+void host_calls_locked(Rt& r) { r.calls++; r.idle = false; static bool once = [] { if (opt.streams == 3) std::thread(idle_main).detach(); return true; }(); (void)once; }
 void wait_op(std::shared_ptr<Op> op) {
     if (!op) return;
-    auto& r = rt(); std::unique_lock<std::mutex> l(r.mu);
+    auto& r = rt(); std::unique_lock<std::mutex> l(r.mu); host_calls_locked(r);
     while (op->state != Op::DONE) {
         if (opt.streams < 2) { r.cv.wait(l); continue; }
         std::set<Op*> seen; std::shared_ptr<Op> x = opt.streams == 3 ? random_ready() : ready_in_closure(op, seen, false);
@@ -137,7 +151,7 @@ void wait_all(int dev) {
 std::shared_ptr<Op> submit(CUstream_st* s, std::shared_ptr<Op> op, const std::vector<std::shared_ptr<Op>>& extra = {}) {
     auto& r = rt(); op->dev = s->dev;
     {
-        std::unique_lock<std::mutex> l(r.mu);
+        std::unique_lock<std::mutex> l(r.mu); host_calls_locked(r);
         auto dep = [&](const std::shared_ptr<Op>& d) { if (d && d->state != Op::DONE && std::find(op->deps.begin(), op->deps.end(), d) == op->deps.end()) { op->deps.push_back(d); d->waiters.push_back(op); op->ndep++; } };
         CUstream_st* n = &r.null_streams[s->dev]; n->dev = s->dev;
         dep(s->last); for (auto& e : extra) dep(e);
@@ -466,7 +480,7 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t s_, cudaEvent_t e, unsigned int) {
         Capture* c = tl_cap; if (!c || c->g != e->cap) return fail(cudaErrorCapturedEvent, "cudaStreamWaitEvent on an event recorded in another capture");
         if (!s->cap) s->cap = c; auto& f = c->front[s]; f.insert(f.end(), e->cap_nodes.begin(), e->cap_nodes.end()); return cudaSuccess;
     }
-    if (s->cap) return cudaSuccess;                                                       // ordering against earlier eager work, which the launch keeps anyway
+    if (s->cap) return e->op ? fail(cudaErrorStreamCaptureIsolation, "cudaStreamWaitEvent of a capturing stream on an event that was recorded outside the capture") : cudaSuccess;
     if (!e->op) { if (opt.order) order_never_recorded("cudaStreamWaitEvent"); return cudaSuccess; }
     auto op = std::make_shared<Op>(); op->what = "event wait"; submit(s, op, {e->op}); return cudaSuccess;
 }

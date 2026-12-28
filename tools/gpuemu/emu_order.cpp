@@ -156,7 +156,7 @@ void order_done(const std::shared_ptr<OrderOp>& o) {
     auto meet = [&](std::vector<u64> v) { if (!any) { low = std::move(v); any = true; return; } low.resize(std::max(low.size(), v.size())); v.resize(low.size()); for (size_t i = 0; i < low.size(); i++) low[i] = std::min(low[i], v[i]); };
     if (opt.order > 1) meet(s.host);
     else for (auto& t : s.last) { if (!t) continue; std::vector<u64> v = t->vc; join(v, s.host); meet(std::move(v)); }
-    s.open.erase(o); for (auto& t : s.open) meet(t->vc);     // submitted before the host waited, not finished yet: knows nothing of that wait
+    s.open.erase(o); for (auto& t : s.open) meet(opt.order > 1 ? s.hostclk[t->idx - 1] : t->vc);     // submitted before the host waited, not finished yet: knows nothing of that wait
     s.hist.erase(std::remove_if(s.hist.begin(), s.hist.end(), [&](const std::shared_ptr<OrderOp>& p) { return before(*p, low); }), s.hist.end());
     l.unlock();
     for (auto& m : msgs) report(1, "%s", m.c_str());

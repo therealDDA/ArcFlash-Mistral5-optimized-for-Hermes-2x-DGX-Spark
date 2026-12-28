@@ -37,10 +37,11 @@ struct Options {
     int jit_jobs = 4;                // EMU_JIT_JOBS     parallel compiles when a manifest is prewarmed
     int lockstep = 2;                // EMU_LOCKSTEP     off | cp | full: where lanes of a warp wait for each other as SIMT hardware does
     int ats = 0;                     // EMU_ATS          allow kernels to touch plain host memory
+    int fadd_exact = 0;              // EMU_FADD         round | exact: sums of atomicAdd(float) do not depend on the order of the adds
     int order = 0;                   // EMU_ORDER        find conflicting work on streams without an order (emu_order.cpp)
     std::string home, cache, manifest, cxxflags;
 };
-extern Options opt;
+extern Options& opt;
 
 struct Module;
 struct Kernel {
@@ -63,6 +64,10 @@ struct Module {
 
 struct Dim { u32 x, y, z; u64 n() const { return (u64)x * y * z; } };
 
+// EMU_FADD=exact: the running sums of one launch in twice double precision, one page per 4 KiB of device memory
+struct SumPage { std::atomic_flag busy = ATOMIC_FLAG_INIT; double hi[1024]{}, lo[1024]{}; };
+struct SumTable { u64 id; struct { std::mutex mu; std::unordered_map<u64, std::unique_ptr<SumPage>> page; } part[16]; };
+
 struct Grid {
     Kernel* k = nullptr;
     std::vector<u8> params;
@@ -75,7 +80,8 @@ struct Grid {
     std::function<void()> on_done;               // called without locks held
     struct Foot* foot = nullptr;                 // EMU_ORDER: where the accesses are recorded
     u32 race_id = 0;                             // EMU_RACE: number of this launch in the global shadow, 0 if not checked
-    u64 t0 = 0;
+    std::shared_ptr<SumTable> sums;              // EMU_FADD=exact
+    u64 t0 = 0, nic0 = 0;                        // nic0: writes that had arrived from other ranks before the start
 };
 
 // core
@@ -90,6 +96,7 @@ u64 rnd(u64& s);
 
 // memory
 void* dev_alloc(size_t n, bool poison, const char* what);
+void race_nic_store(const void* p, size_t n, u32 qp);      // EMU_RACE: a write arrives from another rank
 void dev_free(void* p);
 bool dev_range_ok(const void* p, size_t n);        // completely inside one live allocation
 bool in_arena(const void* p);
