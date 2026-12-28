@@ -64,7 +64,7 @@ class Texts(unittest.TestCase):
         self.assertLessEqual(set(re.findall(r"`(AF_[A-Z0-9_]+)", text)) - {"AF_"}, known | {"AF_MOE_CHASE"})
 
     def test_guide_names_real_settings(self):
-        known = self.known() | {"AF_NEUTRAL", "AF_STRICT_SUMS"}         # the second one is still on its own branch
+        known = self.known() | {"AF_NEUTRAL"}
         d = os.path.join(REPO, "arcflash/guide")
         for p in [".github/README.md"] + ["arcflash/guide/" + n for n in sorted(os.listdir(d))]:
             text = read(p)
