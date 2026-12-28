@@ -65,6 +65,8 @@ class Example(test_ab.Bench):
 
 
 def main():
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        sys.exit("usage: sheet_example.py FOLDER [--quick]")
     top = os.path.abspath(sys.argv[1])
     os.makedirs(top, exist_ok=True)
     out = Example().make(top, "--quick" in sys.argv)
