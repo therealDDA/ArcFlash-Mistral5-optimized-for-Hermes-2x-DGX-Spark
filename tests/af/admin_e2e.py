@@ -20,6 +20,7 @@ import op_ring
 from make_tiny import decode_fq6, read_tensor, sign_vec, wht128
 
 FAILED = []
+ON = {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1", "AF_ALLOW_RUNTIME_KNOBS": "1", "AF_SCORE": "1"}
 
 
 def check(name, ok, info=""):
@@ -149,9 +150,14 @@ def score_checks(a, r, p, P, G):
         if rec is not None and len(rec.raw) == e2e.D and n in seen and rec.hash == seen[n].hash:
             err.append(abs(head.nll(rec.raw, ids[n]) - s["nll"][n - 1]))
     check("same likelihood as numpy from the hidden state", len(err) >= 2 and max(err) < 1e-3, f"{len(err)} rows of 4 comparable, largest difference {max(err or [9]):.3g}")
-    del head                                            # 90 MB that the long prompt needs
     n, of, d = same_rows(first, scored(r, ids, True))
     check("same bits twice", n > 0 and d == 0, f"{n} of {of} hidden states repeated, largest difference there {d:.3g}")
+
+
+def long_scores(a, p):
+    print("longer scores")
+    r = start(a, "long", ON)
+    r.wait_ready(1800)
     long = p.make(14, 2 * a.max_batch + 400)
     s = line(r, {"af": "score", "ids": long})
     chain = [x for x, (u, v) in zip(s.get("nll", []), zip(long, long[1:])) if p.next[u] == v]
@@ -167,6 +173,7 @@ def score_checks(a, r, p, P, G):
     d = [float(np.median([abs(x - y) for x, y in zip(u["nll"], v["nll"])])) for u, v in zip(four, alone)]
     mixed = float(np.median([abs(x - y) for x, y in zip(four[0]["nll"], alone[1]["nll"])]))
     check("three at once like one after the other", max(d) < 0.1 * mixed, f"median difference {max(d):.3g} nats, between two different texts {mixed:.3g}")
+    end(r)
 
 
 def result():
@@ -188,19 +195,56 @@ def neutral(a, bodies):
     return ref
 
 
+def end(r):
+    codes = r.stop()
+    bad = [l for n in (0, 1) for l in e2e.checker_lines(r.log(n))[0]]
+    check("no checker error", not bad, codes if not bad else bad[:3])
+
+
+def drain_checks(a, p):
+    print("drain")
+    r = start(a, "drain", {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1"})      # its own pair: an engine that can refuse requests does not take any again
+    r.wait_ready(1800)
+    t, slow = begin(r, e2e.req(p.make(42, 60), 60))
+    d = line(r, {"af": "drain", "seconds": 0.1})
+    check("drain waits no longer than asked", t.is_alive() and d["ok"] and d["idle"] is False, d)
+    late = {"tokens": [], "at": []}
+    if d["refusing"]:
+        e2e.ask(r.sock, e2e.req(p.make(43, 20), 4), late)
+        check("a new request is refused", not late["tokens"], late)
+    d2 = line(r, {"af": "drain", "seconds": 600})
+    t.join()
+    check("drain lets the running request finish", d2 == {**d, "idle": True} and "done" in slow and len(slow["tokens"]) > 3, d2)
+    end(r)
+
+
+def mismatch(a, p):
+    print("ranks that do not match")
+    r = start(a, "mismatch", {"AF_PAIR_CHECK": "1"}, {"NC_MTP_THRESH": "0.25", "AF_HEALTH": "1"})
+    t0 = time.time()
+    while time.time() - t0 < 120 and len(r.dead()) < 2:
+        time.sleep(0.2)
+    check("both ranks stop at once", len(r.dead()) == 2 and all(q_.returncode == 1 for q_ in r.p), f"{[q_.poll() for q_ in r.p]} after {time.time() - t0:.0f} s")
+    check("both name the differences", all("rank 0: NC_MTP_THRESH is not set | rank 1: NC_MTP_THRESH=0.25" in text(r, n) and "rank 0: AF_HEALTH=0 | rank 1: AF_HEALTH=1" in text(r, n) for n in (0, 1)))
+    r.stop()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True); ap.add_argument("--model", required=True); ap.add_argument("--out", required=True)
-    ap.add_argument("--only", choices=("score", "rest"), help="one half of the checks, without the neutral engine")
+    ap.add_argument("--only", choices=("score", "long", "rest", "drain", "mismatch"), help="one part of the checks, without the neutral engine")
     ap.add_argument("--max-batch", type=int, default=512, help="rows per prefill chunk. The score of three chunks of 1024 needs more than the 4 GiB of the container")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped from outside"))
     p = e2e.Prompts(a.model)
     bodies = [e2e.req(p.make(1, 24), 24), e2e.req(p.make(2, 300), 12, 0.8, 11)]
 
+    if a.only in ("long", "drain", "mismatch"):
+        {"long": long_scores, "drain": drain_checks, "mismatch": mismatch}[a.only](a, p)
+        return result()
     ref = None if a.only else neutral(a, bodies)
     print("everything on")
-    r = start(a, "on", {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1", "AF_ALLOW_RUNTIME_KNOBS": "1", "AF_SCORE": "1"})
+    r = start(a, "on", ON)
     r.wait_ready(1800)
     check("both ranks compared", all("both ranks run the same engine with the same settings" in text(r, k) for k in (0, 1)))
     out = [ask(r, b) for b in bodies]
@@ -210,10 +254,10 @@ def main():
     h0 = line(r, {"health": True})
     check("health fields", h0.get("af_admin") == 1 and h0["af_progress"] > 0 and h0["af_idle_ms"] >= 0 and h0["af_epoch"] == 0 and len(h0["af_digest"]) == 16, h0)
 
-    if a.only != "rest":
+    if a.only in (None, "score"):
         score_checks(a, r, p, bodies[0]["prompt_ids"], ref[0])
     if a.only == "score":
-        r.stop()
+        end(r)
         return result()
 
     # knobs
@@ -241,7 +285,7 @@ def main():
     # waiting for idle
     hot = ask(r, dict(bodies[1]))
     check("a repeated prompt uses the stored prefix", hot["done"]["cached_tokens"] > 0 and hot["tokens"] == ref[1], hot["done"]["cached_tokens"])
-    t, slow = begin(r, e2e.req(p.make(40, 60), 120))
+    t, slow = begin(r, e2e.req(p.make(40, 60), 60))
     e = line(r, {"af": "clear_prefixes", "seconds": 0.1})
     check("not idle in time", t.is_alive() and not e["ok"] and "not idle" in e["error"], e)
     e = line(r, {"af": "clear_prefixes", "seconds": 600})
@@ -269,30 +313,10 @@ def main():
     check("health answers while the worker hangs and shows no progress", h["active_sessions"] + h["pending_requests"] > 0 and h["af_idle_ms"] > 1000, h["af_idle_ms"])
     t.join(300)
 
-    # Last, because an engine that can refuse requests does not take any again
-    t, slow = begin(r, e2e.req(p.make(42, 60), 120))
-    d = line(r, {"af": "drain", "seconds": 0.1})
-    check("drain waits no longer than asked", t.is_alive() and d["ok"] and d["idle"] is False, d)
-    late = {"tokens": [], "at": []}
-    if d["refusing"]:
-        e2e.ask(r.sock, e2e.req(p.make(43, 20), 4), late)
-        check("a new request is refused", not late["tokens"], late)
-    d2 = line(r, {"af": "drain", "seconds": 600})
-    t.join()
-    check("drain lets the running request finish", d2 == {**d, "idle": True} and "done" in slow and len(slow["tokens"]) > 3, d2)
-    codes = r.stop()
-    bad = [l for n in (0, 1) for l in e2e.checker_lines(r.log(n))[0]]
-    check("no checker error", not bad, codes if not bad else bad[:3])
-
-    print("ranks that do not match")
-    r = start(a, "mismatch", {"AF_PAIR_CHECK": "1"}, {"NC_MTP_THRESH": "0.25", "AF_HEALTH": "1"})
-    t0 = time.time()
-    while time.time() - t0 < 120 and len(r.dead()) < 2:
-        time.sleep(0.2)
-    check("both ranks stop at once", len(r.dead()) == 2 and all(q_.returncode == 1 for q_ in r.p), f"{[q_.poll() for q_ in r.p]} after {time.time() - t0:.0f} s")
-    check("both name the differences", all("rank 0: NC_MTP_THRESH is not set | rank 1: NC_MTP_THRESH=0.25" in text(r, n) and "rank 0: AF_HEALTH=0 | rank 1: AF_HEALTH=1" in text(r, n) for n in (0, 1)))
-    r.stop()
-
+    end(r)
+    if a.only != "rest":
+        for part in (long_scores, drain_checks, mismatch):
+            part(a, p)
     return result()
 
 
