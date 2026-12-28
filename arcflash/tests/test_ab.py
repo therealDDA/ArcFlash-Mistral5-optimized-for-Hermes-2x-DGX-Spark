@@ -1204,6 +1204,8 @@ class ThroughTheLauncher(unittest.TestCase):
         """The stop check with the real commands on both nodes: stop, exit codes, kill, damage, removal."""
         folder = [f"{self.lab.state}/node{r}/home/.cache/arcflash-m5/sessions-check" for r in (0, 1)]
         self.sim(disk={"write": 0.3})
+        with open(f"{self.lab.repo}/arcflash/local.sh", "a") as f:
+            f.write("AF_STOP_WAIT=20\n")            # twelve files take 3.6 s, the 2 s of the other tests are for engines without files
         self.ab("stop", "sprint", "--fill", "60000")
         self.assertIn("PASSED: both ranks stopped by themselves", self.text)
         self.assertRegex(self.text, r"stop with a full pool  \d+ s in all, rank 0 \d+ s with code 0, rank 1 \d+ s with code 0")
