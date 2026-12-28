@@ -71,6 +71,7 @@ differs per row, page and expert, a page table that is not the identity, and cou
 | `EMU_SEED` | 1 | seed of every random choice |
 | `EMU_WORKERS` | all cores | host threads that execute blocks |
 | `EMU_SERIAL` | 0 | 1: one block at a time (cooperative kernels then hang, on purpose) |
+| `EMU_ONE_BY_ONE` | | comma separated texts: kernels with one of them in their name run one block at a time, in order. See "Comparing two runs bit by bit" |
 | `EMU_RESIDENCY` | `hw`, a number | how many blocks are in flight. `hw` follows 20 SMs and the shared memory, thread and block limits per SM, so a kernel that needs more blocks at once than the GPU can hold is reported as a hang |
 | `EMU_STREAMS` | `eager` | every operation completes at submission |
 | | `async` | streams run concurrently on host threads, as on hardware |
@@ -84,7 +85,7 @@ differs per row, page and expert, a page table that is not the identity, and cou
 | `EMU_RACE` | 0 | report races, 1 as warnings, 2 as errors (slower, and needs up to four times the memory of the buffers that kernels write). See "Races" below |
 | `EMU_WARPS` | `run`, `fair` | `run`: a warp keeps going until it blocks, the most hostile order for code that forgot a `__syncthreads()`. `fair`: warps take turns at every warp level operation, closer to hardware |
 | `EMU_FADD` | `round` | every `atomicAdd` of a float rounds, so the last bit of a sum depends on the order of the blocks, as on hardware |
-| | `exact` | the cell holds the exact sum so far, rounded once. The result is the same in every order. For comparing two runs bit by bit, see below |
+| | `exact` | the cell holds the exact sum so far, rounded once. The result is the same in every order. See "Comparing two runs bit by bit" |
 | `EMU_ORDER` | 0 | 1: report work on different streams that touches the same memory without an order in between, 2: also explain every event wait. See "Stream order" below |
 | `EMU_ORDER_TRACE` | | file that receives one JSON line per operation: stream, kernel, waits, ranges read and written (needs `EMU_ORDER`) |
 | `EMU_HANG_SEC` | 120 | report a hang, with the position of each waiting thread, after this time without progress |
@@ -98,6 +99,17 @@ differs per row, page and expert, a page table that is not the identity, and cou
 | `EMU_KEEP_CPP`, `EMU_CXXFLAGS` | | keep the generated C++, add compiler flags |
 | `EMU_VERBOSE`, `EMU_PROFILE` | 0 | 1: log launches, print host time per kernel |
 | `EMU_HOME`, `EMU_CACHE`, `EMU_MANIFEST` | set by `run.sh` | where the translator, the kernel cache and the kernel list live |
+
+## Comparing two runs bit by bit
+
+Two runs of upstream itself differ in the last bits, on hardware most likely too. There are two sources, and one option for each:
+
+| Source | Kernels | Option |
+|---|---|---|
+| float sums with `atomicAdd` across blocks, rounded in the order of arrival. They correct the zero point in front of a 5-bit W2 | `*relu2_a8*`, `fitq_moe_w2_a8_imma_kernel` | `EMU_FADD=exact` |
+| lists filled through an atomic write cursor: the order of the entries, and which of several equal scores gets in | `dsa_prefill*` | `EMU_ONE_BY_ONE=dsa_prefill` |
+
+Always repeat the run without any change as a control in the same job. A difference says something about the change only if the control is identical.
 
 ## Stream order
 
