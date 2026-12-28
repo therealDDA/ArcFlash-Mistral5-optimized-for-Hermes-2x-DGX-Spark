@@ -9,6 +9,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
   wobble    tokens differ between runs when several requests are active, "always": in every run
   blind     ["AF_X"] loses one of the hidden codes                      nll        {"AF_X": 0.01} added to every likelihood
   crash     {"knob": "AF_X" or "base", "times": 2, "tokens": 20}        hang       the same, but it only stops answering
+  cold      {"tokens": 30000, "by": -0.2}: slower until the engine has read this many prompt tokens
   sticky    clear_prefixes forgets nothing                              foreign    prompt tokens of somebody else per request
 
 FAKE_STATE/health.json replaces the health reply. One request is prefilled at a time, the others get a token between its chunks."""
@@ -66,6 +67,8 @@ class Engine:
 
     def speed(self, what, lanes=1):
         f = 1.0 + SIM.get("drift", 0) * (time.time() - SIM.get("t0", time.time()))
+        if (x := SIM.get("cold")) and self.prompt <= x["tokens"]:
+            f *= 1 + x["by"]
         for k, e in SIM.get("effects", {}).items():
             if self.on(k) and self.on(SIM.get("needs", {}).get(k, k)):
                 f *= 1 + e.get(what, 0) + (e.get(f"decode{lanes}", 0) if what == "decode" else 0)

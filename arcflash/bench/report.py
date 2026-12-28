@@ -24,12 +24,14 @@ def mid(rec) -> float:
 
 
 def medians(rec: dict) -> dict:
-    """{(case, metric): median over the repetitions}"""
-    out: dict = {}
-    for r in rec["runs"]:
-        for k, v in r["metrics"].items():
-            out.setdefault((r["case"], k), []).append(v)
-    return {k: stats.median(v) for k, v in out.items()}
+    """{(case, metric): median over the repetitions}, kept in the record because every table asks for it many times"""
+    if "_medians" not in rec:
+        out: dict = {}
+        for r in rec["runs"]:
+            for k, v in r["metrics"].items():
+                out.setdefault((r["case"], k), []).append(v)
+        rec["_medians"] = {k: stats.median(v) for k, v in out.items()}
+    return rec["_medians"]
 
 
 class Result:
@@ -137,13 +139,31 @@ class Result:
         return ""
 
     # ---- speed ----
+    def blocks_of(self, arms) -> list:
+        """[(control before, arm visits, control after)] as records"""
+        return [(self.visits[b["before"]], [self.visits[i] for i in b["arms"]], self.visits[b["after"]]) for b in self.state["blocks"] if b["arm"] in arms and b["before"]]
+
+    @staticmethod
+    def points(use: list, case: str, metric: str, better: str) -> list | None:
+        """The blocks as numbers for stats.combine. None when a visit has no value for it"""
+        def pt(r):
+            v = medians(r).get((case, metric), 0)
+            return (mid(r), stats.log_better(v, better)) if v > 0 else None
+        out = [(pt(x), [pt(r) for r in rs], pt(y)) for x, rs, y in use]
+        return None if any(p is None for x, rs, y in out for p in (x, *rs, y)) else out
+
+    def noise(self, arm: str, case: str, metric: str, better: str) -> float:
+        """How much two visits with equal settings differ in this run. Visits after a restart vary more, so the two kinds are kept apart."""
+        kind = self.run["arms"][arm]["runtime"]
+        every = [p for b in self.blocks_of([a for a, d in self.run["arms"].items() if d["runtime"] == kind]) if (p := self.points([b], case, metric, better))]
+        return stats.typical([b for p in every for b in p])
+
     def effects(self, arm: str, every=False) -> dict:
         """{(case, metric): (control value, arm value, Effect)}"""
-        blocks = [b for b in self.state["blocks"] if b["arm"] == arm and b["before"]]
+        use = self.blocks_of([arm])
         out = {}
-        if not blocks:
+        if not use:
             return out
-        use = [(self.visits[b["before"]], [self.visits[i] for i in b["arms"]], self.visits[b["after"]]) for b in blocks]
         names = medians(use[0][0])
         for (case, metric) in names:
             suite = case.split("/")[0]
@@ -151,10 +171,9 @@ class Result:
             if better is None:
                 continue
             get = lambda r: medians(r)[(case, metric)]
-            if any(not get(r) > 0 for b in use for r in (b[0], *b[1], b[2])):
+            if (points := self.points(use, case, metric, better)) is None:
                 continue
-            pt = lambda r: (mid(r), stats.log_better(get(r), better))
-            e = stats.combine([(pt(x), [pt(r) for r in rs], pt(y)) for x, rs, y in use])
+            e = stats.combine(points, self.noise(arm, case, metric, better))
             c = [get(r) for b in use for r in (b[0], b[2])]
             m = [get(r) for b in use for r in b[1]]
             out[(case, metric)] = (sum(c) / len(c), sum(m) / len(m), e)
@@ -181,6 +200,10 @@ class Result:
             out.append((a, b))
         return out
 
+    def disturbances(self, arm: str) -> list:
+        """What disturbed a visit of its blocks in every attempt"""
+        return sorted({n for x, rs, y in self.blocks_of([arm]) for r in (x, *rs, y) for n in r["disturbed"]})
+
     def decision(self, arm: str) -> tuple[str, str]:
         """(word, reason). KEEP, NO GAIN, HURTS, MIXED, OPEN, PASSED or FAILED. An ablation turns parts off, there the first three are
         DROP, NO EFFECT and NEEDED and speak about the part. An arm that must not change anything is SAME or MOVED."""
@@ -199,7 +222,9 @@ class Result:
             return "PASSED", "only checks were asked for"
         eff, ver = self.effects(arm), self.verdicts(arm)
         say = lambda v: [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {eff[(c, m)][2].percent:+.1f}%" for (c, m), x in ver.items() if x == v]
-        win, loss, noisy = say("WIN"), say("LOSS"), say("NOISY")
+        win, loss = say("WIN"), say("LOSS")
+        unclear = [(k, eff[k][2]) for k, x in ver.items() if x == "NOISY"]
+        noisy = [f"{c}{'' if len(suites.MAIN[c.split('/')[0]]) == 1 else ' ' + m} {e.percent:+.1f}% where only more than {e.limit_percent:.1f}% counts" for (c, m), e in unclear]
         if "memory" in self.run["arms"][arm]["touches"] and (mem := self.memory(arm)):
             d = [b - a for a, b in mem]
             text = f"free memory {d[0]:+.2f} / {d[1]:+.2f} GiB"
@@ -207,6 +232,8 @@ class Result:
                 win.append(text)
             elif min(d) <= -MEMORY_STEP:
                 loss.append(text)
+        if notes := self.disturbances(arm):
+            return "OPEN", f"disturbed in every attempt, {notes[0]}" + (f". Measured all the same: {', '.join(win + loss)}" if win or loss else "")
         if win and loss:
             return "MIXED", "better: " + ", ".join(win) + "; worse: " + ", ".join(loss)
         if loss:
@@ -214,18 +241,21 @@ class Result:
         if win and (left := self.run["arms"][arm].get("untested")):
             return "OPEN", f"{', '.join(win)}. " + ("Its tokens were not compared here: exact" if self.run["arms"][arm]["same_bits"] else
                                                     f"It can change tokens and its quality was not tested here: {', '.join(left)}")
+        if win and (worse := [t for t, (_, e) in zip(noisy, unclear) if e.effect < -stats.MIN_EFFECT]):
+            return "OPEN", f"{', '.join(win)}, but perhaps worse, add a block: {', '.join(worse)}"
         x = self.exact(arm)
         few = bool(self.run["arms"][arm]["same_bits"] and x and x["stable"] < len(x["unstable"]))
         text = f"only {x['stable']} of {x['stable'] + len(x['unstable'])} replies could be compared, because the control does not repeat itself" if few else ""
         if win:
             return ("OPEN", f"{', '.join(win)}, but {text}") if few else ("KEEP", ", ".join(win))
         if noisy:
-            return "OPEN", "the controls differ too much, add a block: " + ", ".join(noisy)
+            return "OPEN", "this run cannot tell, add a block: " + ", ".join(noisy)
         if not self.run["arms"][arm]["touches"]:
             moved = say("moved, not touched")
             return ("MOVED", "no speed should differ: " + ", ".join(moved)) if moved else ("OPEN", "no speed differs, but " + text) if few else ("SAME", "no speed differs")
         moved = say("NOT SHOWN")
-        return "NO GAIN", "cases it cannot change moved as much: " + ", ".join(moved) if moved else "nothing above 1% and twice the difference between the controls"
+        limit = max((eff[k][2].limit_percent for k, x in ver.items() if x == "FLAT"), default=0)
+        return "NO GAIN", "cases it cannot change moved as much: " + ", ".join(moved) if moved else f"no change above {limit:.1f}%, the smallest that this run can show"
 
 
 def fmt(v: float) -> str:
@@ -256,9 +286,9 @@ def table(res: Result, every=False) -> str:
         if d.get("changes"):
             out.append("  can change tokens: " + ", ".join(d["changes"]))
         if eff:
-            rows = [["case", "metric", "control", "arm", "change", "controls differ", "verdict"]]
+            rows = [["case", "metric", "control", "arm", "change", "controls differ", "counts above", "verdict"]]
             for (c, m), (a, b, e) in eff.items():
-                rows.append([c, m, fmt(a), fmt(b), f"{e.percent:+.1f}%", f"{e.spread_percent:.1f}%", ver.get((c, m), "")])
+                rows.append([c, m, fmt(a), fmt(b), f"{e.percent:+.1f}%", f"{e.spread_percent:.1f}%", f"{e.limit_percent:.1f}%", ver.get((c, m), "")])
             out.append(grid(rows))
         if x:
             t = f"  exact: {x['equal']} of {x['stable']} compared cases have the control's tokens"
@@ -273,8 +303,7 @@ def table(res: Result, every=False) -> str:
         out += [f"  {c}: {a:.2f}% of the reply is the first choice of the prefill path, control {b:.2f}%" for c, a, b, _ in ag]
         if mem:
             out.append("  lowest free memory: " + ", ".join(f"rank {i} {a:.2f} -> {b:.2f} GiB" for i, (a, b) in enumerate(mem)))
-        notes = sorted({n for b in res.state["blocks"] if b["arm"] == arm and b["before"] for i in (b["before"], *b["arms"], b["after"]) for n in res.visits[i]["disturbed"]})
-        out += [f"  NOTE, disturbed in every attempt: {n}" for n in notes]
+        out += [f"  NOTE, disturbed in every attempt: {n}" for n in res.disturbances(arm)]
         if any(r.get("smoke_failed") for r in res.visits.values() if r["arm"] == arm):
             out.append("  NOTE: the smoke test of the launcher failed")
     if len(good) > 1:

@@ -3,7 +3,7 @@
 
   ab.py plan MATRIX                 what would run, how often the engine restarts and about how long it takes. Contacts nothing
   ab.py run MATRIX                  runs it. Stops and starts the pair through start-arcflash.sh
-  ab.py run --resume FOLDER         goes on after an interruption
+  ab.py run --resume FOLDER         goes on after an interruption, with the engine and the options of the first start
   ab.py solo PRESET --suites ...    one start, every case once, no comparison. For a soak or a first look
   ab.py report FOLDER               the result table, --all with every metric
   ab.py sheet FOLDER...             one row per knob for the owner's decision: class, speed, quality, memory, result
@@ -207,7 +207,7 @@ class Runner:
         if h is None:
             raise Down("the engine does not answer after the start")
         self.live = {"boot": boot, "arm": name, "fresh": True, "checked": False, "health": h, "admin": bool(h.get("af_admin")) and bool(h.get("af_runtime_knobs")),
-                     "warm": False, "id": boot["started"], "start": group.start if group.runtime else None}
+                     "warm": False, "settled": False, "id": boot["started"], "start": group.start if group.runtime else None}
 
     def switch(self, group, name: str, env: dict):
         """Sets every knob that any arm without a restart changes, so that nothing is left over from the arm before."""
@@ -256,9 +256,11 @@ class Runner:
 
     # ---- one visit ----
     def visit(self, group, arm, kind: str, cases: list, compare=None) -> dict:
-        """Runs the cases once and stores the record. Repeats it when the machine was disturbed. Raises Down when the engine is lost."""
+        """Runs the cases once and stores the record. Repeats it when the machine was disturbed. Raises Down when the engine is lost.
+        kind: speed, check, solo, or settle, which is a speed visit that is not counted."""
         name, env = (BASE, {}) if arm is None else (arm.name, arm.env)
-        for attempt in range(1 if kind == "solo" else RETRIES + 1):
+        once = kind in ("solo", "settle")
+        for attempt in range(1 if once else RETRIES + 1):
             rec = {"schema": 1, "id": self.st["next"], "matrix": self.m.name, "arm": name, "group": self.key(group), "kind": kind, "started": now_iso(), "problems": [],
                    "disturbed": [], "runs": []}
             self.st["next"] += 1
@@ -304,6 +306,7 @@ class Runner:
                 h1 = ec.health(self.sock)
                 if h1 is None:
                     raise ec.EngineDown("no health answer after the visit")
+                live["settled"] |= kind in ("speed", "settle")
             except (ec.EngineDown, ec.EngineStuck, Down) as e:
                 rec["failed"] = f"{type(e).__name__}: {e}"
                 if self.live is not None or isinstance(e, ec.EngineStuck):
@@ -334,11 +337,11 @@ class Runner:
                 self.say(f"    {x}")
             if not rec["problems"] and not rec["disturbed"]:
                 return rec
-            if blind and kind != "solo":
+            if blind and not once:
                 if attempt == RETRIES:
                     raise Give(f"{', '.join(blind)}, so clocks, memory and other programs there are unknown")
                 self.watch()
-            if attempt < RETRIES and kind != "solo":
+            if attempt < RETRIES and not once:
                 self.say("    repeating the visit")
         return rec
 
@@ -378,8 +381,13 @@ class Runner:
         return self.measure_control(group, cases)
 
     def measure_control(self, group, cases) -> dict:
+        """Arms without a restart are compared inside one engine, and the first round of an engine is slower than the later ones whatever its
+        settings are. So the control never is that round. With restarts every visit is a first round, of the control too."""
         for attempt in range(3):
             try:
+                if group.runtime and not (self.live and self.live["start"] == group.start and self.live["settled"]):
+                    self.say("  the first round after the start, not counted")
+                    self.visit(group, None, "settle", cases)
                 rec = self.visit(group, None, "speed", cases, self.last_control[0] if self.last_control and self.last_control[1] == self.key(group) else None)
             except Down as e:
                 self.say(f"  the control failed: {e}")
@@ -528,10 +536,11 @@ def estimate(m: mx.Matrix, arms: list) -> dict:
         checks = sum(c.seconds for c in cases if c.check)
         new = a.group not in seen
         seen[a.group] = True
-        v = (3 * m.blocks + (1 if new else 0)) if speed else 0
+        first = a.runtime and a.start not in started
+        v = (3 * m.blocks + new + first) if speed else 0
         k = (1 + (2 if new else 0)) if checks else 0
         visits += v + k
-        starts += (a.start not in started) if a.runtime else (v or k)
+        starts += first if a.runtime else (v or k)
         started += [a.start] if a.runtime else []
         seconds += v * (speed + OVERHEAD) + k * (checks + OVERHEAD)
     return {"visits": visits, "starts": starts, "minutes": (seconds + starts * BOOT_SECONDS) / 60}
@@ -627,7 +636,7 @@ def cmd_check(knobs: str, say=print) -> int:
     return 1 if bad else 0
 
 
-def main(argv=None, pair_class=Pair) -> int:
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=("plan", "run", "solo", "report", "sheet", "compare", "check"))
     ap.add_argument("what", nargs="*")
@@ -635,6 +644,11 @@ def main(argv=None, pair_class=Pair) -> int:
     ap.add_argument("--restarts", action="store_true"); ap.add_argument("--skip-missing", action="store_true"); ap.add_argument("--budget", type=float)
     ap.add_argument("--resume"); ap.add_argument("--out"); ap.add_argument("--all", action="store_true")
     ap.add_argument("--cool", default="60:60", help="wait before a visit until both GPUs are below C degrees, at most S seconds (C:S)")
+    return ap
+
+
+def main(argv=None, pair_class=Pair) -> int:
+    ap = parser()
     a = ap.parse_args(argv)
     try:
         if a.cmd == "check":
@@ -696,8 +710,12 @@ def solo(a, ap, pair_class) -> int:
 def plan_or_run(a, ap, pair_class) -> int:
     if a.resume:
         saved = read_json(os.path.join(a.resume, "run.json"))
+        if new := [n for n in ("arms", "suites", "blocks", "set", "restarts", "skip_missing") if getattr(a, n)] + ["matrix"] * bool(a.what):
+            raise mx.MatrixError(f"--resume goes on with the options of the first start, only --budget can be new, not {new[0].replace('_', '-')}")
         for k, v in saved["args"].items():
             setattr(a, k, v)
+        if not any(kv.startswith("AF_ENGINE=") for kv in a.set or []):      # a newer build must not end the run
+            a.set = [*(a.set or []), f"AF_ENGINE={saved['engine']}"]
         out = os.path.abspath(a.resume)
         a.what = [os.path.join(out, "matrix.json")]         # as it was then
     elif len(a.what) != 1:
@@ -734,7 +752,7 @@ def plan_or_run(a, ap, pair_class) -> int:
     os.makedirs(out, exist_ok=True)
     if a.resume:
         if saved["engine"] != engine:
-            raise Give(f"the run was started with engine {saved['engine']}, now {engine} is selected. Use --set AF_ENGINE={saved['engine']}")
+            raise Give(f"the run was started with engine {saved['engine']}, now {engine} is selected")
     else:
         shutil.copyfile(mx.find(a.what[0]), os.path.join(out, "matrix.json"))
         keep = ("arms", "suites", "blocks", "set", "restarts", "skip_missing", "cool")
