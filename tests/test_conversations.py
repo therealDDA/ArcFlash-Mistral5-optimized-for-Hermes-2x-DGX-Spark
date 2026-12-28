@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import socket
 import sys
 import unittest
@@ -450,6 +451,27 @@ class UnknownPathTest(unittest.TestCase):
                 response.begin()
                 self.assertEqual(response.status, 404, body)
             engine.stream_tokens.assert_not_called()
+
+
+class RefusedKeyTest(unittest.TestCase):
+    def test_body_of_a_refused_request_is_not_the_next_request(self):
+        body = b'{"messages": [{"role": "user", "content": "private words"}]}'
+        request = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n"
+                   b"Content-Length: %d\r\n\r\n" % len(body)) + body
+        request += b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer right\r\n\r\n"
+        engine = Mock()
+        engine.health.return_value = {"max_seq_len": 4096}
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(request)
+        reply = io.BytesIO()
+        sock.sendall.side_effect = reply.write
+        handler = make_handler(engine, Mock(), "test")
+        with patch.dict(os.environ, {"API_KEY": "right"}), patch.object(handler, "log_message") as log:
+            handler(sock, ("127.0.0.1", 1), None)
+        statuses = re.findall(rb"HTTP/1\.1 (\d{3}) ", reply.getvalue())
+        self.assertEqual(statuses, [b"401", b"200"])
+        self.assertNotIn("private words", str(log.call_args_list))
+        engine.stream_tokens.assert_not_called()
 
 
 if __name__ == "__main__":

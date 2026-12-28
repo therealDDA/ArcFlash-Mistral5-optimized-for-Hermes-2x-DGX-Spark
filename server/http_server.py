@@ -797,8 +797,26 @@ def make_handler(
             hdr = self.headers.get("Authorization", "")
             if hdr.startswith("Bearer ") and hmac.compare_digest(hdr[7:], expected):
                 return True
+            self._discard_body()
             self._send_json(401, {"error": "unauthorized"})
             return False
+
+        def _discard_body(self) -> None:
+            """Read and drop the body of a refused request. Left on a keep-alive connection, it is parsed as the next
+            request line, and http.server writes that line (the prompt) to the log."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            max_body = int(os.environ.get("NC_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
+            if "Transfer-Encoding" in self.headers or not 0 <= length <= max_body:
+                self.close_connection = True  # not worth reading, or of unknown length
+                return
+            while length > 0:
+                chunk = self.rfile.read(min(length, 65536))
+                if not chunk:
+                    break
+                length -= len(chunk)
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
