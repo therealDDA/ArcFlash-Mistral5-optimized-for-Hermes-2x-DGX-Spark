@@ -70,7 +70,7 @@ DEFAULTS = {
     "burst": "5",
     "fanout": "2 4 8",              # one client alone is a cold prompt of 15,848 tokens, nearly prefill/16384
     "sessions": "4 8",
-    "image": "336x2 1540x2",
+    "image": "336x1 1540x2",
     "needle": "32768 131072",
     "exact": "100 2048 2049 16384 16385 32801 131105 repeat turns eight",
     "score": "65536 16384@3",
@@ -370,7 +370,7 @@ def image(n: int, reps: int) -> Case:
         r = result(name, [s], may_end=True)
         r["metrics"] = {"ttft_ms": s.ttft_ms}
         return [r]
-    case = Case("image", name, reps, 3.0, run, {f"{name}/{k}": {"kind": "code", "tokens": 25, "seed": f"{name}/{k}", "word": k, "colour": list(COLOURS)[k % len(COLOURS)], "side": n} for k in range(reps)})
+    case = Case("image", name, reps, 2.5, run, {f"{name}/{k}": {"kind": "code", "tokens": 25, "seed": f"{name}/{k}", "word": k, "colour": list(COLOURS)[k % len(COLOURS)], "side": n} for k in range(reps)})
     return case
 
 

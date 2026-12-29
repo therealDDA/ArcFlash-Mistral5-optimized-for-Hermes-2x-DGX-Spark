@@ -254,7 +254,7 @@ over the limit, go on with `--set max:AF_PF_CURSOR_TP2=0`.
 ### 9. One part off at a time
 
 ```bash
-RUNTIME=no-m128,no-train,no-early,no-pipe2,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-order
+RUNTIME=no-m128,no-train,no-scan32,no-index,no-smqa,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-order
 $AB run ablation --arms $RUNTIME --budget 180
 ```
 

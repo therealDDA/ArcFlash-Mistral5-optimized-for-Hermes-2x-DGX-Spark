@@ -26,14 +26,17 @@ An unknown `AF_` name stops the start, with a suggestion, because a typing error
 | `AF_POOL_TOKENS` | 1,638,400 | 1,638,400 | 4,194,304 | 4,194,304 | 4,194,304 | 4,194,304 |
 | `AF_KV_SPLIT` | 0 | 0 | 2 | 2 | 2 | 2 |
 | `AF_SLOTS` | 4 | 8 | 8 | 8 | 8 | 8 |
-| `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 16 |
-| `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 4 |
+| `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 8 |
+| `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 5 |
+| `AF_CHUNK` | 16,384 | 16,384 | 16,384 | 16,384 | 16,384 | 26,624 |
+| `AF_VISION_RESIDENCY` | resident | resident | resident | resident | resident | stream |
 | Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB |
 | ArcFlash fixes | off, except `AF_MULTI_K4_ROWFIX` | on | on | on | on | on |
 | `AF_TURN_CKPT_MIN=257`, `AF_TURN_TAIL=1` | off | off | on | on | on | on |
 | ArcFlash speed switches | off | off | off | off | refused if they can change a token | all recommended ones, **unmeasured** |
 
-All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows. The sizes are exact arithmetic from the allocation code. The memory
+All presets use a context of 1,048,576 tokens. `max` reads prompts in larger chunks. They fit only because it reads the layers of the vision tower
+from disk for every picture, and one chunk keeps other new prompts waiting for up to 7.5 s instead of 4.7 s. The sizes are exact arithmetic from the allocation code. The memory
 plan that a start prints adds the weights and work buffers, and one estimated row for what CUDA itself takes.
 
 `upstream` keeps one correction on, `AF_MULTI_K4_ROWFIX=1`. When several replies are written together, upstream's step does not compute the fifth row of a
@@ -76,7 +79,7 @@ comes from. In the presets they are:
 |---|---|
 | `upstream`, `sprint` | none |
 | `turbo`, `agents`, `quality` | while writing: `AF_KV_SPLIT`. While reading a prompt: `AF_TURN_CKPT_MIN` |
-| `max` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_BURST_HOLD_MS`, `AF_PF_CURSOR_TP2`, `AF_PF_SHORT_SHARE`, `AF_TP2_SEQ_TRUNK`, `AF_TURN_CKPT_MIN` |
+| `max` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_BURST_HOLD_MS`, `AF_PF_CURSOR_TP2`, `AF_PF_PACK`, `AF_PF_SHORT_SHARE`, `AF_TP2_SEQ_TRUNK`, `AF_TURN_CKPT_MIN` |
 
 ## Try one switch
 
