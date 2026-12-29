@@ -19,7 +19,7 @@ int main() {
     const char* large[] = {"_ZN2nc12_GLOBAL__N_146fitq_moe_w1_a8_imma_prefill_m64_1x8_ldsm_kernelILb1EEEvPKh", "_ZN2nc12_GLOBAL__N_151fitq_moe_w2_a8_imma_prefill_m64_og10_1x8_ldsm_kernelEPKh",
                            "_ZN2nc12_GLOBAL__N_116af_moe_w1_kernelINS0_4TileILi64ELi128EEEEEvPKh", "_ZN2nc12_GLOBAL__N_121af_moe_w2_og10_kernelINS0_4TileILi128ELi256EEEEEvPKh"};
     const char* other[] = {"_ZN2nc12_GLOBAL__N_130fitq_rot_quant_a8_decode_kernelEv", "_ZN2nc12_GLOBAL__N_132fitq_moe_reduce_og10_bf16_kernelEv", "_ZN2nc12_GLOBAL__N_119af_moe_chase_kernelIvEEvv",
-                           "_ZN2nc12_GLOBAL__N_133fitq_moe_scatter_group_inv_kernelEv", "", nullptr};
+                           "_ZN2nc12_GLOBAL__N_133fitq_moe_scatter_group_inv_kernelEv", "_ZN2nc12_GLOBAL__N_120fitq_moe_hist_kernelEPKiPii", "", nullptr};
     for (int mode : {0, 1, 2}) for (int rows : {1, 9, 16, 17, 24, 32}) {
         for (const char* n : small) CHECK(af_node_prio_expert(n, mode, rows));
         for (const char* n : large) CHECK(af_node_prio_expert(n, mode, rows) == (mode == 2 && rows > 16));

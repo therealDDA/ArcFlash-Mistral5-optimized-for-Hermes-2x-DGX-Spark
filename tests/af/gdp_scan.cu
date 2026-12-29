@@ -2,7 +2,8 @@
 //   kernel    both kernels on the same random slab: 10, 20 and 24 heads, all three layouts of U_bar, whole and cut chunks. Output rows, state and
 //             the bytes around them. The engine only launches layout 1
 //   launcher  launch_gdp_fused_conv_wy with the knob off, on, off and on in one process: prompts around chunk and macro edges, macro sizes,
-//             persistent L2, AF_GDP_PIPE2, two calls that hand over the state. The knob has to change the launches and nothing else
+//             persistent L2, AF_GDP_PIPE2, two calls that hand over the state. The knob has to change the launches and nothing else.
+//             Runs first: the section kernel raises the shared memory limit of the new kernels itself and would hide a launcher that forgets it
 //   tools/gpuemu/run.sh -t tests/af/gdp_scan.cu [-- all|kernel|launcher [quick]]     quick: 10 heads for the kernels and one case per launch site
 //   make TARGET=spark build/af/gdp_scan && build/af/gdp_scan
 // The kernels have no external name, so this program compiles its own copy of the source file. tests/af/kern_mutants.py puts mistakes into that copy.
@@ -40,7 +41,9 @@ void check(const std::string& n, size_t bad) {
     std::printf("  [%s] %s (%zu)\n", bad ? "FAIL" : "PASS", n.c_str(), bad);
 }
 template <class T> T* dev(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); return p; }
-template <class T> void put(T* p, const std::vector<T>& v) { CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); }
+// The end of a copy from pageable memory may still be on its way when cudaMemcpy returns, and nothing orders the default stream against the non-blocking
+// stream of the kernels. So wait for it, and clear in the stream of the kernels
+template <class T> void put(T* p, const std::vector<T>& v) { CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); CK(cudaStreamSynchronize(nullptr)); }
 template <class T> T* up(const std::vector<T>& v) { T* p = dev<T>(v.size()); put(p, v); return p; }
 template <class T> std::vector<T> down(const T* p, size_t n) { std::vector<T> v(n); CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
 template <class T> size_t differ(const std::vector<T>& a, const std::vector<T>& b) {
@@ -69,7 +72,7 @@ template <int MODE, int H> void kernel_case(cudaStream_t s) {
         auto* out = dev<bf16>(n);
         std::vector<bf16> o[2]; std::vector<float> z[2];
         for (int v32 = 0; v32 < 2; v32++) {
-            CK(cudaMemset(out, 0x5A, n * 2)); put(st, st0);
+            CK(cudaMemsetAsync(out, 0x5A, n * 2, s)); put(st, st0);
             float* state = st + size_t(V) * K; bf16* rows = out + size_t(PAD) * ROW;
             if (v32) gdp_wy_scan_chunk16_v32_8w_kernel<MODE, H><<<dim3(H, 2), 256, sizeof(GdpScanV32Smem), s>>>(W, Ke, U, Q, A, g, state, rows, k.T, k.nc);
             else     gdp_wy_scan_chunk16_8w_kernel<MODE, H><<<dim3(H, 4), 256, 0, s>>>(W, Ke, U, Q, A, g, state, rows, k.T, k.nc);
@@ -113,7 +116,7 @@ void launcher(cudaStream_t s, bool quick) {
         nc::af_set(nc::AfKnob::AF_GDP_PIPE2, c.pipe2);
         for (int i = 0; i < 4; i++) {
             nc::af_set(nc::AfKnob::AF_GDP_SCAN_V32, i & 1);
-            CK(cudaMemset(out, 0x5A, n * 2)); put(cs, cs0); put(st, st0);
+            CK(cudaMemsetAsync(out, 0x5A, n * 2, s)); put(cs, cs0); put(st, st0);
             if (gpuemu_schedule) gpuemu_schedule();
             for (int rep = 0; rep < 2; rep++)                        // the state carries over, the slab is used again at once
                 nc_copy::launch_gdp_fused_conv_wy(q, STRIDE, cw, cs, db, A, dt, st, out + size_t(PAD) * ROW, c.T, s, c.macro, c.persist, c.heads, -10.0f);
@@ -140,6 +143,7 @@ int main(int argc, char** argv) {
     // The limit of the GPU for one block. The emulator accepts more, so look at the number itself: 99 KiB on GB10 (compute capability 12.1)
     check("shared memory of a block, " + std::to_string(sizeof(nc_copy::GdpScanV32Smem)) + " B", sizeof(nc_copy::GdpScanV32Smem) > 99 * 1024);
     cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    if (w != "kernel") launcher(s, quick);
     if (w != "launcher") {
         kernel_case<1, 10>(s); kernel_case<0, 10>(s); kernel_case<2, 10>(s);
         if (!quick) {
@@ -148,7 +152,6 @@ int main(int argc, char** argv) {
             kernel_case<2, 20>(s); kernel_case<2, 24>(s);
         }
     }
-    if (w != "kernel") launcher(s, quick);
     std::printf("gdp_scan: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -6,7 +6,8 @@
 //   launcher  launch_dsa_indexer_score_topk_prefill with the knob off, on, off and on in one process, on its dense and its compact path. The chosen
 //             positions of a row may differ between two runs of the same kernel when scores tie, so this compares the scores of the chosen
 //             positions, which have to be the 2048 largest ones. The knob has to change the launches for 8 heads with FP8 and for nothing else
-//   tools/gpuemu/run.sh -t tests/af/dsa_hoist.cu [-- all|dense|pilot|compact|launcher]
+//   sites     the three places in the launcher that start a scorer, one by one: the names in a captured graph, and what the pilot leaves behind
+//   tools/gpuemu/run.sh -t tests/af/dsa_hoist.cu [-- all|dense|pilot|compact|launcher|sites]
 //   With EMU_LOCKSTEP=off run dense, pilot and compact only: the upstream selection behind the dense scores needs lockstep (tools/gpuemu/README.md)
 //   make TARGET=spark build/af/dsa_hoist && build/af/dsa_hoist
 // The kernels have no external name, so this program compiles its own copy of the source file. tests/af/kern_mutants.py puts mistakes into that copy.
@@ -58,9 +59,9 @@ template <class T> void put(T* p, const std::vector<T>& v) { CK(cudaMemcpy(p, v.
 void clear(void* p, int byte, size_t bytes) { CK(cudaMemsetAsync(p, byte, bytes, g_s)); }
 template <class T> T* up(const std::vector<T>& v) { T* p = dev<T>(v.size()); put(p, v); return p; }
 template <class T> std::vector<T> down(const T* p, size_t n) { std::vector<T> v(n); CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
-size_t differ(const std::vector<float>& a, const std::vector<float>& b) {
+template <class T> size_t differ(const std::vector<T>& a, const std::vector<T>& b) {
     size_t n = a.size() != b.size();
-    for (size_t i = 0; i < a.size() && i < b.size(); i++) n += std::memcmp(&a[i], &b[i], 4) != 0;
+    for (size_t i = 0; i < a.size() && i < b.size(); i++) n += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
     return n;
 }
 
@@ -226,12 +227,60 @@ void launcher_case(const Keys& K, int start, int T, bool native, bool dense_path
     }
     if (gpuemu_schedule) check(n + (uses ? " knob picks the kernel" : " knob changes nothing"), (sched[0] != sched[2]) + (sched[1] != sched[3]) + ((sched[0] == sched[1]) == uses));
 }
+
+// Name and grid of every kernel in a graph, sorted
+std::vector<std::string> kernels(cudaGraph_t g) {
+    size_t n = 0; CK(cudaGraphGetNodes(g, nullptr, &n)); std::vector<cudaGraphNode_t> nodes(n); CK(cudaGraphGetNodes(g, nodes.data(), &n));
+    std::vector<std::string> out;
+    for (auto nd : nodes) {
+        cudaGraphNodeType t{}; CK(cudaGraphNodeGetType(nd, &t)); if (t != cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams p{}; CK(cudaGraphKernelNodeGetParams(nd, &p));
+        const char* name = nullptr; CK(cudaFuncGetName(&name, p.func));
+        out.push_back(std::string(name) + " " + std::to_string(p.gridDim.x) + "x" + std::to_string(p.gridDim.y));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+// The lists of launcher_case do not show a wrong pilot: it only sets the threshold of a row, and a row with a bad one is scored again. So compare the
+// thresholds and the number of rows that were scored again. All inputs have 8 heads and FP8
+void sites_case(const Keys& K, int start, int T, bool dense_path) {
+    using namespace nc_copy;
+    nc_copy::set_smqa_fitq2_r13_opt(dense_path);
+    const auto launch = [&] { nc_copy::launch_dsa_indexer_score_topk_prefill(K.q, K.w, K.k, g_scratch, SCRATCH, g_list, T, start, TOPK, g_s, true, 0, K.table, K.heads); CK(cudaGetLastError()); };
+    std::vector<std::string> names[2]; std::vector<float> tau[2]; std::vector<uint32_t> again[2];
+    for (int h = 0; h < 2; h++) {
+        nc::af_set(nc::AfKnob::AF_DSA_KHOIST, h);
+        cudaGraph_t g; CK(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal)); launch(); CK(cudaStreamEndCapture(g_s, &g));
+        names[h] = kernels(g); CK(cudaGraphDestroy(g));
+        clear(g_scratch, 0x5A, size_t(MACRO) * 1024 * 4); clear(g_dsa_pf.tau, 0x5A, MACRO * 4); clear(g_dsa_pf.repair_cnt, 0x5A, 4);      // or the pilot of the run before would do
+        launch(); sync();
+        tau[h] = down(g_dsa_pf.tau, MACRO); again[h] = down(g_dsa_pf.repair_cnt, 1);
+    }
+    nc::af_set(nc::AfKnob::AF_DSA_KHOIST, 0);
+    const std::string n = "sites" + label(K, start, T) + (dense_path ? "" : " compact");
+    const int t0 = (T - 1) / MACRO * MACRO; const bool pilot = start + T > CAP, compact = pilot || !dense_path;       // of the last macro
+    const std::string off = "ILb1ELi8ELb0E", on = "ILb1ELi8ELb1E";                                                    // FP8, 8 heads, one load for all heads
+    struct Site { std::string kernel; int launches; };
+    size_t bad = 0;
+    for (const Site& c : std::vector<Site>{{"dsa_prefill_dense_score_kernel", dense_path ? t0 / MACRO + !pilot : 0}, {"dsa_prefill_pilot_score_kernel", pilot}, {"dsa_prefill_persist_compact_kernel", compact}})
+        for (int h = 0; h < 2; h++) {
+            int found = 0; for (const auto& s : names[h]) found += s.find(c.kernel + (h ? on : off)) != std::string::npos;
+            bad += found != c.launches;
+        }
+    for (auto& s : names[1]) if (const size_t at = s.find(on); at != std::string::npos) s.replace(at, on.size(), off);
+    std::sort(names[1].begin(), names[1].end());
+    check(n + " every scorer and nothing else", bad + (names[0] != names[1]));
+    size_t odd = 0;                                                // rows up to 12288 positions keep every score, the others get a threshold from the pilot
+    for (int t = 0; t < MACRO; t++) { const float x = tau[0][t]; odd += t0 + t >= T || !compact ? !blank(x) : start + t0 + t + 1 > CAP ? !std::isfinite(x) || blank(x) : x != -INFINITY; }
+    check(n + " thresholds reference", odd);
+    check(n + " thresholds", differ(tau[0], tau[1]) + differ(again[0], again[1]));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::string w = argc > 1 ? argv[1] : "all";
     const auto on = [&](const char* s) { return w == "all" || w == s; };
-    if (w != "all" && w != "dense" && w != "pilot" && w != "compact" && w != "launcher") { std::printf("unknown section %s\n", w.c_str()); return 2; }
+    if (w != "all" && w != "dense" && w != "pilot" && w != "compact" && w != "launcher" && w != "sites") { std::printf("unknown section %s\n", w.c_str()); return 2; }
     CK(cudaStreamCreateWithFlags(&g_s, cudaStreamNonBlocking));
     nc_copy::ensure_dsa_prefill_arena();
     g_dense = dev<float>(size_t(MAX_T + 1) * MAX_POS); g_scratch = dev<float>(SCRATCH); g_list = dev<int32_t>(size_t(MAX_T) * TOPK);
@@ -245,10 +294,14 @@ int main(int argc, char** argv) {
             launcher_case(*k, 12288, 16, true, true); launcher_case(*k, 13000, 47, true, true);                                          // past 12288: pilot and compact
             launcher_case(*k, 6000, 40, true, false);                                                                                    // compact without a pilot
         }
-        launcher_case(all, 11700, MACRO + 40, true, true);                                                                               // two macros, dense and then compact
+        launcher_case(all, 11760, MACRO + 40, true, true);                                                                               // two macros, dense and then compact
         const Keys four(4, 64, 4);
         launcher_case(some, 4096, 20, false, true); launcher_case(some, 12290, 20, false, true);
         launcher_case(four, 4096, 20, true, true); launcher_case(four, 12290, 20, true, true);
+    }
+    if (on("sites")) {
+        sites_case(all, 4096, 33, true); sites_case(all, 6000, 40, false); sites_case(all, 11760, MACRO + 40, true);                       // dense, compact, one after the other
+        for (const Keys* k : {&all, &some}) { sites_case(*k, 12280, 33, true); sites_case(*k, 13000, 47, true); }                        // pilot for some rows, for all rows
     }
     std::printf("dsa_hoist: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
