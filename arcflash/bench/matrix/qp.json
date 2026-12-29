@@ -12,6 +12,7 @@
   "AF_RESERVE_GIB": 4,
   "AF_PREFIX_ENTRIES": 8,
   "AF_GDP_WY3_RING": 4,
+  "AF_OPTC_TILE": 8,
   "AF_RDMA_PRIO": 0
  },
  "suites": ["prefill 32768x2 131072x2", "score 65536 16384@3", "agree 8@4096"],
