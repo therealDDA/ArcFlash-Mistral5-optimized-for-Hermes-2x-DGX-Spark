@@ -1,0 +1,14 @@
+{
+ "name": "wave3",
+ "about": "the new kernels of the sparse attention and its index, against preset max without them. Same bits, so only the time to read a prompt counts",
+ "profile": "max",
+ "env": {"NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0, "NC_FITQ2_PCA_U8_SHADOW": 0, "AF_DSA_PIPE": 0, "AF_SMQA_V3": 0, "AF_SMQA_SEG": 0},
+ "suites": ["prefill 32768x2 131072x2", "exact 2049 16385"],
+ "arms": {
+  "index": {"env": {"AF_DSA_PIPE": 3}, "touches": ["prefill/131*"], "about": "index: candidate places one tile ahead, top-k from registers"},
+  "smqa": {"env": {"AF_SMQA_V3": 2}, "touches": ["prefill/*"], "about": "attention with 8 warps and the list read up front"},
+  "seg": {"env": {"AF_SMQA_V3": 2, "AF_SMQA_SEG": -1}, "touches": ["prefill/*"], "about": "the same with segments, their number chosen by the engine"},
+  "seg16": {"env": {"AF_SMQA_V3": 2, "AF_SMQA_SEG": 16}, "touches": ["prefill/*"], "about": "always 16 tiles of 32 keys per segment"},
+  "all": {"env": {"AF_DSA_PIPE": 3, "AF_SMQA_V3": 2, "AF_SMQA_SEG": -1}, "touches": ["prefill/*"], "about": "index and attention, as in max"}
+ }
+}
