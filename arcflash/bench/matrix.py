@@ -23,8 +23,8 @@
 
 The control is the arm "base". Arms that differ from it only in RUNTIME knobs share one start of the engine, all others are restarted for
 every visit. "allow_memory_change": true accepts arms with other optional copies of matrices in memory than the control. Both visits of an arm still need
-the same ones, and the control needs all of them on both ranks, or the engine is started again, twice at most. "any_copies": "why" is for a control that
-cannot have them all.
+the same ones, and the control needs all that its settings leave on, on both ranks, or the engine is started again, twice at most. "any_copies": "why" is
+for a control that cannot have them all.
 """
 from __future__ import annotations
 

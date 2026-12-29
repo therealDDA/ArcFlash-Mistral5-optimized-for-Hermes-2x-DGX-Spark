@@ -18,7 +18,7 @@ MEMORY_STEP = 0.1           # GiB that count as a change
 # Seen in every start of the real pair with enough memory. The engine stops at 1,200 MiB of INT8. Their number alone says too little: with less room
 # small matrices take the place of large ones, and a start with 47 of 0.91 GiB was seen, too.
 COPIES = {"bet1a_n": 2, "optc_n": 47, "optc_gib": 1.17, "pca_u8": True}
-ALL_COPIES = list(COPIES.values())
+COPY_SWITCHES = {"NC_PREFILL_BF16_SHADOW": ("bet1a_n",), "NC_FITQ2_OPTC_SHADOW": ("optc_n", "optc_gib"), "NC_FITQ2_PCA_U8_SHADOW": ("pca_u8",)}      # 0 turns them off
 ABLATION = {"KEEP": "DROP", "NO GAIN": "NO EFFECT", "HURTS": "NEEDED"}
 
 
@@ -34,6 +34,13 @@ def copies(rec: dict) -> list:
     """The optional copies of rank 0 and rank 1 in the order of COPIES. None if the log of that rank was not read"""
     boot = [(rec.get("boot") or {}).get(r) or {} for r in ("rank0", "rank1")]
     return [[f.get(k) or 0 for k in COPIES] if "pca_u8" in f else None for f in boot]
+
+
+def all_copies(plan: dict) -> list:
+    """What copies() gives for a rank with room for every copy that the settings of its start leave on"""
+    passed = plan.get("passthrough", {})
+    off = {k for n, ks in COPY_SWITCHES.items() if passed.get(n, {}).get("value") in ("0", "off") for k in ks}
+    return [0 if k in off else v for k, v in COPIES.items()]
 
 
 def copies_text(have: list) -> str:

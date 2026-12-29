@@ -402,8 +402,10 @@ class FakePair(ab.Pair):
                 raise ab.Down("the fake engine did not start")
             time.sleep(0.02)
         knobs = {k: {"value": env.get(k, v.default), "off": v.off, "source": "x"} for k, v in reg.items()}
-        return {"engine": self.engine, "image": "i", "env_digest": "d", "started": f"boot {n}", "facts": {"rank0": {"rails": 2, **report.COPIES}, "rank1": {"rails": 2, **report.COPIES, **self.rank1.get(n, {})}}, "smoke_failed": False,
-                "plan": {"settings": {"AF_RUN_DIR": {"value": sock, "source": "x"}, "AF_PROFILE": {"value": profile, "source": "x"}}, "knobs": knobs}}
+        on = lambda name: env.get(f"NC_{name}_SHADOW") != "0"           # a kind that is off is not in the log
+        copies = {"pca_u8": on("FITQ2_PCA_U8"), **({"bet1a_n": 2} if on("PREFILL_BF16") else {}), **({"optc_n": 47, "optc_gib": 1.17} if on("FITQ2_OPTC") else {})}
+        return {"engine": self.engine, "image": "i", "env_digest": "d", "started": f"boot {n}", "facts": {"rank0": {"rails": 2, **copies}, "rank1": {"rails": 2, **copies, **self.rank1.get(n, {})}}, "smoke_failed": False,
+                "plan": {"passthrough": {k: {"value": v, "source": "x"} for k, v in env.items() if k.startswith("NC_")}, "settings": {"AF_RUN_DIR": {"value": sock, "source": "x"}, "AF_PROFILE": {"value": profile, "source": "x"}}, "knobs": knobs}}
 
     @classmethod
     def kill(cls):
@@ -869,6 +871,35 @@ class Runs(Bench):
         res, n = self.with_copies({3: few, 4: few, 5: few})
         self.assertEqual((n, res.decision("boot")[0], self.order(res, "speed")), (6, "OPEN", ["base", "boot", "boot", "base"]), self.text)
         self.assertIn("disturbed in every attempt, other optional copies than in visit 4", res.decision("boot")[1])
+
+    def test_copies_that_are_switched_off_are_not_missing(self):
+        """The control of vision is max without any of them. An arm may switch them off, too"""
+        off = {f"NC_{x}_SHADOW": 0 for x in ("PREFILL_BF16", "FITQ2_OPTC", "FITQ2_PCA_U8")}
+        res, n = self.with_copies({}, env=off)
+        self.assertEqual((n, res.decision("boot")[0]), (4, "KEEP"), self.text)
+        self.assertIn("control 0+0+0 (0.00 GiB) on both ranks, arm 0+0+0 (0.00 GiB) on both ranks", self.text)
+        res, n = self.with_copies({}, arms={"boot": {**self.BOOT["boot"], "env": {"AF_BOOT": 1, **off}}})
+        self.assertEqual((n, res.decision("boot")[0]), (4, "KEEP"), self.text)
+        self.assertIn("control 2+47+1 (1.17 GiB) on both ranks, arm 0+0+0 (0.00 GiB) on both ranks", self.text)
+        res, n = self.with_copies({1: {"pca_u8": False}}, env={"NC_FITQ2_OPTC_SHADOW": 0})
+        self.assertEqual((n, res.decision("boot")[0], self.order(res, "start")), (5, "KEEP", ["base"]), "the others are still needed")
+        self.assertIn("All are 2+0+1 (0.00 GiB) on both ranks", self.text)
+
+    def test_a_folder_from_before_the_copies_were_compared_goes_on(self):
+        real = ab.Runner.block
+
+        def block(r, arm, b):
+            if b and "copies" in r.st:
+                raise KeyboardInterrupt
+            return real(r, arm, b)
+        self.swap(ab.Runner, "block", block)
+        self.go("--suites", "decode c4", "exact 100", arms=self.BOOT, allow_memory_change=True, blocks=2, expect=130)
+        ab.Runner.block = real
+        state = ab.read_json(f"{self.out}/state.json")
+        ab.write_json(f"{self.out}/state.json", {k: v for k, v in state.items() if k not in ("copies", "short")})
+        FakePair.rank1 = {len(FakePair.boots) + 3: {"optc_n": 12, "optc_gib": 0.23}}
+        res = self.go("--resume", self.out)
+        self.assertEqual((len(res.state["blocks"]), res.decision("boot")[0], self.order(res, "start")), (2, "KEEP", ["boot"]), self.text)
 
     def test_where_the_copies_of_the_control_do_not_matter(self):
         few = {"optc_n": 8, "optc_gib": 0.14}

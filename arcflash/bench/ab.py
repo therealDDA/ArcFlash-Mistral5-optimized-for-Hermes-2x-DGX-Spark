@@ -432,13 +432,14 @@ class Runner:
 
     def odd_copies(self, rec, group, who) -> list:
         """What is wrong with the optional copies of this start in a matrix whose arms may have other ones than the control. A control that lacks some of
-        them flatters every arm, and an arm that has other ones in its second start was not measured twice. Only another start can change it, so arms
-        that are switched inside one start are left out: they share the copies of their control."""
+        them flatters every arm, and an arm that has other ones in its second start was not measured twice. Copies that the settings switch off are not
+        missing. Only another start can change it, so arms that are switched inside one start are left out: they share the copies of their control."""
         if not self.m.allow_memory_change or rec["kind"] != "speed" or group.runtime:
             return []
         have = report.copies(rec)
         if rec["arm"] == BASE and not self.m.any_copies:
-            return [] if have == [report.ALL_COPIES] * 2 else [f"the control does not have all optional copies: {report.copies_text(have)}. All are {report.copies_text([report.ALL_COPIES] * 2)}"]
+            full = [report.all_copies(self.live["boot"]["plan"])] * 2
+            return [] if have == full else [f"the control does not have all optional copies: {report.copies_text(have)}. All are {report.copies_text(full)}"]
         first = self.st["copies"].get(who)
         if first is None or None in have or have == first["have"]:
             return []
