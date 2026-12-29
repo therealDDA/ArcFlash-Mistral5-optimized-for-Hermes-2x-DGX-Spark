@@ -337,6 +337,7 @@ class FakePair(ab.Pair):
     asked: list = []
     gone: list = []
     stops: list = []
+    rank1: dict = {}            # {number of the start: what the log of rank 1 says other than a start with room for all optional copies}
     engine = "engine-1"
 
     def settings(self, profile, env):
@@ -371,7 +372,7 @@ class FakePair(ab.Pair):
                 raise ab.Down("the fake engine did not start")
             time.sleep(0.02)
         knobs = {k: {"value": env.get(k, v.default), "off": v.off, "source": "x"} for k, v in reg.items()}
-        return {"engine": self.engine, "image": "i", "env_digest": "d", "started": f"boot {n}", "facts": {"rank0": {"rails": 2}, "rank1": {"rails": 2}}, "smoke_failed": False,
+        return {"engine": self.engine, "image": "i", "env_digest": "d", "started": f"boot {n}", "facts": {"rank0": {"rails": 2, **report.COPIES}, "rank1": {"rails": 2, **report.COPIES, **self.rank1.get(n, {})}}, "smoke_failed": False,
                 "plan": {"settings": {"AF_RUN_DIR": {"value": sock, "source": "x"}, "AF_PROFILE": {"value": profile, "source": "x"}}, "knobs": knobs}}
 
     @classmethod
@@ -481,7 +482,7 @@ class Bench(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.addCleanup(FakePair.kill)
         FakePair.top, FakePair.boots, FakePair.captures, FakePair.lines, FakePair.engine = self.dir, [], [], {}, "engine-1"
-        FakePair.asked, FakePair.gone, FakePair.stops = [], [], []
+        FakePair.asked, FakePair.gone, FakePair.stops, FakePair.rank1 = [], [], [], {}
         write(f"{self.dir}/knobs.def", KNOBS)
         write(f"{self.dir}/python", f'#!/bin/sh\nexec "{sys.executable}" "$@" --tokenizer words\n')
         os.chmod(f"{self.dir}/python", 0o755)
@@ -789,6 +790,65 @@ class Runs(Bench):
         self.assertEqual({a: res.decision(a)[0] for a in self.ARMS}, {"fast": "OPEN", "nothing": "NO GAIN"}, self.text)
         self.assertIn("Its tokens were not compared here: exact", res.decision("fast")[1])
         self.assertNotIn("NOTE", self.text)
+
+    def with_copies(self, rank1, arms=None, **matrix):
+        """A run whose arms may have other optional copies than the control. Says how often the engine was started"""
+        before = len(FakePair.boots)
+        FakePair.rank1 = {before + n: x for n, x in rank1.items()}
+        shutil.rmtree(f"{self.dir}/out", ignore_errors=True)
+        res = self.go("--suites", "prefill 4096", "decode c4", "exact 100", arms=arms or self.BOOT, allow_memory_change=True, **matrix)
+        return res, len(FakePair.boots) - before
+
+    def test_the_control_needs_all_optional_copies(self):
+        few = {"optc_n": 26, "optc_gib": 0.49}
+        res, n = self.with_copies({})
+        self.assertEqual((res.decision("boot")[0], n), ("KEEP", 4), self.text)
+        self.assertIn("optional copies in memory, BF16+INT8+u8: control 2+47+1 (1.17 GiB) on both ranks, arm 2+47+1 (1.17 GiB) on both ranks", self.text)
+        for bad in (few, {"optc_gib": 0.91}, {"pca_u8": False}, {"bet1a_n": 0}):
+            res, n = self.with_copies({1: bad})
+            self.assertEqual((res.decision("boot")[0], n, self.order(res, "start"), self.order(res, "speed")), ("KEEP", 5, ["base"], ["base", "boot", "boot", "base"]), self.text)
+            self.assertIn("the control does not have all optional copies", res.visits[1]["disturbed"][0])
+            self.assertEqual((res.visits[1]["runs"], res.state["short"]), ([], []), "seen before anything was measured")
+        self.assertIn("2+47+1 (1.17 GiB) on rank 0 and 0+47+1 (1.17 GiB) on rank 1. All are 2+47+1 (1.17 GiB) on both ranks", self.text)
+
+    def test_a_control_that_never_has_all_copies_ends_and_says_so(self):
+        """Three starts, then it is measured all the same. The second control is not started again for it, but gets its chance"""
+        few = {"optc_n": 26, "optc_gib": 0.49}
+        res, n = self.with_copies({i: few for i in range(1, 99)})
+        self.assertEqual((n, self.order(res, "start"), self.order(res, "speed")), (6, ["base"] * 2, ["base", "boot", "boot", "base"]), self.text)
+        word, why = res.decision("boot")
+        self.assertEqual(word, "OPEN")
+        self.assertRegex(why, r"^disturbed in every attempt, the control does not have all optional copies: .* 2\+26\+1 \(0.49 GiB\) on rank 1.*Measured all the same: decode/c4 tok_s \+10.0%")
+        self.assertIn("control 2+47+1 (1.17 GiB) on rank 0 and 2+26+1 (0.49 GiB) on rank 1, arm 2+47+1 (1.17 GiB) on rank 0 and 2+26+1 (0.49 GiB) on rank 1", self.text)
+        self.assertIn("NOTE, disturbed in every attempt: the control does not have all optional copies", self.text)
+        row = sheet.rows(sheet.Folders([self.out]), [])[0]
+        self.assertEqual((row["advice"], row["why"]), ("MEASURE AGAIN", "the control did not have all optional copies in memory"))
+        self.assertIn("26+1 (0.49 GiB) on rank 1", " ".join(self.ab("sheet", self.out).split()))
+        res, n = self.with_copies({i: few for i in (1, 2, 3)})
+        self.assertEqual((n, res.decision("boot")[0], res.state["short"]), (6, "OPEN", []), "the second control had them")
+        self.assertRegex(self.text, r"control 2\+47\+1 \(1.17 GiB\) on rank 0 and 2\+26\+1 \(0.49 GiB\) on rank 1 \(visit 3\); 2\+47\+1 \(1.17 GiB\) on both ranks \(visit \d+\), arm")
+
+    def test_both_visits_of_an_arm_need_the_same_copies(self):
+        few = {"optc_n": 12, "optc_gib": 0.23}
+        res, n = self.with_copies({2: few, 3: few})
+        self.assertEqual((n, res.decision("boot")[0]), (4, "KEEP"), "other ones than the control are allowed")
+        self.assertIn("arm 2+47+1 (1.17 GiB) on rank 0 and 2+12+1 (0.23 GiB) on rank 1", self.text)
+        res, n = self.with_copies({3: few})
+        self.assertEqual((n, res.decision("boot")[0], self.order(res, "start")), (5, "KEEP", ["boot"]), self.text)
+        self.assertIn("other optional copies than in visit 4 with the same settings: ", self.text)
+        res, n = self.with_copies({3: few, 4: few, 5: few})
+        self.assertEqual((n, res.decision("boot")[0], self.order(res, "speed")), (6, "OPEN", ["base", "boot", "boot", "base"]), self.text)
+        self.assertIn("disturbed in every attempt, other optional copies than in visit 4", res.decision("boot")[1])
+
+    def test_where_the_copies_of_the_control_do_not_matter(self):
+        few = {"optc_n": 8, "optc_gib": 0.14}
+        res, n = self.with_copies({i: few for i in range(1, 99)}, any_copies="its preset has no room for them")
+        self.assertEqual((n, res.decision("boot")[0]), (4, "KEEP"), self.text)
+        res, n = self.with_copies({4: few}, any_copies="its preset has no room for them")
+        self.assertEqual((n, res.decision("boot")[0], self.order(res, "start")), (5, "KEEP", ["base"]), "but both of its visits need the same ones")
+        res, n = self.with_copies({1: few}, arms=self.ARMS)
+        self.assertEqual((n, res.decision("fast")[0]), (1, "KEEP"), "arms that share a start with their control share its copies")
+        self.assertNotIn("optional copies", self.text)
 
     def test_somebody_else_uses_the_engine(self):
         self.sim(foreign=1000)

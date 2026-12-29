@@ -20,7 +20,9 @@
  "covers": "max"}                           ablation only: every engine knob of this preset has to be in an arm or a companion
 
 The control is the arm "base". Arms that differ from it only in RUNTIME knobs share one start of the engine, all others are restarted for
-every visit. "allow_memory_change": true accepts arms with other optional shadow copies.
+every visit. "allow_memory_change": true accepts arms with other optional copies of matrices in memory than the control. Both visits of an arm still need
+the same ones, and the control needs all of them on both ranks, or the engine is started again, twice at most. "any_copies": "why" is for a control that
+cannot have them all.
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ import af_config  # noqa: E402
 import suites  # noqa: E402
 
 BASE = "base"
-KEYS = {"name", "about", "profile", "env", "suites", "arms", "companions", "covers", "allow_memory_change", "blocks", "groups", "strict", "leaves_out"}
+KEYS = {"name", "about", "profile", "env", "suites", "arms", "companions", "covers", "allow_memory_change", "blocks", "groups", "strict", "leaves_out", "any_copies"}
 ARM_KEYS = {"env", "touches", "about", "suites", "after", "group"}
 GROUP_KEYS = {"base", "suites", "together"}
 STRICT_SUITES = ("exact", "score", "crosstalk")
@@ -96,6 +98,7 @@ class Matrix:
     missing: list = field(default_factory=list)     # knobs of env that this engine does not have
     strict: bool = False
     leaves_out: dict = field(default_factory=dict)
+    any_copies: str = ""
 
 
 def find(name: str) -> str:
@@ -166,7 +169,8 @@ def load(name: str, registry: dict) -> Matrix:
         raise MatrixError(f"{path}: unknown field {sorted(bad)[0]}")
     label = os.path.basename(path)
     m = Matrix(d.get("name") or label[:-5], d.get("about", ""), d.get("profile", ""), text_env(d.get("env", {}), label), [], int(d.get("blocks", 1)),
-               bool(d.get("allow_memory_change")), list(d.get("companions", [])), d.get("covers", ""), strict=bool(d.get("strict")), leaves_out=dict(d.get("leaves_out", {})))
+               bool(d.get("allow_memory_change")), list(d.get("companions", [])), d.get("covers", ""), strict=bool(d.get("strict")), leaves_out=dict(d.get("leaves_out", {})),
+               any_copies=d.get("any_copies", ""))
     if not m.profile or m.profile not in af_config.preset_names(os.path.join(ARCFLASH, "presets")):
         raise MatrixError(f"{label}: profile {m.profile!r} does not exist")
     m.missing = check_env(m.env, registry, label)

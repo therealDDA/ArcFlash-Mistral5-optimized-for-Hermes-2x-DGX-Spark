@@ -449,7 +449,12 @@ In the tables:
 - `visit N was lost`: the engine ended. The line has the exit codes of both ranks. The one with 75 only followed the other one.
 - `lowest free memory` per rank. Below 3 GiB a preset is not fit to serve.
 - `NOTE, disturbed in every attempt`: heat, another process, another client, or a different number of optional shadows. The arm is `OPEN` then.
-  When the switch itself takes the memory of a shadow, `"allow_memory_change": true` in the matrix accepts that.
+  When the switch itself takes the memory of a shadow, `"allow_memory_change": true` in the matrix accepts that the arm has other ones than the control. Both
+  visits of the arm still need the same ones, and the control needs all of them on both ranks. If a start does not have them, the engine is started
+  again before anything is measured, twice at most, and then it is measured all the same and the arm is `OPEN`. A matrix whose control has no room for them says
+  so in `"any_copies"`.
+- `optional copies in memory`: BF16 matrices, INT8 matrices with their GiB, and the u8 table of the LM head, for the control and the arm. With room for all of
+  them a rank has 2+47+1 (1.17 GiB).
 - `settings of all KEEP arms` is a candidate, not a result, until it ran as one arm.
 
 Only a result with its folder goes into [RESULTS.md](RESULTS.md), and only its measured numbers are ever quoted.

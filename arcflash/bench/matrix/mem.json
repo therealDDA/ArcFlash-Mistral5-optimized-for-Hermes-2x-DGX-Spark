@@ -4,6 +4,7 @@
  "profile": "turbo",
  "env": {"AF_MEM_REPORT": 1},
  "allow_memory_change": true,
+ "any_copies": "the split pool of turbo leaves room for few of them on rank 1, and what the knobs change about that is measured here",
  "suites": ["prefill 32768x2 131072x1", "decode c1x1 c8x1", "exact 100 2049 16385 turns"],
  "arms": {
   "arena": {"env": {"AF_SCRATCH_ARENA": 1}, "touches": ["*", "memory"], "about": "phase bound buffers share one allocation. Freed memory can admit more shadows, so speed can change"},

@@ -3,6 +3,7 @@
  "about": "Admission and time of three lossless shadows. Confirm actual admission on both ranks from startup logs.",
  "profile": "max",
  "allow_memory_change": true,
+ "any_copies": "max keeps the vision tower in memory and has room for few of them, and the arms are about them",
  "suites": ["decode c1x4 c4x3 c8x2", "prefill 16384x4 131072x2", "exact 100 2049 16385", "crosstalk 4 image"],
  "arms": {
   "stream": {"env": {"AF_VISION_RESIDENCY": "stream"}, "touches": ["*", "memory"]},

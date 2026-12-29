@@ -14,6 +14,11 @@ SCORE_LIMIT = 0.002         # nats per token, for arms that may change numerics
 REPLY_LIMIT = 0.02          # nats per token of replies written at a temperature. They are other replies in every run, so this is coarse
 AGREE_LIMIT = 1.0           # percent of the tokens, for the same arms. Both limits are first guesses until there are runs on hardware
 MEMORY_STEP = 0.1           # GiB that count as a change
+# The optional copies of matrices that a rank makes when it has room for all of them: BF16 matrices, INT8 matrices and their GiB, the u8 table of the LM head.
+# Seen in every start of the real pair with enough memory. The engine stops at 1,200 MiB of INT8. Their number alone says too little: with less room
+# small matrices take the place of large ones, and a start with 47 of 0.91 GiB was seen, too.
+COPIES = {"bet1a_n": 2, "optc_n": 47, "optc_gib": 1.17, "pca_u8": True}
+ALL_COPIES = list(COPIES.values())
 ABLATION = {"KEEP": "DROP", "NO GAIN": "NO EFFECT", "HURTS": "NEEDED"}
 
 
@@ -23,6 +28,17 @@ class ReportError(Exception):
 
 def mid(rec) -> float:
     return (rec["t0"] + rec["t1"]) / 2
+
+
+def copies(rec: dict) -> list:
+    """The optional copies of rank 0 and rank 1 in the order of COPIES. None if the log of that rank was not read"""
+    boot = [(rec.get("boot") or {}).get(r) or {} for r in ("rank0", "rank1")]
+    return [[f.get(k) or 0 for k in COPIES] if "pca_u8" in f else None for f in boot]
+
+
+def copies_text(have: list) -> str:
+    one = lambda c: "unknown" if c is None else f"{c[0]}+{c[1]}+{int(c[3])} ({c[2]:.2f} GiB)"
+    return f"{one(have[0])} on both ranks" if have[0] == have[1] else f"{one(have[0])} on rank 0 and {one(have[1])} on rank 1"
 
 
 def counts(rec: dict) -> dict:
@@ -444,6 +460,17 @@ class Result:
             out.append((a, b))
         return out
 
+    def copies(self, arm: str) -> tuple[str, str] | None:
+        """The optional copies that the control and the arm had in the visits of its blocks, in words"""
+        out = []
+        for side in ([r for x, _, y in self.blocks_of([arm]) for r in (x, y)], [r for _, rs, _ in self.blocks_of([arm]) for r in rs]):
+            seen: dict = {}
+            for r in {r["id"]: r for r in side}.values():
+                if any(have := copies(r)):
+                    seen.setdefault(copies_text(have), []).append(r["id"])
+            out.append("; ".join(t + (f" (visit {', '.join(map(str, ids))})" if len(seen) > 1 else "") for t, ids in seen.items()))
+        return (out[0], out[1]) if all(out) else None
+
     def disturbances(self, arm: str) -> list:
         """What disturbed a visit of its blocks in every attempt"""
         return sorted({n for x, rs, y in self.blocks_of([arm]) for r in (x, *rs, y) for n in r["disturbed"]})
@@ -595,6 +622,8 @@ def table(res: Result, every=False) -> str:
         out += [f"  {r['case']}: {talk(r)}" + "".join(f"\n    control: {talk(q)}" for q in ref[:1]) for r, ref in tk]
         if mem:
             out.append("  lowest free memory: " + ", ".join(f"rank {i} {a:.2f} -> {b:.2f} GiB" for i, (a, b) in enumerate(mem)))
+        if not d["runtime"] and (have := res.copies(arm)):
+            out.append(f"  optional copies in memory, BF16+INT8+u8: control {have[0]}, arm {have[1]}")
         out += [f"  NOTE, disturbed in every attempt: {n}" for n in res.disturbances(arm)]
         if any(r.get("smoke_failed") for r in res.visits.values() if r["arm"] == arm):
             out.append("  NOTE: the smoke test of the launcher failed")
