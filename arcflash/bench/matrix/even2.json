@@ -2,7 +2,7 @@
  "name": "even2",
  "about": "AF_MULTI_EVEN2=1 (DECODE_NUM) on four short sampled lanes: screens second proposals to favor even trunk row counts. Checks C4 prose and code plus C1/C8 controls and sampled verification.",
  "profile": "max",
- "base_env": {
+ "env": {
   "AF_VISION_RESIDENCY": "stream",
   "AF_MEM_DEBT": 1,
   "AF_RESERVE_GIB": 5,

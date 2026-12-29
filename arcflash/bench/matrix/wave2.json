@@ -2,7 +2,7 @@
  "name": "wave2",
  "about": "Wave 2 GB10-proven kernels: AF_DSA_LDSM (SAME_BITS), AF_PCA_B8_ONEPASS (SAME_BITS), and AF_GDP_SCAN_BF16 (PREFILL_NUM) with full likelihood, needle, agreement and sampled quality checks.",
  "profile": "max",
- "base_env": {
+ "env": {
   "AF_GDP_PIPE2": 0,
   "AF_MOE_EARLY": 0,
   "NC_FITQ2_OVERLAP_RED_SH": 32,
