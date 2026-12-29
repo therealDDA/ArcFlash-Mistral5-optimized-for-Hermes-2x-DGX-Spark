@@ -224,6 +224,9 @@ AF_KNOB(AF_WIN3_ROWS, RUNTIME, SAME_BITS, 1024, 1024, 512, 2048, "AF_WIN3_PIPE a
 AF_KNOB(AF_QP_SMQA, BOOT, PREFILL_NUM, 0, 0, 0, 1, "TP2 sequence trunk: project all 32 SMQA heads on owned rows, exchange KV and index keys, and keep both WO halves local")
 AF_RULE("AF_QP_SMQA!=0 AF_TP2_SEQ_TRUNK=0", "AF_QP_SMQA=1 needs AF_TP2_SEQ_TRUNK=1")
 
+// --- Decode all-reduce and FFN input ---
+AF_KNOB(AF_AR_A8_EXACT, BOOT, DECODE_NUM, 0, 0, 0, 1, "FITQ2 AR v2: sum FQ5 inputs in the standalone 16-warp order and write the BF16 result when requested")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

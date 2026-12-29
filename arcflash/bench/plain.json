@@ -4,6 +4,7 @@
   "AF_ADMIT_OUT": "How much room is kept free for the reply of each request.",
   "AF_ALLOC_RETRY": "Writing for 5 or more clients: a reply that stopped guessing ahead tries one guess again now and then.",
   "AF_ALLOC_TP2_CAL": "Decides with costs meant for two machines how many words are guessed ahead.",
+  "AF_AR_A8_EXACT": "Generation: uses the same order of additions as the separate operation that prepares the FFN input.",
   "AF_AR_TRAIN": "Reading: the two machines exchange results in small pieces, so the next step starts sooner.",
   "AF_BALANCED_CHUNKS": "Reading: cuts a prompt into equal pieces instead of full ones and a tiny last one.",
   "AF_ALLOW_BIG_CHUNK": "Allows pieces of more than 16,384 tokens while a prompt is read.",
