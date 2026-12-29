@@ -10,7 +10,7 @@
 //     main  mixer -> mixed_, expand the next projection
 //     rdma  [mixed_] reduce mixer_out, wide write, gather A8 rows for the FFN -> a_[stripe]
 //     rdma  [experts_] reduce the expert latents -> latent_
-//     moe   per unit u: [a_] FFN pair, [latent_] routed_up slice -> y_[u]
+//     moe   per unit u: [a_] FFN pair, [latent_] routed_up slice -> y_[u]      (AF_SEQ_FFN_AHEAD: FFN pairs of the next units before latent_)
 //     rdma  per unit u: [y_[u]] reduce shared_out, wide write, gather the rows for the next mixer -> n_[stripe]
 //     main  per stripe: [n_] next projection; decay/beta of owned rows before the last stripe -> db_ -> rdma -> db_all_
 //     moe   [last n_] router, top-k, routed_down for the next block -> short_ -> rdma -> short_all_
@@ -121,10 +121,11 @@ std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int 
     return "";
 }
 
-void SeqTrunk::init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pairs, int unit_stripes) {
+void SeqTrunk::init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pairs, int unit_stripes, int ffn_ahead) {
     b_ = b;
     stripe_pairs_ = std::max(1, stripe_pairs);
     unit_stripes_ = std::max(1, unit_stripes);
+    ffn_ahead_    = std::max(0, ffn_ahead);
     slots_ = plan_slots(w);
 
     // A rank owns at most max_batch / 2 rows: max_batch is a multiple of the 256 row macro (seq_batch_refusal).
@@ -292,12 +293,19 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
                 if (off2 + s8_bytes(w2) <= cap) w2 = expanded(w2, reinterpret_cast<uint4*>(base + off2), st.moe);
             }
 
+            // [AF:AF_SEQ_FFN_AHEAD] The FFN of a unit needs its own rows (a_) and nothing of the experts, so the first units run while the latents
+            // are still on their way: F0 F1 [latent_] U0 U1 F2 U2 ... with 1. A unit is only touched by its own FFN, routed_up and reduction.
+            const int ahead = is_moe ? std::min(ffn_ahead_, sp.n_units() - 1) : 0;
+            int       next_ffn = 0;   // units below this one have their FFN launched
             for (int u = 0; u < sp.n_units(); ++u) {
                 const int    r0 = sp.unit_base(u), rows = sp.unit_rows(u), s0 = sp.unit_stripe0(u), ns = sp.unit_n_stripes(u);
                 const size_t r = static_cast<size_t>(r0);
                 bf16* y = b_.shared_out + r * d;
-                wait(st.moe, a_[static_cast<size_t>(s0 + ns - 1)]);
-                launch_fitq_ffn_pair_a8_prefill(aq + r * (d >> 2), asc + r * (d >> 7), asum + r, w1, w2, y, rows, cfg.clamp_scale, st.moe);
+                for (; next_ffn <= std::max(u, ahead); ++next_ffn) {
+                    const size_t f = static_cast<size_t>(sp.unit_base(next_ffn));
+                    wait(st.moe, a_[static_cast<size_t>(sp.unit_stripe0(next_ffn) + sp.unit_n_stripes(next_ffn) - 1)]);
+                    launch_fitq_ffn_pair_a8_prefill(aq + f * (d >> 2), asc + f * (d >> 7), asum + f, w1, w2, b_.shared_out + f * d, sp.unit_rows(next_ffn), cfg.clamp_scale, st.moe);
+                }
                 if (is_moe) {
                     if (u == 0) wait(st.moe, latent_);
                     launch_fitq_rmsnorm_linear_kslice_accum(b_.latent_o + r * static_cast<size_t>(L), blk.moe.routed_norm, eps, blk.moe.routed_up_proj, up_slice,

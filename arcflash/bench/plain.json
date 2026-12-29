@@ -62,6 +62,7 @@
   "AF_RDMA_PRIO": "Reading: what arrives from the other machine is handled first. 1 also changes writing, 2 only long prompts.",
   "AF_RESERVE_GIB": "How much memory stays free.",
   "AF_SCRATCH_ARENA": "Steps that never run together share their work memory.",
+  "AF_SEQ_FFN_AHEAD": "Reading long prompts: starts part of the next work early instead of waiting for the experts.",
   "AF_SESSION_DISK": "Keeps conversations on disk too, so that they survive a restart.",
   "AF_SHADOW_ORDER": "Which optional copies of the model get the free memory first.",
   "AF_SHADOW_SYMMETRIC": "Both machines make the same optional copies.",

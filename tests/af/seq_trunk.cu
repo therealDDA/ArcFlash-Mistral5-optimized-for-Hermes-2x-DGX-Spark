@@ -1,13 +1,14 @@
 // SeqTrunk::run (src/af/seq_trunk.cu) on two emulated ranks, each in its own process with three streams, against serial
 // full-row implementations of the same model.
 //
-//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes PAIRS_PER_STRIPE,STRIPES_PER_UNIT] [--variants 0,2]
+//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes PAIRS_PER_STRIPE,STRIPES_PER_UNIT] [--variants 0:0,2:0,0:1]
 //   EMU_WORKERS=1 tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- --w2-fq5 --quick --T 2303
 //   --quick: only A and the trunk, --sweep: more stripe and unit sizes
 //   --gather: the SMQA mixer starts with a collective on the main stream, as the history gather of AF_KV_SPLIT=2 does from the second
 //             chunk on, while the shortcut all-gather of its block may still be open on the RDMA stream. AF_RDMA_ORDER=0 shows the fault
-//   --variants LIST: values of AF_RDMA_PRIO to run, 0 or 2 (1 changes no launch, only the level of a stream). Each has to give the bits of A
-//             and, behind the first one, another schedule than the first: a variant that changes nothing was not tested
+//   --variants LIST: pairs AF_RDMA_PRIO:AF_SEQ_FFN_AHEAD to run, 0 or 2 (1 changes no launch, only the level of a stream) and 0 to 2. Each has
+//             to give the bits of A and a schedule that none before it had: a variant that changes nothing was not tested. AF_SEQ_FFN_AHEAD=2
+//             differs from 1 only with three units or more, for example --stripes 1,2 --T 4096
 //   AF_FITQ_WS_LAZY=1 also checks that no variant needs a FITQ2 workspace for a third stream
 //
 // Model: six blocks that contain every transition of the hybrid pattern (GDP+dense, GDP without FFN, SMQA+MoE, GDP+MoE twice,
@@ -257,11 +258,14 @@ static void show(const std::string& what, const Diff& d) {
     std::fflush(stdout);
 }
 
-struct Variant { int prio = 0; std::string text() const { return prio ? ", AF_RDMA_PRIO=" + std::to_string(prio) : ""; } };
+struct Variant {
+    int prio = 0, ahead = 0;
+    std::string text() const { return (prio ? ", AF_RDMA_PRIO=" + std::to_string(prio) : "") + (ahead ? ", AF_SEQ_FFN_AHEAD=" + std::to_string(ahead) : ""); }
+};
 static std::vector<Variant> variants() {
-    std::vector<Variant> v; const char* e = std::getenv("SEQ_TEST_VARIANTS"); std::string list = e ? e : "0";
+    std::vector<Variant> v; const char* e = std::getenv("SEQ_TEST_VARIANTS"); std::string list = e ? e : "0:0";
     for (char* t = std::strtok(list.data(), ","); t; t = std::strtok(nullptr, ",")) {
-        Variant x; if (std::sscanf(t, "%d", &x.prio) != 1 || (x.prio != 0 && x.prio != 2)) { std::printf("--variants takes 0 and 2\n"); std::exit(2); }
+        Variant x; if (std::sscanf(t, "%d:%d", &x.prio, &x.ahead) != 2 || (x.prio != 0 && x.prio != 2) || x.ahead < 0 || x.ahead > 2) { std::printf("--variants takes pairs like 2:1\n"); std::exit(2); }
         v.push_back(x);
     }
     return v;
@@ -286,7 +290,7 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
 
             unsigned long long schedule = 0;   // of the last trunk run: streams and kernels in the order of their launches
             auto trunk = [&](int stripe, int unit, const Variant& var) {
-                SeqTrunk tr; tr.init(m.w, sc.bufs(), stripe, unit); fresh();
+                SeqTrunk tr; tr.init(m.w, sc.bufs(), stripe, unit, var.ahead); fresh();
                 launch_wide_read_rmsnorm(tap.wide, m.w.blocks[0].attn_res.read_logit, m.w.blocks[0].attn_norm, sc.normed_a, T, D, 3, m.w.cfg.norm_eps, st[0]);
                 size_t mb = 0;   // the latent reduction runs once per MoE block, on the stream that also delivered its routing
                 if (gpuemu_mark) gpuemu_mark((tag + " stripes " + std::to_string(stripe) + "," + std::to_string(unit) + var.text()).c_str());

@@ -15,7 +15,8 @@ import fnmatch, os, re, signal, subprocess, sys, time
 B = os.environ.get("EMU_BUILD", "build/emu"); M = f"{B}/mut"
 T, C = "src/af/seq_trunk.cu", "src/kernels/rdma_collectives.cu"
 TRUNK = ("seq_trunk", ["--T", "2303", "--B", "2304", "--quick", "--stripes", "1,2"], {"EMU_ORDER": "1", "EMU_ON_ERROR": "abort"})
-APART = ("seq_trunk", TRUNK[1] + ["--variants", "2"], {**TRUNK[2], "AF_FITQ_WS_LAZY": "1"})   # AF_RDMA_PRIO=2, the projections off the main stream
+APART = ("seq_trunk", TRUNK[1] + ["--variants", "2:0"], {**TRUNK[2], "AF_FITQ_WS_LAZY": "1"})   # AF_RDMA_PRIO=2, the projections off the main stream
+AHEAD = ("seq_trunk", ["--T", "2303", "--B", "2304", "--quick", "--stripes", "1,1", "--variants", "0:1"], TRUNK[2])      # AF_SEQ_FFN_AHEAD=1, four units
 COLL = ("seq_collectives", ["--only", "1290,1291"], {"EMU_ORDER": "1", "EMU_ON_ERROR": "abort"})
 RACE = ("seq_collectives", ["--only", "1290,1291"], {"EMU_RACE": "2", "EMU_WIRE_US": "200", "EMU_STREAMS": "async", "EMU_ON_ERROR": "abort"})
 A8 = "void launch_rdma_allreduce_bf16_rs_ag_wide_a8("
@@ -26,8 +27,13 @@ MUTANTS = [
     ("reduce_during_mixer",    T, TRUNK, "wait(st.rdma, mixed_);", ""),
     ("latents_before_experts", T, TRUNK, "wait(st.rdma, experts_);", ""),
     ("ffn_slot_during_mixer",  T, TRUNK, "wait(st.moe, mixed_);\n            const uint4", "const uint4"),
-    ("ffn_one_stripe_early",   T, TRUNK, "wait(st.moe, a_[static_cast<size_t>(s0 + ns - 1)]);", "wait(st.moe, a_[static_cast<size_t>(s0)]);"),
-    ("up_before_latents",      T, TRUNK, "if (u == 0) wait(st.moe, latent_);", ""),
+    ("ffn_one_stripe_early",   T, TRUNK, "sp.unit_stripe0(next_ffn) + sp.unit_n_stripes(next_ffn) - 1)]);", "sp.unit_stripe0(next_ffn))]);"),
+    ("up_before_latents",      T, TRUNK, "wait(st.moe, latent_);", ";"),
+    ("ahead_up_before_latents", T, AHEAD, "wait(st.moe, latent_);", ";"),
+    ("ahead_ffn_rows_early",   T, AHEAD, "sp.unit_stripe0(next_ffn) + sp.unit_n_stripes(next_ffn) - 1)]);", "s0 + ns - 1)]);"),
+    ("ahead_ffn_late",         T, AHEAD, "next_ffn <= std::max(u, ahead);", "next_ffn <= std::max(u - 1, ahead);"),
+    ("ahead_ffn_missing",      T, AHEAD, "next_ffn <= std::max(u, ahead);", "next_ffn <= ahead;"),
+    ("ahead_ffn_wrong_unit",   T, AHEAD, "b_.shared_out + f * d, sp.unit_rows(next_ffn)", "y, sp.unit_rows(next_ffn)"),
     ("reduce_during_ffn",      T, TRUNK, "wait(st.rdma, y_[static_cast<size_t>(u)]);", ""),
     ("projection_first_stripe", T, TRUNK, "wait(ps, n_[static_cast<size_t>(s)]);", "wait(ps, n_[0]);"),
     ("smqa_first_stripe",      T, TRUNK, "wait(ps, n_[static_cast<size_t>(s)]);", "wait(ps, n_[0]);", "const SparseMqaLayerWeights& q"),
@@ -93,7 +99,7 @@ def main():
     sel = [m for m in MUTANTS if len(sys.argv) == 2 or any(fnmatch.fnmatch(m[0], p) for p in sys.argv[2:])]
     if sys.argv[1] == "list": print("\n".join(f"{m[0]:26s} {m[2][0]}" for m in sel)); return 0
     if sys.argv[1] == "build": return build(sel)
-    for i, spec in enumerate(s for s in (TRUNK, APART, COLL, RACE) if any(m[2] is s for m in sel)):
+    for i, spec in enumerate(s for s in (TRUNK, APART, AHEAD, COLL, RACE) if any(m[2] is s for m in sel)):
         rc, out, dt = run_one(f"unchanged_{i}_{spec[0]}", f"{B}/{spec[0]}", spec); print(f"unchanged {spec[0]} {spec[2]}: exit {rc}, {dt} s", flush=True)
         if rc: print("\n".join(out.splitlines()[-15:])); return 1
     missed = []

@@ -74,7 +74,8 @@ public:
     // ranks get the same answer for the same model.
     static std::string refusal(const ModelWeights& w, const SeqTrunkBufs& b, int world);
 
-    void init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pairs, int unit_stripes);
+    // ffn_ahead (AF_SEQ_FFN_AHEAD): shared FFN units of a block with experts that run before the expert latents are waited for, besides the first
+    void init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pairs, int unit_stripes, int ffn_ahead = 0);
     bool ready() const { return ready_; }
 
     // All blocks of the model on T >= SEQ_MIN_ROWS rows. On entry `wide` holds the embeddings of all rows and normed_a the
@@ -86,7 +87,7 @@ public:
 private:
     SeqTrunkBufs b_{};
     bool         ready_ = false;
-    int          stripe_pairs_ = 4, unit_stripes_ = 2;
+    int          stripe_pairs_ = 4, unit_stripes_ = 2, ffn_ahead_ = 0;
     SeqSlots     slots_{0, 0, 0, 0, 0};
     __nv_bfloat16 *own_a_ = nullptr, *own_b_ = nullptr, *own_db_ = nullptr, *own_latent_ = nullptr;
     int32_t*     own_ids_ = nullptr;
