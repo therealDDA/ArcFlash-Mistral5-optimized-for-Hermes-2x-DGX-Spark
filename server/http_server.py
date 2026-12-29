@@ -738,9 +738,9 @@ def _seed(body: dict[str, Any]) -> int:
     return (secrets.randbits(32) if v is None else int(v)) & 0xFFFFFFFF
 
 
-def _sse_error(message: str) -> bytes:
+def _sse_error(message: str, kind: str = "server_error") -> bytes:
     """An OpenAI-style error event and the stream's end, for a stream that cannot finish."""
-    err = {"error": {"message": message, "type": "server_error"}}
+    err = {"error": {"message": message, "type": kind}}
     return f"data: {json.dumps(err)}\n\ndata: [DONE]\n\n".encode("utf-8")
 
 
@@ -1480,7 +1480,7 @@ def make_handler(
                     self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})  # [AF:HTTP_ERRORS] [/AF]
                 else:
                     try:
-                        self.wfile.write(_sse_error(str(exc)))
+                        self.wfile.write(_sse_error(str(exc), exc.kind()[1]))  # [AF:HTTP_ERRORS] [/AF]
                         self.wfile.flush()
                     except OSError:
                         pass
@@ -2017,7 +2017,8 @@ def make_handler(
                     self._send_anthropic_error(exc.kind()[0], exc.kind()[2], str(exc))  # [AF:HTTP_ERRORS] [/AF]
                 else:
                     try:
-                        self.wfile.write(f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'api_error', 'message': str(exc)}})}\n\n".encode("utf-8"))
+                        # [AF:HTTP_ERRORS] [/AF]
+                        self.wfile.write(f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': exc.kind()[2], 'message': str(exc)}})}\n\n".encode("utf-8"))
                         self.wfile.flush()
                     except OSError:
                         pass
@@ -2097,20 +2098,22 @@ def make_handler(
                 stats: dict[str, Any] = {}
                 last_token: int | None = None
                 for ev in client.stream_tokens(req):
+                    if "error" in ev:  # [AF:HTTP_ERRORS] [/AF]
+                        raise EngineError(str(ev["error"]))
                     if "token" in ev:
                         last_token = int(ev["token"])
                         if last_token != tokenizer.eos_id:
                             gen_ids.append(last_token)
                     elif ev.get("done"):
                         stats = ev
+                if not stats:  # [AF:HTTP_ERRORS] the tokens so far are no answer [/AF]
+                    raise EngineError("the engine closed the request before it finished")
                 text = tokenizer.decode_ids(gen_ids, skip_special=True)
                 p_toks = stats.get("prompt_tokens", len(prompt_ids))
                 g_toks = stats.get("generated_tokens", len(gen_ids))
-                reason = (
-                    "length"
-                    if g_toks >= max_toks and last_token != 2 and last_token not in req["stop_ids"]
-                    else "stop"
-                )
+                # [AF:HTTP_ERRORS] the engine also ends a reply early when its KV pool is full: only a stop token says stop
+                reason = "stop" if last_token == 2 or last_token in req["stop_ids"] else "length"
+                # [/AF]
                 self._send_json(
                     200,
                     {
@@ -2126,6 +2129,8 @@ def make_handler(
                         },
                     },
                 )
+            except EngineError as exc:  # [AF:HTTP_ERRORS] [/AF]
+                self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
 
