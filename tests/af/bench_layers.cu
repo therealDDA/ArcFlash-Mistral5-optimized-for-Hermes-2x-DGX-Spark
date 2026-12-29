@@ -1022,15 +1022,20 @@ void part_dsa() {
     uint8_t* q8 = m.get<uint8_t>(32ULL * DSA_Q); float *wt = m.get<float>(32ULL * DSA_H), *sc = m.get<float>(g_dim.score_floats);
     int32_t* topk = m.get<int32_t>(32ULL * TOPK);
     const std::vector<Variant> vars = {{"DSA_WIDE8", {{AfKnob::AF_DSA_WIDE8, 1}}}, {"DSA_WIDE8 DSA_SHARED8", {{AfKnob::AF_DSA_WIDE8, 1}, {AfKnob::AF_DSA_SHARED8, 1}}}};
-    for (int T : dr) for (int start : {g_dim.hist[0], g_dim.hist[1]}) for (int shared = 0; shared < 2; ++shared) {
+    // Rows and rows per lane. The last one is a step with 6 copied tokens, the most rows that AF_DSA_WIDE8 takes from one lane
+    std::vector<std::pair<int, int>> shapes;
+    for (int T : dr) shapes.push_back({T, 4});
+    shapes.push_back({AF_DSA_WIDE8_MAX_ROWS, AF_DSA_WIDE8_MAX_ROWS});
+    for (const auto& shape : shapes) for (int start : {g_dim.hist[0], g_dim.hist[1]}) for (int shared = 0; shared < 2; ++shared) {
+        const int T = shape.first, W = shape.second;
         SmqaLaneBatch b{};
-        b.num_lanes = (T + 3) / 4; b.score_stride = static_cast<int>((g_dim.score_floats / T) & ~int64_t(15)); b.kv_layer_stride_rows = pages * 256;
+        b.num_lanes = (T + W - 1) / W; b.score_stride = static_cast<int>((g_dim.score_floats / T) & ~int64_t(15)); b.kv_layer_stride_rows = pages * 256;
         if (shared && b.num_lanes < 2) continue;
         const int last = (start - 1) / 256;                                      // pages from here on are never shared
         for (int l = 0; l < b.num_lanes; ++l) {
             for (int p = 0; p < ctx; ++p) tab[static_cast<size_t>(l) * ctx + p] = (shared && p < last ? 0 : l) * ctx + p;
-            b.row0[l] = 4 * l; b.rows[l] = std::min(4, T - 4 * l); b.max_rows = std::max(b.max_rows, b.rows[l]); b.total_rows += b.rows[l];
-            b.start_pos[l] = start - 4 * (l + 1);                                // all rows end before the page after the history
+            b.row0[l] = W * l; b.rows[l] = std::min(W, T - W * l); b.max_rows = std::max(b.max_rows, b.rows[l]); b.total_rows += b.rows[l];
+            b.start_pos[l] = start - W * (l + 1);                                // all rows end before the page after the history
             b.kv_cache[l] = a.kv; b.idx_cache[l] = a.idx; b.page_table[l] = d_tab + static_cast<size_t>(l) * ctx;
         }
         NC_CUDA_CHECK(cudaMemcpy(d_tab, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice));
@@ -1048,13 +1053,13 @@ void part_dsa() {
         project();
         Case c;
         c.rows = T; c.x = start; c.graph = true; c.vars = vars;
-        c.name = "DSA scorer " + std::to_string(start / 1024) + "K" + (shared ? ", shared prefix" : "");
+        c.name = "DSA scorer " + std::to_string(start / 1024) + "K" + (shared ? ", shared prefix" : "") + (W == 4 ? "" : ", one lane");
         c.bytes = (shared ? 1.0 : lanes) * start * 132.0;                        // every key once, what the wide scorer reads
         c.run = score;
         c.outs = {{"topk", topk, static_cast<size_t>(T) * TOPK * 4, 'w', TOPK}};
         measure("dsa", c);
         if (shared || (g_opt.quick && start != g_dim.hist[1])) continue;
-        c.name = "SMQA mixer " + std::to_string(start / 1024) + "K, decode graph";
+        c.name = "SMQA mixer " + std::to_string(start / 1024) + "K, " + (W == 4 ? "decode graph" : "graph, one lane");
         c.bytes += static_cast<double>(a.wq.data_bytes() + a.wk.data_bytes() + a.qkv.data_bytes() + a.wo.data_bytes()) + T * TOPK * 528.0;
         c.run = [=] {
             project(); score();

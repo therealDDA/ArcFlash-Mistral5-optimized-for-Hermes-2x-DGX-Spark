@@ -32,6 +32,7 @@ Not merged upstream when they were taken over (December 28, 2026).
 | [#55](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/55) | csillag | only its idea for the server: `/v1/completions` reports an error of the engine as an error. Ours also covers an engine that disappears. What the pull request changes in the engine is covered by `AF_KV_TXN` and `AF_ADMIT_PAGES` |
 | [#56](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/56) | csillag | taken over: the body of a request with a wrong key is read away, so that the prompt is not taken for the next request and logged. Other refused requests close the connection here |
 | [#57](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/57) | csillag | taken over: only PNG, JPEG, WEBP and GIF pictures are opened |
+| [#60](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/60) | rolliejg | only its reach: the pull request scores up to 8 rows of a lane in one pass, so `AF_DSA_WIDE8` now takes 7 and not 6. Its kernel is not used, because ours also scores the half of the keys that a rank holds with `AF_KV_SPLIT` |
 
 `AF_MULTI_K4_ROWFIX`, `AF_STOP_CATCHUP` and `AF_ORDERED_UPLOAD` were written here before we saw the pull requests that correct the same faults: #46, #47 and #43.
 

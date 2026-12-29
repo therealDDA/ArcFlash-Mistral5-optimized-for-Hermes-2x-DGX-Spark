@@ -16,6 +16,7 @@ namespace nc {
 namespace {
 
 constexpr int MAX_Q      = 8;    // query rows per pass, 8 lines each
+static_assert(AF_DSA_WIDE8_MAX_ROWS <= MAX_Q, "a lane has to fit into one pass");
 constexpr int TILE       = 32;   // keys per tile. Divides the 256 token page, so a tile never crosses a page
 constexpr int PLAN_LANES = SmqaLaneBatch::MAX_LANES;
 

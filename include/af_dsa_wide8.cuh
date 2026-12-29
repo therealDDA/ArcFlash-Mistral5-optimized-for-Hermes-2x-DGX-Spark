@@ -18,7 +18,9 @@ struct AfDsaKeys {
     int table_delta = 0;
 };
 
-constexpr int AF_DSA_WIDE8_MAX_ROWS = 6;   // query rows per lane
+// Query rows per lane, more go to the scalar kernel. 7 is a decode step with 6 copied tokens. The kernel holds 8 rows, but above 7 the
+// replicated path takes another top-k selector (launch_dsa_indexer_score_topk_lanes_dev).
+constexpr int AF_DSA_WIDE8_MAX_ROWS = 7;
 
 // Same outputs as dsa_indexer_score_lanes_dev_kernel<8> up to the order of the float additions. Graph safe: the grid depends on
 // sm_count only, rows and lengths come from the batch. `shared` scores prefix pages that several lanes map to the same physical
