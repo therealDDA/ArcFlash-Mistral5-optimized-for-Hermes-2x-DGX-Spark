@@ -741,6 +741,30 @@ static void plain_lanes() {
     CHECK(toy.plain_lanes > 0);
 }
 
+// Eight clients whose lanes the host allocator plans, because greedy lanes stay out of the fused graph (AF_MULTI_MIXED without bit 4) and one of them
+// keeps the sampled lanes out, too. The drafter of the toy hits three times in four, and with the prices of these cases a draft pays from 0.59 on when
+// all lanes have one and from 0.66 on for a lane alone. So drafts pay all the time, but after a few misses nothing can show it any more without the retry.
+// TOY_GREEDY: number of greedy clients.
+static void alloc_retry() {
+    const char* e = std::getenv("TOY_GREEDY");
+    const int greedy = e ? std::atoi(e) : 8;
+    Bench b(8);
+    std::vector<Ask> asks(8);
+    for (int i = 0; i < 8; ++i) { asks[i].prompt = text(1860 + i, 60 + i); asks[i].max_tokens = 400; asks[i].stop = {-1}; asks[i].greedy = i < greedy; }
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs);
+    b.finish();
+    long steps = 0, drafts = 0, hits = 0;
+    for (int i = 0; i < 8; ++i) {
+        b.expect(asks[i], *rs[i]);
+        steps += rs[i]->st.mtp_cycles; drafts += rs[i]->st.mtp_drafted; hits += rs[i]->st.mtp_accepted;
+    }
+    std::printf("  %ld steps of a lane, %ld drafts, %ld of them hit\n", steps, drafts, hits);
+    CHECK(drafts * 4 > steps, "the lanes stopped drafting");
+}
+
 // With the sequence trunk an idle chunk runs whole, also with AF_PREFILL_YIELD. TOY_SEQ=0: without that trunk.
 static void yield_beside_seq() {
     Bench b(2, 32768, 16384);
@@ -1378,6 +1402,10 @@ static std::vector<Case>& cases() {
         {"balanced_turn", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1", "a short chunk in front of the turn boundary", balanced_turn},
         {"balanced_turn_cursor", "AF_BALANCED_CHUNKS=0", "AF_BALANCED_CHUNKS=1 AF_PF_CURSOR_TP2=1", "a short chunk in front of the turn boundary", balanced_turn},
         {"plain_lanes", "AF_MULTI_K0=0", "AF_MULTI_K0=1", "one lane without a draft sends the batch to the eager path", plain_lanes},
+#define RETRY "TOY_SURVIVAL=1 AF_ALLOC_TP2_CAL=1 AF_ALLOC_DENSE_US=10000 AF_ALLOC_EXP_US=1000 AF_ALLOC_RETRY=7"
+        {"alloc_retry", "AF_ALLOC_RETRY=0", RETRY, "greedy lanes stop drafting for the rest of their replies", alloc_retry},
+        {"alloc_retry_one_greedy", "AF_ALLOC_RETRY=0", RETRY " TOY_GREEDY=1 AF_MULTI_B8_TP2=1 AF_MULTI_MIXED=3 AF_MULTI_K0=1", "one greedy client makes seven sampled ones stop, too", alloc_retry},
+#undef RETRY
 #define HOLD "AF_STRICT_SUMS=1 AF_PF_BURST_HOLD_MS="
         {"burst_from_idle", "AF_PF_BURST_HOLD_MS=0", HOLD "4000", "the first reply runs and every other prompt waits for it slice by slice", burst_from_idle},
         {"burst_from_idle_v2", "AF_PF_BURST_HOLD_MS=0", HOLD "4000 AF_PF_CURSOR_TP2=1", "the same with the other cursor", burst_from_idle},
