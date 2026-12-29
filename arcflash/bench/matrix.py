@@ -79,9 +79,10 @@ class Arm:
         cases = suites.expand(self.specs)
         have, clients = {c.suite for c in cases}, {int(c.name.split("/")[1]) for c in cases if c.suite == "sampled"}
         knobs = {c.partition("=")[0]: c for c in self.changes}
-        need = [s for k, v in suites.QUALITY.items() if any(k in c for n, c in knobs.items() if n not in suites.SAMPLED_ONLY) for s in v] + ["exact"] * self.same_bits
+        fused = {k: v for k, v in suites.SAMPLED_ONLY.items() if k in knobs and not (k == "AF_MULTI_MIXED" and int(knobs[k].split("=")[1].split()[0], 0) & 4)}
+        need = [s for k, v in suites.QUALITY.items() if any(k in c for n, c in knobs.items() if n not in fused) for s in v] + ["exact"] * self.same_bits
         need += [s for k, v in suites.QUALITY_OF.items() if k in knobs for s in v]
-        blind = [f"sampled {max(v)}" if clients else "sampled" for k, v in suites.SAMPLED_ONLY.items() if k in knobs and not clients & set(v)]
+        blind = [f"sampled {max(v)}" if clients else "sampled" for v in fused.values() if not clients & set(v)]
         return [s for s in dict.fromkeys(need) if s not in have] + list(dict.fromkeys(blind))
 
     @property

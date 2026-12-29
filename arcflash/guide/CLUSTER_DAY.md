@@ -326,7 +326,7 @@ a time against `sprint` takes about 21 hours in all, which is two or three night
 
 | Matrix | `kv` | `moe` | `trunk` | `seq` | `decode` | `sessions` | `mem` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Hours | 3.2 | 2.3 | 2.0 | 2.4 | 6.4 | 2.1 | 2.4 |
+| Hours | 3.2 | 2.3 | 2.0 | 2.4 | 6.5 | 2.1 | 2.4 |
 
 ```bash
 $AB run moe                                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
@@ -442,7 +442,7 @@ In the tables:
   that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
 - `sampled`: replies written at temperature 0.6, as the speed cases do, and read again by the prefill path. Greedy requests of several clients do not use the
   fused graphs of the engine unless `AF_MULTI_MIXED` has bit 4, so `agree` does not judge those. Knobs that act only there (`AF_MULTI_EVEN2`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`,
-  `AF_MULTI_B8_*`) need `sampled` with a number of clients that uses them, or the arm stays `OPEN`. Counted are tokens that sampling with this `min_p` can never give
+  `AF_MULTI_B8_*`, `AF_MULTI_MIXED` without bit 4) need `sampled` with a number of clients that uses them, or the arm stays `OPEN`. Counted are tokens that sampling with this `min_p` can never give
   (more than one nat below the cut) and the likelihood of the replies. The replies are other ones in every run, so the second number is coarse.
 - `crosstalk`: many requests at the same moment. Only a wrong code word is a failure, see step 3. The same with `alone` is every prompt sent on its own.
 - `paused`: a cold prompt of 32K and 128K tokens that short requests interrupt, against the same prompt undisturbed. The likelihood of the text has the limit

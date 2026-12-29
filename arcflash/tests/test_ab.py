@@ -323,6 +323,7 @@ class Matrices(unittest.TestCase):
         for knob in ("AF_MULTI_EVEN2", "AF_MULTI_CONF_CAP", "AF_MULTI_K0"):
             self.assertEqual([one(*s, **{knob: 1}) for s in (["agree 4"], ["agree 4", "sampled 1 8"], ["sampled 4"])], [["sampled"], ["sampled 4"], []], knob)
         self.assertEqual([one(s, AF_MULTI_B8_TP2=1) for s in ("agree 8", "sampled 4", "sampled 8")], [["sampled"], ["sampled 8"], []])
+        self.assertEqual([one(s, AF_MULTI_MIXED=v) for v in (3, 7) for s in ("agree 4", "sampled 4")], [["sampled"], [], [], ["agree"]], "with bit 4 greedy replies use it")
         self.assertEqual(one("sampled 4", AF_MULTI_EVEN2=1, AF_DRAFT_CAL_ALL=1), ["agree"], "the other knob needs what its class needs")
         self.assertEqual(one("sampled 4", AF_DRAFT_CAL_ALL=1), ["agree"])
         self.assertEqual(mx.load("even2", self.reg).arms[0].untested(), [])

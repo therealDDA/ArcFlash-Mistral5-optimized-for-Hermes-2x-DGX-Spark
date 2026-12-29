@@ -85,8 +85,9 @@ COMMANDS = ("score", "agree", "sampled", "paused")     # need the socket command
 QUALITY = {"PREFILL_NUM": ("score", "needle"), "DECODE_NUM": ("agree",)}
 QUALITY_OF = {"AF_PREFILL_YIELD": ("paused",), "AF_PF_CURSOR_TP2": ("paused",), "AF_PF_QUANTUM_FRAC": ("paused",), "AF_PF_PACK": ("agree", "crosstalk")}
 # These act only inside the graph that writes for several clients at once, and requests at temperature 0 stay out of it (af_lane_kind in src/engine.cu,
-# unless AF_MULTI_MIXED has bit 4). For them agree would compare the control with itself. They need sampled instead, with one of these numbers of clients
-SAMPLED_ONLY = {"AF_MULTI_EVEN2": (4,), **dict.fromkeys(("AF_MULTI_CONF_CAP", "AF_MULTI_K0", "AF_MULTI_K0_C1_US"), (2, 3, 4)),
+# unless AF_MULTI_MIXED has bit 4). For them agree would compare the control with itself. They need sampled instead, with one of these numbers of clients.
+# AF_MULTI_MIXED itself is one of them without that bit
+SAMPLED_ONLY = {"AF_MULTI_EVEN2": (4,), **dict.fromkeys(("AF_MULTI_CONF_CAP", "AF_MULTI_K0", "AF_MULTI_K0_C1_US", "AF_MULTI_MIXED"), (2, 3, 4)),
                 **dict.fromkeys(("AF_MULTI_B8_TP2", "AF_MULTI_B8_RHO5", "AF_MULTI_B8_RHO6", "AF_MULTI_B8_RHO7", "AF_MULTI_B8_RHO8", "AF_MULTI_B8_C2_US", "AF_MULTI_B8_C3_US", "AF_MULTI_B8_CLIFF_US"), (5, 6, 7, 8))}
 SETS = {     # names for several suites
     "quick": ["prefill 32768x2 131072x1", "decode c1x2 c4x1 c8x1"],

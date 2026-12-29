@@ -9,7 +9,7 @@
   "draft-cal": {"env": {"AF_DRAFT_CAL_ALL": 1, "AF_ALLOC_TP2_CAL": 1}, "touches": ["decode/*"], "about": "calibrated drafts and depth costs on every path"},
   "conf-cap": {"env": {"AF_MULTI_CONF_CAP": 1}, "group": "fused", "touches": ["decode/c4", "decode/c8"], "about": "higher confidence for later drafts"},
   "k0": {"env": {"AF_MULTI_K0": 1}, "group": "fused", "touches": ["decode/c4", "decode/c8"], "about": "lanes without a draft"},
-  "mixed": {"env": {"AF_MULTI_MIXED": 3}, "touches": ["decode/c4", "decode/c8"], "about": "stay in the multi lane graph"},
+  "mixed": {"env": {"AF_MULTI_MIXED": 3}, "group": "fused", "touches": ["decode/c4", "decode/c8"], "about": "stay in the multi lane graph"},
   "canon": {"env": {"AF_GRAPH_CANON": 1, "AF_GRAPH_PREWARM": 1}, "touches": ["decode/c4", "decode/c8"], "about": "one set of graphs, captured while idle"},
   "spin": {"env": {"AF_TP2_RECV_SPIN": 1}, "touches": ["decode/*"], "about": "the worker spins on the command socket"},
   "fence": {"env": {"AF_RDMA_CPU_FENCE": 1}, "touches": ["*"], "about": "nothing else on the CPU of the RDMA proxy"},
