@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "af_knobs.h"
 #include "af_moe.cuh"
+#include "af_decode_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
 #include "af_optc.cuh" // [AF:AF_OPTC_TILE] [/AF]
 #include "af_win3.cuh" // [AF:AF_FFN_PIPE] [/AF]
 #include "af_strict_sums.cuh"
@@ -9349,7 +9350,8 @@ void launch_moe_fitq2_latent(
         static_assert(FITQ_MOE_MAX_CHUNKS >= 16 * TOP_K && 512 >= 16 * TOP_K);
         static_assert(FITQ_PREFILL_XROT_ELEMS * sizeof(__nv_bfloat16) >= (1U << 20));
         const int splits = (H >= 2048 && T <= 6) ? 2 : 1;
-        const bool slots_on = af(AF_MOE_W2_NOATOMIC) && !af_strict() && experts.num_experts <= 512 &&
+        const bool slots_on = af(AF_MOE_W2_NOATOMIC) && AfDecodeDispatch::active() && !af_strict() &&
+            experts.num_experts <= 512 &&
             experts.num_experts > 0 && H > 0 && L > 0 && !((H | L) & 127) &&
             static_cast<size_t>(splits) * total_slots * L * sizeof(float) <= (1U << 20);
         if (slots_on) {

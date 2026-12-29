@@ -2,6 +2,7 @@
 // tools/gpuemu/run.sh -t tests/af/moe_w2_slots.cu -- [--wide | --fallback]
 #include "af_knobs.h"
 #include "af_moe.cuh"
+#include "af_decode_dispatch.h"
 #include "af_strict_sums.cuh"
 #include "seq_test_util.h"
 #include <numeric>
@@ -111,10 +112,18 @@ void expert_case(int t, int h, int l, bool replay, bool skip_bf16, bool invalid)
         if (replay) CK(cudaGraphLaunch(exec, stream));
         else enqueue();
         sync();
-        // The larger fallback cases still use atomics and need not repeat bit for bit.
-        if (t <= 16 && n*l*sizeof(float) <= (1U << 20)) {
-            bad += std::memcmp(acc.get().data(), first.data(), first.size()*sizeof(float)) != 0;
-            bad += std::memcmp(y.get().data(), bf.data(), bf.size()*sizeof(bf16)) != 0;
+        const auto again = acc.get();
+        const auto rounded = y.get();
+        // The unscoped prompt and large fallback cases still use atomics.
+        if (AfDecodeDispatch::active() && t <= 16 && n*l*sizeof(float) <= (1U << 20)) {
+            bad += std::memcmp(again.data(), first.data(), first.size()*sizeof(float)) != 0;
+            bad += std::memcmp(rounded.data(), bf.data(), bf.size()*sizeof(bf16)) != 0;
+        } else {
+            for (int i = 0; i < t*l; ++i) {
+                const float tol = 2e-5f * (1.f+std::fabs(baseline[i]));
+                bad += !(std::isfinite(again[i]) && std::fabs(again[i]-baseline[i]) <= tol);
+                bad += bits(rounded[i]) != (skip_bf16 ? 0xffffu : bits(__float2bfloat16(again[i])));
+            }
         }
     }
     if (replay) { CK(cudaGraphExecDestroy(exec)); CK(cudaGraphDestroy(graph)); }
@@ -129,6 +138,9 @@ int main(int argc, char** argv) {
     if ((!wide && !fallback && argc != 1) || af(AF_MOE_W2_NOATOMIC)) return 2;
     set(AfKnob::AF_FITQ_WS_LAZY, 1);
     CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    // Same geometry as a decode, outside a decode graph. No slot kernels may run.
+    if (fallback) expert_case(1, 256, 128, false, false, false);
+    AfDecodeDispatch decode(true);
     if (fallback) {
         // With gpuemu, the manifest for this invocation must contain the
         // strict kernels and no af_reduce_w2_slots or slot-writing W2.

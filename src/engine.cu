@@ -1,6 +1,7 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
 #include "af_cycle_trace.cuh" // [AF:AF_CYCLE_TRACE] [/AF]
+#include "af_decode_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
 #include "af_knobs.h"
 #include "af_sha256.h"
 #include "af_stream_prio.h" // [AF:AF_RDMA_PRIO] [/AF]
@@ -7302,6 +7303,7 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
     const DraftLaneDesc* h_descs, DraftLaneDesc* d_descs,
     bool use_pca)
 {
+    const AfDecodeDispatch decode(tp_.world() == 2); // [AF:DECODE_DISPATCH] [/AF]
     if (!tp4_mtp_graph_enabled_ || !enable_dist_stoch_verify_ ||
         scratch_.logits_local_f32 == nullptr || scratch_.dist_local_pairs == nullptr ||
         B_d <= 0 || B_d > SmqaLaneBatch::MAX_LANES || B_d > scratch_.max_logits_rows ||
@@ -7473,6 +7475,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
     const int32_t* h_maps_all, const DraftLaneDesc* h_descs_all,
     bool use_pca, int start_depth)
 {
+    const AfDecodeDispatch decode(tp_.world() == 2); // [AF:DECODE_DISPATCH] [/AF]
     static const bool env_chain_graph = []() {
         const char* e = std::getenv("NC_TP4_MTP_CHAIN_GRAPH");
         return e ? (std::atoi(e) != 0) : true;
@@ -7692,6 +7695,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
     const ParallelVerifyRowDesc* h_pv_rows,
     const ParallelVerifyLaneDesc* h_pv_lanes)
 {
+    const AfDecodeDispatch decode(tp_.world() == 2); // [AF:DECODE_DISPATCH] [/AF]
     static const bool env_tv_graph = []() {
         const char* e = std::getenv("NC_TP4_TRUNK_VERIFY_GRAPH");
         return e ? (std::atoi(e) != 0) : true;
@@ -8189,6 +8193,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
     const ParallelVerifyRowDesc h_pv_rows[6],
     const ParallelVerifyLaneDesc* h_pv_lane0)
 {
+    const AfDecodeDispatch decode(tp_.world() == 2); // [AF:DECODE_DISPATCH] [/AF]
     if (!tp_.active() || !tp_.rdma_active() || !tp4_mtp_graph_enabled_ || !tp4_trunk_graph_enabled_ ||
         !enable_dist_stoch_verify_ || !weights_.rt.enable_sharded_lm_head ||
         !weights_.pca_draft_head.enabled || weights_.pca_draft_head.rank != 256 ||
@@ -9144,6 +9149,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     bool long_ctx, bool use_draft, int max_local_k,
     const FusedMultiSpecCfg& multi_cfg)
 {
+    const AfDecodeDispatch decode(tp_.world() == 2); // [AF:DECODE_DISPATCH] [/AF]
     const bool is_fitq2_tp4 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
     // [AF:AF_MULTI] The flags travel with the command, so both ranks take the same decisions below.
     const int32_t af_fl = multi_cfg.af_flags;
