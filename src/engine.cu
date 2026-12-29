@@ -1076,7 +1076,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
 
     // [AF:AF_KV_SPLIT]
     if (!kvs_configure(rt)) return false;
-    if (af_arena_wanted()) kvs_use_caller_scratch();   // the history lies in kvs_hist of include/af_arena.def, not in a second buffer
+    if (af_arena_wanted() && !use_attic) kvs_use_caller_scratch();   // [AF:AF_KV_ATTIC] attic VMM pool cannot share cudaMalloc arena VA within 24-bit page offset
     // [/AF]
 
     const auto& cfg = weights_.cfg;

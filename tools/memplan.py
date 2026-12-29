@@ -519,7 +519,7 @@ def attic_savings(cfg):
     kv = KV_LAYERS * (pages // 2 + 1 if split else pages) * KV_PAGE
     if kv <= 2044 * MiB:
         return 0
-    if split and not cfg["AF_SCRATCH_ARENA"] and cfg["AF_KV_SPLIT_SCRATCH"] == "own":
+    if split and (not cfg["AF_SCRATCH_ARENA"] or cfg["AF_KV_ATTIC"]) and cfg["AF_KV_SPLIT_SCRATCH"] == "own":
         kv += ((cfg["AF_KV_SPLIT_UNION_TOKENS"] or cfg["AF_CTX"]) + 511) // 512 * KV_PAGE
     return 2044 * MiB - (al(kv, 2 * MiB) - kv)
 
@@ -676,7 +676,7 @@ _arenas = {}
 
 
 def arena_for(cfg, rank, table):
-    f = FEATURES["KVS"] if cfg["AF_KV_SPLIT"] == 2 else 0
+    f = FEATURES["KVS"] if (cfg["AF_KV_SPLIT"] == 2 and not cfg["AF_KV_ATTIC"]) else 0
     if cfg["AF_MOE_EARLY"] or cfg["AF_SCRATCH_ARENA"] == 2:
         f |= FEATURES["EARLY"]
     if cfg["AF_TP2_SEQ_TRUNK"]:
@@ -729,7 +729,7 @@ def early_items(T, cfg, rank, table):
     local = pages // 2 + 1 if split else pages                       # one dump page per layer
     it["kv"] = KV_LAYERS * local * (KV_PAGE + IDX_PAGE) - attic_savings(cfg)
     it["kv_tables"] = cfg["AF_SLOTS"] * (2 if split else 1) * al(cfg["AF_CTX"], 512 if split else 256) // PAGE_TOKENS * 4
-    if split and not cfg["AF_SCRATCH_ARENA"] and cfg["AF_KV_SPLIT_SCRATCH"] == "own":
+    if split and (not cfg["AF_SCRATCH_ARENA"] or cfg["AF_KV_ATTIC"]) and cfg["AF_KV_SPLIT_SCRATCH"] == "own":
         it["kv_split_aux"] = hist_bytes(cfg["AF_KV_SPLIT_UNION_TOKENS"] or cfg["AF_CTX"])
     slot, prefix = slot_parts()
     it["slots"] = cfg["AF_SLOTS"] * slot

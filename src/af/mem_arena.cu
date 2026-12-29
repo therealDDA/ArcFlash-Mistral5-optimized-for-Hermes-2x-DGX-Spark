@@ -100,7 +100,9 @@ bool NemoChonkEngine::af_arena_begin() {
     af_sa_on_ = mode != 0;
     const bool     vision = af(AF_VISION_ARENA_ALIAS) != 0 && af_vision_work_bytes() != 0;
     // Poison without the arena: the phases of every feature, but no buffer that exists only inside the arena
-    const uint32_t feat   = af_arena_features(mode == 0 ? 2 : mode, mode == 0 ? 0 : af_opt("AF_KV_SPLIT", 0), af_opt("AF_MOE_EARLY", 0) != 0,
+    // [AF:AF_KV_ATTIC] When attic maps kv_pool via VMM, kvs gather scratch stays at the pool tail (KVS_SCRATCH_OWN), not in the cudaMalloc arena.
+    const int      kvs_ar = (mode == 0 || af(AF_KV_ATTIC) != 0) ? 0 : af_opt("AF_KV_SPLIT", 0);
+    const uint32_t feat   = af_arena_features(mode == 0 ? 2 : mode, kvs_ar, af_opt("AF_MOE_EARLY", 0) != 0,
                                               af_opt("AF_TP2_SEQ_TRUNK", 0) != 0, af_opt("AF_PREFILL_YIELD", 0) != 0, mode != 0 && vision);
     af_sa_.configure(weights_.rt.max_batch_tokens, feat, (af_dbg_ & DBG_CANARY) ? AF_ARENA_GUARD : 0);
     return af_sa_on_;

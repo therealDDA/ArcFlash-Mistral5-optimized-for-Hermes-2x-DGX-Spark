@@ -139,7 +139,8 @@ AfMemItems af_mem_early(const AfMemSetup& s, std::string& err) {
     const uint64_t pages  = static_cast<uint64_t>(s.pool_pages), ctx = static_cast<uint64_t>(s.max_seq_len);
     const uint64_t local = split ? pages / 2 + 1 : pages;
     const uint64_t window = s.union_tokens > 0 ? s.union_tokens : s.max_seq_len;
-    const uint64_t extra = split && !s.arena && s.kv_own ? (window + 511) / 512 : 0;
+    const bool own_hist = split && (!s.arena || s.kv_attic) && s.kv_own;
+    const uint64_t extra = own_hist ? (window + 511) / 512 : 0;
     const uint64_t kv = local * c.n_smqa_total_layers() * AF_KV_PAGE_BYTES;
     const uint64_t saved = s.kv_attic ? af_attic_saved(kv + extra * AF_KV_PAGE_BYTES) : 0;
     if (s.kv_attic && (!saved || kv <= AF_ATTIC_LOAN)) {
@@ -149,7 +150,7 @@ AfMemItems af_mem_early(const AfMemSetup& s, std::string& err) {
     it.emplace_back("kv", local * bundle - saved);
     it.emplace_back("kv_tables", static_cast<uint64_t>(s.slots) * (split ? 2 : 1) * al(ctx, split ? 512 : 256) / 256 * 4);
     const uint64_t hist = af_hist_bytes(s.union_tokens > 0 ? s.union_tokens : s.max_seq_len);
-    if (split && s.arena == 0 && (!s.kv_attic || s.kv_own)) it.emplace_back("kv_split_aux", hist);
+    if (own_hist) it.emplace_back("kv_split_aux", hist);
 
     const uint64_t gdp = static_cast<uint64_t>(c.n_gdp_layers()), heads = static_cast<uint64_t>(c.local_gdp_heads(TP)), D2 = static_cast<uint64_t>(c.dim) * 2;
     const uint64_t conv = gdp * static_cast<uint64_t>(c.local_gdp_conv_dim(TP)) * 3 * 2;                 // SequenceState::CONV_HIST rows
@@ -164,7 +165,7 @@ AfMemItems af_mem_early(const AfMemSetup& s, std::string& err) {
     } else {
         AfScratchArena a;
         const uint64_t B = static_cast<uint64_t>(s.max_batch);
-        a.configure(s.max_batch, af_arena_features(s.arena, s.kv_split, s.moe_early, s.seq_trunk, s.prefill_yield, s.vis_alias && s.vision_here()),
+        a.configure(s.max_batch, af_arena_features(s.arena, s.kv_attic ? 0 : s.kv_split, s.moe_early, s.seq_trunk, s.prefill_yield, s.vis_alias && s.vision_here()),
                     s.canary ? AF_ARENA_GUARD : 0);
         for (int i = 0; i < AF_BUF_COUNT; ++i) {
             const AfArenaBufDef& d = af_arena_buf(i);
