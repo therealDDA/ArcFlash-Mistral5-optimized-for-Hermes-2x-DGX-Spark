@@ -217,7 +217,7 @@ $AB run kv --arms split,split-4m
 line `lowest free memory` stays at 3.0 GiB or more on both ranks.
 **If not**: go on with `sprint` in place of `turbo` and leave out steps 8 and 9. Run single matrices instead (`moe`, `trunk`, `decode`).
 
-**Known shortage:** the preset `turbo` did not reach 3.0 GiB on December 28, on either rank, see [RESULTS.md](RESULTS.md#memory). If memory is the only thing
+The `split-4m` arm uses `sprint` with resident vision, like the [old turbo](RESULTS.md#memory). Test the current `turbo` separately. If memory is the only thing
 that misses the gate, go on with the day, steps 8 and 9 included, but do not serve with `turbo`. Serve with `sprint`, or with `max` if step 8 passes and `max`
 stays at 3.0 GiB or more on both ranks.
 

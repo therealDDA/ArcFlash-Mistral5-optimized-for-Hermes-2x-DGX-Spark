@@ -55,6 +55,24 @@ def test_targets_fit_on_both_ranks():
     assert not plan(*BIG, "AF_MEM_DEBT=1", "AF_CHUNK=32768")["fits"]
 
 
+def test_split_presets_keep_headroom():
+    tensors, _ = mp.load_tensors()
+    for name in ("turbo", "agents", "quality"):
+        args = ("--preset", os.path.join(ROOT, "arcflash", "presets", name + ".conf"))
+        d = plan("AF_MEMGUARD_GIB=3", args=args)
+        assert d["fits"] and len(d["ranks"]) == 2, (name, d["errors"])
+        for r in d["ranks"]:
+            assert r["transient"] >= 5 * GiB, (name, r["rank"])
+            # Even with ample RAM the engine caps Option C at 1200 MiB.
+            candidates = mp.weights(tensors, r["rank"], d["config"])[1]
+            assert r["shadows"] == mp.admit(100 * GiB, candidates, d["config"]), (name, r["rank"])
+        # Stress the admission policy with an extra 2.7 GiB of unmodeled use.
+        tight = plan("AF_MEMGUARD_GIB=3", args=(*args, "--residual-gib", "7"))
+        assert tight["fits"], (name, tight["errors"])
+        a, b = tight["ranks"]
+        assert a["shadows"] == b["shadows"] and a["shadows"]["optc"] < d["ranks"][0]["shadows"]["optc"], name
+
+
 def test_qp_smqa_slices():
     T, _ = mp.load_tensors()
     for rank in (0, 1):

@@ -28,14 +28,14 @@ An unknown `AF_` name stops the start, with a suggestion, because a typing error
 | `AF_SLOTS` | 4 | 8 | 8 | 8 | 8 | 8 |
 | `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 16 |
 | `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 4 |
-| `AF_VISION_RESIDENCY` | resident | resident | resident | resident | resident | stream |
+| `AF_VISION_RESIDENCY` | resident | resident | stream | stream | stream | stream |
 | Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB |
 | ArcFlash fixes | off, except `AF_MULTI_K4_ROWFIX` | on | on | on | on | on |
 | `AF_TURN_CKPT_MIN=257`, `AF_TURN_TAIL=1` | off | off | on | on | on | on |
 | ArcFlash speed switches | off | off | off | off | refused if they can change a token | on, all that stayed after the measurements |
 
-All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows. `max` reads the layers of the vision tower from disk for every
-picture and keeps optional copies of weights in that memory instead. The sizes are exact arithmetic from the allocation code. The memory
+All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows. All four split presets read the vision layers from disk for every
+picture. This frees memory on rank 1 at the cost of a slower first token for images (see [Pictures](RESULTS.md#pictures)). The sizes are exact arithmetic from the allocation code. The memory
 plan that a start prints adds the weights and work buffers, and one estimated row for what CUDA itself takes.
 
 **Free memory.** The rule of this project is that 3 GiB have to stay free on both machines at the lowest moment. Rank 0 is the first Spark, rank 1 the second.
@@ -45,13 +45,26 @@ plan that a start prints adds the weights and work buffers, and one estimated ro
   once fell to 2.79 GiB. An earlier `max` that held the picture layers in memory fell to 2.18 GiB on rank 1. So watch the free memory of rank 0.
 - **Free memory did not shrink while the pool of `max` filled**, in a single run without all optional copies, see
   [RESULTS.md](RESULTS.md#more-than-half-of-the-pool-in-use). A full pool has not been tried.
-- **`turbo` does not keep it, on either machine.** As it is, it fell to 2.48 GiB on rank 0 and to 2.74 GiB on rank 1. With other settings for short prompts it
-  went down to 2.02 and 2.16 GiB. On rank 1 it holds the picture layers, about 3 GiB, and `AF_VISION_RESIDENCY=stream` freed 2.25 GiB there on top of `max`.
-  Rank 0 holds no picture layers, so that does not help it. The memory switches of `max` raised rank 0 from 3.32 to 5.06 GiB. Nobody has tried both
-  together on `turbo` yet. Until that is solved, watch the free memory when you serve with `turbo`.
-- `agents` and `quality` are built on `turbo` and have not been measured. Expect the same shortage.
+- The old resident `turbo` fell below 3 GiB on both ranks in [hardware tests](RESULTS.md#memory). The new `turbo`, `agents` and `quality`
+  share the scratch arena, vision buffers, lazy FITQ workspaces and image embedding window of `max`. They budget later allocations before
+  choosing optional weight copies and use the smaller rank budget. They also set `AF_SHADOW_RECHECK=1` to repeat the exchange before
+  Option C. The measured `max` keeps that extra exchange off. It has no effect in a static plan where free memory never changes.
 
-The numbers are in [RESULTS.md](RESULTS.md#memory).
+**Estimated free memory during an image, GiB (rank 0 / rank 1).** The planner assumes 118.9 GiB idle per rank and 4.3 GiB of other use.
+The last column raises other use to 7 GiB on both ranks. Fewer optional copies fit in that case.
+
+| Preset | Old resident layout | New layout | New layout with 7 GiB of other use |
+|---|---:|---:|---:|
+| `turbo`, `quality` | 4.35 / 3.03 | 5.88 / 6.91 | 3.75 / 4.78 |
+| `agents` | 4.13 / 3.03 | 5.66 / 6.69 | 3.75 / 4.78 |
+
+Run the following from the repository root. The 3 GiB check applies only to the planner. Verify actual minima on both ranks before serving.
+These estimates do not establish hardware parity or a measured memory floor.
+
+```bash
+python3 -I tools/memplan.py --presets arcflash/presets --matrix --set AF_MEMGUARD_GIB=3
+python3 -I tools/memplan.py --presets arcflash/presets --matrix --set AF_MEMGUARD_GIB=3 --residual-gib 7
+```
 
 `upstream` keeps one correction on, `AF_MULTI_K4_ROWFIX=1`. When several replies are written together, upstream's step does not compute the fifth row of a
 reply that drafted four tokens (its issue 49). Upstream's own engine crashes there, which we have seen on two Sparks within two runs of four sampled
@@ -122,7 +135,7 @@ A comparison of your own is a small file like those in `arcflash/bench/matrix`. 
 
 ## The preset max
 
-`max` is `turbo` plus all speed and memory switches that stayed after the measurements of December 28 and 29, 2026.
+`max` adds the speed switches retained after the measurements of December 28 and 29, 2026, and keeps `AF_SHADOW_RECHECK=0`.
 
 | Against upstream's settings, both on our build | Change |
 |---|---:|

@@ -419,8 +419,8 @@ speed tests, so the kind of test is named. All runs used chunks of 16,384 tokens
 | `upstream`, 4 slots | main comparison, C1 and C4 | 7.71 / 5.53 GiB | yes |
 | `upstream`, 4 slots | older run of the comparison, C1 and C4 | 7.39 / 5.33 GiB | yes |
 | `sprint` | control of the quality checks of the final package | 6.62 / 4.53 GiB | yes |
-| `turbo` as it is, the default preset | first quality run, engine `1518d8a21958` | 2.48 / 2.87 GiB | **no** |
-| `turbo` as it is | run L, engine `1518d8a21958` | 3.32 / 2.74 GiB | **no** |
+| resident `turbo` at the time | first quality run, engine `1518d8a21958` | 2.48 / 2.87 GiB | **no** |
+| resident `turbo` | run L, engine `1518d8a21958` | 3.32 / 2.74 GiB | **no** |
 | `turbo` with the seven memory switches | run L | 5.06 / 2.75 GiB | **no** |
 | `turbo` of that day, without `AF_TURN_CKPT_MIN` and `AF_TURN_TAIL` | run A, engine `0a6e20002bee` | 2.87 / 2.97 GiB | **no** |
 | `turbo` without these two | control of run I, engine `1518d8a21958` | 2.48 / 2.16 GiB | **no** |
@@ -436,9 +436,9 @@ the picture layers in memory broke the rule.
 **A well filled pool** did not make the free memory shrink, in a single run that lacked a part of the copies,
 [see above](#more-than-half-of-the-pool-in-use). Quality checks beside a well filled pool have not been tried, and neither has a full pool.
 
-**`turbo`** is short on both ranks, and that is not solved. On rank 1 it holds the picture layers, about 3 GiB. Reading them from disk raised the lowest free
+**The old `turbo`** fell below the floor on both ranks. On rank 1 it held the picture layers, about 3 GiB. Reading them from disk raised the lowest free
 memory of rank 1 from 2.40 to 4.64 GiB in run K, on top of `max`. Rank 0 holds no picture layers, so that does not help there. What helped rank 0 are the
-seven memory switches: 5.06 instead of 3.32 GiB in run L. Both together have not been tried on `turbo`.
+seven memory switches: 5.06 instead of 3.32 GiB in run L. The [current presets](PRESETS.md#presets) combine both changes. Their hardware minima are still unknown.
 
 The pool itself takes 16.76 GiB on each rank. The start of the final package printed that number.
 

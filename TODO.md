@@ -16,8 +16,9 @@ Prioritized roadmap for `ArcFlash-Mistral5-4M-2x-Spark`. Clean verified defaults
 - [ ] **Port Upstream PR `#63` (`hackenschere`):** `decode_n128` split-K `sk=2` + FITQ 2.0 FQ6 PCA builder.
 - [ ] **Port Upstream PRs `#58`, `#61`, `#62`:** Clean exit on peer link loss (`#58`), per-tensor page populate/evict for Spark boot/OOM safety (`#61`), concurrent `cache_before_suffix` + `turn_checkpoint_pos` (`#62`).
 - [ ] **Port `spark-attic` KV Integration (`palmsnipe/NemoChonk-Engine`):** Reclaim `+2.0 GiB/rank` display carveout (`cuMemImportFromShareableHandle`) so `26K`/`32K` chunk + `47/47` shadows + `AF_QP_SMQA` fit comfortably above `4 GiB` free.
-- [ ] **Port `ArcFlash-DSV41 v1.6.1` Transfers:** Blackwell PDL (`DENSE_PDL`, patch `0275`) for `R1..8` decode early weight loads (`SAME_BITS`), thin-batch MoE decode specialization (`X3LD_MIX8`-style `R9..64`), shared+routed W2 combine (`SHARED16_COMBINE`), and `KV_BULK_PREFIX` / warm prefix replay.
-- [ ] **Fix `turbo` Memory Floor:** Port `max` memory knobs (`AF_VISION_RESIDENCY=stream` + scratch arena) into `turbo.conf` so the default preset stays `>= 3.0 GiB` free on both ranks.
+- [ ] **Port `ArcFlash-DSV41 v1.6.1` Transfers:** Blackwell PDL (`DENSE_PDL`, patch `0275`) for `R1..8` decode early weight loads (`SAME_BITS`), thin-batch MoE decode specialization (`X3LD_MIX8`-style `R9..64`), and shared+routed W2 combine (`SHARED16_COMBINE`).
+- [x] [Warm prefix audit](arcflash/guide/WARM_PREFIX.md) found no matching selected-row exchange for DSV41 `0264`. NCF already skips terminal replay on an exact hit (`0274`).
+- [ ] **Verify the new [split preset memory layout](arcflash/guide/PRESETS.md#presets)** under load on both ranks. Confirm at least 3 GiB free, symmetric optional copies and unchanged tokens for `turbo`, `agents` and `quality`.
 
 ---
 

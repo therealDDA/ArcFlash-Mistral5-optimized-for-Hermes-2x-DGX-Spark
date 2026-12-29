@@ -21,7 +21,7 @@ For a review, code change, or documentation task, skip installation. Keep checks
 | Goal | Preset | KV Pool / Slots | Notes |
 |---|---|---:|---|
 | Fastest verified serving | `max` | `4.19M` / `8` | `+20.2%` 128K prefill (`3,665 tok/s`, `SAME_BITS` prefill kernels), `+26%` to `+88%` group delivery, streamed vision, `>= 3.01 GiB` free RAM verified across `h2h-f`, `checks-f`, and `fill-a`. |
-| Daily 4M pool without speed knobs | `turbo` | `4.19M` / `8` | **Caveat:** pre-fix `turbo` dipped to `2.0 GiB` free; add `AF_VISION_RESIDENCY=stream` + arena knobs (or use `max`) until `turbo` inherits `max` memory settings. |
+| Daily 4M pool without speed knobs | `turbo` | `4.19M` / `8` | Streamed vision and shared scratch. Confirm the [estimated headroom](arcflash/guide/PRESETS.md#presets) under load before serving. |
 | Shared long prefixes across agents | `agents` | `4.19M` / `8` | Extra prefix checkpoints in memory. |
 | Strict token parity on 4M pool | `quality` | `4.19M` / `8` | Refuses speed knobs that can change tokens beyond split KV. |
 | Replicated KV (no split exchange) | `sprint` | `1.64M` / `4` | Replicated KV baseline; used for `AF_STRICT_SUMS=1` proofs. |
