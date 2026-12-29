@@ -10,6 +10,8 @@ namespace nc {
 
 // Runs preparation and scan of T rows in `slab` when AF_GDP_WY3 is on and the shape is supported. Returns false when the caller has to use
 // its own kernels, nothing has been launched then. The caller updates conv_state afterwards.
+// There is one slab and one set of counters per process, so two calls must not overlap: use one stream, or order the streams with events. The
+// parent has the same limit because of the slab.
 bool af_gdp_wy3(const __nv_bfloat16* qkv_in, int in_row_stride, const __nv_bfloat16* conv_w, const __nv_bfloat16* conv_state,
                 const __nv_bfloat16* decay_beta, const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias, float* ssm_state,
                 __nv_bfloat16* out, int T, cudaStream_t stream, int n_heads, float decay_lower_bound, void* slab, size_t slab_bytes);
