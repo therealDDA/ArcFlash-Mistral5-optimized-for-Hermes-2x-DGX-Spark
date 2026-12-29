@@ -188,12 +188,24 @@ class Presets(unittest.TestCase):
             knobs = {n for n in C.load_preset(PRESETS, name).values if n.startswith("AF_") and n not in C.LAUNCH}
             self.assertLessEqual(knobs, {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE", "AF_TURN_CKPT_MIN", "AF_TURN_TAIL"}, name)
 
-    def test_max_is_labelled(self):
+    def test_max_is_measured(self):
+        """The set has rows in guide/RESULTS.md since December 29, so neither the start nor the preset calls it unmeasured any more."""
         p = plan(cli={"AF_PROFILE": "max"})
-        self.assertTrue(p["unmeasured"])
-        self.assertTrue(any("no hardware measurement" in w for w in p["warnings"]))
-        self.assertTrue(C.load_preset(PRESETS, "max").about.startswith("UNMEASURED"))
+        self.assertFalse(p["unmeasured"])
+        self.assertFalse(any("no hardware measurement" in w for w in p["warnings"]))
+        self.assertNotIn("unmeasured", C.load_preset(PRESETS, "max").about.lower())
         self.assertEqual(p["knobs"]["AF_MOE_M128"]["source"], "preset")
+
+    def test_unmeasured_label(self):
+        """@unmeasured in a preset, or in one that it includes, puts a warning into the plan."""
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("base", "@unmeasured\nAF_MOE_M128=1\n"), ("top", "@include base\n"), ("plain", "AF_MOE_M128=1\n")):
+                with open(os.path.join(d, name + ".conf"), "w", encoding="utf-8") as f:
+                    f.write(text)
+            for name, want in (("base", True), ("top", True), ("plain", False)):
+                p = plan(cli={"AF_PROFILE": name}, presets=d)
+                self.assertEqual(p["unmeasured"], want, name)
+                self.assertEqual(any("turns on 1 engine knobs that have no hardware measurement" in w for w in p["warnings"]), want, name)
 
     def test_quality_refuses_token_changes(self):
         p = plan(cli={"AF_PROFILE": "quality"}, local={"AF_MOE_M128": "2"})

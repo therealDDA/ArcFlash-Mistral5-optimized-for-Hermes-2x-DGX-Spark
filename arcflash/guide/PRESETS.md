@@ -32,22 +32,32 @@ An unknown `AF_` name stops the start, with a suggestion, because a typing error
 | Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB |
 | ArcFlash fixes | off, except `AF_MULTI_K4_ROWFIX` | on | on | on | on | on |
 | `AF_TURN_CKPT_MIN=257`, `AF_TURN_TAIL=1` | off | off | on | on | on | on |
-| ArcFlash speed switches | off | off | off | off | refused if they can change a token | all recommended ones, **unmeasured** |
+| ArcFlash speed switches | off | off | off | off | refused if they can change a token | on, all that stayed after the measurements |
 
 All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows. `max` reads the layers of the vision tower from disk for every
 picture and keeps optional copies of weights in that memory instead. The sizes are exact arithmetic from the allocation code. The memory
 plan that a start prints adds the weights and work buffers, and one estimated row for what CUDA itself takes.
+
+**Free memory.** The rule of this project is that 3 GiB have to stay free on both machines at the lowest moment. `max` keeps it: 3.69 GiB on rank 0 and
+4.33 GiB on rank 1 in a single run of the final package, and 3.41 GiB on rank 0 in the check with pictures of an earlier build. **`turbo` does not**: its
+runs went down to between 2.2 and 3.3 GiB. The likely reason on rank 1 is that `turbo` holds the picture layers in memory. `AF_VISION_RESIDENCY=stream`
+freed 2.25 GiB on rank 1 on top of `max`, but nobody has tried it on `turbo` yet. Until that is solved, watch the free memory when you serve with `turbo`.
+The numbers are in [RESULTS.md](RESULTS.md#memory).
 
 `upstream` keeps one correction on, `AF_MULTI_K4_ROWFIX=1`. When several replies are written together, upstream's step does not compute the fifth row of a
 reply that drafted four tokens (its issue 49). Upstream's own engine crashes there, which we have seen on two Sparks within two runs of four sampled
 requests. This engine survives damaged numbers, so without the correction a baseline could contain wrong text and not show it. `--neutral` with another
 preset turns every correction off, this one too, and the start then warns: add `AF_MULTI_K4_ROWFIX=1` or use `AF_SLOTS=1`.
 
-A preset is a text file in `arcflash/presets`. A speed switch moves from `max.conf` to the other presets only after it has a row
-in [RESULTS.md](RESULTS.md) and the owner has said yes to it. `AF_TURN_CKPT_MIN` and `AF_TURN_TAIL` in `turbo` are not measured either. They are there because
-they take back what the fix `AF_TURN_CKPT` costs against upstream: it reads short direct answers one by one instead of together, and lets the last tokens of a
-prompt wait behind other clients. Matrix `starts2` measures both, together with the switches for several short prompts at once.
-`AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` need the suite `paused` as well before they move.
+A preset is a text file in `arcflash/presets`. A speed switch moves from `max.conf` to the other presets only after it has a row in
+[RESULTS.md](RESULTS.md) and the owner has said yes to it. Many switches of `max` have a row now, and none has moved yet: that decision is open.
+`AF_TURN_CKPT_MIN` and `AF_TURN_TAIL` are in `turbo` because they take back what the fix `AF_TURN_CKPT` costs against upstream: it reads short direct
+answers one by one instead of together, and lets the last tokens of a prompt wait behind other clients. Matrix `starts2` measured them only as a group with
+three switches of `max`: short questions got their first word sooner, and running replies had a longer pause. Alone they have not been measured.
+
+`AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` let short requests in while a long prompt is being read, so they need the suite `paused` as well before they
+move. It compares a prompt that was interrupted with the same prompt read in one go. `AF_PF_CURSOR_TP2` has passed it as a part of `max` on December 28.
+`AF_PREFILL_YIELD` has not run and is in no preset.
 
 A split pool is read by both ranks while tokens are written: each rank computes the attention over its own half of the rows, inside the CUDA graphs.
 `AF_KV_SPLIT_DECODE=0` is the fallback for a doubt about that path. It gathers the whole history for every layer and writes without graphs, which is slower,
@@ -103,6 +113,27 @@ A comparison of your own is a small file like those in `arcflash/bench/matrix`. 
 
 ## The preset max
 
-It exists to see whether the whole stack runs, and how fast it is together. If it fails, halve the list: turn off one group of `max.conf` on
-the command line and start again. The groups are routed experts, prefill trunk, decode, scheduler, and memory.
-A switch that the engine does not have is skipped and reported.
+`max` is `turbo` plus all speed and memory switches that stayed after the measurements of December 28 and 29, 2026.
+
+| Against upstream's settings, both on our build | Change |
+|---|---:|
+| reading a prompt of 32,768 / 131,072 tokens | +17.7% / +18.4% |
+| writing for one client | no difference that can be shown |
+| writing for four clients, while all write | +5.1% |
+| four clients, from the first request to the last token | +28.0% |
+| eight clients, the same, upstream's settings raised from 4 to 8 slots | +45.1% |
+
+**What it costs.** Replies can differ from those of `turbo` and `upstream` in rounding, see the table above. The quality checks of an earlier build passed,
+those of the final package have not ended yet. When eight clients ask at once, all of them get their first word much sooner, and each single reply is then
+written more slowly: 18.8 instead of 21.3 tok/s, with a system prompt 17.2 instead of 24.5. Five short questions at once stopped replies that already ran
+for up to 0.46 s, without these switches it was 0.38 s. The first word after a small picture takes 1.6 s instead of 0.3 s, because the picture layers are
+read from disk: `AF_VISION_RESIDENCY=cached` keeps them in memory while pictures come, and needs 3 GiB on rank 1 for that.
+
+**What is not known.** The set as it stands in the file has one speed run without a control. Many of its switches were only measured together, so some of
+them may do nothing. An hour of mixed load has not been run. [RESULTS.md](RESULTS.md) has every number with its conditions, and the open points.
+
+A start of `max` warns that `AF_SCRATCH_ARENA` and `AF_TP2_SEQ_TRUNK` have never run together on hardware. That sentence is out of date. They ran together
+in every measurement of `max`, and once with the guards that the warning asks for, without an alarm (engine `1518d8a21958`).
+
+If `max` fails on your machines, halve the list: turn off one group of `max.conf` on the command line and start again. The groups are routed experts,
+prefill trunk, decode, scheduler, and memory. A switch that the engine does not have is skipped and reported.

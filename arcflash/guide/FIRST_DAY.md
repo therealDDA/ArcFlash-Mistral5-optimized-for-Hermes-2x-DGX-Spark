@@ -23,7 +23,7 @@ Durations are estimates. [CLUSTER_DAY.md](CLUSTER_DAY.md) has the commands for a
 | 3 | Measure upstream's settings: `arcflash/bench/ab.py solo upstream --suites "prefill 131105x2" "decode c1x2 c4x2"` | within a few percent of upstream's published numbers. If not, find out why first (clocks, temperature, sidecar, one rail) | 35 min |
 | 4 | Fixes on, small pool: `./start-arcflash.sh sprint` | same tokens at temperature 0 as step 1 for a set of fixed prompts, no speed lost | 45 min |
 | 5 | Split pool: `./start-arcflash.sh turbo` | correct answers at prompt lengths of 255, 256, 257, 511, 512 and 513 tokens and at 128K, lowest free memory above 3 GiB on both | 60 min |
-| 6 | Bit by bit: `arcflash/bench/ab.py run strict` | the two runs of the control are equal, and no switch is `DIFFERENT`. Leave out one that is | 95 min, more if the fixed order is slow |
+| 6 | Bit by bit: `arcflash/bench/ab.py run strict` | the two runs of the control are equal, and no switch is `DIFFERENT`. Leave out one that is | 95 min |
 | 7 | Everything: `./start-arcflash.sh max` | it starts, passes the smoke test and answers correctly. Its speed says how much there is to gain | 30 min |
 | 8 | One part at a time: the files in `arcflash/bench/matrix`, for example `arcflash/bench/ab.py run moe`. `RUNTIME` switches change without a restart | each one: `KEEP` | 3 to 5 h |
 | 9 | The switches that won, together, in a preset | faster than each alone | 2 h |

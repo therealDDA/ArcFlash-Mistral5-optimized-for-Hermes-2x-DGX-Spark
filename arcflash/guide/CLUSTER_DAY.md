@@ -1,7 +1,8 @@
 # Cluster day
 
 The commands for a day on two Sparks that normally serve another model. The day needs the owner's go-ahead. [FIRST_DAY.md](FIRST_DAY.md)
-gives the reasons for the order. Every time below is an **estimate**, computed from upstream's published speeds, not a measurement.
+gives the reasons for the order. Every time below is an **estimate**, computed from upstream's published speeds,
+unless the text says that it was measured.
 
 Everything runs on rank 0 in the folder of this repository, inside `tmux`. Rank 1 is reached with the `AF_WORKER` of `arcflash/local.sh`.
 A gate that says **no-go** ends the day at the last good state: go to [Back](#back).
@@ -36,8 +37,8 @@ Paste this into every new shell. Adapt the first three lines.
 
 ```bash
 W=user@spark-2                                    # rank 1, as in arcflash/local.sh
-OLD_START="cd ~/ArcFlash-v160-final && ./start.sh"                 # the command that starts the other model, AF_OTHER_START of arcflash/local.sh
-OLD_STOP="cd ~/ArcFlash-v160-final && ./stop.sh"                   # and stops it, AF_OTHER_STOP
+OLD_START="cd ~/ArcFlash-v161 && ./start.sh"                       # the command that starts the other model, AF_OTHER_START of arcflash/local.sh
+OLD_STOP="cd ~/ArcFlash-v161 && ./stop.sh"                         # and stops it, AF_OTHER_STOP
 OLD_URL=http://127.0.0.1:8888                     # where it answers
 DAY=~/cluster-day; mkdir -p "$DAY"
 AB="python3 arcflash/bench/ab.py"
@@ -116,8 +117,8 @@ The order: wrong answers before speed, and what takes the least machine time fir
 | 12 | Break it | 30 min | 11:40 |
 | 13 | Decide | | |
 
-Step 7 is the least certain time: it runs with float sums in a fixed order, and nobody has measured how much slower that is. At half the speed it takes 2:40 h, and
-every knob that fails adds up to 45 minutes. `--budget 120` ends it after two hours, and `--resume` goes on later.
+Step 7 is the least certain time: it runs with float sums in a fixed order, and every knob that fails adds up to 45 minutes. On December 29, ten knobs with four starts took
+25 minutes, which is less than the 0.6 hours that the plan printed, and none failed. `--budget 120` ends the step after two hours, and `--resume` goes on later.
 
 **Half a day**: steps 0 to 7, then [Back](#back). **A long day**: steps 0 to 8, and 12. Add 10 minutes for the way back at the end of every plan.
 Steps 9 and 10 need nobody in front of them and can run in a night. Step 11 is only needed before `AF_SESSION_DISK` serves.
@@ -190,6 +191,9 @@ when several sampled replies run together. That is its issue 49 and no fault of 
 1. `arcflash` is `SAME`, and `exact` says that all judged cases have the control's tokens.
 2. The control reads `prefill/131072` at 2,790 tok/s or more (upstream published 2,877) and `decode/c1` at 47.7 tok/s or more (50.2).
 
+On December 28 single runs of upstream's engine gave 3,002 to 3,066 tok/s for `prefill/131072` on two Sparks, and 40.3 to 49.5 tok/s for `decode/c1`. So the second
+number varies too much for a hard gate: repeat it before you look for a fault. The matrix itself has not been run yet.
+
 **No-go** on 1: a hook changes something with its knob off. On 2, look for the reason first: a clock cap, heat, one rail, a missing sidecar. With a known
 clock cap, write the control down as today's baseline and go on.
 
@@ -247,9 +251,11 @@ $AB run stack --arms max
 The lines `paused/...` belong to `AF_PF_CURSOR_TP2`: a long prompt that is interrupted by short requests is compared with the same prompt read in one go. If they are
 over the limit, go on with `--set max:AF_PF_CURSOR_TP2=0`.
 
-**Go** if `max` is not `FAILED`. The table says how much there is to gain in total, and what it does to the answers. Compare with the goals in
+**Go** if `max` is not `FAILED`. The table says how much there is to gain in total, and what it does to the answers. Compare with the numbers and goals in
 [RESULTS.md](RESULTS.md).
 **If it fails**, skip step 9 and find the part with the matrix of each stream, in this order: `moe`, `trunk`, `seq`, `decode`, `sessions`, `mem`.
+
+A shorter way to the total: `$AB run h2h` compares `max` with upstream's settings as they are, with 4 slots. It took 28 minutes on December 29.
 
 ### 9. One part off at a time
 
@@ -348,8 +354,9 @@ the quality checks went, how much memory stays free, and what the numbers sugges
 
 Nothing is switched on by the sheet. Accepted knobs go into `arcflash/local.sh`, and every start prints those that can change tokens.
 
-`AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` let short requests in while a long prompt is being read. Neither goes into a preset before the suite `paused` has passed
-with it. It is part of `sessions` and `decode`. Alone it takes about 20 and 26 minutes:
+`AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` let short requests in while a long prompt is being read. Neither goes into a preset for daily use before the suite `paused`
+has passed with it. `AF_PF_CURSOR_TP2` passed it on December 28 as a part of `max`, `AF_PREFILL_YIELD` has not run. The suite is part of `sessions` and `decode`.
+Alone it takes about 20 and 26 minutes:
 
 ```bash
 $AB run sessions --arms yield4 --suites paused
@@ -436,8 +443,8 @@ In the tables:
 - `exact`: tokens of greedy replies. Knobs of class `SAME_BITS` have to give all of them. `Not compared` counts the replies where the control does not repeat
   itself, which is normal with several clients. If that is more than half, the knob is `OPEN`: nothing was different, but too little was compared. Upstream's
   prefill can differ in the last bit from run to run where weights have 5 bits, so then `score` decides.
-- `score`: nats per token of a fixed text, positive is worse. The limit for knobs that may change rounding is 0.002, a first guess to be corrected after
-  the first runs. `score/16384@3` is the same while other clients decode.
+- `score`: nats per token of a fixed text, positive is worse. The limit for knobs that may change rounding is 0.002. Two runs of the
+  control differed by 0.00002 to 0.00024 with 65,536 tokens and by 0.0006 to 0.0010 with `score/16384@3`, which is the same while other clients decode.
 - `agree`: how many tokens of greedy replies are also the first choice of the prefill path, for the arm and in brackets for the control. It finds a decode path
   that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
 - `sampled`: replies written at temperature 0.6, as the speed cases do, and read again by the prefill path. Greedy requests of several clients do not use the

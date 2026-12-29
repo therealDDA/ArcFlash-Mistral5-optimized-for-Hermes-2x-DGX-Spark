@@ -6,9 +6,29 @@ conversation memory, eight sessions, a context window of 1,048,576 tokens, image
 ArcFlash is an edition of [NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) by MiaAI-Lab, which did the hard part.
 Their documentation is in [README.md](../README.md) and describes the engine, its kernels and its settings.
 
-> **Status: not measured yet.** The code compiles and its tests pass, but no ArcFlash configuration has a benchmark receipt.
-> Every speed or memory number in this project is either upstream's own or marked as an estimate until it appears in
-> [RESULTS.md](../arcflash/guide/RESULTS.md).
+> **Status: measured on one pair of Sparks, on December 28 and 29, 2026.** The preset `max` reads long prompts about 18% faster than the
+> same engine with upstream's settings. No gain could be shown for writing to one client. Some checks of the final build are still open, and
+> there has been no long test under load. [RESULTS.md](../arcflash/guide/RESULTS.md) has every number, how it was measured, and what is not
+> known.
+
+## What was measured
+
+Preset `max` against upstream's settings (preset `upstream`). Both ran on our build, on the same two machines, in the order upstream, `max`, `max`, upstream.
+
+| Test | Upstream's settings | `max` | Change |
+|---|---:|---:|---:|
+| Read a prompt of 32,768 tokens | 3,174 tok/s | 3,737 tok/s | +17.7% |
+| Read a prompt of 131,072 tokens | 3,048 tok/s | 3,612 tok/s | +18.4% |
+| Write for one client | 46.4 tok/s | 46.8 tok/s | too small to tell from chance |
+| Write for four clients at once, total | 102.4 tok/s | 107.3 tok/s | +5.1% |
+| Four clients: the last one gets its first word after | 9.0 s | 1.6 s | |
+| Eight clients, all tokens from the first request to the last token, upstream's settings raised from 4 to 8 sessions | 93.4 tok/s | 135.6 tok/s | +45.1% |
+| Lowest free memory on the first / second Spark, runs with one and four clients | 7.39 / 5.33 GiB | 4.08 / 5.00 GiB | |
+
+tok/s means tokens per second, and a token is a short word or a piece of one. The final build has run once without a comparison and was in
+the same range: 3,789 and 3,661 tok/s for the two prompts. The default preset `turbo` has the large pool without the speed switches: it reads
+and writes about as fast as upstream's settings. Its lowest free memory was below the 3 GiB that we want to keep free, see
+[RESULTS.md](../arcflash/guide/RESULTS.md#memory).
 
 ## What is different
 
@@ -16,9 +36,9 @@ Their documentation is in [README.md](../README.md) and describes the engine, it
 |---|---|---|
 | Shared KV pool | 1,638,400 tokens, a full copy on each rank | 4,194,304 tokens, each rank stores half (`AF_KV_SPLIT=2`) |
 | Sessions | 4 | 8 |
-| Memory for the pool | 13.09 GiB per rank | 16.76 GiB per rank (arithmetic) |
+| Memory for the pool | 13.09 GiB per rank | 16.76 GiB per rank |
 | Fixes | | on by default, each with its own switch |
-| New kernels and schedules | | off by default until they win on hardware, all on in the preset `max` |
+| New kernels and schedules | | off by default, those that stayed after the measurements are on in the preset `max` |
 
 Every change has a switch in [`include/af_knobs.def`](../include/af_knobs.def), and its off value is upstream's behaviour.
 `./start-arcflash.sh --neutral` turns all of them off at once.
@@ -55,7 +75,7 @@ arcflash/swap.sh status       # another model takes turns with this one on the s
 | `agents` | 4,194,304 | many clients that share long prompts: more prefix checkpoints in memory |
 | `quality` | 4,194,304 | refuses every other switch that could change a token |
 | `sprint` | 1,638,400 | no exchange of KV rows between the ranks |
-| `max` | 4,194,304 | **unmeasured**: all recommended speed switches at once |
+| `max` | 4,194,304 | the fastest one: all speed switches that stayed after the measurements. They can change the rounding of an answer |
 | `upstream` | 1,638,400 | upstream's settings, for comparisons |
 
 [PRESETS.md](../arcflash/guide/PRESETS.md) lists every value and how to change one.
@@ -69,7 +89,7 @@ arcflash/swap.sh status       # another model takes turns with this one on the s
 | [FIRST_DAY.md](../arcflash/guide/FIRST_DAY.md) | the order in which to try a new build on hardware |
 | [CLUSTER_DAY.md](../arcflash/guide/CLUSTER_DAY.md) | benchmark day on a pair that serves another model: commands, gates, the way back, reading A/B results |
 | [TROUBLESHOOTING.md](../arcflash/guide/TROUBLESHOOTING.md) | exit codes, common failures, hang capture |
-| [RESULTS.md](../arcflash/guide/RESULTS.md) | what has been measured |
+| [RESULTS.md](../arcflash/guide/RESULTS.md) | what was measured, with the conditions and the open points |
 | [CREDITS.md](../CREDITS.md), [NOTICE](../NOTICE) | who made what |
 
 ## License
