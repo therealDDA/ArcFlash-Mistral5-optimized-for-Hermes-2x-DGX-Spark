@@ -101,6 +101,7 @@
   "AF_PREFILL_YIELD": "A long prompt makes short pauses, so that short requests do not have to wait for it.",
   "AF_PROFILE": "A whole preset instead of one switch.",
   "AF_QP_DSA_BATCH": "Reading with AF_QP_SMQA: scores up to 512 owned rows per index pass instead of 128, cutting three-quarters of the index launches.",
+  "AF_QP_SMQA": "While reading a prompt, each machine runs all 32 attention heads for its own rows and exchanges keys, values and index data with its partner.",
   "AF_QP_SMQA_TURBO": "Reading long prompts with AF_QP_SMQA: translates chosen positions up front, keeps queries in registers with a deeper KV pipeline, and groups rows into L2-sized history segments.",
   "AF_RDMA_CPU_FENCE": "Keeps one processor core free for the network.",
   "AF_RDMA_PRIO": "Reading: what arrives from the other machine is handled first. 1 also changes writing, 2 only long prompts.",
