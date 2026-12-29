@@ -711,8 +711,8 @@ void part_ffn() {
         c.outs = {{"out", out, static_cast<size_t>(T) * D * 2, 'h'}};
         const auto variants = [] {
             auto v = tiles({8, 11, 26, 43});
-            for (int g : {4, 8, 16}) v.push_back(tile(0, g, 2048, AfKnob::AF_FFN_PIPE));
-            v.push_back(tile(43, 8, 2048, AfKnob::AF_FFN_PIPE));
+            for (int g : {16, 24}) v.push_back(tile(0, g, 2048, AfKnob::AF_FFN_PIPE));        // 4 and 8 blocks are too few on a GX10
+            v.push_back(tile(11, 16, 2048, AfKnob::AF_FFN_PIPE));
             return v;
         }();
         c.vars = variants;
@@ -837,12 +837,14 @@ void part_trunk() {
                 launch_fitq_get_pf_a8_ptrs(g_s, D, T - split, aq, asc, asum, big1);
                 const AfTrainPlan plan = af_train_plan_tiles(T, split, big0, tile0, big1, 1024, 4 * PAIR_ROWS, PAIR_ROWS);
                 if (plan.n >= 2) k.vars = {{"AR_TRAIN=4 stripes", {}, [=] { pass(); for (int s = 0; s < plan.n; ++s) window3(w, plan.row_begin(s), plan.row_end[s] - plan.row_begin(s), 1024); }}};
-                for (int mask : {11, 26, 43}) k.vars.push_back(tile(mask));
-                for (int g : {4, 6, 8, 12, 16, 24}) k.vars.push_back(tile(0, g));
-                for (int g : {6, 12}) k.vars.push_back(tile(0, g, 1024));
-                for (int g : {6, 8, 12}) k.vars.push_back(tile(43, g));
-                k.vars.push_back(tile(11, 8));
-                k.vars.push_back(tile(26, 8));
+                // GX10, 16,384 rows: 4 to 8 blocks are too few (the pass becomes the longer part), 24 too many. One tile knob serves all
+                // projections, so the pipeline has to win beside the tile that the FFN pairs want, too
+                for (int mask : {8, 11, 26, 35}) k.vars.push_back(tile(mask));
+                for (int g : {10, 12, 14, 16}) k.vars.push_back(tile(0, g));
+                for (int g : {12, 16}) k.vars.push_back(tile(0, g, 1024));
+                for (int mask : {8, 11, 26}) k.vars.push_back(tile(mask, 12));
+                k.vars.push_back(tile(11, 16));
+                k.vars.push_back(tile(11, 12, 1024));
                 measure("trunk", k);
             }
         }
