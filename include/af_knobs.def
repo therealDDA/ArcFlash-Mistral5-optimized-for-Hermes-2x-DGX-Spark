@@ -121,6 +121,7 @@ AF_KNOB(AF_BALANCED_CHUNKS, RUNTIME, PREFILL_NUM, 0, 0, 0, 1, "idle prefill: equ
 AF_KNOB(AF_TP2_SEQ_TRUNK, BOOT, PREFILL_NUM, 0, 0, 0, 1, "prefill on two ranks: each rank keeps the wide residual, router and down projection of its own rows only (chunks of 2048 rows and more, FITQ2 over RDMA)")
 AF_KNOB(AF_TP2_SEQ_STRIPE_PAIRS, BOOT, SAME_BITS, 4, 4, 1, 64, "with AF_TP2_SEQ_TRUNK: 512-row pairs per stripe, a stripe is what the next mixer projection starts on")
 AF_KNOB(AF_TP2_SEQ_UNIT_STRIPES, BOOT, SAME_BITS, 2, 2, 1, 64, "with AF_TP2_SEQ_TRUNK: stripes per FFN pass and reduce-scatter")
+AF_KNOB(AF_SHARED16_COMBINE, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP2 sequence trunk prefill: keep the rounded shared output in the same block as the routed projection. Units moved ahead by AF_SEQ_FFN_AHEAD run as before")
 AF_KNOB(AF_SEQ_FFN_AHEAD, BOOT, SAME_BITS, 0, 0, 0, 2, "with AF_TP2_SEQ_TRUNK: shared FFN units beyond the first that run before the prefill trunk waits for the expert latents, 0 = one unit")
 // --- e2e ---
 AF_KNOB(AF_TINY_MODEL, BOOT, SAME_BITS, 0, 0, 0, 1, "tests only: accept a checkpoint with Flash dimensions and any number of blocks as a Flash model (tools/tinymodel)")

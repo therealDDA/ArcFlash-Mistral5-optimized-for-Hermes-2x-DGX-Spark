@@ -21,6 +21,7 @@
 //     proj | moe  [expanded_] per stripe: [n_] next projection -> projected_            (GDP on proj, SMQA on moe)
 //     main        [projected_] next mixer
 #include "af_seq_trunk.h"
+#include "af_shared16.cuh"
 #include "nc_kernels.cuh"
 
 #include <algorithm>
@@ -349,12 +350,23 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
                 const int    r0 = sp.unit_base(u), rows = sp.unit_rows(u), s0 = sp.unit_stripe0(u), ns = sp.unit_n_stripes(u);
                 const size_t r = static_cast<size_t>(r0);
                 bf16* y = b_.shared_out + r * d;
+                bool joined = false;
                 for (; next_ffn <= std::max(u, ahead); ++next_ffn) {
                     const size_t f = static_cast<size_t>(sp.unit_base(next_ffn));
                     wait(st.moe, a_[static_cast<size_t>(sp.unit_stripe0(next_ffn) + sp.unit_n_stripes(next_ffn) - 1)]);
+                    // Leave the entire run-ahead group independent of latent_.
+                    // A joined first unit waits after W1 and before the routed RMSNorm.
+                    if (is_moe && next_ffn == u && (ahead == 0 || u > ahead)) {
+                        const int slice = L / SEQ_TRUNK_WORLD;
+                        joined = af_shared16_prefill(aq + f * (d >> 2), asc + f * (d >> 7), asum + f,
+                            w1, w2, y, rows, cfg.clamp_scale, st.moe,
+                            {b_.latent_o + f * size_t(L), blk.moe.routed_norm, eps, blk.moe.routed_up_proj,
+                             up_slice, ch.rank * slice, slice, u == 0 ? latent_ : nullptr});
+                        if (joined) continue;
+                    }
                     launch_fitq_ffn_pair_a8_prefill(aq + f * (d >> 2), asc + f * (d >> 7), asum + f, w1, w2, b_.shared_out + f * d, sp.unit_rows(next_ffn), cfg.clamp_scale, st.moe);
                 }
-                if (is_moe) {
+                if (is_moe && !joined) {
                     if (u == 0) wait(st.moe, latent_);
                     launch_fitq_rmsnorm_linear_kslice_accum(b_.latent_o + r * static_cast<size_t>(L), blk.moe.routed_norm, eps, blk.moe.routed_up_proj, up_slice,
                                                             y, rows, ch.rank * (L / SEQ_TRUNK_WORLD), L / SEQ_TRUNK_WORLD, st.moe, /*accumulate_y=*/true);
