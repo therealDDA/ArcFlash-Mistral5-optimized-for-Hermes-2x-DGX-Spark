@@ -12,6 +12,7 @@ are shown explicitly. All durations include diagnostic overhead.
 """
 import argparse
 from collections import Counter, defaultdict
+from itertools import zip_longest
 import json
 import math
 import re
@@ -81,17 +82,29 @@ def host_record(fields):
 
 def timing(x, fields, shape):
     require(x["graph"] in (6, 7), "graph")
-    x["waves"] = [vector(w, 4, "/") for w in fields["waves"].split(",")]
+    # A copy-only graph starts at the decision node and has no draft timestamps.
+    mask = int(fields.get("draft_mask", (1 << x["b"]) - 1))
+    if "draft_mask" in fields:
+        require(x["graph"] == 7 and 0 <= mask < (1 << x["b"]) - 1, "copy draft mask")
+        if "lanes" in x:
+            require(any(l["kind"] == "c" for l in x["lanes"]), "copy draft without copies")
+            for b, lane in enumerate(x["lanes"]):
+                active = bool(mask & (1 << b))
+                require(lane["kind"] == "z" or active == (lane["kind"] in ("m", "g")), "copy draft lane")
+                require(lane["k"] <= (6 if lane["kind"] == "c" else 4), "copy depth")
+    x["draft_mask"] = mask
+    width0 = bin(mask).count("1")
+    x["waves"] = [] if fields["waves"] == "-" else [vector(w, 4, "/") for w in fields["waves"].split(",")]
     draft, trunk, head, verify, end = vector(fields["ns"], 5)
     require(0 <= draft <= trunk <= head <= verify <= end, "stage order")
     prev = mtp = pca = 0
     for width, start, proj, finish in x["waves"]:
-        require(0 < width <= x["b"] and prev <= start <= proj <= finish <= (draft or trunk), "wave bounds")
+        require(0 < width <= width0 and prev <= start <= proj <= finish <= (draft or trunk), "wave bounds")
         prev = finish
         mtp += proj - start
         pca += finish - proj
-    require(x["waves"][0][0] == x["b"], "missing wave zero")
-    require(x["waves"][0][1] == 0 and len(x["waves"]) <= 5, "first stamp or wave count")
+    require((x["waves"][0][0] if x["waves"] else 0) == width0, "missing wave zero")
+    require(not x["waves"] or (x["waves"][0][1] == 0 and len(x["waves"]) <= 5), "first stamp or wave count")
     x.update(draft_ms=(draft or trunk) / 1e6, split_ms=(trunk - (draft or trunk)) / 1e6,
              trunk_ms=(head - trunk) / 1e6, head_ms=(verify - head) / 1e6, verify_ms=(end - verify) / 1e6,
              mtp_ms=mtp / 1e6, pca_ms=pca / 1e6, decisions_ms=((draft or trunk) - mtp - pca) / 1e6,
@@ -127,7 +140,8 @@ def decode(fields, shape):
     h = [(a, b) for _, a, b in shape if a]
     require(len(x["routes"]) == len(h), "layer count")
     unique, chunks, useful, metadata = vector(fields["bytes"], 4)
-    x["added"] = vector(fields["added"], 6)
+    radix = 7 if "draft_mask" in fields else 5
+    x["added"] = vector(fields["added"], 7 if radix == 7 else 6)
     require(sum(x["added"]) == unique and 0 <= useful <= unique <= chunks and metadata >= 0, "traffic totals")
     if "first" in fields:
         require(2 <= x["b"] <= 4, "unexpected lane union")
@@ -136,11 +150,11 @@ def decode(fields, shape):
         if fields["first"] != "-":
             for entry in fields["first"].split(","):
                 code, amount = vector(entry, 2, "/")
-                require(0 < code < 5 ** x["b"] and amount > 0, "lane union key")
-                sig = tuple(code // (5 ** i) % 5 for i in range(x["b"]))
+                require(0 < code < radix ** x["b"] and amount > 0, "lane union key")
+                sig = tuple(code // (radix ** i) % radix for i in range(x["b"]))
                 require(sig not in x["first"] and all(d <= k for d, k in zip(sig, caps)), "lane union depth")
                 x["first"][sig] = amount
-        for d in range(1, 6):
+        for d in range(1, len(x["added"])):
             require(prefix_bytes(x, [min(k, d) for k in caps]) == sum(x["added"][:d+1]), "lane union sum")
         require(prefix_bytes(x, [l["a"] for l in x["lanes"]]) == useful, "accepted lane union")
     for idx, expected in enumerate((unique, chunks)):
@@ -180,6 +194,7 @@ def decode(fields, shape):
             b, rest = raw.split("/", 1)
             b = int(b)
             require(x["graph"] == 7 and 0 <= b < x["b"] and b not in x["unused"], "unused proposal index")
+            require(x["draft_mask"] & (1 << b), "unused proposal on skipped lane")
             require(x["lanes"][b]["k"] == 0 and x["lanes"][b]["kind"] == "z", "unused proposal lane")
             vals = vector(rest, 4, "/", float)
             require(all(map(math.isfinite, vals)) and 0 < vals[0] <= 1 and 0 <= vals[1] <= 1, "unused proposal stats")
@@ -330,6 +345,7 @@ def join_peer(batches, workers, *, issues=None):
             try:
                 require(not y.get("rejected"), "peer sample rejected: " + y.get("rejected", ""))
                 require(all(x[k] == y[k] for k in ("f", "b", "r", "graph", "split_flags")), "peer shape or path")
+                require(x["draft_mask"] == y["draft_mask"], "peer draft mask")
                 require([w[0] for w in x["waves"]] == [w[0] for w in y["waves"]], "peer wave width")
                 pairs = [h*l*7//8 for _, h, l in other["shape"] if h]
                 y["estimated_streams_mb"] = sum(u*p for (u, _), p in zip(x["routes"], pairs)) / 1e6
@@ -487,8 +503,8 @@ def summary(rows, bw):
             out["peer_timer_gcd_ns"] = math.gcd(*(x["grid_ns"] for x in peer))
             out["duration_delta_0_minus_1"] = {k: robust([x[k] - x["peer"][k] for x in pairs]) for k in GPU_PHASES}
         out["estimated_routed_ms"] = (out["fused_streams_mb"] + out["fused_meta_mb"]) / bw
-        out["fused_added_mb"] = [fmean(xs) / 1e6 for xs in zip(*(x["added"] for x in good))]
-        out["fused_waves"] = dict(Counter("/".join(str(w[0]) for w in x["waves"]) for x in good))
+        out["fused_added_mb"] = [fmean(xs) / 1e6 for xs in zip_longest(*(x["added"] for x in good), fillvalue=0)]
+        out["fused_waves"] = dict(Counter("/".join(str(w[0]) for w in x["waves"]) or "none" for x in good))
         if good[0]["routes"]:
             for i in (0, 1):
                 out[("layer_unique", "layer_chunks")[i]] = [fmean(p[i] for p in pairs) for pairs in zip(*(x["routes"] for x in good))]

@@ -11,6 +11,9 @@
 namespace nc::afcycle {
 
 constexpr int LANES = 8, ROWS = 32, DEPTH = 5, TOP = 10, BLOCKS = 52, EXPERTS = 512;
+// GPU confidence exists for at most five proposals. A copied suffix can
+// still add a sixth row of expert traffic without a sixth GPU wave.
+constexpr int COPY_DEPTH = 6;
 constexpr int CAPACITY = 2048;  // first steps in a busy interval, then count drops
 // Four multi-lane drafts at most. One base-5 digit for each lane in a
 // 2..4 lane graph, 0 absent, 1..4 the first draft that needs this expert.
@@ -69,7 +72,7 @@ struct Lane {
 // Removing one depth can affect later routing, so these are traffic diagnostics.
 struct Counts {
     int unique, chunks, useful;
-    int added[DEPTH + 1];
+    int added[COPY_DEPTH + 1];
 };
 
 struct Step : Timing {
@@ -78,22 +81,24 @@ struct Step : Timing {
     int64_t host_us, post_us, gap_us;
     Lane lane[LANES];
     uint16_t unique[BLOCKS], chunks[BLOCKS];
-    int64_t stream_bytes, chunk_bytes, useful_bytes, meta_bytes, added[DEPTH + 1];
+    int64_t stream_bytes, chunk_bytes, useful_bytes, meta_bytes, added[COPY_DEPTH + 1];
     uint64_t first_bytes[SIGNATURES];
+    int draft_mask = -1; // -1 preserves the regular all-lane wave and v2 spelling
+    std::vector<uint64_t> copy_first; // base 7, allocated only for compact 2..4-lane traces
     uint64_t blocks_ns[2], exposed_ns[2], routed_ns[2], join_tail_ns[2];
     uint64_t unsplit_join_ns[2];
     bool valid, detailed;
 };
 
 bool count(const Layer& layer, const Lane* lanes, int b, int rows, int experts, Counts& result,
-           uint64_t* first_bytes = nullptr, uint64_t pair = 0);
+           uint64_t* first_bytes = nullptr, uint64_t pair = 0, int radix = 5);
 bool summarize(const Frame& src, const Shape& shape, Step& out, bool detail);
 
 class Trace {
 public:
     void setup(int mode, const Shape& shape, Frame* device, Frame* pinned, Timing* worker);
     Step* begin(int b, int graph);
-    Timing* peer_slot(int b, int graph);
+    Timing* peer_slot(int b, int graph, int draft_mask = -1);
     void finish(Step* step, int rows, int emitted, int catchup, int64_t start_us, int64_t sync_us, int64_t end_us);
     void flush(FILE* out);
     bool pending() const { return size_ || dropped_; }
@@ -106,7 +111,7 @@ private:
     Shape shape_{};
     std::vector<Step> steps_;
     Timing* peer_ = nullptr;
-    struct Command { int b, graph; };
+    struct Command { int b, graph, draft_mask; };
     std::vector<Command> commands_;
     int size_ = 0, fused_ = 0;
     uint64_t dropped_ = 0, batch_ = 0;

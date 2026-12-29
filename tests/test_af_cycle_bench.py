@@ -20,7 +20,7 @@ class CycleSamples(unittest.TestCase):
                     save=Mock(), out=".", ensure=Mock(), live=live, opts={"registry": {"AF_CYCLE_TRACE"}},
                     clear=Mock(), sock=None, sampler=obs, pair=NS(guard_lines=lambda: []),
                     warm=lambda cases: 0, prompts={}, decoder=NS(decode=Mock()), say=Mock(), forget=Mock(),
-                    same_hardware=Mock(), split_scores=Mock(), cool=Mock())
+                    same_hardware=Mock(), split_scores=Mock(), odd_copies=Mock(return_value=[]), cool=Mock())
         with patch.object(ab.ec, "health", return_value={"af_digest": "test"}), patch.object(ab, "write_json") as save:
             result = ab.Runner.visit(runner, NS(base_env=group or {}), NS(name="solo", env=arm or {}), "solo", [])
         obs.between.assert_called_once()

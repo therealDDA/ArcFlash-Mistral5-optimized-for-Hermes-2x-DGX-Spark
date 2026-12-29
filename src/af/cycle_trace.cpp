@@ -7,14 +7,16 @@
 namespace nc::afcycle {
 
 bool count(const Layer& layer, const Lane* lanes, int b, int rows, int experts, Counts& result,
-           uint64_t* first_bytes, uint64_t pair) {
+           uint64_t* first_bytes, uint64_t pair, int radix) {
     result = {};
+    if (radix != 5 && radix != 7) return false;
     if (b < 1 || b > LANES || rows < b || rows > ROWS || rows != layer.rows || experts < TOP || experts > EXPERTS) return false;
     int base[LANES], offset = 0;
     for (int i = 0; i < b; ++i) {
         const Lane& l = lanes[i];
-        if (l.proposed < 0 || l.proposed > DEPTH || l.accepted < 0 || l.accepted > l.proposed) return false;
-        if (first_bytes && (b > 4 || l.proposed > 4)) return false;
+        const int depth = (l.kind == 'c' && radix == 7) ? COPY_DEPTH : DEPTH;
+        if (l.proposed < 0 || l.proposed > depth || l.accepted < 0 || l.accepted > l.proposed) return false;
+        if (first_bytes && (b > 4 || l.proposed >= radix)) return false;
         base[i] = offset;
         offset += 1 + l.proposed;
     }
@@ -22,11 +24,11 @@ bool count(const Layer& layer, const Lane* lanes, int b, int rows, int experts, 
     uint8_t hits[EXPERTS] = {}, kept[EXPERTS] = {}, seen[EXPERTS] = {};
     uint16_t first[EXPERTS] = {};
     uint8_t present[EXPERTS] = {};
-    constexpr int factor[] = {1, 5, 25, 125};
+    const int factor[] = {1, radix, radix * radix, radix * radix * radix};
     // W1/W2 use chunks of 8 when R <= 16. Above that the default K128
     // path uses at least 32 rows per expert tile, so each union member fits once.
     const int tile = rows <= 16 ? 8 : 32;
-    for (int d = 0; d <= DEPTH; ++d) {
+    for (int d = 0; d <= COPY_DEPTH; ++d) {
         for (int i = 0; i < b; ++i) {
             if (d > lanes[i].proposed) continue;
             const int r = base[i] + d;
@@ -57,14 +59,16 @@ bool count(const Layer& layer, const Lane* lanes, int b, int rows, int experts, 
     return true;
 }
 
-static bool timing_valid(const Timing& src, const Shape& shape, int b, int rows) {
+static bool timing_valid(const Timing& src, const Shape& shape, int b, int rows, int mask) {
     if (shape.blocks < 1 || shape.blocks > BLOCKS || b < 1 || b > LANES ||
-        rows < b || rows > ROWS || src.wave[0].width != b) return false;
+        rows < b || rows > ROWS || mask < -1 || mask >= (1 << b)) return false;
+    const int first = mask < 0 ? b : __builtin_popcount(static_cast<unsigned>(mask));
+    if (src.wave[0].width != first) return false;
     uint64_t prev = src.wave[0].begin;
     for (int d = 0; d < DEPTH; ++d) {
         const Wave& w = src.wave[d];
         if (w.width == 0) break;
-        if (w.width < 0 || w.width > b || w.begin < prev || w.pca < w.begin || w.end < w.pca) return false;
+        if (w.width < 0 || w.width > first || w.begin < prev || w.pca < w.begin || w.end < w.pca) return false;
         prev = w.end;
     }
     for (int i = 0; i < N_STAGES; ++i) {
@@ -81,7 +85,13 @@ static bool timing_valid(const Timing& src, const Shape& shape, int b, int rows)
 }
 
 bool summarize(const Frame& src, const Shape& shape, Step& out, bool detail) {
-    if (!timing_valid(src, shape, out.b, out.rows)) return false;
+    if (!timing_valid(src, shape, out.b, out.rows, out.draft_mask)) return false;
+    const bool compact = out.draft_mask >= 0;
+    if (compact && out.b <= 4) {
+        int n = 1;
+        for (int b = 0; b < out.b; ++b) n *= 7;
+        out.copy_first.assign(n, 0);
+    }
     static_cast<Timing&>(out) = src;
     for (int i = 0; i < shape.blocks; ++i) {
         const Layer& layer = src.layer[i];
@@ -94,16 +104,16 @@ bool summarize(const Frame& src, const Shape& shape, Step& out, bool detail) {
         if (!h) continue;
         Counts c{};
         if (h < 0 || l <= 0) return false;
-        auto* first = out.b >= 2 && out.b <= 4 ? out.first_bytes : nullptr;
+        auto* first = out.b >= 2 && out.b <= 4 ? (compact ? out.copy_first.data() : out.first_bytes) : nullptr;
         const int64_t pair = int64_t(h) * l * 7 / 8;  // two 3.5-bit matrices, locally sharded H
-        if (!count(layer, out.lane, out.b, out.rows, shape.experts, c, first, pair)) return false;
+        if (!count(layer, out.lane, out.b, out.rows, shape.experts, c, first, pair, compact ? 7 : 5)) return false;
         out.unique[i] = static_cast<uint16_t>(c.unique);
         out.chunks[i] = static_cast<uint16_t>(c.chunks);
         out.stream_bytes += pair * c.unique;
         out.chunk_bytes += pair * c.chunks;
         out.useful_bytes += pair * c.useful;
         out.meta_bytes += int64_t(c.unique) * (4 * (h + l) + (2 * h + l) / 8) + l / 8;
-        for (int d = 0; d <= DEPTH; ++d) out.added[d] += pair * c.added[d];
+        for (int d = 0; d <= COPY_DEPTH; ++d) out.added[d] += pair * c.added[d];
         if (detail) {
             const auto* t = layer.t;
             const uint64_t ready = src.routed[i];
@@ -140,12 +150,12 @@ static int64_t epoch_us() {
     return duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
 }
 
-Timing* Trace::peer_slot(int b, int graph) {
+Timing* Trace::peer_slot(int b, int graph, int draft_mask) {
     if (!peer_) return nullptr;
     if (!fused_) epoch_us_ = epoch_us();
     ++fused_;
     if (size_ == CAPACITY) { ++dropped_; return nullptr; }
-    commands_[size_] = {b, graph};
+    commands_[size_] = {b, graph, draft_mask};
     return peer_ + size_++;
 }
 
@@ -203,11 +213,12 @@ void Trace::flush(FILE* out) {
         }
         used = 0;
     };
-    auto timing = [&](const Timing& s) {
+    auto timing = [&](const Timing& s, int mask) {
+        if (mask >= 0) put(" draft_mask=%d", mask);
         const uint64_t first = s.wave[0].begin;
         put("%s", " ns=");
         for (int k = 0; k < N_STAGES; ++k) put("%s%" PRIu64, k ? "," : "", s.t[k] ? s.t[k] - first : 0);
-        put("%s", " waves=");
+        put("%s", mask == 0 ? " waves=-" : " waves=");
         for (int d = 0; d < DEPTH && s.wave[d].width; ++d) {
             const Wave& w = s.wave[d];
             put("%s%d/%" PRIu64 "/%" PRIu64 "/%" PRIu64, d ? "," : "", w.width, w.begin - first, w.pca - first, w.end - first);
@@ -232,9 +243,9 @@ void Trace::flush(FILE* out) {
             for (int j = 0; j < shape_.blocks; ++j) {
                 if (shape_.hidden[j]) { rows = t.route_rows[j]; break; }
             }
-            const bool valid = timing_valid(t, shape_, cmd.b, rows);
+            const bool valid = timing_valid(t, shape_, cmd.b, rows, cmd.draft_mask);
             put("[af-cycle-peer] id=%" PRIu64 " f=%d b=%d r=%d graph=%d valid=%d", batch_, i + 1, cmd.b, rows, cmd.graph, int(valid));
-            if (valid) timing(t);
+            if (valid) timing(t, cmd.draft_mask);
             newline();
             continue;
         }
@@ -257,15 +268,18 @@ void Trace::flush(FILE* out) {
             put("%s%d/%.5g/%.5g", b ? "," : "", l.tau, l.temperature, l.min_p);
         }
         if (s.valid) {
-            timing(s);
+            timing(s, s.draft_mask);
             put(" bytes=%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 " added=",
                          s.stream_bytes, s.chunk_bytes, s.useful_bytes, s.meta_bytes);
-            for (int d = 0; d <= DEPTH; ++d) put("%s%" PRId64, d ? "," : "", s.added[d]);
+            const int depth = s.draft_mask >= 0 ? COPY_DEPTH : DEPTH;
+            for (int d = 0; d <= depth; ++d) put("%s%" PRId64, d ? "," : "", s.added[d]);
             if (s.b >= 2 && s.b <= 4) {
                 put("%s", " first=");
                 bool sep = false;
-                for (int k = 1; k < SIGNATURES; ++k) if (s.first_bytes[k]) {
-                    put("%s%d/%" PRIu64, sep ? "," : "", k, s.first_bytes[k]);
+                const auto* first = s.draft_mask >= 0 ? s.copy_first.data() : s.first_bytes;
+                const int limit = s.draft_mask >= 0 ? static_cast<int>(s.copy_first.size()) : SIGNATURES;
+                for (int k = 1; k < limit; ++k) if (first[k]) {
+                    put("%s%d/%" PRIu64, sep ? "," : "", k, first[k]);
                     sep = true;
                 }
                 if (!sep) put("%s", "-");
@@ -296,6 +310,7 @@ void Trace::flush(FILE* out) {
                 bool any = false;
                 for (int b = 0; b < s.b; ++b) {
                     const Confidence& q = s.wave[0].lane[b];
+                    if (s.draft_mask >= 0 && !(s.draft_mask & (1 << b))) continue;
                     if (s.lane[b].kind != 'z' || q.pmax <= 0) continue;
                     put("%s%d/%.5g/%.5g/%.5g/%.5g", any ? "," : " unused=", b,
                         q.pmax, q.sampled_q, q.log_q, q.entropy);
