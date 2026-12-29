@@ -57,6 +57,7 @@
   "AF_MOE_M128_MIN_T": "From how many rows on the larger blocks are used.",
   "AF_MOE_M128_W1": "Block size of the first expert step only.",
   "AF_MOE_M128_W2": "Block size of the second expert step only.",
+  "AF_MOE_THIN": "Use smaller expert groups when writing 9 to 64 rows. Mode 1 adapts to each expert and mode 2 uses eight rows.",
   "AF_MOE_W2_NOATOMIC": "Generation: adds each token’s ten expert results in a fixed order.",
   "AF_MTP_CATCHUP_NOBCAST": "Writing: drops two exchanges per step whose data both machines already have.",
   "AF_MULTI_B8_CLIFF_US": "Fine tuning of AF_MULTI_B8_TP2: the extra cost of a big step.",

@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "af_knobs.h"
 #include "af_moe.cuh"
+#include "af_moe_thin.h" // [AF:AF_MOE_THIN] [/AF]
 #include "af_decode_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
 #include "af_decode_split.h" // [AF:AF_FITQ_SK2] [/AF]
 #include "af_optc.cuh" // [AF:AF_OPTC_TILE] [/AF]
@@ -4133,11 +4134,11 @@ __global__ void fitq_unrotate_cols_inplace_bf16_kernel(
 //    - Prefill (T > 16): CHUNK_M = 32 (NM = 4 n8 tiles), 256-thread parallel SMEM scan!
 // ============================================================================
 
-// Single-CTA fused decode grouping kernel (T <= 16, total_slots <= 160, E <= 512):
+// Single-CTA fused decode grouping kernel (T <= 16 by default, <= 64 with AF_MOE_THIN, E <= 512):
 // SMEM histogram + parallel 8-warp prefix sum + chunk emission + scatter + out_accum_f32 zeroing!
 // [AF:AF_MOE_W2_NOATOMIC] One specialization clears the float accumulator,
-// the other records the destination of every input route (NemoChonk-Engine #68).
-template <class Destination> // [/AF]
+// the other records the destination of every input route (NemoChonk-Engine #68). [/AF]
+template <class Destination, int THIN = 0> // [AF:AF_MOE_THIN] [/AF]
 __global__ void fitq_moe_group_decode_fused_kernel(
     const int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_weights,
@@ -4172,6 +4173,18 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     // [/AF]
     __syncthreads();
 
+    // [AF:AF_MOE_THIN] One CTA can cover three rounds of route slots.
+    // Width is a maximum. The last chunk carries its exact member count.
+    static_assert(THIN == 0 || ((THIN == 8 || THIN == 16) && save_slots));
+    constexpr int shift = THIN == 16 ? 4 : 3;
+    constexpr int width = 1 << shift;
+    if constexpr (THIN) {
+        for (int i = tid + 256; i < total_slots; i += 256) {
+            const int e = topk_ids[i];
+            if (e >= 0 && e < num_experts) atomicAdd(&s_cnt[e], 1);
+        }
+    }
+    // [/AF]
     // 2. Histogram topk_ids into SMEM
     if (tid < total_slots) {
         int e = topk_ids[tid];
@@ -4184,8 +4197,10 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     int e0 = (wid << 6) + (lane << 1);
     int c0 = (e0 < num_experts) ? s_cnt[e0] : 0;
     int c1 = (e0 + 1 < num_experts) ? s_cnt[e0 + 1] : 0;
-    int ch0 = (c0 + 7) >> 3;
-    int ch1 = (c1 + 7) >> 3;
+    // [AF:AF_MOE_THIN]
+    int ch0 = (c0 + width - 1) >> shift;
+    int ch1 = (c1 + width - 1) >> shift;
+    // [/AF]
 
     int pair_c = c0 + c1;
     int pair_ch = ch0 + ch1;
@@ -4235,20 +4250,33 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     // 4. Emit chunk metadata in parallel!
     if (ch0 > 0) {
         for (int k = 0; k < ch0; ++k) {
-            int s = k << 3;
-            int cnt = (c0 - s < 8) ? (c0 - s) : 8;
+            int s = k << shift; // [AF:AF_MOE_THIN] [/AF]
+            int cnt = (c0 - s < width) ? (c0 - s) : width; // [AF:AF_MOE_THIN] [/AF]
             chunks[choff0 + k] = FitqChunkMeta{e0, off0 + s, cnt, 0};
         }
     }
     if (ch1 > 0) {
         for (int k = 0; k < ch1; ++k) {
-            int s = k << 3;
-            int cnt = (c1 - s < 8) ? (c1 - s) : 8;
+            int s = k << shift; // [AF:AF_MOE_THIN] [/AF]
+            int cnt = (c1 - s < width) ? (c1 - s) : width; // [AF:AF_MOE_THIN] [/AF]
             chunks[choff1 + k] = FitqChunkMeta{e0 + 1, off1 + s, cnt, 0};
         }
     }
     __syncthreads();
 
+    // [AF:AF_MOE_THIN] Process later rounds before any first-round
+    // early exit. A hole never participates in the inverse permutation.
+    if constexpr (THIN) {
+        for (int i = tid + 256; i < total_slots; i += 256) {
+            const int e = topk_ids[i];
+            if (e < 0 || e >= num_experts) { out_or_slot[i] = -1; continue; }
+            const int dst = atomicAdd(&s_off[e], 1);
+            out_or_slot[i] = dst;
+            gather_tok[dst] = i / top_k;
+            gather_wt[dst] = topk_weights[i];
+        }
+    }
+    // [/AF]
     // 5. Scatter gather_tok & gather_wt using SMEM cursor (s_off)!
     if (tid < total_slots) {
         int e = topk_ids[tid];
@@ -4695,6 +4723,10 @@ __global__ void fitq_moe_w1_a8_imma_kernel(
             const int q_off = (kb << 5) + (kk << 3) + c;
             #pragma unroll
             for (int nm = 0; nm < NM; ++nm) {
+                // [AF:AF_MOE_THIN] cm.count is CTA-uniform. Skip the upper
+                // IMMA tile when the group fits in one eight-row product.
+                if constexpr (NM == 2) if (nm == 1 && cnt <= 8) continue;
+                // [/AF]
                 int tb = tok_b[nm];
                 uint32_t b0 = 0u, b1 = 0u;
                 if (tb >= 0) {
@@ -4708,6 +4740,7 @@ __global__ void fitq_moe_w1_a8_imma_kernel(
 
         #pragma unroll
         for (int nm = 0; nm < NM; ++nm) {
+            if constexpr (NM == 2) if (nm == 1 && cnt <= 8) continue; // [AF:AF_MOE_THIN] [/AF]
             float sc0 = (tok_s0[nm] >= 0) ? x_sc[static_cast<int64_t>(tok_s0[nm]) * n_kb + kb] : 0.0f;
             float sc1 = (tok_s1[nm] >= 0) ? x_sc[static_cast<int64_t>(tok_s1[nm]) * n_kb + kb] : 0.0f;
             acc0[nm] = fmaf(static_cast<float>(d0[nm]), sc0, acc0[nm]);
@@ -4856,6 +4889,10 @@ __global__ void fitq_moe_w2_a8_imma_kernel(
             const int q_off = (kb << 5) + (kk << 3) + c;
             #pragma unroll
             for (int nm = 0; nm < NM; ++nm) {
+                // [AF:AF_MOE_THIN] cm.count is CTA-uniform. Skip the upper
+                // IMMA tile when the group fits in one eight-row product.
+                if constexpr (NM == 2) if (nm == 1 && cnt <= 8) continue;
+                // [/AF]
                 int m_tok = (nm << 3) + g;
                 uint32_t b0 = 0u, b1 = 0u;
                 if (m_tok < cnt) {
@@ -4869,6 +4906,7 @@ __global__ void fitq_moe_w2_a8_imma_kernel(
 
         #pragma unroll
         for (int nm = 0; nm < NM; ++nm) {
+            if constexpr (NM == 2) if (nm == 1 && cnt <= 8) continue; // [AF:AF_MOE_THIN] [/AF]
             int m0 = (nm << 3) + (c << 1);
             int m1 = m0 + 1;
             float sc0 = (m0 < cnt) ? inter_sc[static_cast<int64_t>(start + m0) * n_kb + kb] : 0.0f;
@@ -4904,7 +4942,7 @@ __global__ void fitq_moe_w2_a8_imma_kernel(
         float v0 = z4.x, v1 = z4.y, v2 = z4.z, v3 = z4.w;
         wht128_warp(v0, v1, v2, v3);
         apply_signs4(v0, v1, v2, v3, sw_w2_out, bit0);
-        // [AF:AF_MOE_W2_NOATOMIC] gridDim.y is exactly T * 10 in this specialization.
+        // [AF:AF_MOE_W2_NOATOMIC] With multiple K splits, gridDim.y is T * 10. THIN always has sk_id=0.
         if constexpr (SLOTS) {
             const int slot = start + m;
             const float wt = gather_wt[slot];
@@ -9327,6 +9365,38 @@ void launch_moe_fitq2_latent(
     uint32_t* inter_i8 = reinterpret_cast<uint32_t*>(inter_scratch); // Half the size of BF16 inter_scratch!
     const bool use_chunk32 = (T > 16);
 
+    // [AF:AF_MOE_THIN] No separate sort or host readback. The decode
+    // histogram compacts valid slots into contiguous runs per expert.
+    // T>=9 has no K split. Each route writes one FP32 row, then the
+    // original top-10 order is restored before the ordinary BF16 cast.
+    const int thin = af_moe_thin_width(af(AF_MOE_THIN), AfDecodeDispatch::active(), af_strict(), T,
+                                       experts.num_experts, H, L, FITQ_PREFILL_XROT_ELEMS * sizeof(__nv_bfloat16));
+    if (thin) {
+        static_assert(FITQ_MOE_MAX_CHUNKS >= 64 * TOP_K && FITQ_MOE_MAX_SLOTS >= 64 * TOP_K);
+        static_assert(FITQ_A8_MAX_ELEMS >= 64 * FITQ_MAX_DIM);
+        static_assert(FITQ_MOE_MAX_SLOTS * 32 >= 64 * TOP_K * (FITQ_MAX_DIM >> 7));
+        // Both allocations are private to this stream. Neither is needed
+        // for a prefill while this decode is in flight.
+        int32_t* inverse = reinterpret_cast<int32_t*>(ws.d_chunks128);
+        float* partial = reinterpret_cast<float*>(ws.xrot_bf16);
+        auto launch = [&](auto rows) {
+            constexpr int width = decltype(rows)::value;
+            fitq_moe_group_decode_fused_kernel<int32_t, width><<<1, 256, 0, stream>>>(
+                topk_ids, topk_weights, gather_idx_scratch, gather_wt_scratch,
+                ws.d_chunks, ws.d_num_chunks, inverse, total_slots, TOP_K, experts.num_experts, T * L);
+            const int bound = af_moe_thin_bound(total_slots, experts.num_experts, width);
+            fitq_moe_w1_a8_imma_kernel<width / 8><<<dim3(H >> 7, bound), 256, 0, stream>>>(
+                ws.a8_q, ws.a8_scale, gather_idx_scratch, ws.d_chunks, ws.d_num_chunks,
+                experts.fitq_w1_streams, experts.fitq_w1_srow, experts.fitq_w1_sign_out, experts.fitq_w2_sign_in,
+                inter_i8, ws.d_inter_scale, H, L, clamp_scale);
+            fitq_moe_w2_a8_imma_kernel<width / 8, true><<<dim3(L >> 7, bound), 256, 0, stream>>>(
+                inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks, gather_idx_scratch, gather_wt_scratch,
+                experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out, partial, H, L);
+        };
+        if (thin == 16) launch(std::integral_constant<int, 16>{});
+        else launch(std::integral_constant<int, 8>{});
+        af_moe_w2_reduce(partial, inverse, out_accum_f32, T, L, 1, stream);
+    } else // [/AF]
     if (!use_chunk32) {
         // [AF:AF_MOE_W2_NOATOMIC] d_exp_cursor (512 entries) and xrot_bf16 are otherwise
         // idle in this stream's decode MoE. Neither is a shared arena allocation.

@@ -84,6 +84,7 @@ AF_KNOB(AF_MOE_CENSUS, BOOT, SAME_BITS, 0, 0, 0, 1, "test only, synchronize to c
 // --- decode projection splits ---
 AF_KNOB(AF_FITQ_SK2, GRAPH, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2 decode graphs above 8 rows: split K twice for 17 to 32 N128 tiles when the original split is three")
 // --- decode routed experts ---
+AF_KNOB(AF_MOE_THIN, GRAPH, DECODE_NUM, 0, 0, 0, 2, "TP2 FITQ2 decode with 9 to 64 rows and ordered W2 sum, 1 for 8 or 16 rows per expert, 2 for 8 only. Strict sums retains its own path")
 AF_KNOB(AF_MOE_W2_NOATOMIC, BOOT, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2 decode graphs through 16 rows: write routed W2 partials and reduce in top-10 order. AF_STRICT_SUMS takes precedence")
 // --- moe ---
 AF_KNOB(AF_MOE_M128, RUNTIME, SAME_BITS, 0, 0, 0, 2, "routed expert tiles: 0 upstream M64 kernels, 1 128 rows x N128 (4 warps, 2 CTAs per SM), 2 128 rows x N256 (8 warps, 1 CTA per SM)")
