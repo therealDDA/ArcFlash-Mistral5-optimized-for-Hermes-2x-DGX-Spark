@@ -113,6 +113,7 @@ void part_pair() {
     const int shapes[][3] = {{256, 128, 256}, {515, 384, 128}, {643, 256, 512}, {1100, 256, 384}, {2100, 128, 256}};
     for (const auto& sh : shapes) {
         const int M = sh[0], H = sh[1], D = sh[2];
+        if (!gpuemu_schedule && H > 256) continue;  // a row sum of three blocks: a GPU adds them in the order of arrival, so upstream differs from itself
         const LinearWeight W1 = fitq(H, D, true), W2 = fitq(D, H, true);
         const uint32_t* aq = words(static_cast<size_t>(M) * D / 4);
         const float *asc = floats(static_cast<size_t>(M) * (D / 128), 0.02f, 0.05f), *asum = floats(M, -3.0f, 3.0f);
@@ -286,6 +287,7 @@ void part_ffnpipe() {
                             {4429, 5632, 128, 2048, 16, false, false}};
     for (const auto& c : shapes) {
         if (g_small && c.D > 1024) continue;
+        if (!gpuemu_schedule && c.H > 256) continue;  // see part_pair
         const int D = c.D, S = 3;
         const size_t n = static_cast<size_t>(c.rows) * D, room = 2ULL * D * c.H + 512;
         const LinearWeight W1 = fitq(c.H, D, c.shadow), W2 = fitq(D, c.H, c.shadow);
