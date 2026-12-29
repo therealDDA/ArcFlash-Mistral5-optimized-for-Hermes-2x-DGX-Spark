@@ -65,7 +65,7 @@ bool NemoChonkEngine::seq_attach() {
     b.gdp_qkv_gate       = scratch_.gdp_qkv_gate;
     b.gdp_dec_beta       = scratch_.gdp_dec_beta;
     b.gdp_norm_out       = scratch_.gdp_norm_out;
-    b.gdp_norm_out_bytes = B * static_cast<size_t>(cfg.local_gdp_out_dim(tp)) * sizeof(__nv_bfloat16);
+    b.gdp_norm_out_bytes = af_sa_on_ ? af_sa_.bytes(AfBuf::gdp_norm_out) : B * static_cast<size_t>(cfg.local_gdp_out_dim(tp)) * sizeof(__nv_bfloat16);
     b.smqa_qkv           = scratch_.smqa_qkv;
     b.idx_kw_raw         = scratch_.idx_kw_raw;
     b.router_logits      = scratch_.moe_router_logits;
@@ -75,7 +75,7 @@ bool NemoChonkEngine::seq_attach() {
     b.latent_o           = scratch_.moe_latent_o;
     b.latent_n           = scratch_.moe_latent_n;
     b.moe_inter          = scratch_.moe_inter;
-    b.moe_inter_bytes    = B * static_cast<size_t>(cfg.moe_top_k) * static_cast<size_t>(cfg.local_moe_expert_hidden(tp));
+    b.moe_inter_bytes    = af_sa_on_ ? af_sa_.bytes(AfBuf::moe_inter) : B * static_cast<size_t>(cfg.moe_top_k) * static_cast<size_t>(cfg.local_moe_expert_hidden(tp));
     b.moe_accum_f32      = scratch_.moe_accum_f32;
     b.moe_x_grouped      = scratch_.moe_x_grouped;
     b.moe_o_grouped      = scratch_.moe_o_grouped;

@@ -348,8 +348,20 @@ int main(int argc, char** argv) {
         CHECK(a.follows(AfPhase::MGN, AfPhase::W1) && !a.follows(AfPhase::MGN, AfPhase::W2) && a.follows(AfPhase::W3L, AfPhase::IDLE));
     }
     CHECK(af_arena_features(1, 0, false, false, false, false) == AF_AR_BASE);
-    CHECK(af_arena_features(1, 2, true, true, true, true) == AF_AR_ALL);
+    CHECK(af_arena_features(1, 2, true, true, true, true) == (AF_AR_ALL & ~AF_AR_SLIM));
+    CHECK(af_arena_features(1, 2, true, true, true, true, true) == AF_AR_ALL);
     CHECK(af_arena_features(2, 0, false, false, false, false) == (AF_AR_EARLY | AF_AR_PAUSE));
+
+    // AF_ARENA_QB_SLIM: caps moe_inter and gdp_norm_out at 4096 rows, seq moe_latent_n at B/2, and drops unused FFN/accum in Q* phases.
+    for (int B : {24576, 26624, 32768}) {
+        AfScratchArena base, slim;
+        CHECK(fill(base, B, AF_AR_SEQ, 0, nullptr, err) && base.plan(err));
+        CHECK(fill(slim, B, AF_AR_SEQ | AF_AR_SLIM, 0, nullptr, err) && slim.plan(err));
+        CHECK(slim.bytes(AfBuf::moe_inter) == 4096ULL * 35840);
+        CHECK(slim.bytes(AfBuf::gdp_norm_out) == 4096ULL * 2560);
+        CHECK(slim.bytes(AfBuf::moe_latent_n) == static_cast<uint64_t>(B / 2) * 3072);
+        CHECK(base.total() > slim.total() + (B == 32768 ? (1100ULL << 20) : (800ULL << 20)));
+    }
 
     // Every block pattern the sequence trunk accepts walks through its phases, with and without a history that is gathered early.
     for (uint32_t feat : {uint32_t(AF_AR_SEQ), AF_AR_SEQ | AF_AR_KVS, uint32_t(AF_AR_ALL)}) {

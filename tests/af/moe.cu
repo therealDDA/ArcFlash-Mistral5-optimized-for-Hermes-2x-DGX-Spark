@@ -775,6 +775,59 @@ void suite_pfturbo() {
     }
 }
 
+void suite_wave() {
+    Rng r(43);
+    auto pt = [](const std::string& name, int m128, int bits, int w1 = -1, int w2 = -1) {
+        Knobs k = knobs(name, m128, w1, w2);
+        k.pfturbo = bits;
+        return k;
+    };
+    const std::vector<Knobs> ks = {
+        pt("wave m64", 0, 0),
+        pt("wave m128 4w2t", 1, 0),
+        pt("wave m128 8w2t", 2, 0),
+        pt("wave m128 turbo=1", 1, 1),
+        pt("wave m128 turbo=2", 1, 2),
+        pt("wave m128 turbo=3", 1, 3),
+        pt("wave m128 turbo=15", 1, 15),
+    };
+    // T=4129 (> 4096 slim threshold, odd tail) with skewed + empty + multi-chunk experts; H=256, L=256 so full slim path runs multiple waves!
+    {
+        const int E = 48;
+        std::vector<int> counts(E, 0);
+        for (int e = 0; e < E; ++e) counts[e] = (e % 7 == 0) ? 0 : (e % 5 == 0) ? (129 + e * 7) : (64 + (e * 53) % 900);
+        int T = 4129;
+        int sum = std::accumulate(counts.begin(), counts.end(), 0);
+        counts.back() += std::max(0, T * 10 - sum);
+        if (sum > T * 10) {
+            T = (sum + 9) / 10;
+            if (T <= 4096) T = 4129;
+            counts.back() += T * 10 - sum;
+        }
+        std::vector<int32_t> ids;
+        for (int e = 0; e < E; ++e) ids.insert(ids.end(), counts[e], e);
+        std::shuffle(ids.begin(), ids.end(), r.g);
+        Experts e(r, E, 256, 256);
+        Moe m(r, ids, T, 256, 256, true);
+        m.stream = shared_stream();
+        set_fitq_moe_inter_slim(false);
+        const Result ref = m.run(e, kOff, 16.0f, false);
+        set_fitq_moe_inter_slim(true);
+        const size_t cap_inter = 40960ULL * 256;
+        for (size_t i = 0; i < ks.size(); ++i) {
+            const Result got = m.run(e, ks[i], 16.0f, (i & 1) != 0);
+            std::string detail;
+            const bool eq = same(ref, got, /*chained=*/true, detail);
+            // Canary: bytes beyond 40,960 slots in moe_inter must stay 0x5A!
+            const auto tail = host(reinterpret_cast<uint8_t*>(m.inter) + cap_inter, static_cast<size_t>(m.S) * 256 - cap_inter);
+            const size_t dirt = static_cast<size_t>(std::count_if(tail.begin(), tail.end(), [](uint8_t v) { return v != 0x5A; }));
+            check(ks[i].name + " T=" + std::to_string(T), eq && dirt == 0, detail + " tail_dirt=" + std::to_string(dirt));
+        }
+        set_fitq_moe_inter_slim(false);
+        set_knobs(kOff);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -782,7 +835,7 @@ int main(int argc, char** argv) {
     const Suite suites[] = {{"tiles", suite_tiles, true}, {"full", suite_full, true}, {"lowt", suite_lowt, true}, {"nan", suite_nan, true},
                             {"range", suite_range, true}, {"lmhead", suite_lmhead, true}, {"chase", suite_chase, true},
                             {"chasefull", suite_chasefull, true}, {"graph", suite_graph, true}, {"mix", suite_mix, true}, {"streams", suite_streams, true},
-                            {"fuzz", suite_fuzz, true}, {"pfturbo", suite_pfturbo, true}, {"skew", suite_skew, false}, {"big", suite_big, false}, {"deadlock", suite_deadlock, false}};
+                            {"fuzz", suite_fuzz, true}, {"pfturbo", suite_pfturbo, true}, {"wave", suite_wave, false}, {"skew", suite_skew, false}, {"big", suite_big, false}, {"deadlock", suite_deadlock, false}};
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -791,7 +844,7 @@ int main(int argc, char** argv) {
         if (std::none_of(std::begin(suites), std::end(suites), [&](const Suite& s) { return a == s.name; })) { std::printf("unknown suite %s\n", a.c_str()); return 2; }
         names.push_back(a);
     }
-    if (std::count(names.begin(), names.end(), "big")) set_fitq_ws_max_rows(32768);
+    if (std::count(names.begin(), names.end(), "big") || std::count(names.begin(), names.end(), "wave")) set_fitq_ws_max_rows(32768);
     if (std::count(names.begin(), names.end(), "skew")) set_fitq_ws_max_rows(g_rows);
     set_fitq_moe_m64(true);
     set_fitq_moe_og10(true);

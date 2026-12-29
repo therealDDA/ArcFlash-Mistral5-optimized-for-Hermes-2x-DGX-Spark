@@ -151,6 +151,8 @@ def test_refusals():
         "AF_QP_SMQA=2": "AF_QP_SMQA must be 0 or 1",
         "AF_OWNER_FFN=1": "needs AF_TP2_SEQ_TRUNK=1",
         "AF_OWNER_FFN=2": "AF_OWNER_FFN must be 0 or 1",
+        "AF_ARENA_QB_SLIM=1": "needs AF_SCRATCH_ARENA=1",
+        "AF_ARENA_QB_SLIM=2": "AF_ARENA_QB_SLIM must be 0 or 1",
         "AF_SLOTS=33": "AF_SLOTS",
         "AF_VISION_ARENA_ALIAS=1": "needs AF_SCRATCH_ARENA",
         "AF_VISION_RESIDENCY=disk": "resident, cached or stream",
@@ -292,7 +294,7 @@ def test_same_layouts_as_the_engine():
         subprocess.run([cxx, "-std=c++17", "-O2", "-I" + os.path.join(ROOT, "include"), os.path.join(ROOT, "src/af/af_scratch_arena.cpp"),
                         os.path.join(ROOT, "tests/test_af_scratch_arena.cpp"), "-o", exe], check=True)
         lines = subprocess.run([exe, "--dump"], capture_output=True, text=True, check=True).stdout.splitlines()
-    assert len(lines) == 384
+    assert len(lines) == 768
     step = 1 if os.environ.get("AF_TEST_FULL") else 19
     ext = {"idx_scores": 32 * 1048576 * 4, "kvs_hist": mp.hist_bytes(1048576), "vision_work": 931649000}
     for line in lines[::step]:
@@ -314,7 +316,7 @@ def test_same_plan_as_the_engine():
         print("no C++ compiler, plan comparison skipped")
         return
     names = dict(AF_CHUNK="chunk", AF_SLOTS="slots", AF_CTX="ctx", AF_PREFIX_ENTRIES="prefix", AF_MTP="mtp", AF_MTP_MXFP4="mtp_mxfp4", AF_KV_SPLIT="split", PLAN_PCA="pca",
-                 AF_SCRATCH_ARENA="arena", AF_SCRATCH_CANARY="canary", AF_MOE_EARLY="early", AF_TP2_SEQ_TRUNK="seq", AF_QP_SMQA="qp", AF_OWNER_FFN="owner", AF_PREFILL_YIELD="yield",
+                 AF_SCRATCH_ARENA="arena", AF_ARENA_QB_SLIM="arena_slim", AF_SCRATCH_CANARY="canary", AF_MOE_EARLY="early", AF_TP2_SEQ_TRUNK="seq", AF_QP_SMQA="qp", AF_OWNER_FFN="owner", AF_PREFILL_YIELD="yield",
                  AF_FITQ_WS_LAZY="lazy", PLAN_VISION="vision", NC_FITQ2_TP2_VISION_RANK1="vision_rank", AF_VISION_COMPACT="compact",
                  AF_VISION_ARENA_ALIAS="alias", AF_MEM_DEBT_MIB="debt", AF_PF_CURSOR_TP2="cursor", PLAN_FFN_FULL="ffn_full",
                  AF_WIN3_PIPE="win3", AF_KV_ATTIC="attic", AF_KV_SPLIT_UNION_TOKENS="union_tokens")
@@ -329,6 +331,9 @@ def test_same_plan_as_the_engine():
              big + ["AF_MTP_MXFP4=1"], ["AF_MTP_MXFP4=1", "AF_MTP=0"],
              big + ["AF_TP2_SEQ_TRUNK=1", "AF_QP_SMQA=1", "AF_CHUNK=32768"],
              big + ["AF_TP2_SEQ_TRUNK=1", "AF_OWNER_FFN=1"], big + ["AF_TP2_SEQ_TRUNK=1", "AF_QP_SMQA=1", "AF_OWNER_FFN=1", "AF_KV_ATTIC=1", "AF_CHUNK=32768"],
+             big + ["AF_TP2_SEQ_TRUNK=1", "AF_ARENA_QB_SLIM=1", "AF_CHUNK=32768"],
+             big + ["AF_TP2_SEQ_TRUNK=1", "AF_ARENA_QB_SLIM=1", "AF_OWNER_FFN=1", "AF_KV_ATTIC=1", "AF_CHUNK=32768"],
+             big + ["AF_TP2_SEQ_TRUNK=1", "AF_ARENA_QB_SLIM=1", "AF_SCRATCH_ARENA=2", "AF_SCRATCH_CANARY=1", "AF_CHUNK=24576"],
              big + ["AF_PF_CURSOR_TP2=1", "NC_PREFILL_P2B_PIPE=0"], big + ["NC_FITQ2_MOE_K128=0", "AF_FFN_ROWS_FIX=0"],
              big + ["AF_SESSION_DISK=1"], ["AF_SESSION_DISK=1", "AF_SESSION_STAGING_MIB=75"], ["AF_SESSION_STAGING_MIB=256"],
              ["AF_WIN3_PIPE=12"], big + ["AF_WIN3_PIPE=16", "AF_TP2_SEQ_TRUNK=1", "AF_MEM_DEBT_MIB=300"]]
@@ -357,6 +362,25 @@ def test_same_plan_as_the_engine():
                 out = subprocess.run([exe, "--weights", f"rank={r}"] + args, input=tensors, capture_output=True, text=True, check=True).stdout.split()
                 assert out[0] == "weights" and abs(int(out[1]) - early["weights"]) < 32 * MiB, (case, r, int(out[1]) - early["weights"])
                 assert abs(int(out[3]) - early.get("vision", 0)) < MiB, (case, r)
+
+
+def test_arena_qb_slim():
+    for chunk, min_save in ((24576, 870), (26624, 890), (32768, 1200)):
+        base = plan(*BIG, *MEM, *STREAM, "AF_TP2_SEQ_TRUNK=1", f"AF_CHUNK={chunk}")
+        slim = plan(*BIG, *MEM, *STREAM, "AF_TP2_SEQ_TRUNK=1", "AF_ARENA_QB_SLIM=1", f"AF_CHUNK={chunk}")
+        assert slim["fits"]
+        for r in (0, 1):
+            save_scratch = base["ranks"][r]["items"]["scratch"] - slim["ranks"][r]["items"]["scratch"]
+            save_ws = base["ranks"][r]["items"]["fitq_ws"] - slim["ranks"][r]["items"]["fitq_ws"]
+            assert save_scratch + save_ws >= min_save * MiB, (chunk, r, save_scratch / MiB, save_ws / MiB)
+    # With AF_KV_ATTIC=1 (kvs_hist outside arena), 26624 packs right near its floor (958 MiB saved).
+    base_a = plan(*BIG, *MEM, *STREAM, "AF_TP2_SEQ_TRUNK=1", "AF_KV_ATTIC=1", "AF_CHUNK=26624")
+    slim_a = plan(*BIG, *MEM, *STREAM, "AF_TP2_SEQ_TRUNK=1", "AF_KV_ATTIC=1", "AF_ARENA_QB_SLIM=1", "AF_CHUNK=26624")
+    assert slim_a["fits"]
+    for r in (0, 1):
+        save = (base_a["ranks"][r]["items"]["scratch"] - slim_a["ranks"][r]["items"]["scratch"]) + (
+            base_a["ranks"][r]["items"]["fitq_ws"] - slim_a["ranks"][r]["items"]["fitq_ws"])
+        assert save >= 950 * MiB, (r, save / MiB)
 
 
 if __name__ == "__main__":

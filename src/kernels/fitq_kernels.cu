@@ -410,6 +410,7 @@ constexpr int FITQ_MOE_MAX_CHUNKS     = 8192;
 constexpr int FITQ_MOE_MAX_SLOTS      = 4096 * 10; // 40,960 slots
 
 int  g_fitq_ws_max_rows      = 4096;  // Round 16: raised by set_fitq_ws_max_rows() before first use when MAX_BATCH > 4096
+bool g_fitq_moe_inter_slim   = false; // [AF:AF_ARENA_QB_SLIM] cap d_inter_scale and wave W1->W2 at FITQ_MOE_MAX_SLOTS (40,960)
 bool g_fitq_moe_m64          = false; // Round 16: 64-row / two-CTA-per-SM MoE prefill kernels (TP=4)
 int  g_fitq_moe_m64_l2_mode  = 0;     // Round 17: 0=always evict_first, 1=hybrid(W1 last / W2 multi), 2=both last, 3=both multi
 bool g_fitq_moe_og10         = false; // Round 24 Bet 3: planar pre-WHT 10-bit o_grouped (1984 B/slot @ L=1536)
@@ -452,7 +453,8 @@ void ensure_fitq_workspaces_locked() {
         NC_CUDA_CHECK(cudaMalloc(&w.d_chunks,      FITQ_MOE_MAX_CHUNKS * sizeof(FitqChunkMeta)));
         NC_CUDA_CHECK(cudaMalloc(&w.d_num_chunks128, sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMalloc(&w.d_chunks128,   FITQ_MOE_MAX_CHUNKS * sizeof(FitqChunkMeta)));
-        NC_CUDA_CHECK(cudaMalloc(&w.d_inter_scale, row_scale * static_cast<size_t>(FITQ_MOE_MAX_SLOTS) * 32 * sizeof(float)));
+        const size_t inter_scale = g_fitq_moe_inter_slim ? 1ULL : row_scale;
+        NC_CUDA_CHECK(cudaMalloc(&w.d_inter_scale, inter_scale * static_cast<size_t>(FITQ_MOE_MAX_SLOTS) * 32 * sizeof(float)));
         NC_CUDA_CHECK(cudaMalloc(&w.d_sk_arrive,   512 * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMemset(w.d_sk_arrive, 0, 512 * sizeof(int32_t)));
         initialized = true; // [AF:AF_FITQ_INIT_SYNC] [/AF]
@@ -9430,6 +9432,8 @@ void set_fitq_moe_m64_l2_mode(int mode) { g_fitq_moe_m64_l2_mode = mode; }
 void set_fitq_moe_og10(bool enable) { g_fitq_moe_og10 = enable; }
 
 void set_fitq_ws_max_rows(int max_rows) { g_fitq_ws_max_rows = std::max(4096, max_rows); }
+void set_fitq_moe_inter_slim(bool enable) { g_fitq_moe_inter_slim = enable; }
+bool fitq_moe_inter_slim() { return g_fitq_moe_inter_slim; }
 
 void set_fitq_optc_256x128_override(int mode) { g_fitq_optc_256x128_ovr = mode; }
 void set_fitq_optc_256x128_tail_override(int mode) { g_fitq_optc_256x128_tail_ovr = mode; }
@@ -9709,8 +9713,15 @@ void launch_moe_fitq2_latent(
             // d_chunks serves T <= 16 only, so it is free here
             const AfMoeChase af_chase = af_moe_chase_plan(af128, total_slots, max_c128, ws.d_chunks, FITQ_MOE_MAX_CHUNKS * sizeof(FitqChunkMeta));
             const bool af_epi = m64 && !af128 && use_m64_w1_ldsm && af(AF_MOE_EPI_FAST) != 0;
+            const bool af_inter_wave = g_fitq_moe_inter_slim && total_slots > FITQ_MOE_MAX_SLOTS && !af_chase &&
+                                       m64 && use_og && g_fitq_moe_og10 && ((L & 127) == 0);
+            if (g_fitq_moe_inter_slim && total_slots > FITQ_MOE_MAX_SLOTS && !af_chase && !af_inter_wave) {
+                throw std::runtime_error("AF_ARENA_QB_SLIM requires M64+OG10 prefill MoE");
+            }
             af_moe_note_path(T, af128, af_chase, af_epi, m64 && use_og && g_fitq_moe_og10);
-            if (af_chase) {
+            if (af_inter_wave) {
+                af_launch_moe_inter_wave(af_args, af128, pf_turbo, FITQ_MOE_MAX_SLOTS, stream); // W1 and W2 in waves
+            } else if (af_chase) {
                 af_launch_moe_chase(af_args, af_chase, stream); // W1 and W2
             } else if (af128) {
                 if (af128.w1 == 1 && (pf_turbo & 3) != 0) af_launch_moe_w1_m128_turbo(af_args, pf_turbo, stream); // [AF:AF_MOE_PF_TURBO]
@@ -9763,7 +9774,9 @@ void launch_moe_fitq2_latent(
             if (use_og) {
                 if (m64 && g_fitq_moe_og10 && ((L & 127) == 0)) {
                     uint8_t* og10_buf = reinterpret_cast<uint8_t*>(o_grouped_scratch);
-                    if (af128) { // [AF:AF_MOE_M128] [AF:AF_MOE_CHASE]
+                    if (af_inter_wave) {
+                        // [AF:AF_ARENA_QB_SLIM] W2 already ran per chunk wave above
+                    } else if (af128) { // [AF:AF_MOE_M128] [AF:AF_MOE_CHASE]
                         if (!af_chase) {
                             if (af128.w2 == 1 && (pf_turbo & 3) != 0) af_launch_moe_w2_og10_m128_turbo(af_args, pf_turbo, stream); // [AF:AF_MOE_PF_TURBO]
                             else af_launch_moe_w2_og10_m128(af_args, af128.w2, stream); // [/AF]

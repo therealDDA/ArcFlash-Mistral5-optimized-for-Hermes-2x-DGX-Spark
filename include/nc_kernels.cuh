@@ -766,6 +766,8 @@ void set_fitq_moe_m64(bool enable);
 void set_fitq_moe_m64_l2_mode(int mode);
 void set_fitq_moe_og10(bool enable); // Round 24 Bet 3: planar pre-WHT 10-bit o_grouped (FITQ2 TP=4)
 void set_fitq_ws_max_rows(int max_rows); // call before the first FITQ2 launch
+void set_fitq_moe_inter_slim(bool enable); // [AF:AF_ARENA_QB_SLIM] cap d_inter_scale & wave W1->W2 at 4096 rows
+bool fitq_moe_inter_slim();
 void set_fitq_optc_256x128_override(int mode); // -1=auto/env, 0=force 128x128, 1=force 256x128
 void set_fitq_optc_256x128_tail_override(int mode); // -1=auto/env, 0=legacy, 1=width_m=5 + dead-mp skip
 void set_fitq_moe_m64_ldsm_override(int w1_mode, int w2_mode); // Round 26 Bet 1: -1=auto/env, 0=legacy, 1=1x8 3-stage LDSM

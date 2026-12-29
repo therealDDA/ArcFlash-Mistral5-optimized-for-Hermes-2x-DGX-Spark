@@ -61,10 +61,11 @@ uint64_t scratch_separate(const AfMemSetup& s) {
 
 std::function<bool(const ModelConfig&, const std::vector<AfTensorSize>&)> g_af_admit;
 
-uint64_t af_fitq_workspace_bytes(int max_batch) {
+uint64_t af_fitq_workspace_bytes(int max_batch, bool inter_slim) {
     const uint64_t r = static_cast<uint64_t>((std::max(4096, max_batch) + 4095) / 4096);
+    const uint64_t r_inter = inter_slim ? 1ULL : r;
     return r * 4096 * 2048 + r * 4096 * 2048 / 128 * 4 + r * 4096 * 4 + 16 * 5632 * 4 + 64 + 2 * 512 * 22528 * 2 + 512 * 4 * 3 + 513 * 4 + 8 +
-           2 * 8192 * 16 + r * 40960 * 32 * 4;
+           2 * 8192 * 16 + r_inter * 40960 * 32 * 4;
 }
 
 uint64_t af_fq3p5_bytes(int n, int k) {
@@ -110,6 +111,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     const bool slow = !af_slow_prefill_switch().empty();                                                 // then the engine runs without the arena
     s.ffn_full      = slow && af(AF_FFN_ROWS_FIX) != 0;
     s.arena         = slow ? 0 : static_cast<int>(af(AF_SCRATCH_ARENA));
+    s.arena_slim    = s.arena != 0 && af(AF_ARENA_QB_SLIM) != 0;
     s.canary        = s.arena != 0 && af(AF_SCRATCH_CANARY) != 0;
     s.moe_early     = af_opt("AF_MOE_EARLY", 0) != 0;
     s.seq_trunk     = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
@@ -125,7 +127,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     const std::string& residency = af_str(AF_VISION_RESIDENCY);  // the loader keeps the tower in memory for any other word
     s.vis_streamed  = (residency == "cached" || residency == "stream") && af(AF_VISION_STATUS) != 0;
     s.debt_mib      = af(AF_MEM_DEBT_MIB);
-    if (!af_arena_rows_ok(s.max_batch)) { s.arena = 0; s.canary = false; }
+    if (!af_arena_rows_ok(s.max_batch)) { s.arena = 0; s.arena_slim = false; s.canary = false; }
     if (s.arena == 0 || s.vision_rank != 1) s.vis_alias = false;
     s.session_mib   = af(AF_SESSION_DISK) != 0 ? af(AF_SESSION_STAGING_MIB) : 0;
     return s;
@@ -165,7 +167,7 @@ AfMemItems af_mem_early(const AfMemSetup& s, std::string& err) {
     } else {
         AfScratchArena a;
         const uint64_t B = static_cast<uint64_t>(s.max_batch);
-        a.configure(s.max_batch, af_arena_features(s.arena, s.kv_attic ? 0 : s.kv_split, s.moe_early, s.seq_trunk, s.prefill_yield, s.vis_alias && s.vision_here()),
+        a.configure(s.max_batch, af_arena_features(s.arena, s.kv_attic ? 0 : s.kv_split, s.moe_early, s.seq_trunk, s.prefill_yield, s.vis_alias && s.vision_here(), s.arena_slim),
                     s.canary ? AF_ARENA_GUARD : 0);
         for (int i = 0; i < AF_BUF_COUNT; ++i) {
             const AfArenaBufDef& d = af_arena_buf(i);
@@ -186,7 +188,7 @@ AfMemItems af_mem_early(const AfMemSetup& s, std::string& err) {
     }
     it.emplace_back("scratch", scratch);
     it.emplace_back("rdma", 48 * MiB);
-    it.emplace_back("fitq_ws", (s.ws_lazy ? 2 : 4) * af_fitq_workspace_bytes(s.max_batch));
+    it.emplace_back("fitq_ws", (s.ws_lazy ? 2 : 4) * af_fitq_workspace_bytes(s.max_batch, s.arena != 0 && s.arena_slim));
     it.emplace_back("dsa", 70 * MiB);
     it.emplace_back("wy", static_cast<uint64_t>(16.3 * 1048576.0));
     return it;

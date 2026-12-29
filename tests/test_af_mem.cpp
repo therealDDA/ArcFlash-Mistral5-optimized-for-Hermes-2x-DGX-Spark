@@ -53,6 +53,7 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.union_tokens = get("union_tokens", 0);
     s.pca = get("pca", 1) != 0;
     s.arena = static_cast<int>(get("arena", 0));
+    s.arena_slim = get("arena_slim", 0) != 0;
     s.canary = get("canary", 0) != 0;
     s.moe_early = get("early", 0) != 0;
     s.seq_trunk = get("seq", 0) != 0;
@@ -151,6 +152,14 @@ static void test_plan() {
     s.arena = 1;
     const AfMemItems arena = af_mem_early(s, err);
     CHECK(err.empty() && item(arena, "kv_split_aux") == 0 && item(arena, "scratch") < item(half, "scratch"));
+    s.max_batch = 32768; s.seq_trunk = true; s.ws_lazy = true;
+    const AfMemItems full32 = af_mem_early(s, err);
+    CHECK(err.empty());
+    s.arena_slim = true;
+    const AfMemItems slim32 = af_mem_early(s, err);
+    CHECK(err.empty() && item(full32, "scratch") > item(slim32, "scratch") + (1100ULL << 20));
+    CHECK(item(full32, "fitq_ws") - item(slim32, "fitq_ws") == (70ULL << 20));
+    s.arena_slim = false; s.seq_trunk = false; s.ws_lazy = false; s.max_batch = 16384;
     s.rank = 1; s.vis_alias = true; s.vis_compact = true; s.vis_streamed = true;
     CHECK(item(af_mem_late(s), "vision_arena") == 0 && item(af_mem_late(s), "vision_stream") == (32ULL << 20) && item(af_mem_late(s), "http") == 0);
     CHECK(item(af_mem_early(s, err), "scratch") >= item(arena, "scratch") && err.empty());

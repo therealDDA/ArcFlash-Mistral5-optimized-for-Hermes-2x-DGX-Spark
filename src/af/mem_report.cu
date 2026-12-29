@@ -175,7 +175,7 @@ void NemoChonkEngine::af_mem_report(const char* when) {
         add(it, "prefix", global_prefixes_.size() * (layers * st.conv_layer_elems() * 2 + layers * st.ssm_layer_elems() * 4 + static_cast<uint64_t>(weights_.cfg.dim) * 2));
     }
     add(it, "scratch", scratch_.total_bytes);
-    add(it, "fitq_ws", static_cast<uint64_t>(fitq_workspace_sets()) * af_fitq_workspace_bytes(weights_.rt.max_batch_tokens));
+    add(it, "fitq_ws", static_cast<uint64_t>(fitq_workspace_sets()) * af_fitq_workspace_bytes(weights_.rt.max_batch_tokens, fitq_moe_inter_slim()));
     add(it, "vision_arena", vision_work_buffer_bytes());
     if (weights_.vision != nullptr && weights_.vision->af_stream) add(it, "vision_stream", weights_.vision->af_stream->bytes_held());
     // Not counted by the code that allocates them: the constants of the plan

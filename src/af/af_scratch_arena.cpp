@@ -6,10 +6,11 @@
 namespace nc {
 namespace {
 
-constexpr uint32_t BASE = AF_AR_BASE, KVS = AF_AR_KVS, EARLY = AF_AR_EARLY, SEQ = AF_AR_SEQ, VIS = AF_AR_VIS, PAUSE = AF_AR_PAUSE;
+constexpr uint32_t BASE = AF_AR_BASE, KVS = AF_AR_KVS, EARLY = AF_AR_EARLY, SEQ = AF_AR_SEQ, VIS = AF_AR_VIS, PAUSE = AF_AR_PAUSE,
+                   SLIM = AF_AR_SLIM;
 constexpr uint32_t PLAIN = AF_AR_PLAIN, PERSIST = AF_AR_PERSIST, EXT = AF_AR_EXT, EXCL = AF_AR_EXCL, SEQFULL = AF_AR_SEQFULL,
-                   PAUSED = AF_AR_PAUSED;
-static_assert((BASE | KVS | EARLY | SEQ | VIS | PAUSE) == AF_AR_ALL && PLAIN == 0, "arena features");
+                   PAUSED = AF_AR_PAUSED, SLIM4K = AF_AR_SLIM4K;
+static_assert((BASE | KVS | EARLY | SEQ | VIS | PAUSE | SLIM) == AF_AR_ALL && PLAIN == 0, "arena features");
 
 constexpr AfArenaBufDef kBufs[] = {
 #define AF_ABUF(name, row_bytes, rows, fixed_bytes, feature, flags, help) {#name, row_bytes, rows, fixed_bytes, feature, flags, help},
@@ -20,7 +21,7 @@ constexpr AfArenaPhaseDef kPhases[] = {
 #include "af_arena.def"
 };
 static_assert(AF_BUF_COUNT <= 64, "the arena uses one 64 bit mask per phase");
-static_assert((PERSIST | EXT | EXCL | SEQFULL | PAUSED) == 31, "arena flags");
+static_assert((PERSIST | EXT | EXCL | SEQFULL | PAUSED | SLIM4K) == 63, "arena flags");
 
 std::vector<std::string> split(const char* s) {
     std::vector<std::string> out;
@@ -224,9 +225,9 @@ bool af_arena_verify(const AfArenaProblem& p, const AfArenaPlan& plan, std::stri
     return true;
 }
 
-uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision) {
+uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision, bool slim) {
     return (kv_split == 2 ? KVS : 0) | (moe_early || mode == 2 ? EARLY : 0) | (seq_trunk ? SEQ : 0) | (prefill_yield || mode == 2 ? PAUSE : 0) |
-           (vision ? VIS : 0);
+           (vision ? VIS : 0) | (slim ? SLIM : 0);
 }
 
 AfPhase af_arena_seq_phase(bool gdp, AfBlockFfn ffn, bool last_block, bool mixer_launched, bool hist_early) {
@@ -268,8 +269,14 @@ bool AfScratchArena::add(AfBuf b, void** dst, uint64_t row_bytes, uint64_t bytes
     if (d.flags & AF_AR_EXT) {
         e.full = e.small = bytes;
     } else {
-        const bool all  = d.rows == 0 || ((d.flags & AF_AR_SEQFULL) && (feat_ & AF_AR_SEQ));
-        const int  rows = all ? batch_ : std::min(d.rows, batch_);
+        int rows = 0;
+        if ((d.flags & AF_AR_SLIM4K) && (feat_ & AF_AR_SLIM)) {
+            rows = std::min(AF_ARENA_SLIM_ROWS, batch_);
+        } else if ((d.flags & AF_AR_SEQFULL) && (feat_ & AF_AR_SEQ)) {
+            rows = (feat_ & AF_AR_SLIM) ? std::max(batch_ / 2, std::min(d.rows, batch_)) : batch_;
+        } else {
+            rows = d.rows == 0 ? batch_ : std::min(d.rows, batch_);
+        }
         e.row   = row_bytes;
         e.full  = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(rows), d.fixed_bytes);
         e.small = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(std::min(rows, small_rows())), d.fixed_bytes);
@@ -315,6 +322,10 @@ bool AfScratchArena::build(AfArenaProblem& p, std::string& err) const {
             const int b = t.size() > 2 && t[1] == ':' ? af_arena_find_buf(t.substr(2)) : -1;
             if (b < 0) { err = st.name + ": bad use " + t; return false; }
             if (item_[b] < 0) continue;
+            if ((feat_ & AF_AR_SLIM) && (kPhases[i].feature & AF_AR_SEQ) &&
+                (b == static_cast<int>(AfBuf::normed_ffn) || b == static_cast<int>(AfBuf::ffn_inter) || b == static_cast<int>(AfBuf::moe_accum_f32))) {
+                continue;
+            }
             const uint64_t m = bit(item_[b]);
             if ((st.reads | st.writes | st.scratch) & m) { err = st.name + ": " + t + " is listed twice"; return false; }
             switch (t[0]) {

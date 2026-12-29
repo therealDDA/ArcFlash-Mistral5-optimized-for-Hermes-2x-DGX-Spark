@@ -126,4 +126,9 @@ void af_launch_moe_prefix_chunks_lpt(const int32_t* exp_counts, int32_t* exp_off
 void af_launch_moe_scatter_inv_turbo(const int32_t* topk_ids, const float* topk_weights, int32_t* exp_cursor,
                                      int32_t* gather_tok, float* gather_wt, int32_t* tok_to_slot, int total_slots, int top_k, cudaStream_t stream);
 
+// AF_ARENA_QB_SLIM: chunk-wave W1 -> W2 execution over max_wave_slots (src/af/moe_inter_wave.cu, moe_pf_turbo.cu).
+void af_launch_moe_w1_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flags, cudaStream_t stream);
+void af_launch_moe_w2_og10_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flags, cudaStream_t stream);
+void af_launch_moe_inter_wave(const AfMoeArgs& a, const AfMoeM128Plan& af128, int pf_turbo, int max_wave_slots, cudaStream_t stream);
+
 } // namespace nc

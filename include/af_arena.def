@@ -14,8 +14,9 @@
 //             PERSIST   survives between two engine commands: its full size also stays clear of the decode window of every buffer
 //             EXT       size comes from the caller (depends on MAX_SEQ_LEN or on the vision tower)
 //             EXCL      used only while no other command runs, so the decode window rule does not apply to it
-//             SEQFULL   MAX_BATCH rows with AF_TP2_SEQ_TRUNK (owned rows live in it), otherwise the row limit
+//             SEQFULL   MAX_BATCH rows with AF_TP2_SEQ_TRUNK (owned rows live in it), otherwise the row limit; half rows with AF_ARENA_QB_SLIM
 //             PAUSED    PERSIST while the feature PAUSE is on
+//             SLIM4K    capped at AF_ARENA_SLIM_ROWS (4096) rows while AF_ARENA_QB_SLIM is on
 // AF_APHASE(name, feature, "successors", "uses", "where")
 //   uses      r:NAME  reads content of an earlier phase
 //             w:NAME  rewrites every row that is read later, old content is not needed
@@ -64,7 +65,7 @@ AF_ABUF(gdp_qkv_gate,     30720,    0,       0, BASE, PLAIN,   "GDP wq wk wv gat
 AF_ABUF(gdp_qkv_conv,     28160, 2048,       0, BASE, PLAIN,   "GDP conv output on paths without the fused conv")
 AF_ABUF(gdp_dec_beta,       160,    0,       0, BASE, PLAIN,   "GDP decay and beta")
 AF_ABUF(gdp_attn_out,      2560,    0,       0, BASE, PLAIN,   "GDP state output")
-AF_ABUF(gdp_norm_out,      2560,    0,       0, BASE, PLAIN,   "GDP normed output. Seq trunk: owned decay_beta, top-k ids and weights")
+AF_ABUF(gdp_norm_out,      2560,    0,       0, BASE, SLIM4K,  "GDP normed output. Seq trunk: owned decay_beta, top-k ids and weights")
 AF_ABUF(smqa_qkv,          9216,    0,       0, BASE, PLAIN,   "SMQA wq wk wv")
 AF_ABUF(smqa_attn_out,     8192,    0,       0, BASE, PLAIN,   "SMQA attention output")
 AF_ABUF(idx_q_norm,       11264,    0,       0, BASE, PLAIN,   "DSA query input")
@@ -79,7 +80,7 @@ AF_ABUF(moe_router_logits, 2048,    0,       0, BASE, PLAIN,   "router logits, f
 AF_ABUF(moe_topk_ids,        40,    0,       0, BASE, PLAIN,   "expert ids")
 AF_ABUF(moe_topk_weights,    40,    0,       0, BASE, PLAIN,   "expert weights")
 AF_ABUF(moe_latent_in,     3072,    0,       0, BASE, PLAIN,   "routed experts input")
-AF_ABUF(moe_inter,        35840,    0, 2293760, BASE, PLAIN,   "expert hidden, u8. At least 32 BF16 rows for the MTP experts")
+AF_ABUF(moe_inter,        35840,    0, 2293760, BASE, SLIM4K,  "expert hidden, u8. At least 32 BF16 rows for the MTP experts")
 AF_ABUF(moe_accum_f32,     6144, 2048,       0, BASE, PLAIN,   "f32 accumulator of the paths without grouped output")
 AF_ABUF(moe_latent_o,      3072,    0,       0, BASE, PLAIN,   "routed experts output and its all-reduce")
 AF_ABUF(moe_latent_n,      3072, 2048,       0, BASE, SEQFULL, "normed latent, MTP experts only on FITQ2. Seq trunk: owned moe_latent_in")

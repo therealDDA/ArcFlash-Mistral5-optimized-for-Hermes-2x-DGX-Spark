@@ -45,7 +45,7 @@ SWITCHES = ("NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_WIDE_FFN NC_GDP_WY_FUSE_CONV NC_P
 DEFAULTS = {
     "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_KV_ATTIC": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
     "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_MTP_MXFP4": 0, "AF_DECODE_FQ3P5_SHADOW": 0, "AF_HTTP_WORKERS": 2,
-    "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
+    "AF_SCRATCH_ARENA": 0, "AF_ARENA_QB_SLIM": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
     "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_QP_SMQA": 0, "AF_OWNER_FFN": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1, "AF_WIN3_PIPE": 0,
@@ -60,7 +60,7 @@ ALIASES = {
     "NC_SPARK_MEM_RESERVE_GIB": "AF_RESERVE_GIB", "NC_PREFIX_GLOBAL_LRU": "AF_PREFIX_ENTRIES",
     "pool_tokens": "AF_POOL_TOKENS", "kv_split": "AF_KV_SPLIT", "slots": "AF_SLOTS", "max_seq_len": "AF_CTX", "chunk": "AF_CHUNK",
     "prefix_entries": "AF_PREFIX_ENTRIES", "reserve_gib": "AF_RESERVE_GIB", "floor_gib": "AF_MEMGUARD_GIB", "mtp_steps": "AF_MTP",
-    "http_workers": "AF_HTTP_WORKERS", "arena": "AF_SCRATCH_ARENA", "lazy_ws": "AF_FITQ_WS_LAZY", "img_window": "AF_IMG_EMBED_WINDOW",
+    "http_workers": "AF_HTTP_WORKERS", "arena": "AF_SCRATCH_ARENA", "arena_slim": "AF_ARENA_QB_SLIM", "lazy_ws": "AF_FITQ_WS_LAZY", "img_window": "AF_IMG_EMBED_WINDOW",
     "vision_arena_alias": "AF_VISION_ARENA_ALIAS", "vision_mode": "AF_VISION_RESIDENCY", "moe_early": "AF_MOE_EARLY",
     "seq_trunk": "AF_TP2_SEQ_TRUNK", "qp_smqa": "AF_QP_SMQA", "owner_ffn": "AF_OWNER_FFN", "sessions_mib": "PLAN_SESSIONS_MIB",
 }
@@ -141,7 +141,7 @@ def settle(cfg, notes):
     slow = [f"{n}=0" for n in SWITCHES if not cfg[n]] + ["NC_DENSE_PREFILL_MX8"] * bool(cfg["NC_DENSE_PREFILL_MX8"] & 15)
     if not slow:
         return cfg
-    cfg = dict(cfg, AF_SCRATCH_ARENA=0, AF_SCRATCH_CANARY=0, AF_VISION_ARENA_ALIAS=0, PLAN_FFN_FULL=int(bool(cfg["AF_FFN_ROWS_FIX"])))
+    cfg = dict(cfg, AF_SCRATCH_ARENA=0, AF_ARENA_QB_SLIM=0, AF_SCRATCH_CANARY=0, AF_VISION_ARENA_ALIAS=0, PLAN_FFN_FULL=int(bool(cfg["AF_FFN_ROWS_FIX"])))
     notes.append(f"{slow[0]} changes the prefill path: no scratch arena" + ", FFN scratch for a whole chunk" * cfg["PLAN_FFN_FULL"])
     return cfg
 
@@ -529,18 +529,20 @@ def hist_bytes(tokens):
     return ((tokens + 511) // 512 + 1) * (KV_PAGE + IDX_PAGE)
 
 
-def fitq_workspace(B):
+def fitq_workspace(B, inter_slim=False):
     """One stream workspace of src/kernels/fitq_kernels.cu."""
     r = (max(4096, B) + 4095) // 4096
+    r_inter = 1 if inter_slim else r
     return (r * 4096 * 2048 + r * 4096 * 2048 // 128 * 4 + r * 4096 * 4 + 16 * 5632 * 4 + 64 + 2 * 512 * 22528 * 2
-            + 512 * 4 * 3 + 513 * 4 + 8 + 2 * 8192 * 16 + r * 40960 * 32 * 4)
+            + 512 * 4 * 3 + 513 * 4 + 8 + 2 * 8192 * 16 + r_inter * 40960 * 32 * 4)
 
 
 # --------------------------------------------------------------------------------------------------------------------------------
 # scratch arena: the planner of src/af/af_scratch_arena.cpp, reading the same table (include/af_arena.def)
 # --------------------------------------------------------------------------------------------------------------------------------
-FEATURES = {"BASE": 0, "KVS": 1, "EARLY": 2, "SEQ": 4, "VIS": 8, "PAUSE": 16}
-SMALL_ROWS, PAUSE_ROWS, ARENA_ITERS, ARENA_GUARD = 1024, 2048, 3000, 64 * 1024
+FEATURES = {"BASE": 0, "KVS": 1, "EARLY": 2, "SEQ": 4, "VIS": 8, "PAUSE": 16, "SLIM": 32}
+SMALL_ROWS, PAUSE_ROWS, SLIM_ROWS, ARENA_ITERS, ARENA_GUARD = 1024, 2048, 4096, 3000, 64 * 1024
+SLIM_SEQ_DROP = frozenset(("normed_ffn", "ffn_inter", "moe_accum_f32"))
 
 
 def read_arena_def(path=None):
@@ -573,18 +575,25 @@ class Arena:
             if "EXT" in flags:
                 full = small = ext[n]
             else:
-                cap = B if rows == 0 or ("SEQFULL" in flags and features & 4) else min(rows, B)
+                if "SLIM4K" in flags and features & FEATURES["SLIM"]:
+                    cap = min(SLIM_ROWS, B)
+                elif "SEQFULL" in flags and features & FEATURES["SEQ"]:
+                    cap = max(B // 2, min(rows, B)) if features & FEATURES["SLIM"] else B
+                else:
+                    cap = B if rows == 0 else min(rows, B)
                 full, small = max(row * cap, fixed), max(row * min(cap, rows_small), fixed)
             if "PAUSED" in flags and features & FEATURES["PAUSE"]:
                 flags = flags | {"PERSIST"}
             self.full[n], self.small[n], self.flags[n] = full + guard, small + guard, flags
         self.names = list(self.full)
-        self._live({p[0]: p for p in phases if not p[1] & ~features})
+        self._live({p[0]: p for p in phases if not p[1] & ~features}, bool(features & FEATURES["SLIM"]))
         self._solve()
         self.verify()
 
-    def _live(self, act):
-        use = {p: {k: {n for m, n in u if m in k and n in self.full} for k in ("rt", "w", "s")} for p, (_, _, _, u) in act.items()}
+    def _live(self, act, slim=False):
+        def keep(pfeat, n):
+            return n in self.full and not (slim and (pfeat & FEATURES["SEQ"]) and n in SLIM_SEQ_DROP)
+        use = {p: {k: {n for m, n in u if m in k and keep(pf, n)} for k in ("rt", "w", "s")} for p, (_, pf, _, u) in act.items()}
         succ = {p: [q for q in e[2] if q in act] for p, e in act.items()}
         live = {p: set() for p in act}
         changed = True
@@ -685,6 +694,8 @@ def arena_for(cfg, rank, table):
         f |= FEATURES["PAUSE"]
     if cfg["AF_VISION_ARENA_ALIAS"] and has_vision(cfg, rank):
         f |= FEATURES["VIS"]
+    if cfg["AF_ARENA_QB_SLIM"]:
+        f |= FEATURES["SLIM"]
     side = cfg["PLAN_IMAGE_SIDE"] // 28 * 28
     ext = {"idx_scores": 32 * cfg["AF_CTX"] * 4, "kvs_hist": hist_bytes(cfg["AF_KV_SPLIT_UNION_TOKENS"] or cfg["AF_CTX"]),
            "vision_work": vision_work(cfg, side, side) + vision_slot_bytes(cfg)}
@@ -738,7 +749,7 @@ def early_items(T, cfg, rank, table):
     arena = arena_for(cfg, rank, table) if cfg["AF_SCRATCH_ARENA"] else None
     it["scratch"] = sep + (arena.total if arena else sum(scratch_upstream(B, cfg).values()))
     it["rdma"] = 48 * MiB
-    it["fitq_ws"] = (2 if cfg["AF_FITQ_WS_LAZY"] else 4) * fitq_workspace(B)
+    it["fitq_ws"] = (2 if cfg["AF_FITQ_WS_LAZY"] else 4) * fitq_workspace(B, bool(cfg["AF_SCRATCH_ARENA"] and cfg["AF_ARENA_QB_SLIM"]))
     it["dsa"] = 70 * MiB
     it["wy"] = int(16.3 * MiB)
     return it, shadows, arena
@@ -864,6 +875,10 @@ def static_errors(cfg):
         e.append("AF_PREFIX_ENTRIES must not be negative")
     if c["AF_SCRATCH_ARENA"] not in (0, 1, 2):
         e.append("AF_SCRATCH_ARENA must be 0, 1 or 2")
+    if c["AF_ARENA_QB_SLIM"] not in (0, 1):
+        e.append("AF_ARENA_QB_SLIM must be 0 or 1")
+    elif c["AF_ARENA_QB_SLIM"] and not c["AF_SCRATCH_ARENA"]:
+        e.append("AF_ARENA_QB_SLIM=1 needs AF_SCRATCH_ARENA=1")
     if c["AF_KV_ATTIC"] not in (0, 1):
         e.append("AF_KV_ATTIC must be 0 or 1")
     elif c["AF_KV_ATTIC"] and not attic_savings(c):

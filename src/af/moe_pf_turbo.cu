@@ -877,4 +877,158 @@ void af_launch_moe_scatter_inv_turbo(
         topk_ids, topk_weights, exp_cursor, gather_tok, gather_wt, tok_to_slot, total_slots, top_k);
 }
 
+namespace {
+
+template <bool KLOOP, bool EPI2>
+__global__ void __launch_bounds__(M128N128::NW * 32, M128N128::CTAS) af_moe_w1_m128_turbo_wave_kernel(
+    const uint32_t* __restrict__ x_q, const float* __restrict__ x_sc, const int32_t* __restrict__ gather_tok,
+    const AfMoeChunk* __restrict__ chunks, const int32_t* __restrict__ num_chunks, int ch0,
+    const uint32_t* __restrict__ w1_streams, const float* __restrict__ w1_srow,
+    const uint32_t* __restrict__ w1_sign_out, const uint32_t* __restrict__ w2_sign_in,
+    uint32_t* __restrict__ inter_q, float* __restrict__ inter_sc,
+    int H, int L, float clamp_scale, int l2_mode)
+{
+    const int bi = static_cast<int>(blockIdx.y);
+    if (ch0 + bi >= num_chunks[0]) return;
+    const AfMoeChunk cm = chunks[bi];
+    const bool evict_first = (l2_mode == 0) || ((cm.pad & (l2_mode == 3 ? 2 : 1)) != 0);
+    extern __shared__ uint8_t smem_raw[];
+    Acc<M128N128> acc;
+    if constexpr (KLOOP) {
+        if (cm.count == M128N128::M) {
+            run_k_loop_m128_turbo<Rows::TOKENS, true>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+                x_q, x_sc, gather_tok, w1_streams, cm.expert_id, cm.start, cm.count, blockIdx.x, evict_first, H, L);
+        } else {
+            run_k_loop_m128_turbo<Rows::TOKENS, false>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+                x_q, x_sc, gather_tok, w1_streams, cm.expert_id, cm.start, cm.count, blockIdx.x, evict_first, H, L);
+        }
+    } else {
+        run_k_loop<M128N128, Rows::TOKENS, true>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+            x_q, x_sc, gather_tok, w1_streams, cm.expert_id, cm.start, cm.count, blockIdx.x, evict_first, H, L);
+    }
+
+    float sg[5];
+    wht_signs(sg, threadIdx.x & 31);
+    const int2 es = reload_chunk(&chunks[blockIdx.y]);
+    const int64_t wave_base = static_cast<int64_t>(blockIdx.y) * M128N128::M;
+    auto mk_signs = [&](int nb, int lane) {
+        const int word = es.x * (H >> 5) + (nb << 2) + (lane >> 3);
+        W1Signs s;
+        w1_signs(s, w1_sign_out[word], w2_sign_in[word], (lane & 7) << 2);
+        return s;
+    };
+    auto one_row = [&](const W1Signs& s, float (&v)[4], int row, int nb, int lane) {
+        const int64_t slot = wave_base + row;
+        float scale;
+        const uint32_t packed = w1_epilogue_row(v, sg, s, clamp_scale, scale);
+        inter_q[slot * (H >> 2) + (nb << 5) + lane] = packed;
+        if (lane == 0) inter_sc[slot * (H >> 7) + nb] = scale;
+    };
+    if constexpr (EPI2) {
+        run_epilogue_m128_epi2(acc, w1_srow, es.x, cm.count, blockIdx.x, H, mk_signs,
+            [&](const W1Signs& s, float (&v)[2][4], int row0, int row1, int nb, int lane) {
+                uint32_t packed[2];
+                float scale[2];
+                w1_epilogue_rows2(v, sg, s, clamp_scale, packed, scale);
+                const int64_t s0 = wave_base + row0;
+                const int64_t s1 = wave_base + row1;
+                inter_q[s0 * (H >> 2) + (nb << 5) + lane] = packed[0];
+                inter_q[s1 * (H >> 2) + (nb << 5) + lane] = packed[1];
+                if (lane == 0) {
+                    inter_sc[s0 * (H >> 7) + nb] = scale[0];
+                    inter_sc[s1 * (H >> 7) + nb] = scale[1];
+                }
+            },
+            one_row);
+    } else {
+        run_epilogue<M128N128>(acc, w1_srow, es.x, cm.count, blockIdx.x, H, mk_signs, one_row);
+    }
+}
+
+template <bool KLOOP, bool EPI2>
+__global__ void __launch_bounds__(M128N128::NW * 32, M128N128::CTAS) af_moe_w2_og10_m128_turbo_wave_kernel(
+    const uint32_t* __restrict__ inter_q, const float* __restrict__ inter_sc,
+    const AfMoeChunk* __restrict__ chunks, const int32_t* __restrict__ num_chunks, int ch0,
+    const float* __restrict__ gather_wt,
+    const uint32_t* __restrict__ w2_streams, const float* __restrict__ w2_srow, uint8_t* __restrict__ og10,
+    int H, int L, int l2_mode)
+{
+    const int bi = static_cast<int>(blockIdx.y);
+    if (ch0 + bi >= num_chunks[0]) return;
+    const AfMoeChunk cm = chunks[bi];
+    const bool evict_first = (l2_mode == 0) || ((cm.pad & (l2_mode == 2 ? 1 : 2)) != 0);
+    const int wave_start = bi * M128N128::M;
+    extern __shared__ uint8_t smem_raw[];
+    Acc<M128N128> acc;
+    if constexpr (KLOOP) {
+        if (cm.count == M128N128::M) {
+            run_k_loop_m128_turbo<Rows::SLOTS, true>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+                inter_q, inter_sc, nullptr, w2_streams, cm.expert_id, wave_start, cm.count, blockIdx.x, evict_first, L, H);
+        } else {
+            run_k_loop_m128_turbo<Rows::SLOTS, false>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+                inter_q, inter_sc, nullptr, w2_streams, cm.expert_id, wave_start, cm.count, blockIdx.x, evict_first, L, H);
+        }
+    } else {
+        run_k_loop<M128N128, Rows::SLOTS, false>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+            inter_q, inter_sc, nullptr, w2_streams, cm.expert_id, wave_start, cm.count, blockIdx.x, evict_first, L, H);
+    }
+
+    const int2 es = reload_chunk(&chunks[blockIdx.y]);
+    const size_t slot_b = og10_slot_bytes(L);
+    auto one_row = [&](int, float (&v)[4], int row, int nb, int lane) {
+        const int64_t slot = static_cast<int64_t>(es.y) + row;
+        og10_store_row(og10 + slot * slot_b, v, gather_wt[slot], L >> 7, nb, lane);
+    };
+    if constexpr (EPI2) {
+        run_epilogue_m128_epi2(acc, w2_srow, es.x, cm.count, blockIdx.x, L,
+            [&](int, int) { return 0; },
+            [&](int, float (&v)[2][4], int row0, int row1, int nb, int lane) {
+                const int64_t s0 = static_cast<int64_t>(es.y) + row0;
+                const int64_t s1 = static_cast<int64_t>(es.y) + row1;
+                const float wt0 = gather_wt[s0];
+                const float wt1 = gather_wt[s1];
+                og10_store_rows2(og10 + s0 * slot_b, og10 + s1 * slot_b, v, wt0, wt1, L >> 7, nb, lane);
+            },
+            one_row);
+    } else {
+        run_epilogue<M128N128>(acc, w2_srow, es.x, cm.count, blockIdx.x, L,
+            [&](int, int) { return 0; }, one_row);
+    }
+}
+
+template <bool KLOOP, bool EPI2>
+void launch_w1_turbo_wave(const AfMoeArgs& a, int ch0, cudaStream_t stream) {
+    static std::once_flag once;
+    std::call_once(once, [] { set_smem_turbo(af_moe_w1_m128_turbo_wave_kernel<KLOOP, EPI2>, sizeof(Pipe<M128N128>)); });
+    const dim3 grid(a.H / (M128N128::NW * M128N128::NT * 16), a.grid_chunks);
+    af_moe_w1_m128_turbo_wave_kernel<KLOOP, EPI2><<<grid, M128N128::NW * 32, sizeof(Pipe<M128N128>), stream>>>(
+        a.x_q, a.x_sc, a.gather_tok, a.chunks, a.num_chunks, ch0, a.w1_streams, a.w1_srow, a.w1_sign_out, a.w2_sign_in,
+        a.inter_q, a.inter_sc, a.H, a.L, a.clamp_scale, a.l2_mode);
+}
+
+template <bool KLOOP, bool EPI2>
+void launch_w2_turbo_wave(const AfMoeArgs& a, int ch0, cudaStream_t stream) {
+    static std::once_flag once;
+    std::call_once(once, [] { set_smem_turbo(af_moe_w2_og10_m128_turbo_wave_kernel<KLOOP, EPI2>, sizeof(Pipe<M128N128>)); });
+    const dim3 grid(a.L / (M128N128::NW * M128N128::NT * 16), a.grid_chunks);
+    af_moe_w2_og10_m128_turbo_wave_kernel<KLOOP, EPI2><<<grid, M128N128::NW * 32, sizeof(Pipe<M128N128>), stream>>>(
+        a.inter_q, a.inter_sc, a.chunks, a.num_chunks, ch0, a.gather_wt, a.w2_streams, a.w2_srow, a.og10, a.H, a.L, a.l2_mode);
+}
+
+} // namespace
+
+void af_launch_moe_w1_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flags, cudaStream_t stream) {
+    const int f = flags & 3;
+    if (f == 3)      launch_w1_turbo_wave<true, true>(a, ch0, stream);
+    else if (f == 1) launch_w1_turbo_wave<true, false>(a, ch0, stream);
+    else             launch_w1_turbo_wave<false, true>(a, ch0, stream);
+}
+
+void af_launch_moe_w2_og10_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flags, cudaStream_t stream) {
+    const int f = flags & 3;
+    if (f == 3)      launch_w2_turbo_wave<true, true>(a, ch0, stream);
+    else if (f == 1) launch_w2_turbo_wave<true, false>(a, ch0, stream);
+    else             launch_w2_turbo_wave<false, true>(a, ch0, stream);
+}
+
 } // namespace nc

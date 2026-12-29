@@ -66,11 +66,18 @@ std::string NemoChonkEngine::af_arena_refusal() const {
     if (const std::string n = af_slow_prefill_switch(); !n.empty()) return n + " changes the prefill path";
     const auto rotated = [](const LinearWeight& w) { return w.mode == WeightQuantMode::FITQ2 && w.fitq_rot_out > 1 && (w.N >> 7) >= 22; };
     const bool seq = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
+    const bool slim = af(AF_ARENA_QB_SLIM) != 0;
     for (size_t i = 0; i < weights_.blocks.size(); ++i) {
         const auto& k  = weights_.blocks[i];
         const std::string at = " (block " + std::to_string(i) + ")";
+        if (slim && k.spec.mixer == MixerType::GDP) {
+            if (k.gdp.wo.mode != WeightQuantMode::FITQ2 || c.gdp_v_head_dim != 64 || k.gdp.wo.K != c.local_gdp_heads(2) * 64)
+                return "AF_ARENA_QB_SLIM requires fused FITQ2 GDP wo" + at;
+        }
         if (k.spec.ffn == FfnType::MOE) {
             if (!k.moe.experts.is_fitq2 || k.moe.routed_up_proj.mode != WeightQuantMode::FITQ2) return "experts are not FITQ2" + at;
+            if (slim && ((k.moe.experts.hidden_dim & 127) != 0 || (k.moe.experts.latent_dim & 127) != 0))
+                return "AF_ARENA_QB_SLIM requires 128-aligned expert widths" + at;
             if (!rotated(k.moe.shared_w1) || !rotated(k.moe.shared_w2)) return "the shared expert does not use the fused FFN" + at;
         } else if (k.spec.ffn == FfnType::DENSE) {
             if (!rotated(k.dense_ffn.w1) || !rotated(k.dense_ffn.w2)) return "the dense FFN does not use the fused FFN" + at;
@@ -89,21 +96,24 @@ bool NemoChonkEngine::af_arena_wanted() const { return af(AF_SCRATCH_ARENA) != 0
 bool NemoChonkEngine::af_arena_begin() {
     const int  mode   = static_cast<int>(af(AF_SCRATCH_ARENA));
     const bool poison = af(AF_SCRATCH_POISON) != 0, canary = af(AF_SCRATCH_CANARY) != 0;
-    if (mode == 0 && !poison && !canary) return false;
+    if (mode == 0 && !poison && !canary) { set_fitq_moe_inter_slim(false); return false; }
     const std::string why = af_arena_refusal();
     if (!why.empty()) {
+        set_fitq_moe_inter_slim(false);
         std::printf("[af-arena] Off on rank %d, separate scratch buffers as upstream: %s.\n", tp_.rank(), why.c_str());
         return false;
     }
     af_dbg_ = (poison ? DBG_POISON : 0) | (canary && mode != 0 ? DBG_CANARY : 0) | (af(AF_SCRATCH_POISON) == 2 ? DBG_WATCH : 0);
     if (canary && mode == 0) std::printf("[af-arena] AF_SCRATCH_CANARY needs AF_SCRATCH_ARENA, ignored.\n");
     af_sa_on_ = mode != 0;
+    const bool     slim   = mode != 0 && af(AF_ARENA_QB_SLIM) != 0;
+    set_fitq_moe_inter_slim(slim);
     const bool     vision = af(AF_VISION_ARENA_ALIAS) != 0 && af_vision_work_bytes() != 0;
     // Poison without the arena: the phases of every feature, but no buffer that exists only inside the arena
     // [AF:AF_KV_ATTIC] When attic maps kv_pool via VMM, kvs gather scratch stays at the pool tail (KVS_SCRATCH_OWN), not in the cudaMalloc arena.
     const int      kvs_ar = (mode == 0 || af(AF_KV_ATTIC) != 0) ? 0 : af_opt("AF_KV_SPLIT", 0);
     const uint32_t feat   = af_arena_features(mode == 0 ? 2 : mode, kvs_ar, af_opt("AF_MOE_EARLY", 0) != 0,
-                                              af_opt("AF_TP2_SEQ_TRUNK", 0) != 0, af_opt("AF_PREFILL_YIELD", 0) != 0, mode != 0 && vision);
+                                              af_opt("AF_TP2_SEQ_TRUNK", 0) != 0, af_opt("AF_PREFILL_YIELD", 0) != 0, mode != 0 && vision, slim);
     af_sa_.configure(weights_.rt.max_batch_tokens, feat, (af_dbg_ & DBG_CANARY) ? AF_ARENA_GUARD : 0);
     return af_sa_on_;
 }
