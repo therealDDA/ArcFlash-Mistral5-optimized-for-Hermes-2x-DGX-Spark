@@ -18,7 +18,10 @@ struct KvsRows {
     int32_t       len[KVS_QP_ROWS];       // global length V, 0 = row not in use
     int32_t       n_local[KVS_QP_ROWS];   // own rows below V
     uint32_t      hash;                   // of len[], equal on both ranks
+    uint16_t      ordinal_end[KVS_QP_ROWS]; // AF_KV_BULK_PREFIX, inclusive scan in 64-byte units
 };
+static_assert(KVS_QP_ROWS * KVS_TOPK / KVS_BULK_UNIT <= 65535);
+static_assert(sizeof(KvsRows) <= 1536, "use the existing 256-byte rounded row scratch");
 
 // ---- Parts of the replicated decode path, defined in src/kernels/sparse_mqa_kernels.cu ----
 constexpr int KVS_QP_MAX_SPLITS = 12;

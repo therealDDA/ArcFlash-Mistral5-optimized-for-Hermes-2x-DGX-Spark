@@ -112,6 +112,33 @@ KVS_HD size_t kvs_qp_bytes_1(int rows, bool long_ctx) {
 }
 KVS_HD size_t kvs_qp_bytes_2(int rows) { return KVS_QP_HEADER + static_cast<size_t>(rows) * (KVS_QP_ML_ROW + KVS_QP_V_ROW); }
 
+// AF_KV_BULK_PREFIX. Row lengths come from the graph, so layout and the
+// byte count of message one have to be computable on the GPU. Rank zero
+// owns the first half of each bundle and can never have fewer valid rows.
+// When a local list is short, dsa_decode_reduce_hist_kernel places all
+// valid positions before its -1 padding. A global short row uses no list.
+constexpr int KVS_BULK_UNIT = 16;  // 16 ordinals per 64-byte line
+// The mesh first agrees on the rail threshold. Zero means disabled.
+// The engine also checks the layout version, including on a reused mesh.
+constexpr uint32_t KVS_BULK_VERSION = 3;
+inline bool kvs_bulk_agree(uint32_t ours, uint32_t peer, int common_rails) {
+    return ours == peer || (common_rails == 1 && ours != 0 && peer != 0);
+}
+KVS_HD int kvs_bulk_units(int length) {
+    if (length <= KVS_TOPK) return 0;
+    const int owned = kvs_n_local(length, 0);
+    return ((owned < KVS_TOPK ? owned : KVS_TOPK) + KVS_BULK_UNIT - 1) / KVS_BULK_UNIT;
+}
+KVS_HD size_t kvs_bulk_bytes(int rows, int units) {
+    return kvs_qp_bytes_1(rows, false) + static_cast<size_t>(units) * KVS_BULK_UNIT * sizeof(uint32_t);
+}
+// A graph must keep its rail count even when lengths change between
+// replays. If the two extremes straddle the threshold, retain fixed rows.
+inline bool kvs_bulk_eligible(int rows, bool long_ctx, int rails, uint32_t dual) {
+    return long_ctx && rows >= 1 && rows <= KVS_QP_ROWS &&
+        (rails < 2 || kvs_qp_bytes_1(rows, false) >= dual || kvs_qp_bytes_1(rows, true) < dual);
+}
+
 // ---- Where the peer's pages are kept while a layer needs them -------------------------------------------------------------------
 enum KvsScratch : int {
     KVS_SCRATCH_OWN   = 0,   // behind the last layer of the pool

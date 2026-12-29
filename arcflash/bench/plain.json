@@ -38,6 +38,7 @@
   "AF_GRAPH_PREWARM": "Prepares the programs for several clients while nothing else runs.",
   "AF_IMG_EMBED_WINDOW": "Pictures: encodes them only shortly before they are needed.",
   "AF_KV_ATTIC": "Use 2044 MiB of display memory on each machine for the conversation cache. Both machines need spark-attic.",
+  "AF_KV_BULK_PREFIX": "During split-cache generation, send only the needed part of each attention ranking when both ranks agree on the transfer size.",
   "AF_KV_SPLIT": "Each machine stores half of the conversation memory instead of all of it, so twice as much fits.",
   "AF_KV_SPLIT_CHECK": "Debug: compares the bookkeeping of both machines before every exchange. Slow.",
   "AF_KV_SPLIT_DECODE": "How replies are written while the conversation memory is split.",

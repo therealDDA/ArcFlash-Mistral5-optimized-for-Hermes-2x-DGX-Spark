@@ -245,6 +245,7 @@ bool NemoChonkEngine::kvs_configure(const RuntimeConfig& rt) {
     KvsWire mine;
     mine.cfg = kvs_config(rt.max_seq_len, rt.max_slots, rt.max_batch_tokens);
     const KvsConfig& c = mine.cfg;
+    if (c.split == KVS_WORLD && af(AF_KV_BULK_PREFIX)) mine.version = KVS_BULK_VERSION;
 
     // Always exchanged between two ranks, also with the split off: a knob that did not reach the worker must not go unnoticed.
     if (tp_.active() && tp_.world() == KVS_WORLD) {

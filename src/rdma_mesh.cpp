@@ -2,6 +2,7 @@
 #include "nc_rdma.h"
 
 #include "af_cpu.h"
+#include "af_kv_split.h" // [AF:AF_KV_BULK_PREFIX] [/AF]
 #include "af_knobs.h"
 #include "af_rdma_guard.h"
 #include "af_rdma_order.h"
@@ -209,7 +210,7 @@ struct RailWire {
     uint32_t rkey = 0;
     uint32_t psn  = 0;
     uint32_t mtu  = 0;
-    uint32_t pad  = 0;
+    uint32_t bulk_cutoff = 0; // [AF:AF_KV_BULK_PREFIX] Former pad, zero keeps the old wire format. [/AF]
     uint8_t  gid[16]{};
     uint32_t qpn[RDMA_MAX_RANKS]{};
 };
@@ -1015,6 +1016,18 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     my_wire.num_rails = static_cast<uint32_t>(opened_rails);
     my_wire.ok        = (opened_rails > 0) ? 1u : 0u;
 
+    // [AF:AF_KV_BULK_PREFIX] Agree before any RDMA test. Even an ordinary
+    // startup all-reduce can straddle the two cutoffs. Rail 0 exists on
+    // every successful rank. The allgather and vote already carry its wire.
+    impl_->dev.dual_rail_bytes = RDMA_DUAL_RAIL_BYTES;
+    if (const char* e = std::getenv("NC_RDMA_DUAL_RAIL_BYTES")) {
+        int v = std::atoi(e);
+        if (v >= 4096) impl_->dev.dual_rail_bytes = static_cast<uint32_t>(v);
+    }
+    if (world == KVS_WORLD && af(AF_KV_SPLIT) == KVS_WORLD && af(AF_KV_BULK_PREFIX))
+        my_wire.rails[0].bulk_cutoff = impl_->dev.dual_rail_bytes;
+    // [/AF]
+
     // State 3: Exchange full-mesh QP/MR metadata & verify unanimous rail availability
     std::vector<PeerWire> all_wires;
     if (!tcp_allgather(world, rank, worker_fds, master_fd, my_wire, all_wires)) {
@@ -1041,6 +1054,14 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
 
     // State 4: Transition every peer QP to RTR -> RTS & allocate GPU barrier/seq words, then vote unanimously
     bool connect_ok = true;
+    // [AF:AF_KV_BULK_PREFIX] Include rejection in the normal unanimous
+    // connection vote so even a peer using the old padding sees failure.
+    if (world == KVS_WORLD && !kvs_bulk_agree(my_wire.rails[0].bulk_cutoff,
+            all_wires[static_cast<size_t>(rank ^ 1)].rails[0].bulk_cutoff, common_rails)) {
+        std::fprintf(stderr, "[rdma] AF_KV_BULK_PREFIX needs matching mode and dual-rail NC_RDMA_DUAL_RAIL_BYTES.\n");
+        connect_ok = false;
+    }
+    // [/AF]
     for (int r = 0; r < common_rails && connect_ok; ++r) {
         RailState& rs = impl_->rails[r];
         for (int p = 0; p < world; ++p) {
@@ -1114,11 +1135,6 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     impl_->dev.world     = world;
     impl_->dev.num_rails = common_rails;
     impl_->dev.cap       = static_cast<uint32_t>(impl_->layout.cap);
-    impl_->dev.dual_rail_bytes = RDMA_DUAL_RAIL_BYTES;
-    if (const char* e = std::getenv("NC_RDMA_DUAL_RAIL_BYTES")) {
-        int v = std::atoi(e);
-        if (v >= 4096) impl_->dev.dual_rail_bytes = static_cast<uint32_t>(v);
-    }
     for (int s = 0; s < RDMA_SLOTS; ++s) {
         impl_->dev.post[s] = reinterpret_cast<RdmaFlag*>(base + impl_->layout.post_off(s));
         for (int p = 0; p < RDMA_MAX_RANKS; ++p) {

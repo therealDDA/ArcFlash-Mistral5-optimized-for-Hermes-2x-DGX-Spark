@@ -1,7 +1,7 @@
 // AF_KV_SPLIT_DECODE=1 on two emulated ranks: decode rows over a split history without copying it, against a replicated engine and
 // against a double precision reference on the host.
 //
-//   tools/gpuemu/run.sh -t tests/af/test_kv_split_decode.cu [-- layer graph life strict eager far differ]
+//   tools/gpuemu/run.sh -t tests/af/test_kv_split_decode.cu [-- layer graph life strict eager far differ bulk rail]
 //
 //   layer   the device path of the graph emitters for 1 to 8 lanes and 1 to 32 rows, called outside a graph
 //   graph   the same inside a captured CUDA graph that is replayed with other lengths, with an exchange open on another stream
@@ -10,6 +10,8 @@
 //   eager   run_sparse_mqa_layer_lanes, and its way back to the history gather above 32 rows
 //   far     positions up to EMU_KVQ_FAR (default 300000)
 //   differ  the ranks decode different rows: both must notice
+//   bulk    startup agreement, then fixed and compact replays of identical rows
+//   rail    reject a two-rail cutoff mismatch before the mesh self-tests
 //
 // Per row: both ranks publish the keys they attended to. Their union must be the exact global top 2048: every key above the threshold,
 // the right number of keys on it, no key twice, each on its owner, ties shared by the rule of kvs_ties_of_rank0(). The output must agree
@@ -307,6 +309,107 @@ static void life_rank(int rank, RdmaMesh& m, const Wires& w) {
     t.stop();
 }
 
+// Capture both layouts and change the *device* lengths between replays.
+// Every capture finishes an overlapping all-reduce before its two messages.
+// Only the first message may change size. Its posted length is visible in
+// the same host-mapped doorbell that the proxy consumes.
+static void bulk_rank(int rank, RdmaMesh& m, const Wires& w) {
+    // Reject a mismatched wire version on the previously agreed mesh.
+    // Keep the socket open for the reference engine.
+    int fd[2] = {-1, -1};
+    if ((fd[rank] = dup(w.fd[0][rank])) < 0) std::exit(2);
+    Rank incompatible;
+    if (!af_set(AfKnob::AF_KV_BULK_PREFIX, rank)) std::exit(2);
+    check(rank, "refuse a mixed bulk prefix setting", incompatible.start(rank, m, fd, set_up(8192)));
+    incompatible.stop();
+    setenv("AF_KV_BULK_PREFIX", "1", 1);
+    Bench t; t.label = "bulk prefix"; t.open = true;
+    if (!t.start(rank, m, w, set_up(8192))) return;
+    for (Rank* k : {&t.a, &t.b}) af_strict_prepare(k->s(), t.su.cfg.moe_latent_dim);
+    t.fill({{RANDOM, 4352}, {FEW, 3920}, {ZERO, 2210}, {SPARSE, 600}}, 64);
+    t.sync();
+    auto& ch = m.dev();
+    cudaStream_t st = t.b.s();
+    size_t bad = 0, matched = 0, bytes[2]{};
+    std::vector<std::vector<Case>> shapes = {
+        {{"one full", {{0,0,1,4200}}}, {"one boundary", {{2,0,1,2048}}}},
+        {{"rail boundary", {{0,0,2,2047}}}, {"two full", {{0,0,2,4096}}}},
+        {{"mixed", {{0,0,4,4096}, {1,0,2,2800}, {2,0,2,2046}, {3,0,1,300}}, 3},
+         {"fewer live", {{2,0,4,2045}, {1,0,1,2310}}, 7, 2},
+         {"dirty ring", {{0,0,4,4097}, {1,0,4,3880}, {2,0,4,2177}}, 0, 1},
+         {"short tails", {{1,0,1,2048}, {3,0,4,275}}, 7, 2}},
+        {{"all short", {{2,0,4,2030}, {3,0,2,287}}},
+         {"short replay", {{3,0,3,0}}, 3, 1}}};
+    for (auto& shape : shapes) {
+        int rows;
+        SmqaLaneBatch first;
+        t.put_b(shape.front(), rows, first);
+        const bool lng = Bench::is_long(shape.front());
+        cudaGraphExec_t exec[2]{};
+        for (int mode : {0, 1}) {
+            if (!af_set(AfKnob::AF_KV_BULK_PREFIX, mode)) std::exit(2);
+            cudaGraph_t g{};
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            t.emit_b(first, rows, lng, {t.layer});
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(&exec[mode], g, nullptr, nullptr, 0));
+            CK(cudaGraphDestroy(g));
+        }
+        for (auto& c : shape) {
+            int n; SmqaLaneBatch current;
+            t.put_b(c, n, current);
+            if (n != rows || current.num_lanes != first.num_lanes ||
+                current.max_rows > first.max_rows || Bench::is_long(c) != lng) std::exit(2);
+            t.inputs(c, n); t.run_a(c); t.sync();
+            std::vector<uint16_t> out;
+            std::vector<int32_t> count, selected;
+            const auto before = Bench::host<unsigned long long>(ch.seq, 1)[0];
+            for (int mode : {0, 1}) {
+                rdma_graph_launch(ch, "bulk replay", exec[mode], st);
+                t.verify(c);
+                const auto seq = Bench::host<unsigned long long>(ch.seq, 1)[0];
+                bad += seq != before + (mode + 1)*3;
+                const auto* door = ch.post[(seq - 1) % RDMA_SLOTS];
+                const auto* states = ch.post[seq % RDMA_SLOTS];
+                bad += door->seq != seq - 1 || states->seq != seq || states->nbytes != kvs_qp_bytes_2(n);
+                const bool bulk = mode && kvs_bulk_eligible(n, lng, ch.num_rails, ch.dual_rail_bytes);
+                auto& q = t.b.e->kvs_.qp;
+                const auto kr = Bench::host<KvsRows>(q.rows, 1);
+                int units = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int len = kr[0].len[i];
+                    if (len > 2048) {
+                        const int live = std::min(2048, std::max(kvs_n_local(len, 0), kvs_n_local(len, 1)));
+                        units += (live + 15)/16;
+                    }
+                    if (bulk) bad += kr[0].ordinal_end[i] != units;
+                }
+                const size_t want = bulk ? 64 + 8192*n + 64*units : kvs_qp_bytes_1(n, lng);
+                bytes[mode] += door->nbytes;
+                bad += door->nbytes != want;
+                const auto got = Bench::host<uint16_t>(t.b.e->scratch_.smqa_attn_out, size_t(n)*4096);
+                const auto sizes = Bench::host<int32_t>(q.n_sel, n);
+                const auto keys = Bench::host<int32_t>(q.sel, size_t(n)*2048);
+                if (!mode) { out = got; count = sizes; selected = keys; }
+                else for (int i = 0; i < n; ++i) if (kr[0].len[i] > 0) {
+                    bad += std::memcmp(&out[i*4096], &got[i*4096], 8192) != 0;
+                    matched += 4096;
+                    if (kr[0].len[i] <= 2048) continue;
+                    bad += sizes[i] != count[i] || sizes[i] < 0 || sizes[i] > 2048;
+                    for (int j = 0; j < std::min(2048, sizes[i]); ++j)
+                        bad += keys[i*2048+j] != selected[i*2048+j];
+                }
+                meet();
+            }
+        }
+        for (auto e : exec) CK(cudaGraphExecDestroy(e));
+    }
+    if (rank == 0) std::fprintf(g_out, "    bulk compared %zu BF16 elements, message one %zu -> %zu bytes per rank\n",
+                                matched, bytes[0], bytes[1]);
+    check(rank, "bulk ordered lists, exact outputs, doorbells and rail thresholds", bad + (bytes[0] <= bytes[1]));
+    t.report(); t.stop();
+}
+
 static void strict_rank(int rank, RdmaMesh& m, const Wires& w, bool on) {
     Bench t; t.label = on ? "strict" : "not strict"; if (!t.start(rank, m, w, set_up(16384))) return;
     for (Rank* k : {&t.a, &t.b}) af_strict_prepare(k->s(), t.su.cfg.moe_latent_dim);
@@ -377,7 +480,10 @@ static void far_rank(int rank, RdmaMesh& m, const Wires& w, int tokens) {
 static void differ_rank(int rank, RdmaMesh& m, const Wires& w) {
     Bench t; t.label = "differ"; if (!t.start(rank, m, w, set_up(16384))) return;
     t.fill({{RANDOM, 3000}}, 64);
-    Case c{"rank 1 is one token ahead", {{0, 0, 2, 2500 + rank}}}; int T; SmqaLaneBatch x; t.put_b(c, T, x); t.inputs(c, T); t.emit_b(x, T, true, {0}); t.sync();
+    // At 2064/2065 a one-token disagreement can add a whole line to
+    // the compact payload. Both ranks must still reach the error check.
+    const int start = af(AF_KV_BULK_PREFIX) ? 2063 : 2500;
+    Case c{"rank 1 is one token ahead", {{0, 0, 2, start + rank}}}; int T; SmqaLaneBatch x; t.put_b(c, T, x); t.inputs(c, T); t.emit_b(x, T, true, {0}); t.sync();
     const uint32_t* e = t.b.e->kvs_.dev.h_err; check(rank, "different rows are reported on both ranks", e[0] != KVS_ERR_PEER_ROWS);
     t.stop();
 }
@@ -389,7 +495,11 @@ int main(int argc, char** argv) {
     pthread_barrierattr_t at; pthread_barrierattr_init(&at); pthread_barrierattr_setpshared(&at, PTHREAD_PROCESS_SHARED); pthread_barrier_init(&g_sh->bar, &at, 2);
     std::fflush(stdout); g_out = fdopen(dup(1), "w"); const int nul = open("/dev/null", O_WRONLY); if (!getenv("EMU_KVS_VERBOSE")) dup2(nul, 1);
     const char* f = getenv("EMU_KVQ_FAR"); const int far = f ? atoi(f) : 300000; const char* only = getenv("EMU_KVQ_PART"); const int parts = only ? atoi(only) : 3;
+    if (af_load_env()) std::exit(1);
+    const char* requested_bulk = af(AF_KV_BULK_PREFIX) ? "1" : "0";
     for (auto& s : sel) {
+        // The rail and bulk subtests force the option on in the parent process.
+        setenv("AF_KV_BULK_PREFIX", requested_bulk, 1);
         std::fprintf(g_out, "%s\n", s.c_str()); std::fflush(g_out);
         setenv("NC_KV_POOL_PAGES", s == "far" ? std::to_string(2 * ((far + 512) / 512 + 1)).c_str() : "192", 1);
         auto go = [&](std::initializer_list<std::pair<const char*, const char*>> kv, const std::function<void(int, RdmaMesh&, const Wires&)>& fn) { knobs({{"AF_KV_SPLIT_DECODE", "1"}}); for (auto& p : kv) setenv(p.first, p.second, 1); if (af_load_env()) std::exit(1); two_ranks(fn); };
@@ -397,7 +507,11 @@ int main(int argc, char** argv) {
             if (parts & 1) go({{"AF_KV_SPLIT_CHECK", "1"}}, [&](int r, RdmaMesh& m, const Wires& w) { layer_rank(r, m, w, "one lane", 1, true); });
             if (parts & 2) go({}, [&](int r, RdmaMesh& m, const Wires& w) { layer_rank(r, m, w, "lanes", 2, true); });
             if (parts & 4) go({{"AF_DSA_WIDE8", "1"}, {"AF_DSA_SHARED8", "1"}}, [&](int r, RdmaMesh& m, const Wires& w) { layer_rank(r, m, w, "wide scorer", 3, false); });
-        } else if (s == "graph")  go({}, graph_rank);
+        } else if (s == "rail") {
+            knobs({{"AF_KV_SPLIT_DECODE", "1"}, {"AF_KV_BULK_PREFIX", "1"}});
+            two_ranks({}, true);
+        } else if (s == "bulk")   go({{"AF_STRICT_SUMS", "1"}, {"AF_KV_BULK_PREFIX", "1"}}, bulk_rank);
+        else if (s == "graph")    go({}, graph_rank);
         else if (s == "life")     go({{"AF_KV_SPLIT_CHECK", "1"}}, life_rank);
         else if (s == "strict") {
             std::map<std::string, std::string> was; for (const char* k : {"EMU_CTA_ORDER", "EMU_THREAD_ORDER"}) { was[k] = getenv(k) ? getenv(k) : "fwd"; setenv(k, "rand", 1); }

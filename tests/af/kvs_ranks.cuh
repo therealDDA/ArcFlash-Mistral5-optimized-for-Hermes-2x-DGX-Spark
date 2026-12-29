@@ -69,7 +69,7 @@ __global__ void cmp_bytes(const uint8_t* x, const uint8_t* y, size_t n, unsigned
 }
 
 // Forks one process per rank. This process never touches the GPU, so every configuration starts fresh.
-static void two_ranks(const std::function<void(int, RdmaMesh&, const struct Wires&)>& fn);
+static void two_ranks(const std::function<void(int, RdmaMesh&, const struct Wires&)>& fn, bool unequal_cutoffs = false);
 
 // ---- One rank ---------------------------------------------------------------------------------------------------------------------
 struct Wires {                                                                // the control sockets, one pair per engine
@@ -78,7 +78,7 @@ struct Wires {                                                                //
     ~Wires() { for (auto& p : fd) for (int f : p) close(f); }
 };
 
-static void two_ranks(const std::function<void(int, RdmaMesh&, const Wires&)>& fn) {
+static void two_ranks(const std::function<void(int, RdmaMesh&, const Wires&)>& fn, bool unequal_cutoffs) {
     Wires w; int boot[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, boot)) std::exit(1);
     setenv("NC_RDMA_PROXY_CPU", "-1", 0);                                     // do not pin both proxies to the same CPU
     pid_t pid[2];
@@ -87,8 +87,18 @@ static void two_ranks(const std::function<void(int, RdmaMesh&, const Wires&)>& f
         cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         {
             RdmaMesh mesh;
-            if (!mesh.init(2, r, r == 0 ? std::vector<int>{boot[0]} : std::vector<int>{}, r == 0 ? -1 : boot[1])) { std::fprintf(g_out, "rank %d: RdmaMesh::init failed\n", r); std::exit(1); }
-            fn(r, mesh, w);
+            if (unequal_cutoffs) {
+                // The mesh must refuse this before its 44 KiB calibration.
+                alarm(45);
+                setenv("NC_RDMA_DUAL_RAIL_BYTES", r ? "65536" : "32768", 1);
+            }
+            const bool up = mesh.init(2, r, r == 0 ? std::vector<int>{boot[0]} : std::vector<int>{}, r == 0 ? -1 : boot[1]);
+            if (unequal_cutoffs) {
+                check(r, "refuse mismatched dual-rail cutoffs before RDMA", up);
+            } else {
+                if (!up) { std::fprintf(g_out, "rank %d: RdmaMesh::init failed\n", r); std::exit(1); }
+                fn(r, mesh, w);
+            }
             char c = 0; (void)!write(boot[r], &c, 1); (void)!read(boot[r], &c, 1);   // both are done before one takes its slab down
         }
         std::fflush(g_out); std::exit(0);

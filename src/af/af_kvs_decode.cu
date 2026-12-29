@@ -87,6 +87,7 @@ __device__ __forceinline__ WarpPick warp_pick(bool on) {
 __global__ void __launch_bounds__(1) af_kvs_put_batch_kernel(SmqaLaneBatch batch, SmqaLaneBatch* __restrict__ out) { *out = batch; }
 
 // rd_delta: distance from bank W of a slot, which the lane batches carry, to its bank R
+template<bool BULK>
 __global__ void __launch_bounds__(32) af_kvs_rows_kernel(
     const SmqaLaneBatch* __restrict__ d_batch, KvsRows* __restrict__ out, int rows, int rd_delta, int rank, int long_ctx)
 {
@@ -109,6 +110,17 @@ __global__ void __launch_bounds__(32) af_kvs_rows_kernel(
     o.page_table[g] = lane < 0 ? nullptr : b.page_table[lane] + rd_delta;
     out->len[g]     = V;
     out->n_local[g] = n;
+    // Exclusive starts come from the prior row's inclusive end. All 32
+    // lanes participate, including unused ones, contributing zero.
+    if constexpr (BULK) {
+        int units = kvs_bulk_units(V);
+        #pragma unroll
+        for (int delta = 1; delta < 32; delta <<= 1) {
+            const int prev = __shfl_up_sync(0xffffffffu, units, delta);
+            if (g >= delta) units += prev;
+        }
+        out->ordinal_end[g] = static_cast<uint16_t>(units);
+    }
     uint32_t h = (static_cast<uint32_t>(V) + 0x9E3779B9u * static_cast<uint32_t>(g + 1)) * 0x85EBCA77u;
     h ^= h >> 15; h *= 0xC2B2AE3Du; h ^= h >> 13;
     #pragma unroll
@@ -158,7 +170,22 @@ __device__ __forceinline__ void kvs_check_header(const uint8_t* msg, uint32_t ta
 
 // ---- Message 1 ----------------------------------------------------------------------------------------------------------------------
 
+template<bool BULK>
+__device__ __forceinline__ size_t query_bytes(const KvsRows* rows, int count, int long_ctx) {
+    if constexpr (BULK) return kvs_bulk_bytes(count, rows->ordinal_end[count - 1]);
+    return kvs_qp_bytes_1(count, long_ctx != 0);
+}
+template<bool BULK>
+__device__ __forceinline__ int ordinal_start(const KvsRows* rows, int r) {
+    if constexpr (BULK) return r == 0 ? 0 : int(rows->ordinal_end[r - 1]) * KVS_BULK_UNIT;
+    return r * KVS_TOPK;
+}
+inline bool bulk_mode(const RdmaDevChannel& ch, int rows, bool long_ctx) {
+    return af(AF_KV_BULK_PREFIX) && kvs_bulk_eligible(rows, long_ctx, ch.num_rails, ch.dual_rail_bytes);
+}
+
 // One block per row. topk[row]: local rows of the local top-K list, -1 = no entry
+template<bool BULK>
 __global__ void __launch_bounds__(256) af_kvs_post_queries_kernel(
     RdmaDevChannel ch, const __nv_bfloat16* __restrict__ qkv, const KvsRows* __restrict__ rows,
     const float* __restrict__ scores, const int32_t* __restrict__ topk, uint32_t* __restrict__ own_ord, int R, int long_ctx, uint32_t tag)
@@ -177,15 +204,17 @@ __global__ void __launch_bounds__(256) af_kvs_post_queries_kernel(
         const float*    sc = scores + static_cast<size_t>(row) * rows->local.score_stride;
         const int32_t*  tk = topk + static_cast<size_t>(row) * KVS_TOPK;
         uint32_t*       keep = own_ord + static_cast<size_t>(row) * KVS_TOPK;
-        uint32_t*       d  = reinterpret_cast<uint32_t*>(msg + KVS_QP_HEADER + static_cast<size_t>(R) * KVS_QP_Q_ROW) + static_cast<size_t>(row) * KVS_TOPK;
+        const size_t first = BULK ? ordinal_start<BULK>(rows, row) : static_cast<size_t>(row) * KVS_TOPK;
+        const int count = BULK ? ordinal_start<BULK>(rows, row + 1) - int(first) : KVS_TOPK;
+        uint32_t* d = reinterpret_cast<uint32_t*>(msg + KVS_QP_HEADER + static_cast<size_t>(R) * KVS_QP_Q_ROW) + first;
         for (int i = tid; i < KVS_TOPK; i += 256) {
             const int j = on ? tk[i] : -1;
             const uint32_t o = j >= 0 ? max(kvs_ord(sc[j]), 1u) : 0u;
             keep[i] = o;
-            d[i]    = o;
+            if (i < count) d[i] = o;
         }
     }
-    kvs_post_grid(ch, s, static_cast<uint32_t>(kvs_qp_bytes_1(R, long_ctx != 0)), RDMA_OP_ALLREDUCE);
+    kvs_post_grid(ch, s, static_cast<uint32_t>(query_bytes<BULK>(rows, R, long_ctx)), RDMA_OP_ALLREDUCE);
 }
 
 // Waits for the peer's message 1, keeps its queries and picks this rank's part of the global top K. One block per row.
@@ -196,13 +225,14 @@ __global__ void __launch_bounds__(256) af_kvs_post_queries_kernel(
 //
 // The part this rank keeps stays in the order of its list, and of the rows on the threshold the first ones are kept. The result therefore
 // depends on the lists only and not on the order in which threads finish (AF_STRICT_SUMS puts the lists themselves into a fixed order).
+template<bool BULK>
 __global__ void __launch_bounds__(256) af_kvs_select_kernel(
     RdmaDevChannel ch, const KvsRows* __restrict__ rows, const uint32_t* __restrict__ own_ord, const int32_t* __restrict__ topk,
     int32_t* __restrict__ sel, int32_t* __restrict__ n_sel, uint4* __restrict__ q_peer, int R, int long_ctx, uint32_t tag,
     uint32_t* __restrict__ h_err)
 {
     const uint64_t s = kvs_next_seq(ch);
-    kvs_wait_grid(ch, s, kvs_qp_bytes_1(R, long_ctx != 0));
+    kvs_wait_grid(ch, s, query_bytes<BULK>(rows, R, long_ctx));
     const uint8_t* msg = ch.src[kvs_slot(s)][ch.rank ^ 1];
     const int row = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if (row == 0 && tid == 0) kvs_check_header(msg, tag, R, rows, s, h_err);
@@ -213,11 +243,15 @@ __global__ void __launch_bounds__(256) af_kvs_select_kernel(
         __align__(16) __shared__ uint32_t s_ord[2 * KVS_TOPK];   // own list, then the peer's
         __shared__ uint32_t s_hist[256], s_warp[8], s_prefix, s_rem, s_eq[2], s_run[2][KVS_TOPK / 32];
         const uint4*   own  = reinterpret_cast<const uint4*>(own_ord + static_cast<size_t>(row) * KVS_TOPK);
-        const uint8_t* peer = msg + KVS_QP_HEADER + static_cast<size_t>(R) * KVS_QP_Q_ROW + static_cast<size_t>(row) * KVS_QP_O_ROW;
+        const size_t off = BULK ? size_t(ordinal_start<BULK>(rows, row)) * 4 : static_cast<size_t>(row) * KVS_QP_O_ROW;
+        const int vectors = BULK ? (ordinal_start<BULK>(rows, row + 1) - ordinal_start<BULK>(rows, row)) / 4 : KVS_TOPK / 4;
+        const uint8_t* peer = msg + KVS_QP_HEADER + static_cast<size_t>(R) * KVS_QP_Q_ROW + off;
         uint4* so = reinterpret_cast<uint4*>(s_ord);
         for (int i = tid; i < KVS_TOPK / 4; i += 256) {
             so[i]                = own[i];
-            so[KVS_TOPK / 4 + i] = kvs_ld_cv16(peer + static_cast<size_t>(i) * 16);
+            // Zero is the normal sentinel for an absent ordinal. Do not
+            // touch stale words beyond this row in a reused ring slot.
+            so[KVS_TOPK / 4 + i] = i < vectors ? kvs_ld_cv16(peer + static_cast<size_t>(i) * 16) : uint4{};
         }
         if (tid == 0) { s_prefix = 0u; s_rem = KVS_TOPK; s_eq[0] = s_eq[1] = 0u; }
         __syncthreads();
@@ -606,7 +640,10 @@ void NemoChonkEngine::kvs_qp_begin(const SmqaLaneBatch* d_batch, int num_lanes, 
     }
     if (kvs_.ready_layer >= 0) kvs_fatal(rank, "a gather started ahead was not used (layer, slot)", kvs_.ready_layer, kvs_.ready_slot);
     const int rd_delta = static_cast<int>(kv_pool_.slot_bundles_dev(0) - kv_pool_.slot_table_dev(0));
-    af_kvs_rows_kernel<<<1, 32, 0, main_stream_>>>(d_batch, kvs_.qp.rows, total_rows, rd_delta, rank, long_ctx ? 1 : 0);
+    if (bulk_mode(tp_.rdma_dev(), total_rows, long_ctx))
+        af_kvs_rows_kernel<true><<<1, 32, 0, main_stream_>>>(d_batch, kvs_.qp.rows, total_rows, rd_delta, rank, 1);
+    else
+        af_kvs_rows_kernel<false><<<1, 32, 0, main_stream_>>>(d_batch, kvs_.qp.rows, total_rows, rd_delta, rank, long_ctx ? 1 : 0);
     if (kvs_.cfg.check) {
         af_kvs_check_batch_kernel<<<num_lanes, 256, 0, main_stream_>>>(
             d_batch, rd_delta, rank, static_cast<uint32_t>(kvs_.dev.capacity), 0, kvs_.dev.h_err);
@@ -647,13 +684,20 @@ bool NemoChonkEngine::kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int 
     // flight of message 1.
     kvs_wait_open_collective();
     {
-        const uint32_t tag = kvs_tag(1, layer, long_ctx);
+        const bool bulk = bulk_mode(ch, R, long_ctx);
+        const uint32_t tag = kvs_tag(1, layer, long_ctx) | (bulk ? 1u << 17 : 0u);
         RdmaUse use(ch, "split KV queries", st);
-        af_kvs_post_queries_kernel<<<R, 256, 0, st>>>(ch, scratch_.smqa_qkv, q.rows, scratch_.idx_scores, scratch_.idx_topk, q.own_ord, R, lng, tag);
+        if (bulk)
+            af_kvs_post_queries_kernel<true><<<R, 256, 0, st>>>(ch, scratch_.smqa_qkv, q.rows, scratch_.idx_scores, scratch_.idx_topk, q.own_ord, R, lng, tag);
+        else
+            af_kvs_post_queries_kernel<false><<<R, 256, 0, st>>>(ch, scratch_.smqa_qkv, q.rows, scratch_.idx_scores, scratch_.idx_topk, q.own_ord, R, lng, tag);
         if (!long_ctx) launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, d_batch, num_lanes, max_rows, layer, st);
         launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
             scratch_.smqa_qkv, (KVS_HEADS + 2) * KVS_HEAD_DIM, KVS_HEADS * KVS_HEAD_DIM, d_batch, num_lanes, max_rows, layer, st);
-        af_kvs_select_kernel<<<R, 256, 0, st>>>(ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err);
+        if (bulk)
+            af_kvs_select_kernel<true><<<R, 256, 0, st>>>(ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err);
+        else
+            af_kvs_select_kernel<false><<<R, 256, 0, st>>>(ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err);
     }
 
     const int ns = num_lanes == 1 ? NS_ONE_LANE : NS_LANES;
