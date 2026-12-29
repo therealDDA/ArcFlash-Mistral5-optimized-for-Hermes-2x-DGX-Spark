@@ -5,6 +5,6 @@
  "allow_memory_change": true,
  "suites": ["prefill 32768x2 131072x2", "decode c1x2 c4x2", "needle", "crosstalk 4 image"],
  "arms": {
-  "arcflash": {"env": {"AF_PROFILE": "max"}, "touches": ["*", "memory"], "about": "preset max with its own slots and pool. It has knobs that can change tokens, so its replies do not have to be those of the control. Other settings: --set arcflash:NAME=VALUE"}
+  "arcflash": {"env": {"AF_PROFILE": "max"}, "touches": ["*", "memory"], "about": "preset max with its own slots and pool. It has knobs that can change tokens, so its replies do not have to be those of the control."}
  }
 }

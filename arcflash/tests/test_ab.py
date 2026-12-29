@@ -316,6 +316,36 @@ class Matrices(unittest.TestCase):
         self.assertEqual([a.classes for a in m.arms[:4]], [["PREFILL_NUM"], ["DECODE_NUM"], ["SAME_BITS"], ["DECODE_NUM", "SAME_BITS"]])
         self.assertEqual(m.arms[1].changes, ["AF_LANES=1 (DECODE_NUM)"])
 
+    def test_knobs_that_only_sampled_replies_use(self):
+        """agree writes at temperature 0 and never enters the graph for several clients, so it would compare such a knob with itself"""
+        self.reg = af_config.load_registry(ab.registry_path(None))
+        one = lambda *specs, **env: self.load(suites=["decode c4", *specs], arms={"a": {"env": env}}).arms[0].untested()
+        for knob in ("AF_MULTI_EVEN2", "AF_MULTI_CONF_CAP", "AF_MULTI_K0"):
+            self.assertEqual([one(*s, **{knob: 1}) for s in (["agree 4"], ["agree 4", "sampled 1 8"], ["sampled 4"])], [["sampled"], ["sampled 4"], []], knob)
+        self.assertEqual([one(s, AF_MULTI_B8_TP2=1) for s in ("agree 8", "sampled 4", "sampled 8")], [["sampled"], ["sampled 8"], []])
+        self.assertEqual(one("sampled 4", AF_MULTI_EVEN2=1, AF_DRAFT_CAL_ALL=1), ["agree"], "the other knob needs what its class needs")
+        self.assertEqual(one("sampled 4", AF_DRAFT_CAL_ALL=1), ["agree"])
+        self.assertEqual(mx.load("even2", self.reg).arms[0].untested(), [])
+
+    def test_the_control_of_h2h_is_the_authors(self):
+        reg = af_config.load_registry(ab.registry_path(None))
+        m, m8 = mx.load("h2h", reg), mx.load("h2h8", reg)
+        for x in (m, m8):
+            self.assertEqual((x.profile, x.allow_memory_change, x.any_copies, [a.name for a in x.arms], x.arms[0].base_env), ("upstream", True, "", ["arcflash"], {}))
+        self.assertEqual((m.env, m8.env), ({}, {"AF_SLOTS": "8"}))
+        self.assertEqual(af_config.load_preset(os.path.join(REPO, "arcflash/presets"), "upstream").values["AF_SLOTS"], "4")
+        self.assertIn("NOT the author's default", m8.about)
+        self.assertFalse(any(c.name.startswith("decode/c8") for c in suites.expand(m.arms[0].specs)))
+
+    def test_bits_that_another_matrix_proves(self):
+        reg = af_config.load_registry(ab.registry_path(None))
+        same = next(a for a in mx.load("wave2", reg).arms if a.name == "same")
+        self.assertEqual((same.proven_by, same.untested(), mx.not_proven(same, reg)), ("strict", ["exact"], []))
+        same.env["AF_NODE_PRIO_TP2"] = "0"
+        self.assertEqual(mx.not_proven(same, reg), ["AF_NODE_PRIO_TP2=0"])
+        same.proven_by = "decode"
+        self.assertEqual(len(mx.not_proven(same, reg)), len(same.env), "a matrix that measures speed proves no bits")
+
     def test_missing_knobs_are_named(self):
         m = self.load(arms={"a": {"env": {"AF_FAST": 1}}, "b": {"env": {"AF_OTHER": 1}}})
         self.assertEqual([a.missing for a in m.arms], [[], ["AF_OTHER"]])

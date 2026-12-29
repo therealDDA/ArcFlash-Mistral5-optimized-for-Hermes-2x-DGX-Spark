@@ -126,7 +126,7 @@ def quality(res, arm: str) -> list:
     why = res.state["failed"].get(arm) or res.check_failure(arm)
     if why and not any(k == "bad" for k, _ in out):
         out.insert(0, ("bad", why))
-    out += [("open", f"NOT TESTED: {TESTS.get(s, s)}") for s in d.get("untested", []) if res.blocks_of([arm])]
+    out += [("open", f"NOT TESTED: {TESTS.get(s.partition(' ')[0], s)}" + (f" with {clients(n)}" if (n := s.partition(' ')[2]) else "")) for s in d.get("untested", []) if res.blocks_of([arm])]
     return sorted(out, key=lambda x: ("bad", "open", "ok").index(x[0]))
 
 

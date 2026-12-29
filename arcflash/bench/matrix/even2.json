@@ -1,14 +1,15 @@
 {
  "name": "even2",
- "about": "AF_MULTI_EVEN2=1 (DECODE_NUM) on four short sampled lanes: screens second proposals to favor even trunk row counts. Checks C4 prose and code plus C1/C8 controls and sampled verification.",
+ "about": "AF_MULTI_EVEN2=1 (DECODE_NUM) with four clients: drops or keeps second guesses so that a step has an even number of rows. The gain to expect is 1.9 to 3.5% (estimate). One run of two blocks calls a gain of 4% a win about 8 times in 10, 3.3% 7 times and 2% 3 times (simulated with the spread of recorded visits of max). If it is OPEN, use --blocks 4. decode/c8 cannot change and shows the drift. sampled is a coarse check: it finds replies that became less likely, no small shift. Judge the arm by its speed only, accept_pct leaves out the guesses that it drops",
  "profile": "max",
+ "blocks": 2,
  "env": {
   "AF_VISION_RESIDENCY": "stream",
   "AF_MEM_DEBT": 1,
   "AF_RESERVE_GIB": 5,
   "AF_SHADOW_ORDER": "u8,bf16,optc"
  },
- "suites": ["decode c4x2 c4+program c1x1 c8x1", "sampled 4x2", "agree 4"],
+ "suites": ["decode c4x4 c4+programx2 c8x1", "sampled 4x4"],
  "arms": {
   "on": {"env": {"AF_MULTI_EVEN2": 1}, "touches": ["decode/c4", "decode/c4+program", "sampled/4"]}
  }

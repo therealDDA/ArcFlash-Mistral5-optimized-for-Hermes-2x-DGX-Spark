@@ -6,6 +6,6 @@
  "allow_memory_change": true,
  "suites": ["decode c8x2 c8+system"],
  "arms": {
-  "arcflash": {"env": {"AF_PROFILE": "max"}, "touches": ["*", "memory"], "about": "preset max with its own pool. It has knobs that can change tokens, so its replies do not have to be those of the control. Other settings: --set arcflash:NAME=VALUE"}
+  "arcflash": {"env": {"AF_PROFILE": "max"}, "touches": ["*", "memory"], "about": "preset max with its own pool. It has knobs that can change tokens, so its replies do not have to be those of the control."}
  }
 }

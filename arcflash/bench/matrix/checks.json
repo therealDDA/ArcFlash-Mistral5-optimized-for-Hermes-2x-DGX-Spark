@@ -4,7 +4,7 @@
  "profile": "sprint",
  "env": {"AF_SLOTS": 8},
  "allow_memory_change": true,
- "suites": ["score", "agree", "sampled", "needle", "crosstalk", "paused", "exact 100 2048 2049 16385 32801 repeat turns eight"],
+ "suites": ["score", "agree", "sampled 1x4 4x4 8x3", "needle", "crosstalk", "paused", "exact 100 2048 2049 16385 32801 repeat turns eight"],
  "arms": {
   "turbo": {"env": {"AF_PROFILE": "turbo"}, "touches": [], "about": "with the split pool"},
   "max": {"env": {"AF_PROFILE": "max"}, "touches": [], "about": "every switch that has passed its own tests"}
