@@ -1,0 +1,21 @@
+{
+ "name": "attic",
+ "about": "Fixed-sum checks of a split pool with and without a 2044 MiB loan. Run only on a pair with authenticated spark-attic providers. The chosen pool places the loan boundary in local page 16 of attention layer 5 (zero-based).",
+ "profile": "sprint",
+ "env": {
+  "AF_KV_SPLIT": 2,
+  "AF_KV_SPLIT_DECODE": 1,
+  "AF_POOL_TOKENS": 1621504,
+  "AF_KV_SPLIT_SCRATCH": "own",
+  "AF_SCRATCH_ARENA": 1,
+  "AF_SESSION_DISK": 0,
+  "AF_STRICT_SUMS": 1,
+  "NC_PREFILL_BF16_SHADOW": 0,
+  "NC_FITQ2_OPTC_SHADOW": 0,
+  "NC_FITQ2_PCA_U8_SHADOW": 0
+ },
+ "suites": ["exact 16385 32769 turns", "score 65536", "crosstalk 8 prefix"],
+ "arms": {
+  "loan": {"env": {"AF_KV_ATTIC": 1}, "touches": [], "about": "map the provider loan at the start of KV storage on each rank and check greedy replies, likelihood and concurrent requests"}
+ }
+}

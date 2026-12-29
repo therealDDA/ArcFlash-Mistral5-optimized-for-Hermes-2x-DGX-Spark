@@ -15,7 +15,7 @@
   "AF_OPTC_TILE": 8,
   "AF_RDMA_PRIO": 0
  },
- "suites": ["prefill 32768x2 131072x2", "needle 32768 131072", "score 65536", "agree 8@4096"],
+ "suites": ["prefill 32768x2 131072x2", "needle 32768 131072", "score 65536", "agree 8@4096", "exact 2049 32769"],
  "arms": {
   "dense": {
    "env": {"AF_DENSE_PF_TURBO": 1},

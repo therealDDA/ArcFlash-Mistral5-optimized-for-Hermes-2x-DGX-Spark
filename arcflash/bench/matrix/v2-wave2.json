@@ -8,7 +8,7 @@
   "AF_SHADOW_SYMMETRIC": 1,
   "AF_SHADOW_RECHECK": 1
  },
- "suites": ["decode c1x2 c4x3 c4+programx2 c8x1", "score 16384@3", "agree 1@4096"],
+ "suites": ["decode c1x2 c4x3 c4+programx2 c8x1", "score 16384@3", "agree 1@4096", "exact 100 2049 16385 turns"],
  "arms": {
   "pdl": {
    "env": {"AF_DENSE_PDL": 1},

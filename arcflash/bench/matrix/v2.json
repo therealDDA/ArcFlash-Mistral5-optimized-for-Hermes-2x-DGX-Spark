@@ -24,6 +24,7 @@
    "about": "PR #64 copy-aware fused multi-lane verify K<=6 (zero MTP waves on all-copy)"
   },
   "copy6m": {
+   "suites": ["decode c1x2 c4x3 c4+programx2 c8x1", "agree 1@4096", "sampled 2x1 3x1 4x3"],
    "env": {"AF_MULTI_COPY6": 1, "AF_MULTI_MIXED": 3},
    "touches": ["decode/c4", "decode/c4+program", "decode/c8"],
    "about": "PR #64 copy-aware fused multi-lane verify K<=6 with AF_MULTI_MIXED=3 (DSA crossings + MTP mixing)"
