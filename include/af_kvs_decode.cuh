@@ -9,6 +9,11 @@ namespace nc {
 
 static_assert(SmqaLaneBatch::MAX_LANES == KVS_QP_ROWS, "one lane per query row must fit a lane batch");
 
+// AF_KVS_DECODE_32H bitmask flags (SAME_BITS, GRAPH)
+constexpr int KVS_DEC32H_ATTN  = 1;   // single-pass 32-head split-KV attention (2 CTAs/SM)
+constexpr int KVS_DEC32H_WO_A8 = 2;   // fused af_kvs_merge -> FITQ2 smqa.wo A8 rotation + quantization
+constexpr int KVS_DEC32H_L2PF  = 4;   // RdmaPfPlan L2 prefetch of smqa.wo during split-KV RDMA waits
+
 // The query rows of a graph or layer call in the coordinates of this rank. Built on the GPU from the lane batch, because the fused
 // graphs write lengths and row counts of their batches while they run.
 struct KvsRows {

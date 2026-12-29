@@ -6892,7 +6892,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                              main_stream_, dsa_kw);
             launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
-            if (!kvs_qp_layer(blk.spec.smqa_idx, d_smqa_batch, num_lanes, max_rows, total_rows, long_ctx)) { // [AF:AF_KV_SPLIT_DECODE] [/AF]
+            bool wo_a8_done = false;
+            if (!kvs_qp_layer(blk.spec.smqa_idx, d_smqa_batch, num_lanes, max_rows, total_rows, long_ctx, &smqa.wo, &wo_a8_done)) { // [AF:AF_KV_SPLIT_DECODE] [/AF]
             if (long_ctx) {
                 launch_dsa_indexer_prep_and_cache_lanes_dev(
                     scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
@@ -6915,8 +6916,12 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
                 long_ctx, total_rows, attn_h_loc);
             } // [AF:AF_KV_SPLIT_DECODE] [/AF]
-            launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
-                          scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            if (wo_a8_done) { // [AF:AF_KVS_DECODE_32H]
+                launch_fitq_decode_prequant_bf16(smqa.wo, scratch_.mixer_out, total_rows, false, main_stream_);
+            } else { // [/AF]
+                launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
+                              scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            }
         }
 
         mark(afcycle::MIXED); // [AF:AF_CYCLE_TRACE] [/AF]
@@ -7270,7 +7275,8 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
                      scratch_.idx_k_norm, B_d, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
     launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
-    if (!kvs_qp_layer(cache_idx, d_smqa_batch, B_d, 1, B_d, long_ctx)) { // [AF:AF_KV_SPLIT_DECODE] [/AF]
+    bool wo_a8_done = false;
+    if (!kvs_qp_layer(cache_idx, d_smqa_batch, B_d, 1, B_d, long_ctx, &smqa.wo, &wo_a8_done)) { // [AF:AF_KV_SPLIT_DECODE] [/AF]
     if (long_ctx) {
         launch_dsa_indexer_prep_and_cache_lanes_dev(
             scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
@@ -7293,8 +7299,12 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
         scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
         long_ctx, B_d, attn_h_loc);
     } // [AF:AF_KV_SPLIT_DECODE] [/AF]
-    launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
+    if (wo_a8_done) { // [AF:AF_KVS_DECODE_32H]
+        launch_fitq_decode_prequant_bf16(smqa.wo, scratch_.mixer_out, B_d, false, main_stream_);
+    } else { // [/AF]
+        launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
+                      scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
+    }
 
     if (has_shortcut) {
         if (ov_moe) {

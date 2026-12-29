@@ -413,6 +413,15 @@ void launch_fitq_ffn_pair_prequant(
     float clamp_scale,
     cudaStream_t stream);
 
+// [AF:AF_KVS_DECODE_32H] Pre-quantized FITQ2 decode projection from stream workspace A8 buffers.
+void launch_fitq_decode_prequant_bf16(
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream);
+// [/AF]
+
 // Round 14 Bet 2 (+ Round 31 Bet 2b lazy write_streams): Fused Prefill Wide-Residual Write + Read1 RMSNorm -> FITQ2 A8 -> FFN Pair (W1 + W2)!
 void launch_fitq_wide_write_read_rmsnorm_ffn_pair(
     __nv_bfloat16* wide_streams,

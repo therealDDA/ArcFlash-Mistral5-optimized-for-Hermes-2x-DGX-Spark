@@ -299,7 +299,8 @@ private:
     // K/V and attention kernels of every SMQA layer. Both do nothing with the split off, kvs_qp_layer() then returns false.
     void   kvs_qp_attach();
     void   kvs_qp_begin(const SmqaLaneBatch* d_batch, int num_lanes, int total_rows, bool long_ctx);
-    bool   kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows, int total_rows, bool long_ctx);
+    bool   kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows, int total_rows, bool long_ctx,
+                        const LinearWeight* wo = nullptr, bool* wo_a8_done = nullptr);
     bool   kvs_qp_takes(int rows) const { return kvs_.on && kvs_.cfg.decode != 0 && rows <= KVS_QP_ROWS && kvs_.ready_layer < 0; }
     bool   kvs_qp_lanes(int layer, const SpecLane* lanes, int num_lanes, int total_rows); // the same for a call outside a graph
     // [/AF]

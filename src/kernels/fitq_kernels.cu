@@ -8582,6 +8582,20 @@ void get_fitq_a8_buffers(
     a8_sum2  = reinterpret_cast<float*>(ws.ztmp_bf16) + 32 * 256;
 }
 
+// [AF:AF_KVS_DECODE_32H]
+void launch_fitq_decode_prequant_bf16(
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream)
+{
+    if (M <= 0 || W.N <= 0 || W.K <= 0) return;
+    FitqStreamWorkspace& ws = get_fitq_ws(stream);
+    dispatch_fitq_prequant_decode_bf16(ws.a8_q, ws.a8_scale, ws.a8_sum, W, Y, ws, M, accumulate_y, stream);
+}
+// [/AF]
+
 void launch_fitq_ffn_pair_prequant(
     const LinearWeight& W1,
     const LinearWeight& W2,

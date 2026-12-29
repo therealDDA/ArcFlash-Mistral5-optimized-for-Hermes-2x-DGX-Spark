@@ -13,12 +13,42 @@ __device__ __forceinline__ uint64_t kvs_ld_acq_sys(const uint64_t* p) {
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
     return v;
 }
+__device__ __forceinline__ uint64_t kvs_ld_acq_gpu(const unsigned long long* p) {
+    uint64_t v;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
 __device__ __forceinline__ uint64_t kvs_next_seq(const RdmaDevChannel& ch) {
     uint64_t v;
     asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(ch.seq) : "memory");
     return v + 1ull;
 }
 __device__ __forceinline__ int kvs_slot(uint64_t s) { return static_cast<int>(s % RDMA_SLOTS); }
+
+// Extra CTAs (blockIdx.x >= R) warm L2 with band-interleaved weight lines while row CTAs wait on the NIC, exiting once ch.ready == s.
+__device__ __forceinline__ void kvs_prefetch_plan_cta(
+    const RdmaPfPlan& pl, unsigned cta, const unsigned long long* ready_ptr, uint64_t s)
+{
+    if (kvs_ld_acq_gpu(ready_ptr) == s) return;
+    uint32_t left = pl.max_lines;
+    const uint32_t w      = cta * blockDim.x + threadIdx.x;
+    const uint32_t stride = static_cast<uint32_t>(pl.ctas) * blockDim.x;
+    uint32_t iter = 0u;
+    #pragma unroll
+    for (int k = 0; k < RdmaPfPlan::MAX_SEG; ++k) {
+        if (k >= pl.n_seg || left == 0u) return;
+        const uint8_t* p = pl.seg[k].ptr;
+        const uint32_t bands = pl.seg[k].bands, bl = pl.seg[k].band_lines;
+        const uint32_t n = min(bands * bl, left);
+        for (uint32_t i = w; i < n; i += stride, ++iter) {
+            if ((iter & 3u) == 3u && kvs_ld_acq_gpu(ready_ptr) == s) return;
+            const uint32_t band = i % bands, ln = i / bands;
+            const uint8_t* addr = p + ((static_cast<size_t>(band) * bl + ln) << 7);
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(addr));
+        }
+        left -= n;
+    }
+}
 
 // Uncached load, never hoisted above the arrival fence
 __device__ __forceinline__ uint4 kvs_ld_cv16(const void* p) {

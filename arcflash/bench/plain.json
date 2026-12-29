@@ -46,6 +46,7 @@
   "AF_KV_SPLIT_SCRATCH": "Split memory: borrows existing work memory for the exchange, about 0.3 GiB less.",
   "AF_KV_SPLIT_UNION_TOKENS": "Split memory: the longest conversation that the exchange buffer covers.",
   "AF_KV_TXN": "Correction: a request without room waits instead of writing over others.",
+  "AF_KVS_DECODE_32H": "Split memory writing: reads each selected part of the history once for all 32 attention heads, prepares the next projection in the merge step, and warms its weights while waiting on the network.",
   "AF_LMHEAD_M32": "Writing for many clients: picks the next words of up to 32 rows in one pass instead of two.",
   "AF_MEM_ADMIT": "Refuses a start that cannot fit into memory, before anything is loaded.",
   "AF_MEM_DEBT": "Counts memory that will be needed later before optional copies are made.",

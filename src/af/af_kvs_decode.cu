@@ -321,6 +321,99 @@ __global__ void __launch_bounds__(256) af_kvs_select_kernel(
     kvs_finish_grid(ch, s);
 }
 
+// AF_KVS_DECODE_32H bit 4: same global top-K selection with extra CTAs (blockIdx.x >= R) prefetching smqa.wo during Message 1 wait.
+__global__ void __launch_bounds__(256) af_kvs_select_pf_kernel(
+    RdmaDevChannel ch, const KvsRows* __restrict__ rows, const uint32_t* __restrict__ own_ord, const int32_t* __restrict__ topk,
+    int32_t* __restrict__ sel, int32_t* __restrict__ n_sel, uint4* __restrict__ q_peer, int R, int long_ctx, uint32_t tag,
+    uint32_t* __restrict__ h_err, RdmaPfPlan pf)
+{
+    const uint64_t s = kvs_next_seq(ch);
+    if (static_cast<int>(blockIdx.x) >= R) {
+        kvs_prefetch_plan_cta(pf, blockIdx.x - static_cast<unsigned>(R), ch.ready, s);
+        kvs_finish_grid(ch, s);
+        return;
+    }
+    kvs_wait_grid(ch, s, kvs_qp_bytes_1(R, long_ctx != 0));
+    const uint8_t* msg = ch.src[kvs_slot(s)][ch.rank ^ 1];
+    const int row = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (row == 0 && tid == 0) kvs_check_header(msg, tag, R, rows, s, h_err);
+    const uint8_t* q = msg + KVS_QP_HEADER + static_cast<size_t>(row) * KVS_QP_Q_ROW;
+    for (int i = tid; i < Q_U4; i += 256) q_peer[static_cast<size_t>(row) * Q_U4 + i] = kvs_ld_cv16(q + static_cast<size_t>(i) * 16);
+
+    if (long_ctx && rows->local.rows[row] != 0) {
+        __align__(16) __shared__ uint32_t s_ord[2 * KVS_TOPK];
+        __shared__ uint32_t s_hist[256], s_warp[8], s_prefix, s_rem, s_eq[2], s_run[2][KVS_TOPK / 32];
+        const uint4*   own  = reinterpret_cast<const uint4*>(own_ord + static_cast<size_t>(row) * KVS_TOPK);
+        const uint8_t* peer = msg + KVS_QP_HEADER + static_cast<size_t>(R) * KVS_QP_Q_ROW + static_cast<size_t>(row) * KVS_QP_O_ROW;
+        uint4* so = reinterpret_cast<uint4*>(s_ord);
+        for (int i = tid; i < KVS_TOPK / 4; i += 256) {
+            so[i]                = own[i];
+            so[KVS_TOPK / 4 + i] = kvs_ld_cv16(peer + static_cast<size_t>(i) * 16);
+        }
+        if (tid == 0) { s_prefix = 0u; s_rem = KVS_TOPK; s_eq[0] = s_eq[1] = 0u; }
+        __syncthreads();
+
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            s_hist[tid] = 0u;
+            const uint32_t prefix = s_prefix, rem = s_rem;
+            const uint32_t mask = shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
+            __syncthreads();
+            for (int i = tid; i < 2 * KVS_TOPK; i += 256) {
+                const uint32_t o = s_ord[i];
+                hist_add(s_hist, (o >> shift) & 255u, o != 0u && (o & mask) == prefix);
+            }
+            __syncthreads();
+            const uint32_t c = s_hist[255 - tid];
+            uint32_t up = c;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t v = __shfl_up_sync(0xffffffffu, up, off);
+                if (lane >= off) up += v;
+            }
+            if (lane == 31) s_warp[warp] = up;
+            __syncthreads();
+            for (int w = 0; w < warp; ++w) up += s_warp[w];
+            if (up >= rem && up - c < rem) {
+                s_prefix = prefix | (static_cast<uint32_t>(255 - tid) << shift);
+                s_rem    = rem - (up - c);
+            }
+            __syncthreads();
+        }
+        const uint32_t threshold = s_prefix, need = s_rem;
+
+        uint32_t e_own = 0u, e_peer = 0u;
+        for (int i = tid; i < KVS_TOPK; i += 256) {
+            e_own  += s_ord[i] == threshold;
+            e_peer += s_ord[KVS_TOPK + i] == threshold;
+        }
+        if (e_own)  atomicAdd(&s_eq[0], e_own);
+        if (e_peer) atomicAdd(&s_eq[1], e_peer);
+        __syncthreads();
+        const uint32_t t0   = kvs_ties_of_rank0(need, s_eq[ch.rank], s_eq[ch.rank ^ 1]);
+        const uint32_t ties = ch.rank == 0 ? t0 : need - t0;
+
+        for (int i = tid; i < KVS_TOPK; i += 256) {
+            const WarpPick hi = warp_pick(s_ord[i] > threshold), eq = warp_pick(s_ord[i] == threshold);
+            if (lane == 0) { s_run[0][i >> 5] = __popc(hi.mask); s_run[1][i >> 5] = __popc(eq.mask); }
+        }
+        __syncthreads();
+        const int32_t* tk  = topk + static_cast<size_t>(row) * KVS_TOPK;
+        int32_t*       dst = sel + static_cast<size_t>(row) * KVS_TOPK;
+        uint32_t above = 0u;
+        for (int r = 0; r < KVS_TOPK / 32; ++r) above += s_run[0][r];
+        uint32_t p_hi = 0u, p_eq = above;
+        for (int i = tid, r = 0; i < KVS_TOPK; i += 256) {
+            for (; r < (i >> 5); ++r) { p_hi += s_run[0][r]; p_eq += s_run[1][r]; }
+            const uint32_t o = s_ord[i];
+            const WarpPick hi = warp_pick(o > threshold), eq = warp_pick(o == threshold);
+            if (o > threshold) dst[p_hi + hi.before] = tk[i];
+            else if (o == threshold && p_eq + eq.before < above + ties) dst[p_eq + eq.before] = tk[i];
+        }
+        if (tid == 0) n_sel[row] = static_cast<int32_t>(above + ties);
+    }
+    kvs_finish_grid(ch, s);
+}
+
 // ---- Attention ----------------------------------------------------------------------------------------------------------------------
 
 // Split-K attention of 16 heads over own rows, after sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<16>. Grid (ns, rows, 2): z = 0 are
@@ -498,6 +591,205 @@ __global__ void __launch_bounds__(128, 4) af_kvs_attn_kernel(
     }
 }
 
+// AF_KVS_DECODE_32H bit 1: single-pass 32-head split-K attention over own K/V rows (grid: (ns, R, 1), 256 threads = 8 warps, 2 CTAs/SM).
+// Warps 0..3 compute own 16 heads (grp = 0) and warps 4..7 compute peer 16 heads (grp = 1) from one shared double-buffered s_KV[2][32][528].
+// Half 1 of Q stays in registers (32 uint32/thread) and s_P aliases into dead K bytes s_KV[cur][H][0..127] after the QxK barrier (47,080 B static SMEM).
+__global__ void __launch_bounds__(256, 2) af_kvs_attn_32h_kernel(
+    const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ q_peer, const KvsRows* __restrict__ rows,
+    const uint8_t* __restrict__ kv_layer, const int32_t* __restrict__ sel, const int32_t* __restrict__ n_sel,
+    float* __restrict__ o_part, float* __restrict__ m_part, float* __restrict__ l_part)
+{
+    constexpr int   BK         = 32;
+    constexpr float SCALE_LOG2 = 0.0625f * 1.4426950408889634f;
+    constexpr float LN2        = 0.6931471805599453f;
+    const int ns = gridDim.x, sp = blockIdx.x, row = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int grp = warp >> 2, w = warp & 3, ltid = tid & 127;
+    const int g = lane >> 2, r = lane & 3;
+    const size_t part = (static_cast<size_t>(row) * (2 * ns) + grp * ns + sp) * KVS_HEADS;
+
+    const bool listed = rows->local.rows[row] != 0;
+    const int  n_own  = rows->n_local[row], n = listed ? n_sel[row] : n_own;
+    const int  tiles  = (n + BK - 1) / BK, per = (tiles + ns - 1) / ns;
+    const int  t_beg  = sp * per, t_end = min(t_beg + per, tiles);
+    if (t_beg >= t_end) {
+        if (ltid < KVS_HEADS) { m_part[part + ltid] = -FLT_MAX; l_part[part + ltid] = 0.0f; }
+        return;
+    }
+
+    __align__(16) __shared__ uint8_t s_KV[2][BK][SPARSE_MQA_FP8_ROW_BYTES];   // 33,792 B; dead K [0..127] aliases s_P after QxK barrier
+    __align__(16) __shared__ __half  s_Q0[2][KVS_HEADS][136];                 //  8,704 B
+    __shared__ float   s_S[2][KVS_HEADS][BK];                                 //  4,096 B
+    __shared__ uint8_t s_valid[2][BK];                                        //     64 B
+    __shared__ float   s_vrel[2][BK], s_alpha[2][KVS_HEADS], s_qmax[2][4], s_vmax[2];
+
+    const __nv_bfloat16* q = grp == 0 ? qkv + static_cast<size_t>(row) * ((KVS_HEADS + 2) * KVS_HEAD_DIM)
+                                      : q_peer + static_cast<size_t>(row) * (KVS_HEADS * KVS_HEAD_DIM);
+    float amax = 0.0f;
+    for (int i = ltid; i < KVS_HEADS * KVS_HEAD_DIM; i += 128) amax = fmaxf(amax, fabsf(__bfloat162float(q[i])));
+    amax = warp_max(amax);
+    if (lane == 0) s_qmax[grp][w] = amax;
+    __syncthreads();
+    const float q_scale  = fmaxf(fmaxf(fmaxf(s_qmax[grp][0], s_qmax[grp][1]), fmaxf(s_qmax[grp][2], s_qmax[grp][3])) * (1.0f / 256.0f), 1e-6f);
+    const float inv_q    = 1.0f / q_scale;
+    const float qk_scale = q_scale * SCALE_LOG2;
+    for (int i = ltid; i < KVS_HEADS * 128; i += 128) {
+        const int h = i >> 7, d = i & 127;
+        s_Q0[grp][h][d] = __float2half(__bfloat162float(q[h * KVS_HEAD_DIM + d]) * inv_q);
+    }
+    uint32_t q1[8][4];
+    auto pack_q2 = [&](int h, int d) -> uint32_t {
+        const __half h0 = __float2half(__bfloat162float(q[h * KVS_HEAD_DIM + d    ]) * inv_q);
+        const __half h1 = __float2half(__bfloat162float(q[h * KVS_HEAD_DIM + d + 1]) * inv_q);
+        const __half2 h2 = __halves2half2(h0, h1);
+        return *reinterpret_cast<const uint32_t*>(&h2);
+    };
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int d0 = 128 + ks * 16 + 2 * r;
+        q1[ks][0] = pack_q2(g,     d0);
+        q1[ks][1] = pack_q2(g + 8, d0);
+        q1[ks][2] = pack_q2(g,     d0 + 8);
+        q1[ks][3] = pack_q2(g + 8, d0 + 8);
+    }
+
+    const uint32_t* table = rows->local.page_table[row];
+    const int32_t*  list  = sel + static_cast<size_t>(row) * KVS_TOPK;
+    auto load = [&](int stage, int k0) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int  k  = warp * 4 + i;
+            const int  j  = k0 + k < n ? (listed ? list[k0 + k] : k0 + k) : -1;
+            const bool ok = j >= 0 && j < n_own;
+            if (lane == 0) s_valid[stage][k] = ok ? 1 : 0;
+            const uint8_t* src = ok ? kv_layer + static_cast<size_t>(table[j >> 8]) * KV_PAGE_BYTES + static_cast<size_t>(j & 255) * SPARSE_MQA_FP8_ROW_BYTES
+                                    : kv_layer;
+            cp16<256>(&s_KV[stage][k][lane * 16], src + lane * 16, ok);
+            if (lane == 0) cp16<128>(&s_KV[stage][k][512], src + 512, ok);
+        }
+        cp_commit();
+    };
+    auto s_P = [&](int stage, int vg, int h) -> __half* {
+        return reinterpret_cast<__half*>(&s_KV[stage][grp * KVS_HEADS + h][vg * 64]);
+    };
+
+    float m_i[4], l_i[4], o_acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) { m_i[i] = -FLT_MAX; l_i[i] = 0.0f; }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) { o_acc[t][0] = o_acc[t][1] = o_acc[t][2] = o_acc[t][3] = 0.0f; }
+
+    load(0, t_beg * BK);
+    for (int ti = t_beg; ti < t_end; ++ti) {
+        const int cur = (ti - t_beg) & 1;
+        if (ti + 1 < t_end) {
+            load(cur ^ 1, (ti + 1) * BK);
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+
+        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        const int k_off = w * 8;
+        const uint8_t* k_row = s_KV[cur][k_off + g];
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int d0 = ks * 16 + 2 * r;
+            mma_16x8x16(acc[0],
+                        *reinterpret_cast<const uint32_t*>(&s_Q0[grp][g][d0]),     *reinterpret_cast<const uint32_t*>(&s_Q0[grp][g + 8][d0]),
+                        *reinterpret_cast<const uint32_t*>(&s_Q0[grp][g][d0 + 8]), *reinterpret_cast<const uint32_t*>(&s_Q0[grp][g + 8][d0 + 8]),
+                        fp8x2_to_f16x2(*reinterpret_cast<const uint16_t*>(k_row + d0)),
+                        fp8x2_to_f16x2(*reinterpret_cast<const uint16_t*>(k_row + d0 + 8)));
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int d0 = 128 + ks * 16 + 2 * r;
+            mma_16x8x16(acc[1],
+                        q1[ks][0], q1[ks][1], q1[ks][2], q1[ks][3],
+                        fp8x2_to_f16x2(*reinterpret_cast<const uint16_t*>(k_row + d0)),
+                        fp8x2_to_f16x2(*reinterpret_cast<const uint16_t*>(k_row + d0 + 8)));
+        }
+        const int kc0 = k_off + 2 * r, kc1 = kc0 + 1;
+        const float* sc0 = reinterpret_cast<const float*>(s_KV[cur][kc0] + 512);
+        const float* sc1 = reinterpret_cast<const float*>(s_KV[cur][kc1] + 512);
+        const float a0 = sc0[0] * qk_scale, a1 = sc0[1] * qk_scale, b0 = sc1[0] * qk_scale, b1 = sc1[1] * qk_scale;
+        const bool v0 = s_valid[cur][kc0] != 0, v1 = s_valid[cur][kc1] != 0;
+        s_S[grp][g][kc0]     = v0 ? fmaf(acc[0][0], a0, acc[1][0] * a1) : -FLT_MAX;
+        s_S[grp][g][kc1]     = v1 ? fmaf(acc[0][1], b0, acc[1][1] * b1) : -FLT_MAX;
+        s_S[grp][g + 8][kc0] = v0 ? fmaf(acc[0][2], a0, acc[1][2] * a1) : -FLT_MAX;
+        s_S[grp][g + 8][kc1] = v1 ? fmaf(acc[0][3], b0, acc[1][3] * b1) : -FLT_MAX;
+
+        if (warp < 2) {
+            const float vs = s_valid[cur][lane] ? *reinterpret_cast<const float*>(s_KV[cur][lane] + 520 + 4 * warp) : 0.0f;
+            const float vm = warp_max(vs);
+            s_vrel[warp][lane] = vm > 0.0f ? vs / vm : 0.0f;
+            if (lane == 0) s_vmax[warp] = vm;
+        }
+        __syncthreads();
+
+        const float rel0 = s_vrel[0][lane], rel1 = s_vrel[1][lane];
+        #pragma unroll
+        for (int hi = 0; hi < 4; ++hi) {
+            const int   h     = w * 4 + hi;
+            const float score = s_S[grp][h][lane];
+            const float m_new = fmaxf(m_i[hi], warp_max(score));
+            const float alpha = m_i[hi] == -FLT_MAX ? 0.0f : exp2f(m_i[hi] - m_new);
+            const float p     = score == -FLT_MAX ? 0.0f : exp2f(score - m_new);
+            l_i[hi] = l_i[hi] * alpha + warp_sum(p);
+            m_i[hi] = m_new;
+            if (lane == 0) s_alpha[grp][h] = alpha;
+            s_P(cur, 0, h)[lane] = __float2half(p * rel0);
+            s_P(cur, 1, h)[lane] = __float2half(p * rel1);
+        }
+        __syncthreads();
+
+        const int   vg = w >> 1;
+        const float vm = s_vmax[vg], alpha0 = s_alpha[grp][g], alpha1 = s_alpha[grp][g + 8];
+        uint32_t pa[2][4];
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            pa[half][0] = *reinterpret_cast<const uint32_t*>(&s_P(cur, vg, g    )[16 * half + 2 * r    ]);
+            pa[half][1] = *reinterpret_cast<const uint32_t*>(&s_P(cur, vg, g + 8)[16 * half + 2 * r    ]);
+            pa[half][2] = *reinterpret_cast<const uint32_t*>(&s_P(cur, vg, g    )[16 * half + 2 * r + 8]);
+            pa[half][3] = *reinterpret_cast<const uint32_t*>(&s_P(cur, vg, g + 8)[16 * half + 2 * r + 8]);
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int vc = 256 + w * 64 + g + nt * 8;
+            float pv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int k = 16 * half + 2 * r;
+                const uint16_t vp0 = static_cast<uint16_t>(s_KV[cur][k    ][vc] | (static_cast<uint16_t>(s_KV[cur][k + 1][vc]) << 8));
+                const uint16_t vp1 = static_cast<uint16_t>(s_KV[cur][k + 8][vc] | (static_cast<uint16_t>(s_KV[cur][k + 9][vc]) << 8));
+                mma_16x8x16(pv, pa[half][0], pa[half][1], pa[half][2], pa[half][3], fp8x2_to_f16x2(vp0), fp8x2_to_f16x2(vp1));
+            }
+            o_acc[nt][0] = fmaf(pv[0], vm, o_acc[nt][0] * alpha0);
+            o_acc[nt][1] = fmaf(pv[1], vm, o_acc[nt][1] * alpha0);
+            o_acc[nt][2] = fmaf(pv[2], vm, o_acc[nt][2] * alpha1);
+            o_acc[nt][3] = fmaf(pv[3], vm, o_acc[nt][3] * alpha1);
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int hi = 0; hi < 4; ++hi) {
+            m_part[part + w * 4 + hi] = m_i[hi] == -FLT_MAX ? -FLT_MAX : m_i[hi] * LN2;
+            l_part[part + w * 4 + hi] = l_i[hi];
+        }
+    }
+    float* o0 = o_part + (part + g) * KVS_HEAD_DIM;
+    float* o1 = o0 + 8 * KVS_HEAD_DIM;
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int col = w * 64 + nt * 8 + 2 * r;
+        *reinterpret_cast<float2*>(o0 + col) = make_float2(o_acc[nt][0], o_acc[nt][1]);
+        *reinterpret_cast<float2*>(o1 + col) = make_float2(o_acc[nt][2], o_acc[nt][3]);
+    }
+}
+
 // ---- Message 2 ----------------------------------------------------------------------------------------------------------------------
 
 // Weights that bring parts [0, NS) of one head to the common maximum mg. A part without rows has l = 0 and gets weight 0, its o is never
@@ -596,11 +888,230 @@ __global__ void __launch_bounds__(256) af_kvs_merge_kernel(
     kvs_finish_grid(ch, s);
 }
 
+// ---- AF_KVS_DECODE_32H bits 2 & 4: fused FITQ2 smqa.wo A8 epilogue and Split-KV Message 2 wait L2 prefetch -------------------------
+
+constexpr float KVS_INV_SQRT_128 = 0.08838834764831844296f;
+
+__device__ __forceinline__ int32_t kvs_dp4a_s8_ones(uint32_t a_s8x4, int32_t acc) {
+    int32_t out;
+    asm("dp4a.s32.s32 %0, %1, 0x01010101, %2;" : "=r"(out) : "r"(a_s8x4), "r"(acc));
+    return out;
+}
+__device__ __forceinline__ void kvs_apply_signs4(float& v0, float& v1, float& v2, float& v3, uint32_t sign_word, int bit0) {
+    const uint32_t bits = (sign_word >> bit0) & 0xFu;
+    if (bits & 1u) v0 = -v0;
+    if (bits & 2u) v1 = -v1;
+    if (bits & 4u) v2 = -v2;
+    if (bits & 8u) v3 = -v3;
+}
+__device__ __forceinline__ void kvs_wht128_warp(float& v0, float& v1, float& v2, float& v3) {
+    float a0 = v0 + v1, a1 = v0 - v1;
+    float a2 = v2 + v3, a3 = v2 - v3;
+    v0 = a0 + a2; v2 = a0 - a2;
+    v1 = a1 + a3; v3 = a1 - a3;
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+        const float p0 = __shfl_xor_sync(0xffffffffu, v0, mask);
+        const float p1 = __shfl_xor_sync(0xffffffffu, v1, mask);
+        const float p2 = __shfl_xor_sync(0xffffffffu, v2, mask);
+        const float p3 = __shfl_xor_sync(0xffffffffu, v3, mask);
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+        v2 = hi ? (p2 - v2) : (v2 + p2);
+        v3 = hi ? (p3 - v3) : (v3 + p3);
+    }
+    v0 *= KVS_INV_SQRT_128;
+    v1 *= KVS_INV_SQRT_128;
+    v2 *= KVS_INV_SQRT_128;
+    v3 *= KVS_INV_SQRT_128;
+}
+__device__ __forceinline__ uint32_t kvs_quant_block128_a8_warp(
+    float v0, float v1, float v2, float v3, float& out_scale, int32_t& out_block_sum)
+{
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    amax = fmaxf(amax, 1e-8f);
+    const float inv = 127.0f / amax;
+    out_scale = amax * (1.0f / 127.0f);
+    auto q8 = [&](float x) -> uint32_t {
+        int qi = __float2int_rn(x * inv);
+        qi = max(-127, min(127, qi));
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+    };
+    const uint32_t packed = q8(v0) | (q8(v1) << 8) | (q8(v2) << 16) | (q8(v3) << 24);
+    int32_t s = kvs_dp4a_s8_ones(packed, 0);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    out_block_sum = s;
+    return packed;
+}
+
+template <int NS, bool DO_WO_A8, bool DO_PF>
+__global__ void __launch_bounds__(256) af_kvs_merge_ex_kernel(
+    RdmaDevChannel ch, const KvsRows* __restrict__ rows, const float* __restrict__ o_part, const float* __restrict__ m_part,
+    const float* __restrict__ l_part, __nv_bfloat16* __restrict__ out, int R, uint32_t tag, uint32_t* __restrict__ h_err,
+    RdmaPfPlan pf, RdmaFitqA8Out a8)
+{
+    constexpr int D_WO = KVS_HEADS * KVS_HEAD_DIM;   // 4096 = 32 blocks of 128
+    const uint64_t s = kvs_next_seq(ch);
+    if constexpr (DO_PF) {
+        if (static_cast<int>(blockIdx.x) >= R) {
+            kvs_prefetch_plan_cta(pf, blockIdx.x - static_cast<unsigned>(R), ch.ready, s);
+            kvs_finish_grid(ch, s);
+            return;
+        }
+    }
+    kvs_wait_grid(ch, s, kvs_qp_bytes_2(R));
+    const uint8_t* msg = ch.src[kvs_slot(s)][ch.rank ^ 1];
+    const int row = blockIdx.x, h = threadIdx.x >> 4, c = threadIdx.x & 15;
+    if (row == 0 && threadIdx.x == 0) kvs_check_header(msg, tag, R, rows, s, h_err);
+
+    const uint4 two = kvs_ld_cv16(msg + KVS_QP_HEADER + static_cast<size_t>(row) * KVS_QP_ML_ROW + static_cast<size_t>(h >> 1) * 16);
+    const float mp = __uint_as_float((h & 1) ? two.z : two.x), lp = __uint_as_float((h & 1) ? two.w : two.y);
+    const size_t part = static_cast<size_t>(row) * (2 * NS) * KVS_HEADS + h;
+    float w[NS];
+    const float mg   = fmaxf(kvs_max_part<NS>(m_part + part), mp);
+    const float lo   = kvs_weights<NS>(m_part + part, l_part + part, mg, w);
+    const float wp   = lp > 0.0f ? expf(mp - mg) : 0.0f;
+    const float sum  = lo + lp * wp;
+    const float norm = sum > 0.0f ? 1.0f / sum : 0.0f;
+
+    __shared__ alignas(16) __nv_bfloat16 s_out[DO_WO_A8 ? D_WO : 8];
+    __shared__ float s_wsum[DO_WO_A8 ? 16 : 1];
+
+    const uint8_t* op = msg + KVS_QP_HEADER + static_cast<size_t>(R) * KVS_QP_ML_ROW + static_cast<size_t>(row) * KVS_QP_V_ROW
+                      + static_cast<size_t>(h) * KVS_HEAD_DIM * 4;
+    __nv_bfloat16* dst = out != nullptr ? out + (static_cast<size_t>(row) * KVS_HEADS + h) * KVS_HEAD_DIM : nullptr;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int col = c * 16 + i * 4;
+        float4 v = kvs_sum4<NS>(o_part + part * KVS_HEAD_DIM + col, w);
+        if (wp > 0.0f) {
+            const uint4 p = kvs_ld_cv16(op + static_cast<size_t>(col) * 4);
+            v.x = fmaf(__uint_as_float(p.x), wp, v.x); v.y = fmaf(__uint_as_float(p.y), wp, v.y);
+            v.z = fmaf(__uint_as_float(p.z), wp, v.z); v.w = fmaf(__uint_as_float(p.w), wp, v.w);
+        }
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x * norm, v.y * norm);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z * norm, v.w * norm);
+        if constexpr (DO_WO_A8) {
+            *reinterpret_cast<__nv_bfloat162*>(&s_out[h * KVS_HEAD_DIM + col    ]) = b01;
+            *reinterpret_cast<__nv_bfloat162*>(&s_out[h * KVS_HEAD_DIM + col + 2]) = b23;
+        }
+        if (dst != nullptr) {
+            *reinterpret_cast<__nv_bfloat162*>(dst + col    ) = b01;
+            *reinterpret_cast<__nv_bfloat162*>(dst + col + 2) = b23;
+        }
+    }
+
+    if constexpr (DO_WO_A8) {
+        __syncthreads();
+        const int warp_id = threadIdx.x >> 5;   // 0..7
+        const int lane    = threadIdx.x & 31;
+        uint32_t* qm  = a8.a8_q + static_cast<int64_t>(row) * (D_WO >> 2);
+        float*    scm = a8.a8_scale + static_cast<int64_t>(row) * (D_WO >> 7);
+        // Exact 16-warp standalone reduction order (fitq_rot_quant_a8_decode_kernel):
+        //   s_wsum[w]     accumulates blk = w,     then blk = w + 16
+        //   s_wsum[w + 8] accumulates blk = w + 8, then blk = w + 24
+        float sum_lo = 0.0f, sum_hi = 0.0f;
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int blk  = warp_id + (pass << 3);
+            const int base = (blk << 7) + (lane << 2);
+            const uint2 raw = *reinterpret_cast<const uint2*>(s_out + base);
+            const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            float v0 = f01.x, v1 = f01.y, v2 = f23.x, v3 = f23.y;
+            if (a8.sign_in != nullptr) {
+                const uint32_t sw = a8.sign_in[(blk << 2) + (lane >> 3)];
+                kvs_apply_signs4(v0, v1, v2, v3, sw, (lane & 7) << 2);
+            }
+            kvs_wht128_warp(v0, v1, v2, v3);
+            float sc = 0.0f;
+            int32_t bsum = 0;
+            const uint32_t packed = kvs_quant_block128_a8_warp(v0, v1, v2, v3, sc, bsum);
+            qm[(blk << 5) + lane] = packed;
+            if (lane == 0) {
+                scm[blk] = sc;
+                if (pass & 1) sum_hi = fmaf(sc, static_cast<float>(bsum), sum_hi);
+                else          sum_lo = fmaf(sc, static_cast<float>(bsum), sum_lo);
+            }
+        }
+        if (lane == 0) {
+            s_wsum[warp_id]     = sum_lo;
+            s_wsum[warp_id + 8] = sum_hi;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0 && a8.a8_sum != nullptr) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) tot += s_wsum[i];
+            a8.a8_sum[row] = tot;
+        }
+    }
+    kvs_finish_grid(ch, s);
+}
+
+void build_wo_pf_plans(const LinearWeight& wo, int pf_ctas, uint32_t pf_kib, RdmaPfPlan& pl_sel, RdmaPfPlan& pl_mrg) {
+    if (wo.data == nullptr || pf_ctas <= 0 || pf_kib == 0u) return;
+    const uint32_t max_lines = pf_kib << 3;
+    const uint8_t* base = static_cast<const uint8_t*>(wo.data);
+    const size_t bytes = wo.data_bytes();
+    const int raw_bands = (wo.mode == WeightQuantMode::FITQ2) ? (wo.N >> 4) : 1;
+    uint32_t bands = 1u, bl = static_cast<uint32_t>(bytes >> 7);
+    if (raw_bands > 0 && (bytes / static_cast<size_t>(raw_bands)) % 128 == 0 && (reinterpret_cast<uintptr_t>(base) & 127u) == 0u) {
+        bands = static_cast<uint32_t>(raw_bands);
+        bl    = static_cast<uint32_t>((bytes / static_cast<size_t>(raw_bands)) >> 7);
+    }
+    if (bl == 0u) return;
+
+    pl_mrg.ctas      = pf_ctas;
+    pl_mrg.max_lines = max_lines;
+    pl_mrg.seg[0]    = {base, bands, bl};
+    pl_mrg.n_seg     = 1;
+    if (wo.mode == WeightQuantMode::FITQ2 && wo.fitq_s_row != nullptr && (reinterpret_cast<uintptr_t>(wo.fitq_s_row) & 127u) == 0u) {
+        const uint32_t sl = static_cast<uint32_t>((static_cast<size_t>(wo.N) * sizeof(float)) >> 7);
+        if (sl > 0u) pl_mrg.seg[pl_mrg.n_seg++] = {reinterpret_cast<const uint8_t*>(wo.fitq_s_row), 1u, sl};
+    } else if (wo.scale != nullptr && (reinterpret_cast<uintptr_t>(wo.scale) & 127u) == 0u) {
+        const uint32_t sl = static_cast<uint32_t>(wo.scale_bytes() >> 7);
+        if (sl > 0u) pl_mrg.seg[pl_mrg.n_seg++] = {reinterpret_cast<const uint8_t*>(wo.scale), 1u, sl};
+    }
+
+    const uint32_t skip_per_band = (max_lines + bands - 1u) / bands;
+    pl_sel.ctas = pf_ctas;
+    if (bl > skip_per_band) {
+        const uint32_t rem_bl = bl - skip_per_band;
+        pl_sel.max_lines = std::min<uint32_t>(max_lines, bands * rem_bl);
+        pl_sel.seg[0]    = {base + (static_cast<size_t>(skip_per_band) << 7), bands, bl};
+        pl_sel.n_seg     = 1;
+    } else {
+        pl_sel.max_lines = std::min<uint32_t>(max_lines, bands * bl);
+        pl_sel.seg[0]    = {base, bands, bl};
+        pl_sel.n_seg     = 1;
+    }
+}
+
 template <int NS>
-void launch_states_and_merge(const RdmaDevChannel& ch, const KvsDecode& q, __nv_bfloat16* out, int R, uint32_t tag, uint32_t* h_err, cudaStream_t stream) {
+void launch_states_and_merge(
+    const RdmaDevChannel& ch, const KvsDecode& q, __nv_bfloat16* out, int R, uint32_t tag, uint32_t* h_err,
+    bool do_wo_a8, const RdmaFitqA8Out& a8, const RdmaPfPlan& pf, cudaStream_t stream)
+{
     RdmaUse use(ch, "split KV partial attention", stream);
     af_kvs_post_states_kernel<NS><<<R, 256, 0, stream>>>(ch, q.rows, q.o_part, q.m_part, q.l_part, R, tag);
-    af_kvs_merge_kernel<NS><<<R, 256, 0, stream>>>(ch, q.rows, q.o_part, q.m_part, q.l_part, out, R, tag, h_err);
+    if (!do_wo_a8 && pf.ctas <= 0) {
+        af_kvs_merge_kernel<NS><<<R, 256, 0, stream>>>(ch, q.rows, q.o_part, q.m_part, q.l_part, out, R, tag, h_err);
+    } else if (do_wo_a8 && pf.ctas > 0) {
+        af_kvs_merge_ex_kernel<NS, true, true><<<R + pf.ctas, 256, 0, stream>>>(
+            ch, q.rows, q.o_part, q.m_part, q.l_part, out, R, tag, h_err, pf, a8);
+    } else if (do_wo_a8) {
+        af_kvs_merge_ex_kernel<NS, true, false><<<R, 256, 0, stream>>>(
+            ch, q.rows, q.o_part, q.m_part, q.l_part, out, R, tag, h_err, pf, a8);
+    } else {
+        af_kvs_merge_ex_kernel<NS, false, true><<<R + pf.ctas, 256, 0, stream>>>(
+            ch, q.rows, q.o_part, q.m_part, q.l_part, out, R, tag, h_err, pf, a8);
+    }
 }
 
 // Parts per head group. Two groups give 12 and 8 blocks per row, as many as the replicated path uses for one and for several lanes.
@@ -628,6 +1139,7 @@ void NemoChonkEngine::kvs_qp_attach() {
     q.q_peer  = reinterpret_cast<uint4*>(b);          b += queries;
     q.n_sel   = reinterpret_cast<int32_t*>(b);
     NC_CUDA_CHECK(cudaFuncSetAttribute(af_kvs_attn_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    NC_CUDA_CHECK(cudaFuncSetAttribute(af_kvs_attn_32h_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
 }
 
 void NemoChonkEngine::kvs_qp_begin(const SmqaLaneBatch* d_batch, int num_lanes, int total_rows, bool long_ctx) {
@@ -651,7 +1163,11 @@ void NemoChonkEngine::kvs_qp_begin(const SmqaLaneBatch* d_batch, int num_lanes, 
     NC_CUDA_CHECK(cudaGetLastError());
 }
 
-bool NemoChonkEngine::kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows, int total_rows, bool long_ctx) {
+bool NemoChonkEngine::kvs_qp_layer(
+    int layer, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows, int total_rows, bool long_ctx,
+    const LinearWeight* wo, bool* wo_a8_done)
+{
+    if (wo_a8_done != nullptr) *wo_a8_done = false;
     if (!kvs_.on) return false;
     const auto& cfg = weights_.cfg;
     const KvsDevice& d = kvs_.dev;
@@ -659,6 +1175,7 @@ bool NemoChonkEngine::kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int 
     const RdmaDevChannel& ch = tp_.rdma_dev();
     const cudaStream_t st = main_stream_;
     const int R = total_rows, lng = long_ctx ? 1 : 0;
+    const int mode32 = static_cast<int>(af(AF_KVS_DECODE_32H));
     if (kvs_.cfg.check) {   // whatever reads the dump page gets NaN
         NC_CUDA_CHECK(cudaMemsetAsync(d.kv_layer(layer) + static_cast<size_t>(d.capacity) * KV_PAGE_BYTES, 0xFF, KV_PAGE_BYTES, st));
         NC_CUDA_CHECK(cudaMemsetAsync(d.idx_layer(layer) + static_cast<size_t>(d.capacity) * INDEXER_PAGE_BYTES, 0xFF, INDEXER_PAGE_BYTES, st));
@@ -680,6 +1197,12 @@ bool NemoChonkEngine::kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int 
         launch_dsa_decode_select(scratch_.idx_scores, &q.rows->local, R, 1, scratch_.idx_topk, KVS_TOPK, st);
     }
 
+    RdmaPfPlan pl_sel{}, pl_mrg{};
+    if ((mode32 & KVS_DEC32H_L2PF) != 0 && wo != nullptr && wo->data != nullptr && pf_plan_kib_ > 0u) {
+        const int ctas = pf_plan_ctas_ > 0 ? pf_plan_ctas_ : 16;
+        build_wo_pf_plans(*wo, ctas, pf_plan_kib_, pl_sel, pl_mrg);
+    }
+
     // Everything before this point ran next to the exchange that the caller may have left open. The remaining writers run behind the
     // flight of message 1.
     kvs_wait_open_collective();
@@ -694,17 +1217,46 @@ bool NemoChonkEngine::kvs_qp_layer(int layer, const SmqaLaneBatch* d_batch, int 
         if (!long_ctx) launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, d_batch, num_lanes, max_rows, layer, st);
         launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
             scratch_.smqa_qkv, (KVS_HEADS + 2) * KVS_HEAD_DIM, KVS_HEADS * KVS_HEAD_DIM, d_batch, num_lanes, max_rows, layer, st);
-        if (bulk)
+        if (bulk) {
             af_kvs_select_kernel<true><<<R, 256, 0, st>>>(ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err);
-        else
+        } else if (pl_sel.ctas > 0) {
+            af_kvs_select_pf_kernel<<<R + pl_sel.ctas, 256, 0, st>>>(
+                ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err, pl_sel);
+        } else {
             af_kvs_select_kernel<false><<<R, 256, 0, st>>>(ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err);
+        }
     }
 
     const int ns = num_lanes == 1 ? NS_ONE_LANE : NS_LANES;
-    af_kvs_attn_kernel<<<dim3(ns, R, 2), 128, 0, st>>>(
-        scratch_.smqa_qkv, reinterpret_cast<const __nv_bfloat16*>(q.q_peer), q.rows, d.kv_layer(layer), q.sel, q.n_sel, q.o_part, q.m_part, q.l_part);
-    if (num_lanes == 1) launch_states_and_merge<NS_ONE_LANE>(ch, q, scratch_.smqa_attn_out, R, kvs_tag(2, layer, long_ctx), d.h_err, st);
-    else                launch_states_and_merge<NS_LANES>(ch, q, scratch_.smqa_attn_out, R, kvs_tag(2, layer, long_ctx), d.h_err, st);
+    if ((mode32 & KVS_DEC32H_ATTN) != 0) {
+        af_kvs_attn_32h_kernel<<<dim3(ns, R, 1), 256, 0, st>>>(
+            scratch_.smqa_qkv, reinterpret_cast<const __nv_bfloat16*>(q.q_peer), q.rows, d.kv_layer(layer), q.sel, q.n_sel, q.o_part, q.m_part, q.l_part);
+    } else {
+        af_kvs_attn_kernel<<<dim3(ns, R, 2), 128, 0, st>>>(
+            scratch_.smqa_qkv, reinterpret_cast<const __nv_bfloat16*>(q.q_peer), q.rows, d.kv_layer(layer), q.sel, q.n_sel, q.o_part, q.m_part, q.l_part);
+    }
+
+    static const int dec_max_m = []() {
+        const char* e = std::getenv("NC_FITQ2_DECODE_M32");
+        return (e && std::atoi(e) == 0) ? 16 : 32;
+    }();
+    const int wo_row_step = (wo != nullptr && wo->fitq_rot_out > 1 && (wo->N >> 7) >= 1 && (wo->N >> 7) <= 512) ? dec_max_m : 16;
+    const bool do_wo_a8 = (mode32 & KVS_DEC32H_WO_A8) != 0 && wo != nullptr && wo_a8_done != nullptr &&
+                          wo->mode == WeightQuantMode::FITQ2 && wo->K == KVS_HEADS * KVS_HEAD_DIM && wo->N > 0 && R <= wo_row_step;
+    RdmaFitqA8Out a8{};
+    if (do_wo_a8) {
+        uint32_t* a8_q = nullptr;
+        float *a8_sc = nullptr, *a8_sum = nullptr, *a8_sum2 = nullptr;
+        get_fitq_a8_buffers(st, a8_q, a8_sc, a8_sum, a8_sum2);
+        a8.sign_in  = wo->fitq_sign_in;
+        a8.a8_q     = a8_q;
+        a8.a8_scale = a8_sc;
+        a8.a8_sum   = (wo->fitq_code == FitqCode::FQ5) ? a8_sum : nullptr;
+        *wo_a8_done = true;
+    }
+    __nv_bfloat16* attn_out = do_wo_a8 ? nullptr : scratch_.smqa_attn_out;
+    if (num_lanes == 1) launch_states_and_merge<NS_ONE_LANE>(ch, q, attn_out, R, kvs_tag(2, layer, long_ctx), d.h_err, do_wo_a8, a8, pl_mrg, st);
+    else                launch_states_and_merge<NS_LANES>(ch, q, attn_out, R, kvs_tag(2, layer, long_ctx), d.h_err, do_wo_a8, a8, pl_mrg, st);
     NC_CUDA_CHECK(cudaGetLastError());
     return true;
 }
