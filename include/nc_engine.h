@@ -398,6 +398,11 @@ private:
     void run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat16* out_final_hidden, int slot_idx);
     // [/AF]
 
+    // [AF:AF_QP_SMQA] Sequence trunk only, QKV and index keys already projected.
+    void run_sparse_mqa_layer_qp_tp2(const SparseMqaLayerWeights& smqa, int layer, const __nv_bfloat16* owned,
+                                      int T, int start, __nv_bfloat16* partials, int slot);
+    // [/AF]
+
     // Round 20 Bet 3: Query-Parallel 32-head SMQA on compact RDMA owner rows (ZERO normed_a AG / topk AG / wo RS!)
     void run_sparse_mqa_layer_qp(
         const SparseMqaLayerWeights& smqa,
@@ -724,9 +729,8 @@ private:
     int dense_prefill_mx8_mask_       = 0;
     int dense_prefill_fuse_mask_      = 0;
     uint32_t prefill_numeric_mode_tag_ = 0;
-    // [AF:KNOBS] Bits 21 to 31: the PREFILL_NUM knobs that are on. After init and after every knob change, on both ranks
-    static constexpr int AF_TAG_SHIFT = 32 - AF_PREFILL_TAG_BITS;
-    void af_update_mode_tag() { prefill_numeric_mode_tag_ = (prefill_numeric_mode_tag_ & ((1u << AF_TAG_SHIFT) - 1u)) | (af_prefill_num_bits() << AF_TAG_SHIFT); }
+    // [AF:KNOBS] Preserve existing prefix identities, including when a runtime setting changes.
+    void af_update_mode_tag() { prefill_numeric_mode_tag_ = af_prefill_mode_tag(prefill_numeric_mode_tag_, af_prefill_num_bits()); }
     // [/AF]
     SeqTrunkWire seq_wire_;
     SeqTrunk     seq_trunk_;                             // [/AF]

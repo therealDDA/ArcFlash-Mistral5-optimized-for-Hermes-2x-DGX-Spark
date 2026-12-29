@@ -202,6 +202,10 @@ AF_KNOB(AF_DSA_LDSM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill DSA 8-head FP8 ind
 AF_KNOB(AF_GDP_SCAN_BF16, RUNTIME, PREFILL_NUM, 0, 0, 0, 1, "prefill GDP WY prep+scan: BF16 slab matrices with mma_m16n8k16_bf16 and V=32 scan CTA (keeps FP32 ssm_state)")
 AF_KNOB(AF_PCA_B8_ONEPASS, GRAPH, SAME_BITS, 0, 0, 0, 1, "decode PCA-256 draft shortlist: single pass for B_d=5..8 lanes over U_r_fp8 and V_r instead of two 4-lane passes")
 
+// --- TP2 query-parallel SMQA ---
+AF_KNOB(AF_QP_SMQA, BOOT, PREFILL_NUM, 0, 0, 0, 1, "TP2 sequence trunk: project all 32 SMQA heads on owned rows, exchange KV and index keys, and keep both WO halves local")
+AF_RULE("AF_QP_SMQA!=0 AF_TP2_SEQ_TRUNK=0", "AF_QP_SMQA=1 needs AF_TP2_SEQ_TRUNK=1")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

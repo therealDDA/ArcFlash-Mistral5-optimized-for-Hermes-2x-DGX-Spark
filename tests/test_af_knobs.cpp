@@ -54,10 +54,23 @@ int main() {
         const int64_t was = af_get(k);
         CHECK(af_set(k, af_info(k).off == af_info(k).hi ? af_info(k).lo : af_info(k).hi));
         const uint32_t bits = af_prefill_num_bits();
+        if (k == AfKnob::AF_QP_SMQA) CHECK(bits == (1u << 12));
         const bool one = bits != 0 && (bits & (bits - 1)) == 0 && (bits & seen) == 0 && bits < (1u << AF_PREFILL_TAG_BITS);
         CHECK(af_info(k).numerics == AfNum::PREFILL_NUM ? one : bits == 0);
         seen |= bits;
         af_set(k, was);
+    }
+
+    // Every old tag stays bit-identical with QP off. Replacing either
+    // setting must clear stale bits without touching the quantization fields.
+    for (uint32_t legacy = 0; legacy != 4096; ++legacy) {
+        const uint32_t upstream = (legacy * 0x58f3u) & 0xff1ffu;
+        const uint32_t old = (legacy << 20) | upstream;
+        CHECK(af_prefill_mode_tag(upstream, legacy) == old);
+        const uint32_t qp = af_prefill_mode_tag(old, legacy | 4096u);
+        CHECK(qp == (old | (1u << 9)));
+        CHECK(af_prefill_mode_tag(qp, legacy) == old);
+        CHECK(af_prefill_mode_tag(qp, 0) == upstream);
     }
 
     // Rules: every one names knobs that exist, can apply, and is silent for the defaults

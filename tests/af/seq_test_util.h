@@ -35,7 +35,12 @@ inline int finish() {
 }
 
 inline uint16_t bits(bf16 v) { uint16_t u; std::memcpy(&u, &v, 2); return u; }
-inline float    f32(uint16_t u) { bf16 b; std::memcpy(&b, &u, 2); return __bfloat162float(b); }
+inline float f32(uint16_t u) {
+    static_assert(sizeof(bf16) == sizeof(u), "expected a 16-bit BF16 representation");
+    bf16 b;
+    std::memcpy(static_cast<void*>(&b), &u, sizeof(u));
+    return __bfloat162float(b);
+}
 
 // Device buffer with a guard zone on both sides; guard() counts guard bytes that changed.
 template <class T> struct Buf {

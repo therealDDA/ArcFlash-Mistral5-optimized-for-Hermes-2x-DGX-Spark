@@ -7,10 +7,11 @@
 //   * what the next projection needs of the other rows arrives as FITQ A8 (5,824 bytes per row instead of 11,264)
 //   * router, top-k, routed_down and decay/beta run on owned rows, an all-gather distributes the results
 //   * routed_up runs on this rank's half of the latent columns and is added to the shared expert before the reduction
-// Mixers, experts and shared experts keep the tensor-parallel split of upstream, so no additional weights are resident
-// except the full decay/beta matrices (160 x 5632 BF16 per GDP layer).
+// The default keeps the tensor-parallel weight split except full decay/beta (160 x 5632 BF16 per GDP layer).
+// AF_QP_SMQA additionally keeps the other half of WQ and WO for prefill on the owners of the SMQA rows.
 
 #include "af_seq_plan.h"
+#include "af_qp_smqa.h"
 #include "nc_rdma.h"
 #include "nc_types.h"
 
@@ -49,13 +50,15 @@ struct SeqTrunkBufs {
     float*         moe_gather_wt    = nullptr;
     __nv_bfloat16* w_dequant        = nullptr;
     size_t         w_dequant_bytes  = 0;
+    bool           qp_smqa          = false;
 };
 
 struct SeqTrunkStreams { cudaStream_t main = nullptr, moe = nullptr, rdma = nullptr; };
 
 class SeqTrunk {
 public:
-    // Runs the mixer of block bi on all T rows and leaves this rank's part of the sum in `out`, main stream only.
+    // Runs the mixer of block bi on T rows, leaving this rank's part of the sum in `out`. In QP SMQA, normed contains
+    // the compact owner rows, and out contains two compact WO results in logical rank order (each SeqPart.n_owned x D).
     // precomputed: the projections of `normed` (gdp_qkv_gate and gdp_dec_beta, or smqa_qkv and idx_kw_raw) are already there.
     using Mixer = std::function<void(int bi, const __nv_bfloat16* normed, int T, __nv_bfloat16* out, bool precomputed)>;
     // Sums a BF16 buffer over both ranks in place.
@@ -74,6 +77,10 @@ public:
 
     void init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pairs, int unit_stripes);
     bool ready() const { return ready_; }
+    // Valid from the preceding projection through both WO calls on main.
+    uint4* qp_other_wo(int d) const {
+        return reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(b_.w_dequant) + slots_.next + QpSmqa::wo_offset(d));
+    }
 
     // All blocks of the model on T >= SEQ_MIN_ROWS rows. On entry `wide` holds the embeddings of all rows and normed_a the
     // mixer input of block 0, both valid on the main stream. On return the main stream waits for everything that was launched.

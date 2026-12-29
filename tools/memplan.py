@@ -48,7 +48,7 @@ DEFAULTS = {
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
-    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1,
+    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_QP_SMQA": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1,
     "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0, "AF_SESSION_DISK": 0, "AF_SESSION_STAGING_MIB": 128,
     "NC_PREFILL_BF16_SHADOW": 2, "NC_FITQ2_PCA_U8_SHADOW": 1, "NC_FITQ2_OPTC_SHADOW": 1, "NC_FITQ2_TP2_VISION_RANK1": 1,
     # not settings of the engine, only of the plan
@@ -62,7 +62,7 @@ ALIASES = {
     "prefix_entries": "AF_PREFIX_ENTRIES", "reserve_gib": "AF_RESERVE_GIB", "floor_gib": "AF_MEMGUARD_GIB", "mtp_steps": "AF_MTP",
     "http_workers": "AF_HTTP_WORKERS", "arena": "AF_SCRATCH_ARENA", "lazy_ws": "AF_FITQ_WS_LAZY", "img_window": "AF_IMG_EMBED_WINDOW",
     "vision_arena_alias": "AF_VISION_ARENA_ALIAS", "vision_mode": "AF_VISION_RESIDENCY", "moe_early": "AF_MOE_EARLY",
-    "seq_trunk": "AF_TP2_SEQ_TRUNK", "sessions_mib": "PLAN_SESSIONS_MIB",
+    "seq_trunk": "AF_TP2_SEQ_TRUNK", "qp_smqa": "AF_QP_SMQA", "sessions_mib": "PLAN_SESSIONS_MIB",
 }
 
 
@@ -303,6 +303,9 @@ def weights(T, rank, cfg):
                 q = 8192 // tp
                 fitq("smqa_wqkv", p + ".attention.wq.weight", q + 512, D, f"L{i}.in.attention.wq.signs")
                 fitq("smqa_wo", p + ".attention.wo.weight", D, q, f"L{i}.in.attention.wo.signs")
+                if cfg["AF_QP_SMQA"]:
+                    fitq("qp_smqa_wq", p + ".attention.wq.weight", q, D, f"L{i}.in.attention.wq.signs")
+                    fitq("qp_smqa_wo", p + ".attention.wo.weight", D, q, f"L{i}.in.attention.wo.signs")
                 for s in ("q_input_norm.weight", "q_input_norm.bias", "k_norm.weight", "k_norm.bias"):
                     raw("smqa_indexer", f"{p}.attention.indexer.{s}")
                 fitq("smqa_indexer", p + ".attention.indexer.wq_b.weight", 1024, D, f"L{i}.in.attention.indexer.wq_b.signs")
@@ -822,6 +825,10 @@ def static_errors(cfg):
         e.append("AF_PREFIX_ENTRIES must not be negative")
     if c["AF_SCRATCH_ARENA"] not in (0, 1, 2):
         e.append("AF_SCRATCH_ARENA must be 0, 1 or 2")
+    if c["AF_QP_SMQA"] not in (0, 1):
+        e.append("AF_QP_SMQA must be 0 or 1")
+    elif c["AF_QP_SMQA"] and c["AF_TP2_SEQ_TRUNK"] != 1:
+        e.append("AF_QP_SMQA=1 needs AF_TP2_SEQ_TRUNK=1")
     if sorted(c["AF_SHADOW_ORDER"].split(",")) != ["bf16", "optc", "u8"]:
         e.append("AF_SHADOW_ORDER must list bf16, u8 and optc once each")
     if c["AF_VISION_RESIDENCY"] not in ("resident", "cached", "stream"):

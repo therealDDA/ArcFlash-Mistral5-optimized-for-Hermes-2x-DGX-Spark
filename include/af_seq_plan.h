@@ -56,18 +56,21 @@ struct SeqSlots {
 struct SeqTrunkWire {
     uint32_t magic = 0x32514553u;   // "SEQ2"
     uint32_t version = 1;
-    int32_t  enabled = 0;           // AF_TP2_SEQ_TRUNK
+    int32_t  enabled = 0;           // bit 0 AF_TP2_SEQ_TRUNK, bit 1 AF_QP_SMQA. Off preserves the existing wire size and values.
     int32_t  usable = 0;            // 0 when seq_trunk_refusal had a reason on this rank
     int32_t  stripe_pairs = 0, unit_stripes = 0;
     int32_t  max_batch = 0;
     int32_t  blocks = 0;
+    bool qp_smqa() const { return (enabled & 2) != 0; }
 };
 
 // Name of the first setting that differs, or an empty string.
 inline std::string seq_first_difference(const SeqTrunkWire& a, const SeqTrunkWire& b) {
     auto diff = [](const char* n, long long x, long long y) { return std::string(n) + " (" + std::to_string(x) + " and " + std::to_string(y) + ")"; };
     if (a.magic != b.magic || a.version != b.version) return "engine build (different startup message)";
-    if (a.enabled != b.enabled) return diff("AF_TP2_SEQ_TRUNK", a.enabled, b.enabled);
+    if ((a.enabled & 1) != (b.enabled & 1)) return diff("AF_TP2_SEQ_TRUNK", a.enabled & 1, b.enabled & 1);
+    if (a.qp_smqa() != b.qp_smqa()) return diff("AF_QP_SMQA", a.qp_smqa(), b.qp_smqa());
+    if ((a.enabled | b.enabled) & ~3) return "engine build (unknown sequence trunk settings)";
     if (a.max_batch != b.max_batch) return diff("MAX_BATCH", a.max_batch, b.max_batch);
     if (a.enabled == 0) return "";
     if (a.stripe_pairs != b.stripe_pairs) return diff("AF_TP2_SEQ_STRIPE_PAIRS", a.stripe_pairs, b.stripe_pairs);

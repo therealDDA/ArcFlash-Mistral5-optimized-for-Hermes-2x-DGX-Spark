@@ -41,6 +41,7 @@ struct AfMemSetup {
     bool     pca = true;              // PCA draft head file present
     int      arena = 0;               // AF_SCRATCH_ARENA
     bool     canary = false, moe_early = false, seq_trunk = false, prefill_yield = false;
+    bool     qp_smqa = false;
     bool     pf_cursor = false;       // AF_PF_CURSOR_TP2: 4096 cursor rows instead of 2048
     bool     ffn_full = false;        // AF_FFN_ROWS_FIX away from the pipelined prefill path: normed_ffn and ffn_inter hold a whole chunk
     bool     ws_lazy = false;
