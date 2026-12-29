@@ -24,6 +24,7 @@
 // What this is not: weights, activations and routing are random, so top-k positions are spread over the whole history and expert skew is
 // an assumption (lognormal, sigma 1). The engine overlaps some of these layers on two streams and with RDMA, here each one runs alone.
 #include "af_dsa_wide8.cuh"
+#include "af_gdp_wy3.cuh"
 #include "af_knobs.h"
 #include "af_moe.cuh"
 #include "af_trunk_plan.h"
@@ -225,6 +226,28 @@ __global__ void bench_read_kernel(const uint4* p, size_t bytes, int passes, uint
 __global__ void bench_copy_kernel(uint4* d, const uint4* p, size_t bytes) {
     const size_t lo = blockIdx.x * (SLICE / 16) + threadIdx.x, hi = min(bytes, (static_cast<size_t>(blockIdx.x) + 1) * SLICE) / 16;
     for (size_t i = lo; i < hi; i += blockDim.x) d[i] = p[i];
+}
+// Limits that the GDP kernels run into: launches without work, reads that hit the L2, products of the tensor cores with TF32 factors
+__global__ void bench_empty_kernel(uint32_t* sink) { if (blockIdx.x == 0x7fffffff) *sink = 1; }
+__global__ void bench_l2_kernel(const uint4* p, size_t bytes, uint32_t* sink) {
+    const size_t n = bytes / 16, first = n / gridDim.x * blockIdx.x / 256 * 256;
+    uint32_t x = 0;
+    for (size_t i = threadIdx.x; i < n; i += blockDim.x) { size_t j = first + i; if (j >= n) j -= n; const uint4 v = __ldcg(p + j); x ^= v.x ^ v.y ^ v.z ^ v.w; }
+    if (x == 0xA5A5F00Du) *sink = x;
+}
+__global__ void bench_tf32_kernel(int steps, float a, uint32_t* sink) {
+    float c[4][4] = {};
+    const uint32_t v = __float_as_uint(a) & 0xffffe000u;
+    for (int s = 0; s < steps; ++s) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0, %1, %2, %3}, {%4, %4, %4, %4}, {%4, %4}, {%0, %1, %2, %3};\n"
+                         : "+f"(c[k][0]), "+f"(c[k][1]), "+f"(c[k][2]), "+f"(c[k][3]) : "r"(v));
+    }
+    float x = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) x += c[k / 4][k % 4];
+    if (x == -1.0f) *sink = 1;
 }
 int slices(size_t bytes) { return static_cast<int>((bytes + SLICE - 1) / SLICE); }
 
@@ -535,6 +558,14 @@ void part_bandwidth() {
     }
     c.name = "cudaMemcpy, read and write";
     c.run = [&] { NC_CUDA_CHECK(cudaMemcpyAsync(b, a, n, cudaMemcpyDeviceToDevice, g_s)); };
+    measure("bandwidth", c);
+    if (!g_opt.only.empty() && std::find(g_opt.only.begin(), g_opt.only.end(), "gdp") == g_opt.only.end()) return;
+    c.outs.clear();
+    c.name = "L2 read, 8 MiB again and again"; c.bytes = 96.0 * (8 << 20);
+    c.run = [&] { bench_l2_kernel<<<g_opt.tiny ? 2 : 96, 256, 0, g_s>>>(a, 8 << 20, g_sink); };
+    if (!g_opt.tiny) measure("bandwidth", c);
+    c.name = "TF32 mma, 1 ms = 4 clocks per SM"; c.bytes = 0.0;                   // 16 warps per SM, 39,064 products each, at 2.5 GHz
+    c.run = [&] { bench_tf32_kernel<<<g_opt.tiny ? 2 : 96, 256, 0, g_s>>>(g_opt.tiny ? 8 : 39064 / 4, 1.0f, g_sink); };
     measure("bandwidth", c);
 }
 
@@ -847,8 +878,56 @@ void part_gdp() {
         };
         c.run = [=] { launch_gdp_fused_conv_wy(gate, QKVG, conv, conv_st, dec, A_log, dt, ssm_st, attn, T, g_s, 0, -1, GDP_H, DECAY_LB); };
         c.outs = {{"out", attn, static_cast<size_t>(T) * GDP_OUT * 2, 'h'}, {"conv", conv_st, conv_n * 2, 'h', 0, true}, {"ssm", ssm_st, ssm_n * 4, 'f', 0, true}};
-        if (T >= 256) c.vars = {{"GDP_PIPE2", {{AfKnob::AF_GDP_PIPE2, 1}}}, {"GDP_SCAN_V32", {{AfKnob::AF_GDP_SCAN_V32, 1}}}};
+        if (T >= 256) {
+            using K = AfKnob;
+            const Setting v32{K::AF_GDP_WY3_V32, 1}, m1{K::AF_GDP_WY3, 1}, m2{K::AF_GDP_WY3, 2}, m3{K::AF_GDP_WY3, 3};
+            c.vars = {{"GDP_PIPE2", {{K::AF_GDP_PIPE2, 1}}}, {"GDP_SCAN_V32", {{K::AF_GDP_SCAN_V32, 1}}}, {"GDP_SCAN_BF16", {{K::AF_GDP_SCAN_BF16, 1}}},
+                      {"WY3=1", {m1}}, {"WY3=1 V32", {m1, v32}}, {"WY3=1 V32 RING=8", {m1, v32, {K::AF_GDP_WY3_RING, 8}}},
+                      {"WY3=2", {m2}}, {"WY3=2 V32", {m2, v32}}, {"WY3=2 RING=4", {m2, {K::AF_GDP_WY3_RING, 4}}},
+                      {"WY3=3", {m3}}, {"WY3=3 V32", {m3, v32}}, {"WY3=3 RING=4", {m3, {K::AF_GDP_WY3_RING, 4}}}, {"WY3=3 RING=9", {m3, {K::AF_GDP_WY3_RING, 9}}},
+                      {"WY3=3 V32 RING=9", {m3, v32, {K::AF_GDP_WY3_RING, 9}}},
+                      {"WY3=3 SEG=4096", {m3, {K::AF_GDP_WY3_SEG, 4096}}}, {"WY3=3 SEG=2048", {m3, {K::AF_GDP_WY3_SEG, 2048}}}, {"WY3=3 SEG=1024", {m3, {K::AF_GDP_WY3_SEG, 1024}}},
+                      {"WY3=3 FREE=8", {m3, {K::AF_GDP_WY3_FREE, 8}}}, {"WY3=3 FREE=16", {m3, {K::AF_GDP_WY3_FREE, 16}}}};
+        }
         measure("gdp", c);
+        // Where the time goes: the same launches with only the one or only the other kernel. The scan then reads whatever the slab holds.
+        if (T >= 256) {
+            using K = AfKnob;
+            const auto both = c.run;
+            const auto outs = c.outs;
+            c.outs.clear();
+            for (int part = 1; part <= 2; ++part) {
+                c.name = part == 1 ? "GDP prep launches alone" : "GDP scan launches alone";
+                c.bytes = part == 1 ? 2.0 * T * (CONV + DB) : 0.0;
+                c.run = [=] { set_gdp_wy_part_for_bench(part); both(); set_gdp_wy_part_for_bench(0); };
+                const Setting v32{K::AF_GDP_WY3_V32, 1}, m1{K::AF_GDP_WY3, 1};
+                c.vars = {{"WY3=1", {m1}}};
+                if (part == 2) c.vars = {{"GDP_SCAN_V32", {{K::AF_GDP_SCAN_V32, 1}}}, {"WY3=1", {m1}}, {"WY3=1 V32", {m1, v32}}};
+                measure("gdp", c);
+            }
+            c.vars.clear();
+            c.name = "empty launches, two per 64 rows"; c.bytes = 0.0;
+            c.run = [=] { for (int t = 0; t < T; t += 64) { bench_empty_kernel<<<80, 256, 0, g_s>>>(g_sink); bench_empty_kernel<<<40, 256, 0, g_s>>>(g_sink); } };
+            measure("gdp", c);
+            // Two output projections on a second stream at the same time, until both are done: what a launch that keeps the GPU costs the others
+            static cudaStream_t s2 = nullptr;
+            static cudaEvent_t go = nullptr, over = nullptr;
+            if (!s2) { NC_CUDA_CHECK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking)); NC_CUDA_CHECK(cudaEventCreate(&go)); NC_CUDA_CHECK(cudaEventCreate(&over)); }
+            c.name = "GDP conv, scan beside 2 wo"; c.bytes = 0.0;
+            c.run = [=] {
+                NC_CUDA_CHECK(cudaEventRecord(go, g_s)); NC_CUDA_CHECK(cudaStreamWaitEvent(s2, go, 0));
+                for (int i = 0; i < 2; ++i) launch_fitq_gdp_gated_rmsnorm_linear(gate, gate + CONV, QKVG, onorm, GDP_H, 64, EPS, wo, out, T, s2, wdq, g_dim.w_dequant);
+                NC_CUDA_CHECK(cudaEventRecord(over, s2));
+                both();
+                NC_CUDA_CHECK(cudaStreamWaitEvent(g_s, over, 0));
+            };
+            const Setting m2{K::AF_GDP_WY3, 2}, m3{K::AF_GDP_WY3, 3};
+            c.vars = {{"GDP_SCAN_V32", {{K::AF_GDP_SCAN_V32, 1}}}, {"WY3=1", {{K::AF_GDP_WY3, 1}}}, {"WY3=2", {m2}}, {"WY3=3", {m3}},
+                      {"WY3=3 SEG=1024", {m3, {K::AF_GDP_WY3_SEG, 1024}}}, {"WY3=3 FREE=16", {m3, {K::AF_GDP_WY3_FREE, 16}}}};
+            measure("gdp", c);
+            c.vars.clear();
+            c.outs = outs;
+        }
         c.prep = nullptr; c.vars.clear();
         c.name = "GDP gate, norm and wo"; c.bytes = wo.data_bytes() + 2.0 * T * (2 * GDP_OUT + D);
         c.run = [=] { launch_fitq_gdp_gated_rmsnorm_linear(attn, gate + CONV, QKVG, onorm, GDP_H, 64, EPS, wo, out, T, g_s, wdq, g_dim.w_dequant); };
@@ -1323,7 +1402,7 @@ int main(int argc, char** argv) {
 
     // The settings of NemoChonkEngine::init() for a FITQ2 checkpoint on two ranks. Every knob of the control arm is off.
     for (int k = 0; k < static_cast<int>(AfKnob::COUNT_); ++k) if (std::strncmp(af_info(static_cast<AfKnob>(k)).name, "AF_MOE_", 7) == 0) af_set(static_cast<AfKnob>(k), af_info(static_cast<AfKnob>(k)).off);
-    for (AfKnob k : {AfKnob::AF_LMHEAD_M32, AfKnob::AF_DSA_WIDE8, AfKnob::AF_DSA_SHARED8, AfKnob::AF_GDP_PIPE2}) af_set(k, 0);
+    for (AfKnob k : {AfKnob::AF_LMHEAD_M32, AfKnob::AF_DSA_WIDE8, AfKnob::AF_DSA_SHARED8, AfKnob::AF_GDP_PIPE2, AfKnob::AF_GDP_WY3}) af_set(k, 0);
     af_set(AfKnob::AF_FITQ_WS_LAZY, 1);                                          // one stream, one workspace. Changes memory only
     set_moe_prefill_qmma_default(false); set_moe_prefill_allow_persist_l2(false); set_moe_prefill_track_a_cohort_default(0); set_gdp_wy_persist_default(false);
     set_smqa_fitq2_r13_opt(true); set_wide_residual_vec4_opt(true); set_rdma_wide_vec4_opt(true);
