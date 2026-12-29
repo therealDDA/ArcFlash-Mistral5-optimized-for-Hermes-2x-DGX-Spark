@@ -5,6 +5,7 @@
 #include "af_knobs.h"
 #include "af_peer.h"
 #include "af_rdma_order.h"
+#include "af_smqa_prefill.cuh"
 #include "nc_engine.h"
 
 #include <algorithm>
@@ -325,6 +326,13 @@ bool NemoChonkEngine::kvs_attach(void* scratch, size_t scratch_bytes) {
     if (!kvs_make_view(d.kv_pool, d.kv_scratch, KV_PAGE_BYTES, pool_pages, pages, d.kv_view) ||
         !kvs_make_view(d.idx_pool, d.idx_scratch, INDEXER_PAGE_BYTES, pool_pages, pages, d.idx_view)) {
         std::fprintf(stderr, "[kv-split] Refusing to start: the gather scratch cannot be numbered in pages from the pool.\n");
+        return false;
+    }
+    // AF_SMQA_V3 can be switched on at any time and has 24 bits for the page. The index is read by kernels without that limit
+    const size_t kv_pages = std::max(d.kv_view.pool0 + pool_pages, d.kv_view.scratch0 + pages);
+    if (kv_pages > AF_SMQA_MAX_PAGES) {
+        std::fprintf(stderr, "[kv-split] Refusing to start: pool and gather scratch are %zu pages apart, %u is the limit. Use AF_KV_SPLIT_SCRATCH=own AF_SCRATCH_ARENA=0.\n",
+                     kv_pages, AF_SMQA_MAX_PAGES);
         return false;
     }
 

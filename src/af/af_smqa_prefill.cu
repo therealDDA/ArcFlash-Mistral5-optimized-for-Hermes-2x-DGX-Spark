@@ -16,7 +16,6 @@
 #include "nc_kernels.cuh"
 #include "nc_types.h"
 
-#include <algorithm>
 #include <cfloat>
 #include <cuda_fp16.h>
 
@@ -679,6 +678,14 @@ __global__ void __launch_bounds__(256) af_dsa_certify_kernel(
 
 size_t af_smqa_seg_bytes(int rows) { return static_cast<size_t>(rows + RING_EXTRA) * (STATE_B + 4) + 256; }
 
+// Every segment reads the query again and moves 16 KB of sums per row out and back. Measured with 16,384 rows on one GX10: four segments
+// cost 2.0 ms without a history and save 8.5 ms at 64K and 11 ms at 128K. With groups of 384 rows 6 to 16 segments were no faster than four.
+// The limit is an estimate from a simulated cache: up to 20 MB (37,878 positions) whole rows stay in the 24 MB of the L2. Nothing between 8.7
+// and 43 MB of history was measured, and nothing past 78 MB.
+int af_smqa_auto_tiles(int start_pos, int T) {
+    return (static_cast<int64_t>(start_pos) + T) * ROW_B <= 20'000'000 ? TOPK / BK : 16;
+}
+
 bool launch_af_smqa_prefill(
     const __nv_bfloat16* qkv, const uint8_t* kv_cache, const int32_t* topk_indices, __nv_bfloat16* out, int T, int start_pos, int topk,
     const uint32_t* page_table, void* scratch, size_t scratch_bytes, cudaStream_t stream)
@@ -696,12 +703,7 @@ bool launch_af_smqa_prefill(
 
     constexpr int TILES = TOPK / BK;
     int tiles = static_cast<int>(af(AF_SMQA_SEG)), rows = static_cast<int>(af(AF_SMQA_SEG_ROWS));
-    if (tiles < 0) {
-        // One segment should walk about 8 MB of the history. The L2 also has to hold the sums and queries of the group
-        const double mb = (static_cast<double>(start_pos) + T) * ROW_B / 1e6;
-        const int parts = mb <= 14.0 ? 1 : std::min(16, static_cast<int>(mb / 8.0) + 1);
-        tiles = (TILES + parts - 1) / parts;
-    }
+    if (tiles < 0) tiles = af_smqa_auto_tiles(start_pos, T);
     if (tiles == 0 || tiles >= TILES || T < 2 * rows || scratch == nullptr || scratch_bytes < af_smqa_seg_bytes(rows)) {
         if (mode == 1) af_smqa_v3_kernel<4, false><<<T, 128, 0, stream>>>(qkv, kv_cache, topk_indices, out, T, start_pos, page_table, ahead, Seg{});
         else           af_smqa_v3_kernel<8, false><<<T, 256, 0, stream>>>(qkv, kv_cache, topk_indices, out, T, start_pos, page_table, ahead, Seg{});
