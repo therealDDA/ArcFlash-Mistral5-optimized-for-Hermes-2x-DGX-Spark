@@ -7,6 +7,7 @@
 //   make TARGET=spark build/af/gdp_scan && build/af/gdp_scan
 // The kernels have no external name, so this program compiles its own copy of the source file. tests/af/kern_mutants.py puts mistakes into that copy.
 #include "nc_kernels.cuh"
+#include "af_gdp_wy3.cuh"
 #include "af_knobs.h"
 
 #include <cmath>

@@ -140,14 +140,22 @@ if part af; then
   add fitq_ws_lazy   "$limit" af/fitq_ws lazy
   add fitq_ws_upstream "$limit" af/fitq_ws upstream
   add gdp_scan       "$limit" af/gdp_scan
+  add gdp_wy3        "$limit" af/gdp_wy3
+  add gdp_wy3_num    "$limit" af/gdp_wy3_num --rows 16,17,31,32,33,47,63,64,65,100,129,300,336,641 --rounds 3 --empty 0,1 --ring 0,4
+  add gdp_wy3_seq    "$limit" af/gdp_wy3_num --rows 33,16,47,300,17,129,63,64 --rounds 8 --seq 1 --modes 3 --ring 0,1,4,9 --seg 0,64 --empty 0,1 --bound -20
+  add gdp_wy3_decay  "$limit" af/gdp_wy3_num --rows 47,129,336 --data decay --empty 0,1
+  add gdp_wy3_big    "$limit" af/gdp_wy3_num --rows 47,129,336 --data big --empty 0,1
+  add gdp_wy3_long   "$limit" af/gdp_wy3_num --rows 16385,26624,32767,32768 --rounds 2 --modes 3 --ring 0,4 --bound -20
   add k4_rowfix      "$limit" af/k4_rowfix
   add nan_guard      "$limit" af/nan_guard
   add mixed_lanes    "$limit" af/mixed_lanes
   add node_prio      "$limit" af/node_prio
+  add pca_onepass    "$limit" af/pca_onepass
   add score          "$limit" af/score
   add session_pages  "$limit" af/session_pages
+  add smqa_prefill   "$limit" af/smqa_prefill
   add strict_sums    "$limit" af/strict_sums
-  add trunk_gdp      "$limit" af/trunk gdp
+  add trunk_gdp      "$limit" af/trunk gdp                          # AF_GDP_PIPE2 and AF_GDP_SCAN_BF16
   add vision_mem     "$limit" af/vision_mem
   add moe            "$limit" af/moe
   add moe_fences     "$limit" af/moe -r 50 chase streams mix        # memory ordering of AF_MOE_CHASE, which only hardware can disprove
