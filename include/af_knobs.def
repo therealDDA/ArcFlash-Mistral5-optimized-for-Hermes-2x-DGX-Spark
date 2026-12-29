@@ -188,6 +188,7 @@ AF_KNOB(AF_TENSOR_PAGES, BOOT, SAME_BITS, 0, 0, 0, 1, "populate mapped tensor sl
 AF_KNOB(AF_SCRATCH_ARENA, BOOT, SAME_BITS, 0, 0, 0, 2, "phase bound scratch buffers share one allocation (include/af_arena.def): 1 = for the features that are on at startup, 2 = also for AF_MOE_EARLY and AF_PREFILL_YIELD switched on later")
 AF_KNOB(AF_SCRATCH_POISON, BOOT, SAME_BITS, 0, 0, 0, 2, "debug, very slow: overwrite every scratch byte that the arena table calls dead at the start of each prefill phase, also without the arena. 2 = also stop when a phase wrote to a buffer that the table does not list for it")
 AF_KNOB(AF_SCRATCH_CANARY, BOOT, SAME_BITS, 0, 0, 0, 1, "debug, slow: 64 KiB of guard bytes behind every arena buffer, checked after each prefill phase")
+AF_KNOB(AF_FITQ_INIT_SYNC, BOOT, SAME_BITS, 0, 0, 0, 1, "finish clearing split-K arrival counters before publishing new FITQ2 stream workspaces")
 AF_KNOB(AF_FITQ_WS_LAZY, BOOT, SAME_BITS, 0, 0, 0, 1, "allocate FITQ2 workspaces for the two streams that use them instead of four sets, 205 MB less at MAX_BATCH=16384, 316 MB at 32768")
 AF_KNOB(AF_MEM_REPORT, BOOT, SAME_BITS, 0, 0, 0, 1, "print one [af-mem] JSON line per rank with the memory of every part, at startup and before request 2, 10 and 100, for memplan.py --compare")
 AF_KNOB(AF_MEM_ADMIT, BOOT, SAME_BITS, 0, 0, 0, 1, "stop both ranks before the weights are loaded when the settings cannot fit into MemAvailable on one of them")

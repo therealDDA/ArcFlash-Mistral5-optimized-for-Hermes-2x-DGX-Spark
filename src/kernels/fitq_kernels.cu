@@ -432,6 +432,7 @@ bool g_fitq_ws_ready = false;
 
 void ensure_fitq_workspaces_locked() {
     if (g_fitq_ws_ready) return;
+    bool initialized = false; // [AF:AF_FITQ_INIT_SYNC] [/AF]
     const size_t row_scale = static_cast<size_t>((std::max(4096, g_fitq_ws_max_rows) + 4095) / 4096);
     const bool af_lazy = af(AF_FITQ_WS_LAZY) != 0; // [AF:AF_FITQ_WS_LAZY] only sets that a stream is bound to [/AF]
     for (int i = 0; i < FITQ_MAX_STREAMS; ++i) {
@@ -454,7 +455,13 @@ void ensure_fitq_workspaces_locked() {
         NC_CUDA_CHECK(cudaMalloc(&w.d_inter_scale, row_scale * static_cast<size_t>(FITQ_MOE_MAX_SLOTS) * 32 * sizeof(float)));
         NC_CUDA_CHECK(cudaMalloc(&w.d_sk_arrive,   512 * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMemset(w.d_sk_arrive, 0, 512 * sizeof(int32_t)));
+        initialized = true; // [AF:AF_FITQ_INIT_SYNC] [/AF]
     }
+    // [AF:AF_FITQ_INIT_SYNC] The first split-K atomic can run on a
+    // nonblocking stream. Publish all new counters before releasing the
+    // workspace lock. Reusing a bound set, including capture, never waits.
+    if (initialized && af(AF_FITQ_INIT_SYNC)) NC_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    // [/AF]
     g_fitq_ws_ready = !af_lazy; // [AF:AF_FITQ_WS_LAZY] true upstream [/AF]
 }
 
