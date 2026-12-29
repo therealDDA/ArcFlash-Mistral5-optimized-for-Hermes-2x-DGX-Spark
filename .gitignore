@@ -33,7 +33,8 @@ scripts/local.sh
 
 # Internal handoff docs & scratch prompts
 handoff*.md
-docs/
+docs/*
+!docs/UPSTREAM_README.md
 prompts/
 
 # OS / editor noise

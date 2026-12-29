@@ -21,7 +21,7 @@ import matrix as mx  # noqa: E402
 import suites  # noqa: E402
 
 KNOBS = os.path.join(os.environ.get("ARCFLASH_TREE") or REPO, "include/af_knobs.def")
-GUIDES = [f"{REPO}/.github/README.md"] + sorted(glob.glob(f"{ROOT}/guide/*.md"))
+GUIDES = [f"{REPO}/README.md", f"{REPO}/AGENTS.md"] + sorted(glob.glob(f"{ROOT}/guide/*.md"))
 SCRIPT = re.compile(r"^(?:\./(?:start|stop)-arcflash\.sh|arcflash/(?:[\w-]+/)*[\w-]+\.(?:sh|py))$")
 
 
