@@ -51,6 +51,6 @@
   "no-img-window": {"env": {"AF_IMG_EMBED_WINDOW": 0}, "touches": ["memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]},
   "no-debt": {"env": {"AF_MEM_DEBT": 0}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]},
   "no-order-u8": {"env": {"AF_SHADOW_ORDER": "bf16,u8,optc"}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]},
-  "no-symmetric": {"env": {"AF_SHADOW_SYMMETRIC": 0}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]}
+  "no-symmetric": {"env": {"AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]}
  }
 }

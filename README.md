@@ -57,9 +57,9 @@ Every change is gated in [`include/af_knobs.def`](include/af_knobs.def), and `./
 | Preset | Shared FP8 KV Pool | Slots | Vision | Status & Best For |
 |---|---:|---:|---|---|
 | **`max`** | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed (`stream`) | **Fastest measured preset** (`3,665` 128K, `97.3` C4 whole, `135.6` C8 whole, `>= 3.01 GiB` free across all runs). Includes `PREFILL_NUM`/`DECODE_NUM` scheduling & decode knobs; all prefill kernels are `PROVEN SAME_BITS`. |
-| **`turbo`** *(default)* | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Resident | Large pool without `max` speed switches. **Known issue:** pre-fix `turbo` dipped to `2.0 GiB` free RAM (below our `3.0 GiB` floor) until `max` memory knobs (`AF_VISION_RESIDENCY=stream` + arena) are ported in. |
-| **`agents`** | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Resident | Multi-agent workflows sharing long prefixes (more prefix checkpoints in memory). |
-| **`quality`** | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Resident | Refuses every switch that can alter a token beyond split KV. |
+| **`turbo`** *(default)* | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed (`stream`) | Large pool without `max` speed switches. The [memory plan](arcflash/guide/PRESETS.md#presets) estimates 5.88 / 6.91 GiB free during images. Hardware confirmation is pending. |
+| **`agents`** | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed (`stream`) | Shares the `turbo` layout with 24 prefix checkpoints for agents. |
+| **`quality`** | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed (`stream`) | Allows only the split KV and short-prompt exceptions described in the guide. |
 | **`sprint`** | `1,638,400` (replicated) | `4` | Resident | No split-KV exchange; used as the baseline for `AF_STRICT_SUMS=1` bit-exactness proofs. |
 | **`upstream`** | `1,638,400` (replicated) | `4` | Resident | Mia's exact upstream settings for paired A/B comparisons. |
 

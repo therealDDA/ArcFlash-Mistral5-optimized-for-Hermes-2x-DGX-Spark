@@ -56,7 +56,7 @@
   "vision": {"env": {"AF_VISION_COMPACT": 1, "AF_SCRATCH_ARENA": 1, "AF_VISION_ARENA_ALIAS": 1}, "group": "start-b", "touches": ["crosstalk/alone+image"], "about": "vision buffers"},
   "window": {"env": {"AF_IMG_EMBED_WINDOW": 1}, "group": "start-b", "touches": ["crosstalk/alone+image"], "about": "pictures encoded late"},
   "residency": {"env": {"AF_VISION_RESIDENCY": "cached", "AF_VISION_IDLE_S": 1}, "group": "start-b", "touches": ["crosstalk/alone+image"], "about": "vision layers from disk"},
-  "shadows": {"env": {"AF_SHADOW_ORDER": "u8,bf16,optc", "AF_SHADOW_SYMMETRIC": 1}, "group": "start-b", "about": "other optional shadows"},
+  "shadows": {"env": {"AF_SHADOW_ORDER": "u8,bf16,optc", "AF_SHADOW_SYMMETRIC": 1, "AF_SHADOW_RECHECK": 1}, "group": "start-b", "about": "symmetric shadows with a second budget exchange before Option C"},
   "split-inline": {"env": {"AF_KV_SPLIT_PRELAUNCH": 0}, "group": "split", "about": "gather in line"},
   "split-union": {"env": {"AF_KV_SPLIT_UNION_TOKENS": 1310720}, "group": "split", "about": "larger gather buffer"},
   "split-check": {"env": {"AF_KV_SPLIT_CHECK": 1}, "group": "split", "about": "with the page table check"},

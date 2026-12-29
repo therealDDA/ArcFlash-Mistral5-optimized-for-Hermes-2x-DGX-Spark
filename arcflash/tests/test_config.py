@@ -126,7 +126,7 @@ AF_RULE("AF_SESSION_DISK!=0 AF_KV_TXN=0", "AF_SESSION_DISK=1 needs the fixes")
         reg = C.parse_registry(more)
         p = self.clean(reg=reg, cli={"AF_SCRATCH_ARENA": "1", "AF_TP2_SEQ_TRUNK": "1"})
         self.assertTrue(any("AF_SCRATCH_CANARY=1" in w for w in p["warnings"]))
-        self.errors("needs AF_SCRATCH_ARENA=1", reg=reg, cli={"AF_VISION_ARENA_ALIAS": "1"})
+        self.errors("needs AF_SCRATCH_ARENA=1", reg=reg, cli={"AF_VISION_ARENA_ALIAS": "1", "AF_SCRATCH_ARENA": "0"})
         self.errors("needs the fixes", reg=reg, cli={"AF_SESSION_DISK": "1"})
         p = self.clean(reg=reg, cli={"AF_SESSION_DISK": "1", "AF_KV_TXN": "1"})
         self.assertIn(("AF_SESSION_DIR", "/sessions"), C.rank_env(p, 1, LINKS))
@@ -182,11 +182,25 @@ class Presets(unittest.TestCase):
         gib = {n: round(v / C.GIB, 2) for n, v in got.items()}
         self.assertEqual(gib, {"upstream": 0, "sprint": 0.28, "turbo": 3.95, "agents": 4.17})
 
-    def test_day_one_presets_add_no_speed_knob(self):
-        """Only capacity and fixes may differ from upstream until a knob has a hardware result. The two AF_TURN_ knobs undo a cost of the fix AF_TURN_CKPT."""
-        for name in ("sprint", "turbo", "agents", "quality"):
-            knobs = {n for n in C.load_preset(PRESETS, name).values if n.startswith("AF_") and n not in C.LAUNCH}
-            self.assertLessEqual(knobs, {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE", "AF_TURN_CKPT_MIN", "AF_TURN_TAIL"}, name)
+    def test_base_presets_add_only_memory_settings(self):
+        reg = C.load_registry(os.path.join(ROOT, "..", "include", "af_knobs.def"))
+        memory = {"AF_VISION_RESIDENCY": "stream", "AF_SHADOW_ORDER": "u8,bf16,optc",
+                  "AF_SCRATCH_ARENA": "1", "AF_VISION_ARENA_ALIAS": "1", "AF_VISION_COMPACT": "1", "AF_FITQ_WS_LAZY": "1",
+                  "AF_IMG_EMBED_WINDOW": "1", "AF_MEM_DEBT": "1", "AF_SHADOW_SYMMETRIC": "1", "AF_SHADOW_RECHECK": "1"}
+        for n in memory:
+            self.assertEqual((reg[n].klass, reg[n].numerics), ("BOOT", "SAME_BITS" if reg[n].is_int else ""), n)
+        for name in ("sprint", "turbo", "agents", "quality", "max"):
+            with self.subTest(name):
+                p = plan(cli={"AF_PROFILE": name}, reg=reg)
+                self.assertEqual(p["errors"], [])
+                want = {} if name == "sprint" else dict(memory, AF_SHADOW_RECHECK="0" if name == "max" else "1")
+                for n, v in want.items():
+                    self.assertEqual(p["knobs"][n]["value"], v, n)
+                if name != "max":
+                    knobs = {n for n in C.load_preset(PRESETS, name).values if n not in C.LAUNCH}
+                    self.assertLessEqual(knobs - want.keys(), {"AF_KV_SPLIT", "AF_KV_SPLIT_DECODE", "AF_TURN_CKPT_MIN", "AF_TURN_TAIL"})
+                    changes = [] if name == "sprint" else ["AF_KV_SPLIT=2 (DECODE_NUM)", "AF_TURN_CKPT_MIN=257 (PREFILL_NUM)"]
+                    self.assertEqual(p["can_change"], changes)
 
     def test_max_is_measured(self):
         """The set has rows in guide/RESULTS.md since December 29, so neither the start nor the preset calls it unmeasured any more."""
@@ -216,7 +230,7 @@ class Presets(unittest.TestCase):
         old = C.parse_registry('AF_KNOB(AF_AR_TRAIN, RUNTIME, SAME_BITS, 0, 0, 0, 16, "x")')
         p = plan(reg=old)
         self.assertEqual(p["errors"], ["preset turbo needs AF_KV_SPLIT, which this engine does not have"])
-        self.assertEqual(p["skipped"], ["AF_TURN_CKPT_MIN", "AF_TURN_TAIL"])
+        self.assertCountEqual(p["skipped"], C.load_preset(PRESETS, "turbo").optional)
         p = plan(reg=old, cli={"AF_PROFILE": "sprint"})
         self.assertEqual((p["errors"], p["skipped"]), ([], ["AF_KV_SPLIT"]))
         self.assertEqual(plan(reg={}, cli={"AF_PROFILE": "upstream"})["errors"], [])
