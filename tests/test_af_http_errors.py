@@ -144,6 +144,14 @@ class EngineErrors(unittest.TestCase):
                         else:
                             self.assertEqual((status, finish, err["message"]), (200 if stream and path != "/v1/completions" else 500, None, CLOSED))
 
+    def test_an_engine_that_is_not_there(self):
+        for path in PATHS:
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream), tempfile.TemporaryDirectory() as d:
+                    status, payload = post(EngineClient(d + "/e"), path, stream=stream)
+                    self.assertEqual((status, *outcome(path, False, payload)[:1]), (500, None))
+                    self.assertIn("error", json.loads(payload))
+
     def test_a_forced_call_without_the_end_of_the_engine_is_an_error(self):
         tool = {"name": "f", "parameters": {"type": "object"}}
         for path in ("/v1/chat/completions", "/v1/messages"):
