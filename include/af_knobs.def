@@ -214,6 +214,10 @@ AF_KNOB(AF_GDP_WY3_RING, RUNTIME, SAME_BITS, 0, 0, 0, 9, "with AF_GDP_WY3: chunk
 AF_KNOB(AF_GDP_WY3_SEG, RUNTIME, SAME_BITS, 0, 0, 0, 32768, "with AF_GDP_WY3=3: rows per launch, 0 = the whole chunk. Kernels of other streams start between two launches")
 AF_KNOB(AF_GDP_WY3_FREE, RUNTIME, SAME_BITS, 0, 0, 0, 48, "with AF_GDP_WY3=2 and 3: half SMs that stay free for kernels of other streams")
 
+// --- TP2 query-parallel SMQA ---
+AF_KNOB(AF_QP_SMQA, BOOT, PREFILL_NUM, 0, 0, 0, 1, "TP2 sequence trunk: project all 32 SMQA heads on owned rows, exchange KV and index keys, and keep both WO halves local")
+AF_RULE("AF_QP_SMQA!=0 AF_TP2_SEQ_TRUNK=0", "AF_QP_SMQA=1 needs AF_TP2_SEQ_TRUNK=1")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

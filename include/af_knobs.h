@@ -62,8 +62,14 @@ uint64_t    af_digest();
 // One bit per PREFILL_NUM knob, set while it differs from its off value. The engine puts them into the numeric mode tag of every stored
 // prefix. A prompt may still mix the paths that one setting allows (a chunk of an idle engine and one beside running replies), so the tag
 // names the setting and not a path.
-constexpr int AF_PREFILL_TAG_BITS = 12;
+constexpr int AF_PREFILL_TAG_BITS = 13;
 uint32_t af_prefill_num_bits();
+
+// Keep the original twelve settings at bits 20..31. Bits 12..19 contain upstream quantization fields, so adding
+// another setting must not shift the old ones down. Bit 9 is unused between the QMMA flag and the quantization fields.
+constexpr uint32_t af_prefill_mode_tag(uint32_t base, uint32_t bits) {
+    return (base & 0x000ffdffu) | ((bits & 0xfffu) << 20) | (((bits >> 12) & 1u) << 9);
+}
 
 // The AF_RULE lines of the registry. arcflash/lib/af_config.py applies the same ones before it starts anything.
 struct AfRule { const char* when; const char* message; };

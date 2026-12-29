@@ -172,6 +172,10 @@ struct SparseMqaLayerWeights {
     LinearWeight idx_wk_wproj;             // Stacked [wk(128), weights_proj(4)] -> [132, 3072] (BF16)
     __nv_bfloat16* idx_k_norm_w = nullptr; // [128] LayerNorm weight
     __nv_bfloat16* idx_k_norm_b = nullptr; // [128] LayerNorm bias
+    // [AF:AF_QP_SMQA] Only the missing TP2 slices. Decode and short chunks keep using wqkv and wo.
+    LinearWeight qp_wq; // [4096, 5632], no duplicate K or V
+    LinearWeight qp_wo; // [5632, 4096], includes the other column slice's input signs
+    // [/AF]
 };
 
 // Per-layer Latent Shortcut MoE weights (28 main layers + 1 MTP layer)

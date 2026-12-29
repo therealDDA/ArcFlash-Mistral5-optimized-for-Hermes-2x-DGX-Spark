@@ -3487,6 +3487,7 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel(
     uint8_t* __restrict__ kv_cache,
     uint8_t* __restrict__ idx_cache,
     const uint32_t* __restrict__ page_table,
+    const uint32_t* __restrict__ idx_page_table, // [AF:AF_QP_SMQA] [/AF]
     int chunk_base, int chunk_rows,
     int T, int start_pos,
     int n_full_macros, int q_tail,
@@ -3549,12 +3550,12 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel(
                 uint8_t q2 = __nv_fp8_e4m3(fminf(fmaxf(v2 * inv, -448.0f), 448.0f)).__x;
                 uint8_t q3 = __nv_fp8_e4m3(fminf(fmaxf(v3 * inv, -448.0f), 448.0f)).__x;
 
-                uint8_t* id_own = rdma_idx_k_ptr(idx_cache, page_table, pos);
+                uint8_t* id_own = rdma_idx_k_ptr(idx_cache, idx_page_table, pos); // [AF:AF_QP_SMQA] [/AF]
                 uint8_t* id_st  = st_row + 528;
                 id_own[lane] = q0; id_own[lane + 32] = q1; id_own[lane + 64] = q2; id_own[lane + 96] = q3;
                 id_st[lane]  = q0; id_st[lane + 32]  = q1; id_st[lane + 64]  = q2; id_st[lane + 96]  = q3;
                 if (lane == 0) {
-                    *rdma_idx_scale_ptr(idx_cache, page_table, pos) = k_sc;
+                    *rdma_idx_scale_ptr(idx_cache, idx_page_table, pos) = k_sc; // [AF:AF_QP_SMQA] [/AF]
                     *reinterpret_cast<uint4*>(st_row + 656) = make_uint4(__float_as_uint(k_sc), 0u, 0u, 0u);
                 }
             }
@@ -3575,6 +3576,7 @@ __global__ void __launch_bounds__(256) rdma_smqa_kv_idx_ag_unpack_kernel(
     uint8_t* __restrict__ kv_cache,
     uint8_t* __restrict__ idx_cache,
     const uint32_t* __restrict__ page_table,
+    const uint32_t* __restrict__ idx_page_table, // [AF:AF_QP_SMQA] [/AF]
     int chunk_base, int chunk_rows,
     int T, int start_pos,
     int n_full_macros, int q_tail,
@@ -3602,9 +3604,9 @@ __global__ void __launch_bounds__(256) rdma_smqa_kv_idx_ag_unpack_kernel(
                 if (u < 33) {
                     reinterpret_cast<uint4*>(rdma_kv_row_ptr(kv_cache, page_table, pos))[u] = v;
                 } else if (u < 41) {
-                    reinterpret_cast<uint4*>(rdma_idx_k_ptr(idx_cache, page_table, pos))[u - 33] = v;
+                    reinterpret_cast<uint4*>(rdma_idx_k_ptr(idx_cache, idx_page_table, pos))[u - 33] = v; // [AF:AF_QP_SMQA] [/AF]
                 } else {
-                    *rdma_idx_scale_ptr(idx_cache, page_table, pos) = __uint_as_float(v.x);
+                    *rdma_idx_scale_ptr(idx_cache, idx_page_table, pos) = __uint_as_float(v.x); // [AF:AF_QP_SMQA] [/AF]
                 }
             }
         }
@@ -4147,7 +4149,7 @@ __global__ void __launch_bounds__(256) rdma_gdp_owner_wo_a8_unpack_kernel(
     }
 }
 
-template <bool DO_READ2, bool DO_A8>
+template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false> // [AF:AF_QP_SMQA] [/AF]
 __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -4228,6 +4230,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
             if (do_write) {
                 upd_val = __bfloat162float(in_row[d]);
                 if (in_row_b != nullptr) upd_val += __bfloat162float(in_row_b[d]);
+                if constexpr (ROUND_PAIR) upd_val = __bfloat162float(__float2bfloat16_rn(upd_val)); // [AF:AF_QP_SMQA] [/AF]
             }
             float m1 = 0.0f, m2 = 0.0f;
             #pragma unroll
@@ -4392,7 +4395,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
 }
 
 // Round 26 Prefill Bet 2 (FITQ2 TP=4): uint4 register-resident local wide + dual read + AG (BF16: 128 B SMEM, A8: 12.4 KiB SMEM!)
-template <bool DO_READ2, bool DO_A8>
+template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false> // [AF:AF_QP_SMQA] [/AF]
 __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -4479,6 +4482,9 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
                         rdma_unpack_u4_bf16(__ldcs(in_b_v + v), ub);
                         #pragma unroll
                         for (int j = 0; j < 8; ++j) upd[j] += ub[j];
+                        // [AF:AF_QP_SMQA] Match the distributed reduction's rounding before the residual FMA.
+                        if constexpr (ROUND_PAIR) rdma_unpack_u4_bf16(rdma_pack_bf16_u4(upd), upd);
+                        // [/AF]
                     }
                 }
                 float m1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -5978,7 +5984,8 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     cudaStream_t stream,
     const __nv_bfloat16* read2_logit,
     const __nv_bfloat16* norm2_weight,
-    __nv_bfloat16* out2_owned)
+    __nv_bfloat16* out2_owned,
+    int stripe_step_macros, cudaEvent_t* stripe_events, int max_stripe_events) // [AF:AF_QP_SMQA] [/AF]
 {
     if (T <= 0) return;
     RdmaUse use(ch, "reducescatter_bf16_wide_owned", stream); // [AF:RDMA_ORDER] [/AF]
@@ -6053,6 +6060,13 @@ void launch_rdma_reducescatter_bf16_wide_owned(
         for (int m = 0; m < n_macros; ++m) {
             rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(m), m_dual(m));
             do_reduce(m);
+            // [AF:AF_QP_SMQA] An owner projection can start here. The caller records the last
+            // stripe separately after the collective has closed, including any folded tail.
+            if (stripe_events && stripe_step_macros > 0 && (m + 1) % stripe_step_macros == 0) {
+                const int i = (m + 1) / stripe_step_macros - 1;
+                if (i < max_stripe_events) cudaEventRecord(stripe_events[i], stream);
+            }
+            // [/AF]
             if (m + 2 < n_macros - 1) {
                 do_pack(m + 2);
             } else if (m == n_macros - 2) {
@@ -6075,6 +6089,17 @@ void launch_rdma_smqa_kv_idx_allgather(
     int T, int start_pos,
     cudaStream_t stream)
 {
+    // [AF:AF_QP_SMQA] Keep the original shared page table interface.
+    launch_rdma_smqa_kv_idx_allgather(ch, qkv_owned, qkv_stride, kv_col_offset, idx_k_norm_owned,
+                                     kv_cache, idx_cache, page_table, page_table, T, start_pos, stream);
+}
+
+void launch_rdma_smqa_kv_idx_allgather(
+    const RdmaDevChannel& ch, const __nv_bfloat16* qkv_owned, int qkv_stride, int kv_col_offset,
+    const __nv_bfloat16* idx_k_norm_owned, uint8_t* kv_cache, uint8_t* idx_cache,
+    const uint32_t* page_table, const uint32_t* idx_page_table, int T, int start_pos, cudaStream_t stream)
+{
+    // [/AF]
     if (T <= 0) return;
     RdmaUse use(ch, "smqa_kv_idx_allgather", stream); // [AF:RDMA_ORDER] [/AF]
     const SeqPart sp(T, rdma_seq_world(ch));   // [AF:SEQ_PART]
@@ -6097,13 +6122,13 @@ void launch_rdma_smqa_kv_idx_allgather(
         int grid = std::min(ck.rows(c), 128);
         rdma_smqa_kv_idx_ag_pack_kernel<<<grid, 160, 0, stream>>>(
             ch, qkv_owned, qkv_stride, kv_col_offset, idx_k_norm_owned,
-            kv_cache, idx_cache, page_table,
+            kv_cache, idx_cache, page_table, idx_page_table, // [AF:AF_QP_SMQA] [/AF]
             ck.base(c), ck.rows(c), T, start_pos, n_full_macros, q_tail, static_cast<uint32_t>(c));
     };
     auto do_unpack = [&](int c, int fin) {
         int grid = std::min(64, std::max(1, (ck.rows(c) + 7) / 8));
         rdma_smqa_kv_idx_ag_unpack_kernel<<<grid, 256, 0, stream>>>(
-            ch, kv_cache, idx_cache, page_table,
+            ch, kv_cache, idx_cache, page_table, idx_page_table, // [AF:AF_QP_SMQA] [/AF]
             ck.base(c), ck.rows(c), T, start_pos, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
     };
 
@@ -6156,13 +6181,13 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
         int grid = std::min(ck.rows(c), 128);
         rdma_smqa_kv_idx_ag_pack_kernel<<<grid, 160, 0, stream>>>(
             ch, qkv_owned, qkv_stride, kv_col_offset, idx_k_norm_owned,
-            kv_cache, idx_cache, page_table,
+            kv_cache, idx_cache, page_table, page_table, // [AF:AF_QP_SMQA] [/AF]
             ck.base(c), ck.rows(c), T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c));
     };
     auto do_unpack = [&](int c, int fin) {
         int grid = std::min(64, std::max(1, (ck.rows(c) + 7) / 8));
         rdma_smqa_kv_idx_ag_unpack_kernel<<<grid, 256, 0, stream>>>(
-            ch, kv_cache, idx_cache, page_table,
+            ch, kv_cache, idx_cache, page_table, page_table, // [AF:AF_QP_SMQA] [/AF]
             ck.base(c), ck.rows(c), T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
     };
 
@@ -6355,7 +6380,8 @@ void launch_rdma_wide_local_ag_a8(
     cudaEvent_t* stripe_events,
     int max_stripe_events,
     cudaEvent_t last_pack_event,
-    const __nv_bfloat16* in_owned_b)
+    const __nv_bfloat16* in_owned_b,
+    bool round_pair) // [AF:AF_QP_SMQA] [/AF]
 {
     RdmaUse use(ch, "wide_local_ag_a8", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
@@ -6378,7 +6404,22 @@ void launch_rdma_wide_local_ag_a8(
 
     const bool vec4_wide = use_rdma_wide_vec4(D);
     auto do_pack = [&](int m) {
-        if (vec4_wide) {
+        // [AF:AF_QP_SMQA] Two WO partials in logical rank order. Only the FFN read is needed.
+        if (round_pair && !do_read2 && in_owned_b) {
+            if (vec4_wide) {
+                rdma_wide_local_post_ag_vec4_kernel<false, true, true><<<m_q_rows(m), 256, 0, stream>>>(
+                    ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
+                    read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
+                    nullptr, nullptr, nullptr,
+                    m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+            } else {
+                rdma_wide_local_post_ag_kernel<false, true, true><<<m_q_rows(m), 256, 0, stream>>>(
+                    ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
+                    read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
+                    nullptr, nullptr, nullptr,
+                    m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+            }
+        } else if (vec4_wide) { // [/AF]
             if (do_read2) {
                 rdma_wide_local_post_ag_vec4_kernel<true, true><<<m_q_rows(m), 256, 0, stream>>>(
                     ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,

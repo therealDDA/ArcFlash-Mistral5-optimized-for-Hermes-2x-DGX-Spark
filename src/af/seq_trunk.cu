@@ -50,6 +50,7 @@ SeqSlots plan_slots(const ModelWeights& w) {
         } else {
             mixer = std::max({mixer, s8_bytes(b.smqa.wo), s8_bytes(b.smqa.idx_wq_b)});
             next  = std::max(next, s8_bytes(b.smqa.wqkv));
+            if (b.smqa.qp_wq.data != nullptr) next = std::max(next, QpSmqa::bytes(w.cfg.dim));
         }
         if (b.spec.ffn == FfnType::MOE) {
             w2   = std::max(w2, s8_bytes(b.moe.shared_w2));
@@ -87,6 +88,11 @@ std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int 
     if (world != SEQ_TRUNK_WORLD) return "it runs on two ranks only";
     if (const std::string r = seq_batch_refusal(b.max_batch, true); !r.empty()) return r;
     if (n == 0 || (D & 127) != 0 || D > 6144 || c.num_residual_streams != 3) return "unsupported model width";
+    if (b.qp_smqa && (D != 5632 || c.attn_n_heads != QpSmqa::heads || c.attn_head_dim != QpSmqa::head_dim ||
+                      c.attn_n_kv_heads != 1 || c.dsa_head_dim != QpSmqa::index_dim || c.dsa_topk != QpSmqa::topk ||
+                      (c.dsa_n_heads != 8 && c.dsa_n_heads != 4) || !b.smqa_qkv || !b.idx_kw_raw || !b.mixer_out)) {
+        return "AF_QP_SMQA requires 32 query heads, one KV head, a 2048-key indexer and Flash scratch";
+    }
     if (L % (SEQ_TRUNK_WORLD * 128) != 0) return "the latent dimension does not split into blocks of 128";
     if (b.normed_a == nullptr || b.normed_b == nullptr || b.gdp_norm_out == nullptr || b.latent_n == nullptr || b.moe_inter == nullptr ||
         b.moe_x_grouped == nullptr || b.moe_o_grouped == nullptr || b.w_dequant == nullptr) return "engine scratch is missing";
@@ -103,6 +109,21 @@ std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int 
         } else {
             if (i == 0 || w.blocks[i - 1].spec.ffn != FfnType::NONE) return "an SMQA block does not follow a block without FFN" + at;
             if (!fitq_rot(k.smqa.wqkv) || k.smqa.idx_wk_wproj.mode != WeightQuantMode::BF16) return "wqkv is not FITQ2 or idx_wk is not BF16" + at;
+            if (b.qp_smqa) {
+                const auto& q = k.smqa;
+                auto fits = [](const LinearWeight& x, int rows, int cols) {
+                    return x.N == rows && x.K == cols && fitq_rot(x) && wide_code(x) &&
+                           (x.data || x.fitq_optc_shadow) && x.fitq_s_row && x.fitq_sign_out;
+                };
+                if (k.spec.ffn != FfnType::MOE || w.blocks[i - 1].spec.mixer != MixerType::GDP ||
+                    !fits(q.wqkv, QpSmqa::qkv, D) || !fits(q.qp_wq, QpSmqa::q, D) ||
+                    !fits(q.wo, D, QpSmqa::q) || !fits(q.qp_wo, D, QpSmqa::q) ||
+                    !fits(q.idx_wq_b, c.dsa_q_dim(), D) || !q.idx_wk_wproj.data ||
+                    q.idx_wk_wproj.N != c.dsa_kw_dim() || q.idx_wk_wproj.K != D ||
+                    !q.idx_k_norm_w || !q.idx_k_norm_b || !q.idx_q_norm_w || !q.idx_q_norm_b) {
+                    return "unsupported AF_QP_SMQA projections or block layout" + at;
+                }
+            }
         }
         if (k.spec.ffn == FfnType::MOE) {
             const auto& m = k.moe;
@@ -114,7 +135,10 @@ std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int 
             if (!fitq_rot(k.dense_ffn.w1) || !fitq_rot(k.dense_ffn.w2)) return "the dense FFN is not FITQ2" + at;
         }
     }
-    if (plan_slots(w).end > b.w_dequant_bytes) return "the weight expansions do not fit into the dequant scratch";
+    const SeqSlots slots = plan_slots(w);
+    if (slots.end > b.w_dequant_bytes) return "the weight expansions do not fit into the dequant scratch";
+    if (b.qp_smqa && slots.next + QpSmqa::bytes(D) > b.w_dequant_bytes)
+        return "AF_QP_SMQA projections do not fit in scratch";
     const size_t own = static_cast<size_t>(b.max_batch / SEQ_TRUNK_WORLD);
     if (own * (static_cast<size_t>(c.gdp_n_v_heads * (1 + c.gdp_num_householder)) * 2 + static_cast<size_t>(c.moe_top_k) * 8) > b.gdp_norm_out_bytes)
         return "gdp_norm_out is too small for the owned rows";
@@ -190,6 +214,12 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
                 ch, wd, in, res.write_logit, res.retention_logit, forget, nb->attn_res.read_logit, nb->attn_norm, nb->gdp.wqkv_gate.fitq_sign_in,
                 aq + r * (d >> 2), asc + r * (d >> 7), asum + r, own_a_ + o * d, r2, n2, o2,
                 rows, D, S, eps, st.rdma, 0, nullptr, stripe_pairs_, ev, n_ev - 1);
+        } else if (nb != nullptr && b_.qp_smqa) {
+            // Keep both normalizations on the owner. Only packed KV/index
+            // rows are exchanged by this mixer, after history is ready.
+            launch_rdma_reducescatter_bf16_wide_owned(
+                ch, wd, in, res.write_logit, res.retention_logit, forget, nb->attn_res.read_logit, nb->attn_norm, own_a_ + o * d,
+                rows, D, S, eps, st.rdma, r2, n2, o2, QpSmqa::stripe_macros(stripe_pairs_), ev, n_ev - 1);
         } else if (nb != nullptr) {
             launch_rdma_allreduce_bf16_rs_ag_wide(
                 ch, wd, in, res.write_logit, res.retention_logit, forget, nb->attn_res.read_logit, nb->attn_norm, b_.normed_a + r * d, r2, n2, o2,
@@ -226,6 +256,8 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
             launch_linear(lt, own_b_, m.routed_down_proj, own_latent_, nullptr, 0, n_owned, false, st.moe);
         }
         record(short_, st.moe);
+    };
+    auto gather_shortcut = [&] {
         wait(st.rdma, short_);
         launch_rdma_shortcut_allgather(ch, own_latent_, own_ids_, own_wts_, b_.latent_in, b_.topk_ids, b_.topk_weights, T, L, top_k, st.rdma);
         record(short_all_, st.rdma);
@@ -237,17 +269,25 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         const DecoderBlockWeights* nb  = (bi + 1 < n_blocks) ? &w.blocks[bi + 1] : nullptr;
         const bool is_moe = blk.spec.ffn == FfnType::MOE, is_none = blk.spec.ffn == FfnType::NONE;
         const bool smqa   = blk.spec.mixer != MixerType::GDP;
+        const bool qp = smqa && b_.qp_smqa;
         bool deferred = false;
 
         if (mark) mark(bi, false);
-        if (is_moe) {
+        if (is_moe && !qp) {
             wait(st.moe, short_all_);
             if (!smqa) deferred = launch_experts(blk.moe);
         }
-        mixer(bi, b_.normed_a, T, b_.mixer_out, precomputed);
+        mixer(bi, qp ? own_a_ : b_.normed_a, T, b_.mixer_out, precomputed);
         record(mixed_, st.main);
         if (mark) mark(bi, true);
         if (is_moe && smqa) {   // the scratch of the SMQA mixer lies inside moe_inter
+            if (qp) {
+                // KV/index comes first on RDMA. Its completion event lets main
+                // score while the shortcut travels. Wait on the freshly recorded
+                // shortcut event before experts can consume the gathered rows.
+                gather_shortcut();
+                wait(st.moe, short_all_);
+            }
             wait(st.moe, mixed_);
             deferred = launch_experts(blk.moe);
         }
@@ -262,9 +302,17 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         } else {
             LinearWeight w1 = is_moe ? blk.moe.shared_w1 : blk.dense_ffn.w1;
             LinearWeight w2 = is_moe ? blk.moe.shared_w2 : blk.dense_ffn.w2;
-            launch_rdma_allreduce_bf16_rs_ag_wide_a8(
-                ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, w1.fitq_sign_in,
-                aq, asc, asum, nullptr, nullptr, nullptr, nullptr, T, D, S, eps, st.rdma, 0, nullptr, stripe_pairs_, a_.data(), last_stripe);
+            if (qp) {
+                launch_rdma_wide_local_ag_a8(
+                    ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, w1.fitq_sign_in,
+                    aq, asc, asum, nullptr, nullptr, nullptr, nullptr, T, D, S, eps, st.rdma, 0, nullptr,
+                    QpSmqa::stripe_macros(stripe_pairs_), a_.data(), last_stripe, nullptr, b_.mixer_out + QpSmqa::partial(n_owned, 1, D),
+                    /*round_pair=*/true);
+            } else {
+                launch_rdma_allreduce_bf16_rs_ag_wide_a8(
+                    ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, w1.fitq_sign_in,
+                    aq, asc, asum, nullptr, nullptr, nullptr, nullptr, T, D, S, eps, st.rdma, 0, nullptr, stripe_pairs_, a_.data(), last_stripe);
+            }
             record(a_[static_cast<size_t>(last_stripe)], st.rdma);
             if (is_moe) {
                 wait(st.rdma, experts_);
@@ -341,13 +389,20 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
             wait(st.main, db_all_);
         } else {
             const SparseMqaLayerWeights& q = nb->smqa;
+            const auto other = b_.qp_smqa ? expanded(q.qp_wq, slot(slots_.next + QpSmqa::wq_offset(D)), ps) : LinearWeight{};
+            const bf16* input = b_.qp_smqa ? own_a_ : b_.normed_a;
             for (int s = 0; s <= last_stripe; ++s) {
-                const size_t r = static_cast<size_t>(sp.stripe_base(s));
+                const size_t r = static_cast<size_t>(sp.stripe_base(s)) / (b_.qp_smqa ? SEQ_TRUNK_WORLD : 1);
+                const int rows = b_.qp_smqa ? SeqPart::owned_rows(sp.stripe_rows(s), SEQ_TRUNK_WORLD) : sp.stripe_rows(s);
                 wait(ps, n_[static_cast<size_t>(s)]);
-                launch_fitq_linear_preexpanded(b_.normed_a + r * d, next_proj, next_proj.fitq_optc_shadow,
-                                               b_.smqa_qkv + r * static_cast<size_t>(q.wqkv.N), sp.stripe_rows(s), false, ps);
-                launch_linear(lt, b_.normed_a + r * d, q.idx_wk_wproj, b_.idx_kw_raw + r * static_cast<size_t>(q.idx_wk_wproj.N),
-                              nullptr, 0, sp.stripe_rows(s), false, ps);
+                launch_fitq_linear_preexpanded(input + r * d, next_proj, next_proj.fitq_optc_shadow,
+                                               b_.smqa_qkv + r * static_cast<size_t>(q.wqkv.N), rows, false, ps);
+                if (b_.qp_smqa) {
+                    launch_fitq_linear_preexpanded(input + r * d, other, other.fitq_optc_shadow,
+                                                   b_.smqa_qkv + QpSmqa::other_q(n_owned) + r * QpSmqa::q, rows, false, ps);
+                }
+                launch_linear(lt, input + r * d, q.idx_wk_wproj, b_.idx_kw_raw + r * static_cast<size_t>(q.idx_wk_wproj.N),
+                              nullptr, 0, rows, false, ps);
             }
         }
         if (apart) {   // before the shortcut joins moe, which the mixer does not need
@@ -358,6 +413,7 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         if (nb->spec.ffn == FfnType::MOE) {
             wait(st.moe, n_[static_cast<size_t>(last_stripe)]);
             launch_shortcut(nb->moe);
+            if (!b_.qp_smqa || nb->spec.mixer == MixerType::GDP) gather_shortcut();
         }
     }
     record(done_, st.rdma);   // the last collective waited for the last launch of the moe stream

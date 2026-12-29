@@ -1,6 +1,7 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_kernels.cuh"
 #include "af_dsa_wide8.cuh"
+#include "af_qp_smqa.cuh" // [AF:AF_QP_SMQA] [/AF]
 #include "af_kvs_decode.cuh"
 #include "af_knobs.h"
 #include "af_strict_sums.cuh"
@@ -6154,6 +6155,7 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_kernel
 // Round 21 Bet 2b: Bit-exact 32-head QP SMQA A2 (conflict-free LDS.32 + __byte_perm V-gather +
 // 3-stage s_KV[3] 2-sync pipeline halving syncs 512->256 + XOR-swizzled s_P[32][16] & s_S[32][16]).
 // Verified 0 bit diffs vs tc_h32_bk16; 119 regs, 0 spills, 48,864 B static SMEM (<= 48 KiB -> 2 CTAs/SM).
+template <bool TP2> // [AF:AF_QP_SMQA] [/AF]
 __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel(
     const __nv_bfloat16* __restrict__ qkv_owned,
     const uint8_t* __restrict__ kv_cache,
@@ -6170,15 +6172,23 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_a2_ker
     if (t >= T_own) return;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, r = lane & 3;
 
-    int gt = (t < n_full_macros * 128)
-        ? ((t >> 7) * 512 + rank * 128 + (t & 127))
-        : (n_full_macros * 512 + rank * q_tail + (t - n_full_macros * 128));
+    // [AF:AF_QP_SMQA] Keep the TP4 mapping. TP2 owns one contiguous
+    // 128-row slice of each *256*-row macro, then the rank's share of the tail.
+    const int gt = seq_owned_to_global_row(t, rank, TP2 ? 2 : 4, n_full_macros, q_tail);
+    auto out8 = [&](int idx) {
+        constexpr int half_vecs = QpSmqa::q / 8;
+        if constexpr (TP2) {
+            return reinterpret_cast<uint4*>(out_owned) + ((idx / half_vecs) * T_own + t) * half_vecs + idx % half_vecs;
+        } else {
+            return reinterpret_cast<uint4*>(out_owned + static_cast<int64_t>(t) * (N_HEADS * HEAD_DIM)) + idx;
+        }
+    };
     if (gt >= T_full) {
         uint4 z = make_uint4(0u, 0u, 0u, 0u);
-        uint4* o_dst = reinterpret_cast<uint4*>(out_owned + static_cast<int64_t>(t) * (N_HEADS * HEAD_DIM));
-        for (int idx = tid; idx < (N_HEADS * HEAD_DIM) / 8; idx += 256) o_dst[idx] = z;
+        for (int idx = tid; idx < (N_HEADS * HEAD_DIM) / 8; idx += 256) *out8(idx) = z;
         return;
     }
+    // [/AF]
 
     __align__(16) __shared__ uint8_t s_KV[3][BK][SPARSE_MQA_FP8_ROW_BYTES]; // 25,344 B
     __align__(16) __shared__ __half  s_Q[N_HEADS][264];                      // 16,896 B
@@ -6188,10 +6198,22 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_a2_ker
     __shared__ uint8_t s_valid[3][BK];                                       //     48 B
     __shared__ float   s_vs0_rel[BK], s_vs1_rel[BK], s_alpha[N_HEADS], s_l[N_HEADS], s_qmax[8], s_vs_max[2][2];
 
-    const __nv_bfloat16* q_base = qkv_owned + static_cast<int64_t>(t) * QKV_STRIDE;
+    // [AF:AF_QP_SMQA] Use the same 32-head maximum and shared Q tile as
+    // the contiguous path. Rank 1's primary projection holds heads 16..31.
+    const auto* primary = qkv_owned + static_cast<int64_t>(t) * (TP2 ? QpSmqa::qkv : QKV_STRIDE);
+    auto query = [&](int idx) {
+        if constexpr (TP2) {
+            const auto* other = qkv_owned + T_own * QpSmqa::qkv + t * QpSmqa::q;
+            const auto* half = (idx / QpSmqa::q == rank) ? primary : other;
+            return half[idx % QpSmqa::q];
+        } else {
+            return primary[idx];
+        }
+    };
+    // [/AF]
     float local_amax = 0.0f;
     for (int idx = tid; idx < N_HEADS * HEAD_DIM; idx += 256) {
-        local_amax = fmaxf(local_amax, fabsf(__bfloat162float(q_base[idx])));
+        local_amax = fmaxf(local_amax, fabsf(__bfloat162float(query(idx)))); // [AF:AF_QP_SMQA] [/AF]
     }
     local_amax = warp_reduce_max(local_amax);
     if (lane == 0) s_qmax[warp] = local_amax;
@@ -6205,7 +6227,7 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_a2_ker
     float qk_scale = q_scale * SCALE_LOG2;
 
     for (int idx = tid; idx < N_HEADS * HEAD_DIM; idx += 256) {
-        s_Q[idx >> 8][idx & 255] = __float2half(__bfloat162float(q_base[idx]) * inv_q_scale);
+        s_Q[idx >> 8][idx & 255] = __float2half(__bfloat162float(query(idx)) * inv_q_scale); // [AF:AF_QP_SMQA] [/AF]
     }
 
     const int32_t* idx_row = topk_indices_owned + static_cast<int64_t>(t) * topk;
@@ -6371,11 +6393,17 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_a2_ker
         }
     }
     __syncthreads();
-    __nv_bfloat16* o_dst = out_owned + static_cast<int64_t>(t) * (N_HEADS * HEAD_DIM);
+    // [AF:AF_QP_SMQA] Both WO GEMMs consume these rows directly.
     for (int idx = tid; idx < (N_HEADS * HEAD_DIM) / 8; idx += 256) {
         int h = idx >> 5, c8 = (idx & 31) << 3;
-        *reinterpret_cast<uint4*>(o_dst + h * HEAD_DIM + c8) = *reinterpret_cast<const uint4*>(&s_O[h][c8]);
+        if constexpr (TP2) {
+            *out8(idx) = *reinterpret_cast<const uint4*>(&s_O[h][c8]);
+        } else {
+            auto* dst = out_owned + static_cast<int64_t>(t) * (N_HEADS * HEAD_DIM);
+            *reinterpret_cast<uint4*>(dst + h * HEAD_DIM + c8) = *reinterpret_cast<const uint4*>(&s_O[h][c8]);
+        }
     }
+    // [/AF]
 }
 
 template <int NUM_SPLITS, int N_HEADS = 16>
@@ -6885,6 +6913,17 @@ void set_smqa_h32_a2_override(int mode) {
     g_smqa_h32_a2_ovr = mode;
 }
 
+// [AF:AF_QP_SMQA] Only the FP16 A2 variant reads the native TP2 layout.
+void launch_qp_smqa_h32(const __nv_bfloat16* inputs, const uint8_t* kv_cache, const int32_t* topk_indices,
+                        __nv_bfloat16* output, int T, int start, int topk, int rank, cudaStream_t stream,
+                        const uint32_t* kv_pages) {
+    if (T <= 0) return;
+    const SeqPart sp(T, SEQ_TRUNK_WORLD);
+    sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel<true><<<sp.n_owned, 256, 0, stream>>>(
+        inputs, kv_cache, topk_indices, output, sp.n_owned, T, start, topk, rank, sp.n_full, sp.q_tail, kv_pages);
+}
+// [/AF]
+
 void launch_sparse_mqa_fp8_attn_h32_owned(
     const __nv_bfloat16* qkv_owned,
     const uint8_t* kv_cache,
@@ -6910,7 +6949,7 @@ void launch_sparse_mqa_fp8_attn_h32_owned(
             qkv_owned, kv_cache, topk_indices_owned, out_owned,
             T_own, T_full, start_pos, topk, rank, n_full_macros, q_tail, page_table);
     } else if (use_a2) {
-        sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel<<<T_own, 256, 0, stream>>>(
+        sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel<false><<<T_own, 256, 0, stream>>>( // [AF:AF_QP_SMQA] [/AF]
             qkv_owned, kv_cache, topk_indices_owned, out_owned,
             T_own, T_full, start_pos, topk, rank, n_full_macros, q_tail, page_table);
     } else {

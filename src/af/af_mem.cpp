@@ -105,6 +105,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     s.canary        = s.arena != 0 && af(AF_SCRATCH_CANARY) != 0;
     s.moe_early     = af_opt("AF_MOE_EARLY", 0) != 0;
     s.seq_trunk     = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
+    s.qp_smqa       = af(AF_QP_SMQA) != 0;
     s.prefill_yield = af_opt("AF_PREFILL_YIELD", 0) != 0;
     s.pf_cursor     = af_opt("AF_PF_CURSOR_TP2", 0) != 0;
     s.ws_lazy       = af(AF_FITQ_WS_LAZY) != 0;
@@ -207,6 +208,16 @@ uint64_t af_mem_tensor_bytes(const AfMemSetup& s, const std::string& name, uint6
         return n * block != bytes ? bytes / TP : (n / TP + (s.rank == 0 ? n % TP : 0)) * block;
     }
     if (s.seq_trunk && (has(name, ".attention.w_decay.") || has(name, ".attention.w_beta."))) return bytes;  // the trunk computes both halves
+    if (s.qp_smqa && (has(name, ".attention.wq.weight.streams") || has(name, ".attention.wo.weight.streams"))) {
+        // A full SMQA stream has 8192 * D codes. GDP's narrower WQ and WO
+        // cannot match either supported size. Charge the extra slice's row
+        // scales and both sign vectors here, above the ordinary TP estimate.
+        const uint64_t q = s.cfg.local_attn_q_dim(1), d = s.cfg.dim;
+        if (bytes == q * d * 5 / 8 || bytes == q * d * 6 / 8) {
+            const uint64_t n = has(name, ".attention.wq.") ? q / TP : d;
+            return bytes + n * 4 + (q / TP + d) / 8;
+        }
+    }
     if (has(name, ".down.s_row") || has(name, ".indexer.") || shared_kv()) return bytes;
     if (starts(name, "output.weight") || has(name, ".experts.") || has(name, ".attention.w") || has(name, "_conv1d.") || has(name, ".attention.o_norm") ||
         has(name, ".ffn.ffn.") || has(name, ".shared_experts."))

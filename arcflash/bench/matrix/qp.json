@@ -1,0 +1,24 @@
+{
+ "name": "qp",
+ "about": "TP2 query-parallel 32-head SMQA (AF_QP_SMQA=1, +330.5 MiB/rank, PREFILL_NUM) against the Wave 3 + AF_GDP_WY3=3 H16 control at matched 26,624 chunk and 4.19M pool",
+ "profile": "max",
+ "allow_memory_change": true,
+ "env": {
+  "NC_PREFILL_BF16_SHADOW": 0,
+  "NC_FITQ2_OPTC_SHADOW": 0,
+  "NC_FITQ2_PCA_U8_SHADOW": 0,
+  "AF_CHUNK": 26624,
+  "AF_ALLOW_BIG_CHUNK": 1,
+  "AF_RESERVE_GIB": 4,
+  "AF_PREFIX_ENTRIES": 8,
+  "AF_RDMA_PRIO": 0
+ },
+ "suites": ["prefill 32768x2 131072x2", "score 65536 16384@3", "agree 8@4096"],
+ "arms": {
+  "on": {
+   "env": {"AF_QP_SMQA": 1},
+   "touches": ["prefill/*"],
+   "about": "AF_QP_SMQA=1 (PREFILL_NUM): project all 32 SMQA heads on owned rows, exchange KV and index keys, and keep both WO halves local"
+  }
+ }
+}
