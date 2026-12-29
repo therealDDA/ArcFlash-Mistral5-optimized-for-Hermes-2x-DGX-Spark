@@ -2421,7 +2421,7 @@ __device__ __forceinline__ void hist_add_warp_agg(uint32_t* s_hist, uint32_t buc
 // Compute 16x(N_TILES*8) dot-products + ReLU + DSA_H-head weighted sum for one warp!
 //   - DSA_H=4: BQ=64, N_TILES=4 (16x32 per warp, 2 warps cover BK=64)
 //   - DSA_H=8: BQ=32, N_TILES=2 (16x16 per warp, 4 warps cover BK=64)
-template <bool USE_NATIVE_FP8, int DSA_H, int N_TILES>
+template <bool USE_NATIVE_FP8, int DSA_H, int N_TILES, bool K_HOIST = false> // [AF:AF_DSA_KHOIST] [/AF]
 __device__ __forceinline__ void dsa_warp_score_16xN(
     const uint8_t* __restrict__ s_Q_base, // [BQ][DSA_H][128] XOR-swizzled
     const uint8_t* __restrict__ s_K_stage,// [64][128] XOR-swizzled
@@ -2440,6 +2440,65 @@ __device__ __forceinline__ void dsa_warp_score_16xN(
     const int qr1 = q_warp_row0 + g + 8;
     const int sw_q = (g << 4); // (qr0 & 7) == (qr1 & 7) == g!
 
+    // [AF:AF_DSA_KHOIST]
+    if constexpr (K_HOIST && USE_NATIVE_FP8 && N_TILES == 2) {
+        const uint8_t* k0_ptr = s_K_stage + ((k_warp_col0 + g) << 7);
+        const uint8_t* k1_ptr = s_K_stage + ((k_warp_col0 + 8 + g) << 7);
+        uint32_t b0_0[4], b1_0[4], b0_1[4], b1_1[4];
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int off0 = (ks * 32 + 4 * r) ^ sw_q;
+            int off1 = (ks * 32 + 16 + 4 * r) ^ sw_q;
+            b0_0[ks] = *reinterpret_cast<const uint32_t*>(k0_ptr + off0);
+            b1_0[ks] = *reinterpret_cast<const uint32_t*>(k0_ptr + off1);
+            b0_1[ks] = *reinterpret_cast<const uint32_t*>(k1_ptr + off0);
+            b1_1[ks] = *reinterpret_cast<const uint32_t*>(k1_ptr + off1);
+        }
+
+        #pragma unroll 1
+        for (int h = 0; h < DSA_H; ++h) {
+            const uint8_t* q0_ptr = s_Q_base + ((qr0 * DSA_H + h) << 7);
+            const uint8_t* q1_ptr = s_Q_base + ((qr1 * DSA_H + h) << 7);
+            float w0, w1;
+            if constexpr (DSA_H == 8) {
+                w0 = (h < 4)
+                    ? ((h < 2) ? ((h == 0) ? w_reg[0][0] : w_reg[1][0]) : ((h == 2) ? w_reg[2][0] : w_reg[3][0]))
+                    : ((h < 6) ? ((h == 4) ? w_reg[4][0] : w_reg[5][0]) : ((h == 6) ? w_reg[6][0] : w_reg[7][0]));
+                w1 = (h < 4)
+                    ? ((h < 2) ? ((h == 0) ? w_reg[0][1] : w_reg[1][1]) : ((h == 2) ? w_reg[2][1] : w_reg[3][1]))
+                    : ((h < 6) ? ((h == 4) ? w_reg[4][1] : w_reg[5][1]) : ((h == 6) ? w_reg[6][1] : w_reg[7][1]));
+            } else {
+                w0 = (h == 0) ? w_reg[0][0] : ((h == 1) ? w_reg[1][0] : ((h == 2) ? w_reg[2][0] : w_reg[3][0]));
+                w1 = (h == 0) ? w_reg[0][1] : ((h == 1) ? w_reg[1][1] : ((h == 2) ? w_reg[2][1] : w_reg[3][1]));
+            }
+
+            float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+            float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                int off0 = (ks * 32 + 4 * r) ^ sw_q;
+                int off1 = (ks * 32 + 16 + 4 * r) ^ sw_q;
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(q0_ptr + off0);
+                uint32_t a1 = *reinterpret_cast<const uint32_t*>(q1_ptr + off0);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(q0_ptr + off1);
+                uint32_t a3 = *reinterpret_cast<const uint32_t*>(q1_ptr + off1);
+
+                mma_m16n8k32_e4m3(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_0[ks], b1_0[ks]);
+                mma_m16n8k32_e4m3(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b0_1[ks], b1_1[ks]);
+            }
+
+            tot[0][0] = fmaf(w0, fmaxf(0.0f, d0_0), tot[0][0]);
+            tot[0][1] = fmaf(w0, fmaxf(0.0f, d0_1), tot[0][1]);
+            tot[0][2] = fmaf(w1, fmaxf(0.0f, d0_2), tot[0][2]);
+            tot[0][3] = fmaf(w1, fmaxf(0.0f, d0_3), tot[0][3]);
+            tot[1][0] = fmaf(w0, fmaxf(0.0f, d1_0), tot[1][0]);
+            tot[1][1] = fmaf(w0, fmaxf(0.0f, d1_1), tot[1][1]);
+            tot[1][2] = fmaf(w1, fmaxf(0.0f, d1_2), tot[1][2]);
+            tot[1][3] = fmaf(w1, fmaxf(0.0f, d1_3), tot[1][3]);
+        }
+    } else {
+    // [/AF]
     #pragma unroll 1
     for (int h = 0; h < DSA_H; ++h) {
         const uint8_t* q0_ptr = s_Q_base + ((qr0 * DSA_H + h) << 7);
@@ -2514,6 +2573,9 @@ __device__ __forceinline__ void dsa_warp_score_16xN(
             tot[nt1][3] = fmaf(w1, fmaxf(0.0f, d1_3), tot[nt1][3]);
         }
     }
+    // [AF:AF_DSA_KHOIST]
+    }
+    // [/AF]
 }
 
 // 4-lane subgroup compaction (all 32 lanes participate in shuffles -> 100% ITS-safe!)
@@ -2595,7 +2657,7 @@ __device__ __forceinline__ void compact_row_subgroup4(
 }
 
 // Stage A1: Adaptive uniform individual-key pilot scorer (BQ=64 for 4H / BQ=32 for 8H, BK=64, 49,664 B SMEM)
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool K_HOIST = false> // [AF:AF_DSA_KHOIST] [/AF]
 __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -2695,7 +2757,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel(
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, K_HOIST>( // [AF:AF_DSA_KHOIST] [/AF]
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -2805,7 +2867,7 @@ __global__ void dsa_prefill_pilot_thresh_kernel(
 }
 
 // Stage B: Persistent-K Native FP8 TC Scorer + 4-Lane Subgroup Compaction (49,664 B SMEM -> 2 CTAs/SM!)
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool K_HOIST = false> // [AF:AF_DSA_KHOIST] [/AF]
 __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -2923,7 +2985,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel(
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, K_HOIST>( // [AF:AF_DSA_KHOIST] [/AF]
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -3070,7 +3132,7 @@ __global__ void dsa_prefill_certify_topk_kernel(
 //   - Aliases existing 48 MiB g_dsa_pf.cand_buf as float dense_scores[512][stride] (<= 24 MiB, 0 new RAM!)
 //   - Eliminates ALL compaction atomics, eq_keys writes, 4-pass global radix reads, and dummy repair launches!
 // ============================================================================
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool K_HOIST = false> // [AF:AF_DSA_KHOIST] [/AF]
 __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -3183,7 +3245,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel(
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, K_HOIST>( // [AF:AF_DSA_KHOIST] [/AF]
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -6350,6 +6412,11 @@ void ensure_dsa_prefill_arena() {
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel<false, 4>));
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel<true, 8>));
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel<false, 8>));
+    // [AF:AF_DSA_KHOIST]
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel<true, 8, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel<true, 8, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel<true, 8, true>));
+    // [/AF]
 
     g_dsa_pf.ready = true;
 }
@@ -6478,6 +6545,7 @@ void launch_dsa_indexer_score_topk_prefill(
     ensure_dsa_prefill_arena();
 
     const bool is_8h = (dsa_n_heads == 8);
+    const bool k_hoist = (af(AF_DSA_KHOIST) != 0); // [AF:AF_DSA_KHOIST] [/AF]
     const int bq = is_8h ? 32 : 64;
     const int bq_mask = ~(bq - 1);
 
@@ -6513,6 +6581,12 @@ void launch_dsa_indexer_score_topk_prefill(
             dim3 bgrid(n_qtiles, k_parts);
             if (is_8h) {
                 if (use_native_fp8) {
+                    // [AF:AF_DSA_KHOIST]
+                    if (k_hoist) {
+                        dsa_prefill_dense_score_kernel<true, 8, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                            q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                    } else
+                    // [/AF]
                     dsa_prefill_dense_score_kernel<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 } else {
@@ -6566,6 +6640,12 @@ void launch_dsa_indexer_score_topk_prefill(
             dim3 pgrid(n_qtiles, actual_parts);
             if (is_8h) {
                 if (use_native_fp8) {
+                    // [AF:AF_DSA_KHOIST]
+                    if (k_hoist) {
+                        dsa_prefill_pilot_score_kernel<true, 8, true><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                            q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                    } else
+                    // [/AF]
                     dsa_prefill_pilot_score_kernel<true, 8><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 } else {
@@ -6596,6 +6676,14 @@ void launch_dsa_indexer_score_topk_prefill(
         dim3 bgrid(n_qtiles, k_parts);
         if (is_8h) {
             if (use_native_fp8) {
+                // [AF:AF_DSA_KHOIST]
+                if (k_hoist) {
+                    dsa_prefill_persist_compact_kernel<true, 8, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                        q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
+                        g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
+                        tb, sp, topk, k_parts, page_table);
+                } else
+                // [/AF]
                 dsa_prefill_persist_compact_kernel<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
