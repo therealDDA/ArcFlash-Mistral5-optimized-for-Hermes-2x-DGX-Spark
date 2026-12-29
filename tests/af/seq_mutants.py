@@ -7,9 +7,10 @@ Runs inside the dev container, from the repository root, after both tests have b
   slot.sh emu 2   tools/gpuemu/run.sh -x python3 tests/af/seq_mutants.py run   [name patterns]
 
 "run" starts with the unchanged program, which has to pass. A mutant is caught when the test fails or a checker of the emulator reports it.
-Results are kept in build/emu/mut, so an interrupted run goes on where it stopped.
+Results are kept in build/emu/mut, so an interrupted run goes on where it stopped. A run that takes longer than SEQ_MUT_SEC (1800) says nothing
+about the mutant: it counts as not run and is not kept.
 """
-import fnmatch, os, re, subprocess, sys, time
+import fnmatch, os, re, signal, subprocess, sys, time
 
 B = os.environ.get("EMU_BUILD", "build/emu"); M = f"{B}/mut"
 T, C = "src/af/seq_trunk.cu", "src/kernels/rdma_collectives.cu"
@@ -68,13 +69,15 @@ def run_one(name, exe, spec):
     test, args, extra = spec; log = f"{M}/seq_{name}.log"; key = f"{os.path.getmtime(exe):.0f} {args} {sorted(extra.items())}"
     if os.path.exists(log):
         old = open(log).read(); m = re.search(r"\nEND (-?\d+) (\d+) s \[(.*)\]\n$", old)
-        if m and m.group(3) == key: return int(m.group(1)), old, int(m.group(2))
+        if m and m.group(3) == key and m.group(1) != "124": return int(m.group(1)), old, int(m.group(2))
     env = dict(os.environ, EMU_HOME=os.path.abspath("tools/gpuemu"), EMU_JIT_JOBS="2", EMU_HANG_SEC="30", **extra); env.setdefault("EMU_CACHE", os.path.abspath(f"{B}/cache")); env.setdefault("EMU_WORKERS", "4")
     t = time.time()
-    try: p = subprocess.run([exe] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600); rc, out = p.returncode, p.stdout.decode(errors="replace")
-    except subprocess.TimeoutExpired as e: rc, out = 124, (e.stdout or b"").decode(errors="replace")
+    p = subprocess.Popen([exe] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    try: out = p.communicate(timeout=int(os.environ.get("SEQ_MUT_SEC", "1800")))[0]; rc = p.returncode
+    except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL); out = p.communicate()[0]; rc = 124      # both ranks
+    out = out.decode(errors="replace")
     dt = int(time.time() - t)
-    if rc != -9: open(log, "w").write(f"{out}\nEND {rc} {dt} s [{key}]\n")     # killed by the memory limit counts as not run
+    if rc not in (-9, 124): open(log, "w").write(f"{out}\nEND {rc} {dt} s [{key}]\n")     # killed by the memory limit counts as not run
     return rc, out, dt
 
 
@@ -90,8 +93,8 @@ def main():
     for name, _, spec, *_ in sel:
         rc, out, dt = run_one(name, f"{M}/seq_{name}", spec)
         first = re.search(r"^(\[gpuemu\] (?:ERROR|fatal|signal|warning).*|  \[FAIL\].*|.*no order between.*)$", out, re.M)
-        by = "not run, out of memory" if rc == -9 else "NOT CAUGHT" if rc == 0 else "checker" if first and "gpuemu" in first.group(1) or rc == 97 else "comparison" if first else f"exit {rc}"
-        if rc in (0, -9): missed.append(name)
+        by = "not run, out of memory" if rc == -9 else "not run, too slow" if rc == 124 else "NOT CAUGHT" if rc == 0 else "checker" if first and "gpuemu" in first.group(1) or rc == 97 else "comparison" if first else f"exit {rc}"
+        if rc in (0, -9, 124): missed.append(name)
         print(f"{name:26s} {by} ({dt} s)" + (f"\n{'':8s}{first.group(1)[:260]}" if first else "") + (f"\n{'':8s}{BLIND[name]}" if name in BLIND else ""), flush=True)
     print(f"\n{len(sel) - len(missed)} of {len(sel)} mistakes caught" + (f", not: {', '.join(missed)}" if missed else "")); return 1 if set(missed) - set(BLIND) else 0
 
