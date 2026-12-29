@@ -31,7 +31,7 @@
   "smqa-seg": {"env": {"AF_SMQA_V3": 2, "AF_SMQA_SEG": -1, "AF_SMQA_SEG_ROWS": 384}, "about": "lists in segments, number of segments chosen by the engine"},
   "smqa-seg16": {"env": {"AF_SMQA_V3": 2, "AF_SMQA_SEG": 16, "AF_SMQA_SEG_ROWS": 384}, "about": "always 16 segments"},
   "smqa-pf": {"env": {"AF_SMQA_V3": 2, "AF_SMQA_PF": 3}, "about": "keys and values fetched into the L2 first"},
-  "wave3": {"env": {"AF_DSA_KHOIST": 1, "AF_DSA_PIPE": 3, "AF_SMQA_V3": 2, "AF_SMQA_SEG": -1, "AF_SMQA_SEG_ROWS": 384}, "about": "index and attention together, as in max"},
+  "wave3": {"env": {"AF_DSA_KHOIST": 1, "AF_DSA_LDSM": 1, "AF_DSA_PIPE": 3, "AF_SMQA_V3": 2, "AF_SMQA_SEG": -1, "AF_SMQA_SEG_ROWS": 384}, "about": "index and attention together, as in max"},
   "ag-stream": {"env": {"AF_DSA_AG_STREAM": 1}, "touches": ["score/81920"], "about": "past 65,536 tokens only"},
   "ag-pack": {"env": {"AF_DSA_AG_PACK": 1}, "touches": ["score/81920"], "about": "past 65,536 tokens only"},
   "nobcast": {"env": {"AF_MTP_CATCHUP_NOBCAST": 1}, "group": "lanes", "about": "MTP cache pass"},
