@@ -4,7 +4,7 @@
   decode    N clients, 512 tokens each, prose        decode c1x3 c4x2 c8x1
             c1+program, c4+program: 512 tokens of source code from generated programming tasks with sample data
             c4+greedy, c8+greedy: 256 tokens at temperature 0. Greedy lanes stay out of the fused graphs for several clients (AF_MULTI_MIXED
-            without bit 4), so another part of the engine picks their drafts, and no other speed case shows it
+            without bit 4), so another part of the engine picks their drafts, and no other decode case shows it
             c4@65536: each client's prompt is that long, all but its last 256 tokens are the same for all clients
             c8+direct: the requests as the HTTP server sends them for an answer without thinking, with the hint that the last two tokens of the
             prompt are not worth storing. c8+short: the same with prompts of 200 tokens. c8+system: a system prompt of about 600 tokens in front,
