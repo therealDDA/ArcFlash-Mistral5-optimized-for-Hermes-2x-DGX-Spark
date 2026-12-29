@@ -41,6 +41,11 @@
    "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_QP_SMQA_TURBO": 1, "AF_MOE_PF_TURBO": 15, "AF_OWNER_FFN": 1, "AF_WY3_PF_TURBO": 1},
    "touches": ["prefill/*", "needle", "score/*", "agree/*"],
    "about": "Full 26,624 stack + AF_WY3_PF_TURBO=1 + AF_QP_SMQA_TURBO=1 (L2-segmented 32-head flash prefill, SAME_BITS)"
+  },
+  "all-owner-local-slim": {
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_QP_SMQA_TURBO": 1, "AF_MOE_PF_TURBO": 15, "AF_OWNER_FFN": 1, "AF_QP_LOCAL_FFN": 1, "AF_WY3_PF_TURBO": 1, "AF_ARENA_QB_SLIM": 1},
+   "touches": ["prefill/*", "needle", "score/*", "agree/*"],
+   "about": "Full 26,624 double-4K stack + AF_QP_LOCAL_FFN=1 (-4.58 GB dead RDMA) + AF_ARENA_QB_SLIM=1 (-958 MiB/rank, guarantees 47/47 copies)"
   }
  }
 }

@@ -86,6 +86,7 @@
   "shared8": {"env": {"AF_DSA_SHARED8": 1}, "group": "seq", "touches": ["crosstalk/8+prefix"], "about": "common pages scored once"},
   "qp-dsa": {"env": {"AF_QP_DSA_BATCH": 1}, "group": "qp", "about": "query-parallel SMQA: batch up to four 128-row TP2 macros (512 owned rows) per DSA index pass"},
   "qp-local": {"env": {"AF_OWNER_FFN": 1, "AF_QP_LOCAL_FFN": 1}, "group": "seq", "about": "keep both shared halves and their A8 inputs local after query-parallel attention"},
+  "qb-slim": {"env": {"AF_SCRATCH_ARENA": 1, "AF_ARENA_QB_SLIM": 1}, "group": "seq", "about": "cap MoE intermediate waves at 4096 rows to cut peak scratch arena memory"},
   "qp-turbo": {"env": {"AF_QP_SMQA_TURBO": 1}, "group": "qp", "about": "switch from whole rows to segmented attention as the history grows"},
   "shared16": {"env": {"AF_SHARED16_COMBINE": 1}, "group": "qp", "about": "combine the shared and routed projections while keeping the rounded shared result"}
  },

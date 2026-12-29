@@ -86,6 +86,29 @@
    },
    "touches": ["decode/*", "score/*", "agree/*"],
    "about": "Full Wave 2+3 decode stack + Tier-A WHT-128 FQ3P5 dense decode shadow"
+  },
+  "slim-tv0": {
+   "env": {
+    "AF_ARENA_QB_SLIM": 1,
+    "AF_MOE_THIN": 1,
+    "AF_MTP_MXFP4": 1,
+    "AF_MULTI_COPY6": 1,
+    "AF_FITQ_SK2": 1
+   },
+   "touches": ["decode/*", "score/*", "agree/*"],
+   "about": "Clean TV=0 decode winners without flat mega-same + AF_ARENA_QB_SLIM=1 (-870 MiB/rank)"
+  },
+  "slim-fq3p5": {
+   "env": {
+    "AF_ARENA_QB_SLIM": 1,
+    "AF_MOE_THIN": 1,
+    "AF_MTP_MXFP4": 1,
+    "AF_MULTI_COPY6": 1,
+    "AF_FITQ_SK2": 1,
+    "AF_DECODE_FQ3P5_SHADOW": 1
+   },
+   "touches": ["decode/*", "score/*", "agree/*"],
+   "about": "Clean TV=0 + AF_ARENA_QB_SLIM=1 (+870 MiB/rank extra room -> near-full-52-block FQ3P5 decode shadow!)"
   }
  }
 }
