@@ -1,6 +1,6 @@
 {
  "name": "pf4k-owner",
- "about": "AF_OWNER_FFN=1 isolated and stacked at AF_CHUNK=26624 with AF_KV_ATTIC=1 and AF_RESERVE_GIB=4 (passes memplan headroom check on both Sparks)",
+ "about": "AF_OWNER_FFN=1 and full prefill stack (AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15 + AF_OWNER_FFN=1) at AF_CHUNK=26624 with AF_KV_ATTIC=1 and AF_RESERVE_GIB=4 (safe headroom above memguard floor)",
  "profile": "max",
  "allow_memory_change": true,
  "any_copies": true,
@@ -17,15 +17,20 @@
  },
  "suites": ["prefill 32768x2 131072x2", "needle 32768 131072", "score 65536", "agree 8@4096"],
  "arms": {
+  "qp-moe": {
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15},
+   "touches": ["prefill/*", "needle", "score/*", "agree/*"],
+   "about": "26,624 chunk + AF_KV_ATTIC + AF_QP_SMQA=1 + AF_QP_DSA_BATCH=1 + AF_MOE_PF_TURBO=15"
+  },
   "owner": {
    "env": {"AF_OWNER_FFN": 1},
    "touches": ["prefill/*"],
    "about": "SAME_BITS AF_OWNER_FFN=1 alone at 26,624 chunk (+867.6 MiB/rank peer shared weights)"
   },
   "all-owner": {
-   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_DENSE_PF_TURBO": 1, "AF_OWNER_FFN": 1},
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_OWNER_FFN": 1},
    "touches": ["prefill/*", "needle", "score/*", "agree/*"],
-   "about": "Full 26,624 stack with AF_OWNER_FFN=1 + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15 + AF_DENSE_PF_TURBO=1"
+   "about": "Full 26,624 stack with AF_OWNER_FFN=1 + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15"
   }
  }
 }
