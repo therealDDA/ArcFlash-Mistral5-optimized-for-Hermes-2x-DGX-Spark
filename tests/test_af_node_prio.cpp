@@ -27,6 +27,21 @@ int main() {
         for (const char* n : large) CHECK(af_node_prio_expert(n, mode, rows) == (mode == 2 && rows > 16));
         for (const char* n : other) CHECK(!af_node_prio_expert(n, mode, rows));
     }
+
+    // AF_SPLIT_AR1_FUSED=1: low-prio covers fused latent AR#1b, og10 reduce, moe_stream_'s routed_up, and R>16 W1/W2
+    const char* fused_ar1b = "_ZN2nc12_GLOBAL__N_138rdma_fused_ar_latent_rmsnorm_a8_kernelILi1EEEvNS_14RdmaDevChannelE";
+    const char* og10_red   = "_ZN2nc12_GLOBAL__N_132fitq_moe_reduce_og10_bf16_kernelEv";
+    const char* dec_n128   = "_ZN2nc12_GLOBAL__N_131fitq_a8_imma_decode_n128_kernelILi2ELi4ELb0ELb0EEEvPKj";
+    for (int mode : {0, 1, 2}) for (int rows : {5, 8, 16, 17, 24, 32}) {
+        CHECK(!af_node_prio_expert(fused_ar1b, mode, rows, false, false));
+        CHECK( af_node_prio_expert(fused_ar1b, mode, rows, true,  false));
+        CHECK(!af_node_prio_expert(og10_red,   mode, rows, false, false));
+        CHECK( af_node_prio_expert(og10_red,   mode, rows, true,  false));
+        CHECK(!af_node_prio_expert(dec_n128,   mode, rows, false, true));
+        CHECK(!af_node_prio_expert(dec_n128,   mode, rows, true,  false));
+        CHECK( af_node_prio_expert(dec_n128,   mode, rows, true,  true));
+        for (const char* n : large) CHECK(af_node_prio_expert(n, mode, rows, true, false) == (rows > 16));
+    }
     std::printf(fails ? "af node prio: %d failures\n" : "af node prio: ok\n", fails);
     return fails ? 1 : 0;
 }

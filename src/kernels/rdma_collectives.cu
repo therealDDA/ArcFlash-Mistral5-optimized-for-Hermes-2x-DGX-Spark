@@ -4956,6 +4956,258 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
     rdma_finish_grid(ch, s, n_ar);
 }
 
+// [AF:AF_SPLIT_AR1_FUSED] Single-kernel fused AR#1b for routed MoE latent output:
+//   IN_MODE: 0 = BF16 [T, L], 1 = FP32 [T, L] (R<=16 skip_f32_to_bf16),
+//            2 = planar og10 (R=17..32, fusing fitq_moe_reduce_og10_bf16_kernel).
+//   Bit-exact to unfused [f32_to_bf16 | reduce_og10_bf16] -> rdma_allreduce_bf16 -> fitq_rmsnorm_a8_kernel!
+__device__ __forceinline__ uint32_t rdma_ld_cs_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint8_t rdma_ld_cs_u8(const uint8_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return static_cast<uint8_t>(v);
+}
+
+__device__ __forceinline__ void wht128_warp_unscaled_rdma(float& v0, float& v1, float& v2, float& v3) {
+    float a0 = v0 + v1, a1 = v0 - v1;
+    float a2 = v2 + v3, a3 = v2 - v3;
+    v0 = a0 + a2; v2 = a0 - a2;
+    v1 = a1 + a3; v3 = a1 - a3;
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+        float p0 = __shfl_xor_sync(0xffffffffu, v0, mask);
+        float p1 = __shfl_xor_sync(0xffffffffu, v1, mask);
+        float p2 = __shfl_xor_sync(0xffffffffu, v2, mask);
+        float p3 = __shfl_xor_sync(0xffffffffu, v3, mask);
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+        v2 = hi ? (p2 - v2) : (v2 + p2);
+        v3 = hi ? (p3 - v3) : (v3 + p3);
+    }
+}
+
+template <int IN_MODE>
+__global__ void __launch_bounds__(256) rdma_fused_ar_latent_rmsnorm_a8_kernel(
+    RdmaDevChannel ch,
+    const __nv_bfloat16* __restrict__ in_bf16,
+    const float* __restrict__ in_f32,
+    const uint8_t* __restrict__ og10_buf,
+    const int32_t* __restrict__ tok_to_slot,
+    const int32_t* __restrict__ topk_ids,
+    const uint32_t* __restrict__ w2_sign_out,
+    const __nv_bfloat16* __restrict__ norm_weight,
+    const uint32_t* __restrict__ sign_in,
+    uint32_t* __restrict__ out_a8_q,
+    float* __restrict__ out_a8_scale,
+    float* __restrict__ out_a8_sum,
+    int T, int L, float eps)
+{
+    const uint64_t s      = rdma_next_seq(ch);
+    const int slot        = rdma_slot(s);
+    const int t           = static_cast<int>(blockIdx.x);
+    const int tx          = static_cast<int>(threadIdx.x);
+    const int warp_id     = tx >> 5;
+    const int lane        = tx & 31;
+    const int n_blks      = L >> 7;
+    const size_t row_off  = static_cast<size_t>(t) * static_cast<size_t>(L) * sizeof(__nv_bfloat16);
+    const uint32_t nbytes = static_cast<uint32_t>(static_cast<size_t>(T) * static_cast<size_t>(L) * sizeof(__nv_bfloat16));
+    uint8_t* sb_row       = ch.src[slot][ch.rank] + row_off;
+
+    // 1. Ingest row t -> BF16 into registered send buffer
+    if constexpr (IN_MODE == 0) {
+        const int l_vec = L >> 3;
+        const uint4* src_v = reinterpret_cast<const uint4*>(in_bf16 + static_cast<size_t>(t) * L);
+        uint4* dst_v       = reinterpret_cast<uint4*>(sb_row);
+        for (int lv = tx; lv < l_vec; lv += 256) dst_v[lv] = src_v[lv];
+    } else if constexpr (IN_MODE == 1) {
+        const int l_vec = L >> 3;
+        const float4* src_f = reinterpret_cast<const float4*>(in_f32 + static_cast<size_t>(t) * L);
+        uint4* dst_v        = reinterpret_cast<uint4*>(sb_row);
+        for (int lv = tx; lv < l_vec; lv += 256) {
+            float4 f0 = src_f[lv << 1];
+            float4 f1 = src_f[(lv << 1) | 1];
+            __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x, f0.y);
+            __nv_bfloat162 b1 = __floats2bfloat162_rn(f0.z, f0.w);
+            __nv_bfloat162 b2 = __floats2bfloat162_rn(f1.x, f1.y);
+            __nv_bfloat162 b3 = __floats2bfloat162_rn(f1.z, f1.w);
+            uint4 v;
+            v.x = *reinterpret_cast<const uint32_t*>(&b0);
+            v.y = *reinterpret_cast<const uint32_t*>(&b1);
+            v.z = *reinterpret_cast<const uint32_t*>(&b2);
+            v.w = *reinterpret_cast<const uint32_t*>(&b3);
+            dst_v[lv] = v;
+        }
+    } else {
+        __shared__ int32_t s_slot[10];
+        __shared__ int32_t s_eid[10];
+        if (tx < 10) {
+            s_slot[tx] = tok_to_slot[static_cast<int64_t>(t) * 10 + tx];
+            s_eid[tx]  = topk_ids[static_cast<int64_t>(t) * 10 + tx];
+        }
+        __syncthreads();
+
+        const size_t slot_b   = (static_cast<size_t>(n_blks) * 164ULL + 31ULL) & ~31ULL;
+        const int sign_stride = L >> 5;
+        const int bit0        = (lane & 7) << 2;
+        const size_t hi_plane = static_cast<size_t>(n_blks) << 7;
+        const size_t sc_plane = hi_plane + (static_cast<size_t>(n_blks) << 5);
+        __nv_bfloat16* sb_bf16 = reinterpret_cast<__nv_bfloat16*>(sb_row);
+
+        for (int blk = warp_id; blk < n_blks; blk += 8) {
+            const size_t lo_off = (static_cast<size_t>(blk) << 7) + (static_cast<size_t>(lane) << 2);
+            const size_t hi_off = hi_plane + (static_cast<size_t>(blk) << 5) + static_cast<size_t>(lane);
+            const size_t sc_off = sc_plane + (static_cast<size_t>(blk) << 2);
+            const int sign_off  = (blk << 2) + (lane >> 3);
+
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            #pragma unroll 1
+            for (int k = 0; k < 10; k += 2) {
+                const uint8_t* sb0 = og10_buf + static_cast<int64_t>(s_slot[k])     * slot_b;
+                const uint8_t* sb1 = og10_buf + static_cast<int64_t>(s_slot[k + 1]) * slot_b;
+
+                uint32_t lo0 = rdma_ld_cs_u32(reinterpret_cast<const uint32_t*>(sb0 + lo_off));
+                uint8_t  hi0 = rdma_ld_cs_u8(sb0 + hi_off);
+                float    sc0 = __uint_as_float(rdma_ld_cs_u32(reinterpret_cast<const uint32_t*>(sb0 + sc_off)));
+                uint32_t sw0 = w2_sign_out[static_cast<int64_t>(s_eid[k]) * sign_stride + sign_off];
+
+                uint32_t lo1 = rdma_ld_cs_u32(reinterpret_cast<const uint32_t*>(sb1 + lo_off));
+                uint8_t  hi1 = rdma_ld_cs_u8(sb1 + hi_off);
+                float    sc1 = __uint_as_float(rdma_ld_cs_u32(reinterpret_cast<const uint32_t*>(sb1 + sc_off)));
+                uint32_t sw1 = w2_sign_out[static_cast<int64_t>(s_eid[k + 1]) * sign_stride + sign_off];
+
+                float v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo0 & 0x3FFu)), 8389120.0f);
+                float v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 10) & 0x3FFu)), 8389120.0f);
+                float v2 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 20) & 0x3FFu)), 8389120.0f);
+                float v3 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 30) | (static_cast<uint32_t>(hi0) << 2))), 8389120.0f);
+                wht128_warp_unscaled_rdma(v0, v1, v2, v3);
+                apply_signs4_rdma(v0, v1, v2, v3, sw0, bit0);
+                s0 = fmaf(v0, sc0, s0);
+                s1 = fmaf(v1, sc0, s1);
+                s2 = fmaf(v2, sc0, s2);
+                s3 = fmaf(v3, sc0, s3);
+
+                v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo1 & 0x3FFu)), 8389120.0f);
+                v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 10) & 0x3FFu)), 8389120.0f);
+                v2 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 20) & 0x3FFu)), 8389120.0f);
+                v3 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 30) | (static_cast<uint32_t>(hi1) << 2))), 8389120.0f);
+                wht128_warp_unscaled_rdma(v0, v1, v2, v3);
+                apply_signs4_rdma(v0, v1, v2, v3, sw1, bit0);
+                s0 = fmaf(v0, sc1, s0);
+                s1 = fmaf(v1, sc1, s1);
+                s2 = fmaf(v2, sc1, s2);
+                s3 = fmaf(v3, sc1, s3);
+            }
+
+            __nv_bfloat162 r01 = __floats2bfloat162_rn(s0, s1);
+            __nv_bfloat162 r23 = __floats2bfloat162_rn(s2, s3);
+            uint2 u;
+            u.x = *reinterpret_cast<const uint32_t*>(&r01);
+            u.y = *reinterpret_cast<const uint32_t*>(&r23);
+            *reinterpret_cast<uint2*>(sb_bf16 + (blk << 7) + (lane << 2)) = u;
+        }
+    }
+
+    // 2. Post RDMA doorbell, preload norm_weight & sign_in while NIC transfers, then wait
+    rdma_post_grid(ch, s, nbytes, RDMA_OP_ALLREDUCE);
+
+    __shared__ float s_red[16];
+    if (tx < 16) s_red[tx] = 0.0f;
+    uint2 nw[2];
+    uint32_t sw_in[2] = {0u, 0u};
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int blk = warp_id + (p << 3);
+        if (blk < n_blks) {
+            const int base = (blk << 7) + (lane << 2);
+            nw[p] = *reinterpret_cast<const uint2*>(norm_weight + base);
+            if (sign_in != nullptr) sw_in[p] = sign_in[(blk << 2) + (lane >> 3)];
+        }
+    }
+
+    rdma_wait_all(ch, s, ch.num_rails >= 2 && nbytes >= ch.dual_rail_bytes);
+
+    // 3. Deterministic rank 0..world-1 FP32 sum -> BF16 round -> per-block RMSNorm sum-of-squares
+    float x0[2], x1[2], x2[2], x3[2];
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int blk = warp_id + (p << 3);
+        if (blk < n_blks) {
+            const size_t elem_off = static_cast<size_t>((blk << 7) + (lane << 2)) * sizeof(__nv_bfloat16);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < RDMA_MAX_RANKS; ++k) {
+                if (k < ch.world) {
+                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(ch.src[slot][k] + row_off + elem_off);
+                    uint32_t u0 = (k == ch.rank) ? p32[0] : rdma_ld_cv32b(p32);
+                    uint32_t u1 = (k == ch.rank) ? p32[1] : rdma_ld_cv32b(p32 + 1);
+                    float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u0));
+                    float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u1));
+                    a0 += f01.x; a1 += f01.y; a2 += f23.x; a3 += f23.y;
+                }
+            }
+            __nv_bfloat162 r01 = __floats2bfloat162_rn(a0, a1);
+            __nv_bfloat162 r23 = __floats2bfloat162_rn(a2, a3);
+            float2 xf01 = __bfloat1622float2(r01);
+            float2 xf23 = __bfloat1622float2(r23);
+            x0[p] = xf01.x; x1[p] = xf01.y; x2[p] = xf23.x; x3[p] = xf23.y;
+            float ss = x0[p] * x0[p] + x1[p] * x1[p] + x2[p] * x2[p] + x3[p] * x3[p];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+            if (lane == 0) s_red[blk] = ss;
+        }
+    }
+    __syncthreads();
+    float tot_ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) tot_ss += s_red[i];
+    const float inv_rms = rsqrtf(tot_ss / static_cast<float>(L) + eps);
+    __syncthreads();
+
+    // 4. routed_norm (BF16 round) -> sign_in -> WHT-128 -> dynamic INT8 quant -> exact 12-block warp sum
+    uint32_t* qm = out_a8_q + static_cast<int64_t>(t) * (L >> 2);
+    float* scm   = out_a8_scale + static_cast<int64_t>(t) * n_blks;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int blk = warp_id + (p << 3);
+        if (blk < n_blks) {
+            float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nw[p].x));
+            float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nw[p].y));
+            float v0 = __bfloat162float(__float2bfloat16(x0[p] * inv_rms * w01.x));
+            float v1 = __bfloat162float(__float2bfloat16(x1[p] * inv_rms * w01.y));
+            float v2 = __bfloat162float(__float2bfloat16(x2[p] * inv_rms * w23.x));
+            float v3 = __bfloat162float(__float2bfloat16(x3[p] * inv_rms * w23.y));
+            if (sign_in != nullptr) {
+                apply_signs4_rdma(v0, v1, v2, v3, sw_in[p], (lane & 7) << 2);
+            }
+            wht128_warp_rdma(v0, v1, v2, v3);
+            float sc = 0.0f;
+            int32_t bsum = 0;
+            uint32_t packed = quant_block128_a8_warp_rdma(v0, v1, v2, v3, sc, bsum);
+            qm[(blk << 5) + lane] = packed;
+            if (lane == 0) {
+                scm[blk] = sc;
+                s_red[blk] = sc * static_cast<float>(bsum);
+            }
+        }
+    }
+    __syncthreads();
+    if (tx == 0 && out_a8_sum != nullptr) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) tot += s_red[i];
+        out_a8_sum[t] = tot;
+    }
+
+    rdma_finish_grid(ch, s);
+}
+// [/AF]
+
 // ============================================================================
 // 4. Producer-First Split RDMA AllGather for Output-Sharded MoE Pre-AR
 //    Packs [T, L_local BF16 | T, E_local FP32] on main_stream_ (1 CTA), then
@@ -7319,5 +7571,46 @@ void launch_rdma_ar_rmsnorm(
             ch, in_partial, nullptr, weight, out_normed, T, D, eps, pf_ptr, pf_bytes);
     }
 }
+
+// [AF:AF_SPLIT_AR1_FUSED]
+void launch_rdma_fused_ar_latent_rmsnorm_a8(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* in_bf16,
+    const float* in_f32,
+    const uint8_t* og10_buf,
+    const int32_t* tok_to_slot,
+    const int32_t* topk_ids,
+    const uint32_t* w2_sign_out,
+    const __nv_bfloat16* norm_weight,
+    const uint32_t* sign_in,
+    uint32_t* out_a8_q,
+    float* out_a8_scale,
+    float* out_a8_sum,
+    int T, int L, float eps,
+    cudaStream_t stream)
+{
+    if (T <= 0) return;
+    RdmaUse use(ch, "fused_ar_latent_rmsnorm_a8", stream); // [AF:RDMA_ORDER] [/AF]
+    const size_t total_bytes = static_cast<size_t>(T) * static_cast<size_t>(L) * sizeof(__nv_bfloat16);
+    if ((L & 127) != 0 || L <= 0 || L > 2048 || total_bytes > static_cast<size_t>(ch.cap)) {
+        std::fprintf(stderr, "[rdma] Fatal: fused_ar_latent_rmsnorm_a8 invalid geometry/cap (T=%d L=%d bytes=%zu cap=%u)\n",
+                     T, L, total_bytes, ch.cap);
+        std::abort();
+    }
+    if (og10_buf != nullptr) {
+        rdma_fused_ar_latent_rmsnorm_a8_kernel<2><<<T, 256, 0, stream>>>(
+            ch, nullptr, nullptr, og10_buf, tok_to_slot, topk_ids, w2_sign_out,
+            norm_weight, sign_in, out_a8_q, out_a8_scale, out_a8_sum, T, L, eps);
+    } else if (in_f32 != nullptr) {
+        rdma_fused_ar_latent_rmsnorm_a8_kernel<1><<<T, 256, 0, stream>>>(
+            ch, nullptr, in_f32, nullptr, nullptr, nullptr, nullptr,
+            norm_weight, sign_in, out_a8_q, out_a8_scale, out_a8_sum, T, L, eps);
+    } else {
+        rdma_fused_ar_latent_rmsnorm_a8_kernel<0><<<T, 256, 0, stream>>>(
+            ch, in_bf16, nullptr, nullptr, nullptr, nullptr, nullptr,
+            norm_weight, sign_in, out_a8_q, out_a8_scale, out_a8_sum, T, L, eps);
+    }
+}
+// [/AF]
 
 } // namespace nc

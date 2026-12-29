@@ -493,6 +493,14 @@ void launch_fitq_rmsnorm_linear(
     void* optc_scratch = nullptr,
     size_t optc_scratch_bytes = 0);
 
+// [AF:AF_SPLIT_AR1_FUSED] Decode FITQ2 linear consuming pre-quantized ws.a8_q/a8_scale/a8_sum on stream.
+void launch_fitq_linear_decode_prequant(
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    cudaStream_t stream);
+// [/AF]
+
 // Round 17 + R24 Bet 5: K-sliced RMSNorm -> A8 -> Option-C K128 FITQ2 linear (accumulate_y=true or overwrite false)
 void launch_fitq_rmsnorm_linear_kslice_accum(
     const __nv_bfloat16* x,          // [M, K_full]

@@ -109,6 +109,7 @@
   "AF_SMQA_SEG": "Reading: neighbouring rows go through the earlier text together, so it is fetched from memory once.",
   "AF_SMQA_SEG_ROWS": "Reading long prompts: how many words share a part of the history at a time.",
   "AF_SMQA_V3": "Reading: looks up all chosen earlier words of a row at once instead of one after the other.",
+  "AF_SPLIT_AR1_FUSED": "Writing for 2 to 8 clients: splits the first exchange across 5 to 32 rows, fuses the routed latent exchange with normalization and quantization, keeps the main path at higher priority, and keeps fused gate and down projections up to 32 rows.",
   "AF_STOP_CATCHUP": "Correction: a reply that was stopped can be continued at full speed.",
   "AF_TENSOR_PAGES": "Startup: read the pages for each weight tensor when needed and release them after copying.",
   "AF_TP2_RECV_SPIN": "The second machine waits for commands without going to sleep, so it reacts sooner.",

@@ -9269,6 +9269,20 @@ void launch_fitq_rmsnorm_linear(
     }
 }
 
+// [AF:AF_SPLIT_AR1_FUSED]
+void launch_fitq_linear_decode_prequant(
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    cudaStream_t stream)
+{
+    if (M <= 0 || W.N <= 0 || W.K <= 0) return;
+    FitqStreamWorkspace& ws = get_fitq_ws(stream);
+    dispatch_fitq_prequant_decode_bf16(
+        ws.a8_q, ws.a8_scale, ws.a8_sum, W, Y, ws, M, false, stream);
+}
+// [/AF]
+
 void launch_fitq_rmsnorm_linear_kslice_accum(
     const __nv_bfloat16* x,
     const __nv_bfloat16* norm_weight,
@@ -9326,8 +9340,8 @@ void launch_fitq_dual_gate_down(
     float* sk_partial = reinterpret_cast<float*>(ws.ztmp_bf16) + 8192;
     const uint32_t* st = static_cast<const uint32_t*>(W_down.data);
 
-    for (int m0 = 0; m0 < M; m0 += 16) {
-        int mb = std::min(16, M - m0);
+    for (int m0 = 0; m0 < M; m0 += 32) {
+        int mb = std::min(32, M - m0);
         const int split_k = choose_decode_n128_split_k(W_down.N, W_down.K, mb);
         const int grid    = N_gate + n_blk * split_k;
         const __nv_bfloat16* xm = X + static_cast<int64_t>(m0) * W_down.K;
@@ -9347,10 +9361,18 @@ void launch_fitq_dual_gate_down(
             if (code_i == 1)      DISPATCH_DUAL_GD(1, 1);
             else if (code_i == 2) DISPATCH_DUAL_GD(2, 1);
             else                  DISPATCH_DUAL_GD(3, 1);
-        } else {
+        } else if (mb <= 16) {
             if (code_i == 1)      DISPATCH_DUAL_GD(1, 2);
             else if (code_i == 2) DISPATCH_DUAL_GD(2, 2);
             else                  DISPATCH_DUAL_GD(3, 2);
+        } else if (mb <= 24) {
+            if (code_i == 1)      DISPATCH_DUAL_GD(1, 3);
+            else if (code_i == 2) DISPATCH_DUAL_GD(2, 3);
+            else                  DISPATCH_DUAL_GD(3, 3);
+        } else {
+            if (code_i == 1)      DISPATCH_DUAL_GD(1, 4);
+            else if (code_i == 2) DISPATCH_DUAL_GD(2, 4);
+            else                  DISPATCH_DUAL_GD(3, 4);
         }
         #undef DISPATCH_DUAL_GD
     }

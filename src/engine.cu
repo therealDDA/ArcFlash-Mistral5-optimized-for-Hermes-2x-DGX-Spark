@@ -2652,7 +2652,9 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
 
     if (moe.routed_down_proj.mode == WeightQuantMode::FITQ2) {
         LinearWeight down_w = slice_fitq_linear_rows(moe.routed_down_proj, rank * L_local, L_local);
-        if (env_v5_fuse_moe_pre && T >= 1 && T <= 16 && down_w.fitq_rot_out > 1 && (down_w.N >> 7) >= 1) {
+        // [AF:AF_SPLIT_AR1_FUSED] Cover R=17..32 with dual gate+down (<C,3>/<C,4>) on TP=2.
+        const int dual_gd_max_t = (af(AF_SPLIT_AR1_FUSED) != 0 && world == 2) ? 32 : 16;
+        if (env_v5_fuse_moe_pre && T >= 1 && T <= dual_gd_max_t && down_w.fitq_rot_out > 1 && (down_w.N >> 7) >= 1) {
             launch_fitq_dual_gate_down(
                 shortcut_normed, gate_ptr, scratch_.moe_router_logits, E_local,
                 down_w, scratch_.moe_latent_in, T, stream);
@@ -2713,7 +2715,8 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_finish(
     int T,
     cudaStream_t stream,
     bool skip_f32_to_bf16,
-    cudaEvent_t after_unpack_ev)
+    cudaEvent_t after_unpack_ev,
+    bool* out_deferred_og10)
 {
     const int world   = tp_.world();
     const int E_local = weights_.cfg.moe_num_experts / world;
@@ -2746,7 +2749,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_finish(
         moe.experts, scratch_.moe_inter, scratch_.moe_accum_f32, scratch_.moe_latent_o,
         T, weights_.cfg.clamp_scale, stream,
         scratch_.w_dequant, scratch_.w_dequant_bytes, scratch_.moe_x_grouped, scratch_.moe_o_grouped,
-        scratch_.moe_gather_idx, scratch_.moe_gather_wt, skip_f32_to_bf16);
+        scratch_.moe_gather_idx, scratch_.moe_gather_wt, skip_f32_to_bf16, out_deferred_og10);
 }
 
 void NemoChonkEngine::run_routed_moe_post_ar(
@@ -6742,6 +6745,18 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     if (use_fuse_ar_a8) {
         get_fitq_a8_buffers(main_stream_, main_a8_q, main_a8_sc, main_a8_sum, main_a8_sum2);
     }
+    // [AF:AF_SPLIT_AR1_FUSED] Full-range TP=2 split AR#1 (R=5..32) with fused latent AR+RMSNorm+A8 into moe_stream_ ws.
+    const bool af_split_ar1_fused =
+        (af(AF_SPLIT_AR1_FUSED) != 0) && use_ar_v2 && (tp == 2) &&
+        (total_rows >= 5) && (total_rows <= (env_fitq2_decode_m32 ? 32 : 16));
+    uint32_t* moe_a8_q = nullptr;
+    float* moe_a8_sc = nullptr;
+    float* moe_a8_sum = nullptr;
+    float* moe_a8_sum2 = nullptr;
+    if (af_split_ar1_fused) {
+        get_fitq_a8_buffers(moe_stream_, moe_a8_q, moe_a8_sc, moe_a8_sum, moe_a8_sum2);
+    }
+    // [/AF]
 
     // Round 17: Band-interleaved L2 weight prefetch plans executed by extra CTAs during decode AllReduce waits!
     const int pf_ctas = use_ar_v2 ? pf_plan_ctas_ : 0;
@@ -6795,10 +6810,18 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         const bool up_fitq_sh   = (blk.moe.routed_up_proj.mode == WeightQuantMode::FITQ2) && ((cfg.dim / tp) % 128 == 0);
         const bool shard_pre = is_moe && enable_sharded_moe_pre_ && (blk.moe.routed_down_proj.mode == WeightQuantMode::BF16 || down_fitq_sh);
         const bool shard_up  = is_moe && enable_sharded_moe_up_  && (blk.moe.routed_up_proj.mode == WeightQuantMode::BF16 || up_fitq_sh);
+        // [AF:AF_SPLIT_AR1_FUSED]
+        const bool use_split_ar1_fused_blk =
+            af_split_ar1_fused && is_moe && shard_pre && shard_up && overlap_moe_rdma &&
+            (blk.moe.routed_up_proj.mode == WeightQuantMode::FITQ2) &&
+            (cfg.moe_latent_dim <= 2048) && ((cfg.moe_latent_dim & 127) == 0);
         const bool split_ar1 =
-            env_fitq2_split_ar1 && use_ar_v2 && is_moe && shard_pre && shard_up && overlap_moe_rdma &&
-            (total_rows >= env_fitq2_split_ar1_min_t) && (total_rows <= env_fitq2_split_ar1_max_t);
-        const bool skip_f32_cvt_this_blk = use_fuse_moe_f32 && is_moe && shard_pre && !split_ar1;
+            use_split_ar1_fused_blk ||
+            (env_fitq2_split_ar1 && use_ar_v2 && is_moe && shard_pre && shard_up && overlap_moe_rdma &&
+             (total_rows >= env_fitq2_split_ar1_min_t) && (total_rows <= env_fitq2_split_ar1_max_t));
+        const bool skip_f32_cvt_this_blk = use_fuse_moe_f32 && is_moe && shard_pre && (!split_ar1 || use_split_ar1_fused_blk);
+        bool deferred_og10 = false;
+        // [/AF]
 
         if (overlap_moe_rdma) {
             if (shard_pre) {
@@ -6811,7 +6834,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 const bool kvs_open = kvs_.on && blk.spec.mixer == MixerType::SPARSE_MQA;
                 run_routed_moe_pre_ar_sharded_finish(
                     blk.moe, total_rows, moe_stream_, skip_f32_cvt_this_blk,
-                    (split_ar1 || kvs_open) ? dec_unpack_ev_ : nullptr);
+                    (split_ar1 || kvs_open) ? dec_unpack_ev_ : nullptr,
+                    use_split_ar1_fused_blk ? &deferred_og10 : nullptr);
                 if (kvs_open) kvs_.open_ev = dec_unpack_ev_;
                 // [/AF]
                 if (probe) afcycle::routes(af_cycle_.gpu, bi, split_ar1, scratch_.moe_topk_ids, total_rows, moe_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
@@ -7040,10 +7064,30 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, moe_done_ev_, 0));
 
             NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, dec_mix_ar_ev_, 0));
-            launch_rdma_allreduce_bf16(
-                rdma, scratch_.moe_latent_o, scratch_.moe_latent_o,
-                static_cast<size_t>(total_rows) * static_cast<size_t>(cfg.moe_latent_dim), moe_stream_);
-            run_routed_moe_post_ar_sharded(blk.moe, total_rows, scratch_.routed_out, moe_stream_);
+            if (use_split_ar1_fused_blk) {
+                // [AF:AF_SPLIT_AR1_FUSED] Single-kernel AR#1b + routed_norm + A8 quant -> prequant routed_up_shard!
+                const int d_local = cfg.dim / tp;
+                LinearWeight up_w = slice_fitq_linear_rows(blk.moe.routed_up_proj, tp_.rank() * d_local, d_local);
+                const bool up_fq5 = (up_w.fitq_code == FitqCode::FQ5);
+                launch_rdma_fused_ar_latent_rmsnorm_a8(
+                    rdma,
+                    (skip_f32_cvt_this_blk || deferred_og10) ? nullptr : scratch_.moe_latent_o,
+                    skip_f32_cvt_this_blk ? scratch_.moe_accum_f32 : nullptr,
+                    deferred_og10 ? reinterpret_cast<const uint8_t*>(scratch_.moe_o_grouped) : nullptr,
+                    deferred_og10 ? reinterpret_cast<const int32_t*>(scratch_.moe_x_grouped) : nullptr,
+                    deferred_og10 ? scratch_.moe_topk_ids : nullptr,
+                    deferred_og10 ? blk.moe.experts.fitq_w2_sign_out : nullptr,
+                    blk.moe.routed_norm,
+                    up_w.fitq_sign_in,
+                    moe_a8_q, moe_a8_sc, up_fq5 ? moe_a8_sum : nullptr,
+                    total_rows, cfg.moe_latent_dim, cfg.norm_eps, moe_stream_);
+                launch_fitq_linear_decode_prequant(up_w, scratch_.routed_out, total_rows, moe_stream_);
+            } else {
+                launch_rdma_allreduce_bf16(
+                    rdma, scratch_.moe_latent_o, scratch_.moe_latent_o,
+                    static_cast<size_t>(total_rows) * static_cast<size_t>(cfg.moe_latent_dim), moe_stream_);
+                run_routed_moe_post_ar_sharded(blk.moe, total_rows, scratch_.routed_out, moe_stream_);
+            }
             NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
 
             if (fuse_shared_a8) {
@@ -9897,12 +9941,17 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     const bool use_node_prio = env_node_prio &&
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4) &&
         (total_rows >= env_prio_min_t) && (total_rows <= env_prio_max_t);
-    // [AF:AF_NODE_PRIO_TP2] up to 16 rows, with 2 up to 32 rows, where other expert kernels run
+    // [AF:AF_NODE_PRIO_TP2] [AF:AF_SPLIT_AR1_FUSED] up to 16 rows, with 2 (or AF_SPLIT_AR1_FUSED=1) up to 32 rows
+    const bool af_split_fused = (af(AF_SPLIT_AR1_FUSED) != 0) && (tp_.world() == 2) &&
+        (weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
+        (total_rows >= 5) && (total_rows <= 32);
     const int af_prio_mode = static_cast<int>(af(AF_NODE_PRIO_TP2));
-    const int af_prio_cap  = af_node_prio_max_rows(af_prio_mode, std::getenv("NC_FITQ2_GRAPH_PRIO_MAX_T"));
-    const bool af_prio_tp2 = !use_node_prio && (af_prio_mode > 0) && env_node_prio &&
+    const int eff_prio_mode = af_split_fused ? std::max(af_prio_mode, 2) : af_prio_mode;
+    const int af_prio_cap  = af_node_prio_max_rows(eff_prio_mode, std::getenv("NC_FITQ2_GRAPH_PRIO_MAX_T"));
+    const int af_prio_min  = af_split_fused ? std::min(env_prio_min_t, 5) : env_prio_min_t;
+    const bool af_prio_tp2 = !use_node_prio && (eff_prio_mode > 0) && env_node_prio &&
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2) &&
-        (total_rows >= env_prio_min_t) && (total_rows <= af_prio_cap);
+        (total_rows >= af_prio_min) && (total_rows <= af_prio_cap);
     if (!use_node_prio && !af_prio_tp2) {
         NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));
         return;
@@ -9921,7 +9970,45 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         if (blk.spec.ffn == FfnType::MOE) expected_low += 2;
     }
 
-    int n_low = 0, n_high = 0;
+    // [AF:AF_SPLIT_AR1_FUSED] Identify moe_stream_'s routed_up decode kernel via direct kernel predecessor
+    // (skipping any non-kernel nodes), so main_stream_ projections stay high priority.
+    auto is_moe_routed_up_node = [&](cudaGraphNode_t start) -> bool {
+        std::vector<cudaGraphNode_t> stack{start};
+        std::vector<cudaGraphNode_t> visited{start};
+        std::vector<cudaGraphNode_t> dep;
+        std::vector<cudaGraphEdgeData> edge;
+        while (!stack.empty()) {
+            cudaGraphNode_t cur = stack.back();
+            stack.pop_back();
+            size_t k = 0;
+            NC_CUDA_CHECK(cudaGraphNodeGetDependencies(cur, nullptr, nullptr, &k));
+            if (k == 0) continue;
+            dep.resize(k);
+            edge.resize(k);
+            NC_CUDA_CHECK(cudaGraphNodeGetDependencies(cur, dep.data(), edge.data(), &k));
+            for (size_t i = 0; i < k; ++i) {
+                cudaGraphNode_t d = dep[i];
+                if (std::find(visited.begin(), visited.end(), d) != visited.end()) continue;
+                visited.push_back(d);
+                cudaGraphNodeType dt{};
+                NC_CUDA_CHECK(cudaGraphNodeGetType(d, &dt));
+                if (dt == cudaGraphNodeTypeKernel) {
+                    cudaKernelNodeParams dp{};
+                    NC_CUDA_CHECK(cudaGraphKernelNodeGetParams(d, &dp));
+                    const char* dnm = nullptr;
+                    NC_CUDA_CHECK(cudaFuncGetName(&dnm, dp.func));
+                    if (dnm != nullptr && std::strstr(dnm, "rdma_fused_ar_latent_rmsnorm_a8_kernel") != nullptr) {
+                        return true;
+                    }
+                } else {
+                    stack.push_back(d);
+                }
+            }
+        }
+        return false;
+    };
+
+    int n_low = 0, n_high = 0, n_ar1b = 0, n_og10 = 0;
     for (cudaGraphNode_t nd : nodes) {
         cudaGraphNodeType t{};
         NC_CUDA_CHECK(cudaGraphNodeGetType(nd, &t));
@@ -9930,7 +10017,15 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         NC_CUDA_CHECK(cudaGraphKernelNodeGetParams(nd, &p));
         const char* nm = nullptr;
         NC_CUDA_CHECK(cudaFuncGetName(&nm, p.func));
-        const bool is_moe_w12 = af_node_prio_expert(nm, af_prio_tp2 ? af_prio_mode : 0, total_rows);
+        const bool is_routed_up = af_split_fused && nm != nullptr &&
+            std::strstr(nm, "fitq_a8_imma_decode_n128_kernel") != nullptr &&
+            is_moe_routed_up_node(nd);
+        const bool is_moe_w12 = af_node_prio_expert(
+            nm, af_prio_tp2 ? eff_prio_mode : 0, total_rows, af_split_fused, is_routed_up);
+        if (af_split_fused && nm != nullptr) {
+            if (std::strstr(nm, "rdma_fused_ar_latent_rmsnorm_a8_kernel") != nullptr) ++n_ar1b;
+            if (std::strstr(nm, "fitq_moe_reduce_og10_bf16_kernel") != nullptr) ++n_og10;
+        }
         cudaKernelNodeAttrValue a{};
         a.priority = is_moe_w12 ? least_prio : greatest_prio;
         NC_CUDA_CHECK(cudaGraphKernelNodeSetAttribute(nd, cudaKernelNodeAttributePriority, &a));
@@ -9943,12 +10038,13 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         }
         if (is_moe_w12) ++n_low; else ++n_high;
     }
+    const int want_low = expected_low + (af_split_fused ? (2 * n_ar1b + n_og10) : 0);
     // [AF:AF_NODE_PRIO_TP2] Another expert kernel set (for example with other AF_ MoE knobs) is not an error at TP=2.
-    if (af_prio_tp2 && n_low != expected_low) {
+    if (af_prio_tp2 && n_low != want_low) {
         static bool warned = false;
         if (!warned && tp_.is_master()) {
-            std::fprintf(stderr, "[graph] AF_NODE_PRIO_TP2: found %d of %d MoE W1/W2 nodes at T=%d, using a plain graph\n",
-                         n_low, expected_low, total_rows);
+            std::fprintf(stderr, "[graph] AF_NODE_PRIO_TP2: found %d of %d MoE low-prio nodes at T=%d, using a plain graph\n",
+                         n_low, want_low, total_rows);
         }
         warned = true;
         NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));

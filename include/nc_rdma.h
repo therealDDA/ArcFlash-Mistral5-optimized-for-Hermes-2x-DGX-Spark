@@ -115,6 +115,28 @@ void launch_rdma_allreduce_bf16(
     size_t count,
     cudaStream_t stream);
 
+// [AF:AF_SPLIT_AR1_FUSED] Single-kernel fused AR#1b for routed MoE latent output:
+//   Ingests moe_accum_f32 (R<=16), planar og10 (R=17..32, fusing fitq_moe_reduce_og10_bf16_kernel), or BF16;
+//   rounds to BF16, AllReduces 2*L*T bytes over RDMA (respecting ch.dual_rail_bytes), runs routed_norm
+//   (FP32 sum-of-squares -> BF16), and executes sign_in + WHT-128 + dynamic INT8 quant + exact block warp sum
+//   directly into moe_ws a8_q / a8_scale / a8_sum (1 CTA/row, 256 threads, L <= 2048, L % 128 == 0, SAME_BITS).
+void launch_rdma_fused_ar_latent_rmsnorm_a8(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* in_bf16,           // [T, L] BF16 input (used iff in_f32 == nullptr && og10_buf == nullptr)
+    const float* in_f32,                    // [T, L] FP32 input (R<=16 skip_f32_to_bf16 path, nullable)
+    const uint8_t* og10_buf,                // planar og10 scratch (R=17..32 deferred og10 path, nullable)
+    const int32_t* tok_to_slot,             // [T, 10] slot indices (required iff og10_buf != nullptr)
+    const int32_t* topk_ids,                // [T, 10] expert ids (required iff og10_buf != nullptr)
+    const uint32_t* w2_sign_out,            // [E, L/32] W2 output signs (required iff og10_buf != nullptr)
+    const __nv_bfloat16* norm_weight,       // [L] routed_norm weight
+    const uint32_t* sign_in,                // [L/32] routed_up_proj.fitq_sign_in (nullable)
+    uint32_t* out_a8_q,                     // [T, L/4] packed int8x4
+    float* out_a8_scale,                    // [T, L/128] block scales
+    float* out_a8_sum,                      // [T] FQ5 block sum (nullable)
+    int T, int L, float eps,
+    cudaStream_t stream);
+// [/AF]
+
 // Dual-Rail Direct-RDMA Reduce-Scatter + AllGather for large prefill tensors (1.5x optimal wire traffic,
 // 100% strictly lossless FP32 rank-order 0..world-1 reduction, handles arbitrarily large tensors with zero NCCL!)
 // Optional `custom_q_elems` overrides the quarter size (e.g. 128*5632 = 1.375 MiB for exact 1024-row pairs)

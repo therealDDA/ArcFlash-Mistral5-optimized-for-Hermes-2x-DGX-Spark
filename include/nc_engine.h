@@ -446,7 +446,8 @@ private:
         int T,
         cudaStream_t stream,
         bool skip_f32_to_bf16 = false,
-        cudaEvent_t after_unpack_ev = nullptr);
+        cudaEvent_t after_unpack_ev = nullptr,
+        bool* out_deferred_og10 = nullptr);
 
     void run_routed_moe_post_ar(
         const MoeLayerWeights& moe,
