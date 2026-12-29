@@ -34,6 +34,7 @@
 #include "nc_engine.h"
 #include "af_session_disk.h"
 #undef private
+#include "af_depth_alloc.h"
 #include <fcntl.h>
 
 using namespace nc;
@@ -742,8 +743,10 @@ static void plain_lanes() {
 }
 
 // Eight clients whose lanes the host allocator plans, because greedy lanes stay out of the fused graph (AF_MULTI_MIXED without bit 4) and one of them
-// keeps the sampled lanes out, too. The drafter of the toy hits three times in four, and with the prices of these cases a draft pays from 0.59 on when
-// all lanes have one and from 0.66 on for a lane alone. So drafts pay all the time, but after a few misses nothing can show it any more without the retry.
+// keeps the sampled lanes out, too. The drafter of the toy hits three times in four. The prices of these cases (10 ms for a pass, 1 ms for an expert)
+// are chosen to show the trap with it: a draft pays from 0.59 on when all lanes have one and from 0.66 on for a lane alone. So drafts pay all the time,
+// but after a few misses nothing can show it any more without the retry. With the 20 and 0.69 ms that max uses a draft of this toy pays from 0.47 on, its
+// lanes never stop, and the retry changes nothing. The numbers printed here say nothing about the real model.
 // TOY_GREEDY: number of greedy clients.
 static void alloc_retry() {
     const char* e = std::getenv("TOY_GREEDY");
@@ -763,6 +766,50 @@ static void alloc_retry() {
     }
     std::printf("  %ld steps of a lane, %ld drafts, %ld of them hit\n", steps, drafts, hits);
     CHECK(drafts * 4 > steps, "the lanes stopped drafting");
+}
+
+// Hard text, and the two places in engine.cu that feed DepthRetry, which the host test of the header does not compile. The drafter never hits
+// (TOY_MISS), and half of the clients send a prediction that is right in every other stretch, so some steps copy their draft. The prices are those of
+// max, with which such a copy pays. The cycle trace names the draft of every lane in every step, and a DepthRetry of the test's own follows them: a
+// draft has to come when it is due and not before.
+static void alloc_retry_steps() {
+    const int n = 7;                                    // AF_ALLOC_RETRY of the case
+    Bench b(8);
+    static afcycle::Frame frame;
+    b.e->af_cycle_.setup(1, {}, nullptr, &frame, nullptr);
+    std::vector<Ask> asks(8);
+    for (int i = 0; i < 8; ++i) {
+        asks[i].prompt = text(1880 + i, 60 + i); asks[i].max_tokens = 1200; asks[i].stop = {-1}; asks[i].greedy = true;
+        if (i % 2) {
+            asks[i].prediction = toy_oracle(asks[i].prompt, asks[i].max_tokens, {}, {}, asks[i].stop);
+            for (size_t t = 0; t < asks[i].prediction.size(); ++t) if (t / 40 % 2) asks[i].prediction[t] = 50;
+        }
+    }
+    std::vector<std::shared_ptr<Reply>> rs;
+    for (auto& a : asks) rs.push_back(b.submit(a));
+    b.start();
+    b.wait(rs);
+    b.finish();
+    for (int i = 0; i < 8; ++i) b.expect(asks[i], *rs[i]);
+    DepthRetry want[8];
+    long steps = 0, tries = 0, copies = 0, early = 0, late = 0;
+    for (const auto& s : b.e->af_cycle_.steps_) {       // the slots keep their last content after the flush
+        for (int l = 0; l < s.b; ++l) {
+            const auto& x = s.lane[l];
+            const bool due = want[x.slot].due(n);
+            if (x.kind == 'c') { ++copies; continue; }
+            want[x.slot].note(n, x.proposed, x.accepted);
+            if (s.b < 5) continue;                      // these always get a draft
+            ++steps;
+            tries += x.kind == 'g';
+            early += x.kind == 'g' && !due && x.prior[0] < 0.4f;    // while the others copy, the allocator drafts by itself down to 0.4032
+            late  += x.kind == 'z' && due;
+        }
+    }
+    std::printf("  %ld steps of a lane with 5 or more lanes and no copy, %ld drafts, %ld copies, %ld drafts too early, %ld too late\n", steps, tries, copies, early, late);
+    CHECK(copies > 200, "nothing to tell a copy from a step without a draft");
+    CHECK(early == 0 && late == 0);
+    CHECK(tries >= 8 * 8 && tries * 30 < steps, "consistently hard text pays too much, or there is no retry");
 }
 
 // With the sequence trunk an idle chunk runs whole, also with AF_PREFILL_YIELD. TOY_SEQ=0: without that trunk.
@@ -1405,6 +1452,7 @@ static std::vector<Case>& cases() {
 #define RETRY "TOY_SURVIVAL=1 AF_ALLOC_TP2_CAL=1 AF_ALLOC_DENSE_US=10000 AF_ALLOC_EXP_US=1000 AF_ALLOC_RETRY=7"
         {"alloc_retry", "AF_ALLOC_RETRY=0", RETRY, "greedy lanes stop drafting for the rest of their replies", alloc_retry},
         {"alloc_retry_one_greedy", "AF_ALLOC_RETRY=0", RETRY " TOY_GREEDY=1 AF_MULTI_B8_TP2=1 AF_MULTI_MIXED=3 AF_MULTI_K0=1", "one greedy client makes seven sampled ones stop, too", alloc_retry},
+        {"alloc_retry_steps", "AF_ALLOC_RETRY=0", RETRY " TOY_MISS=1 AF_ALLOC_DENSE_US=20000 AF_ALLOC_EXP_US=690", "no lane ever tries again", alloc_retry_steps},
 #undef RETRY
 #define HOLD "AF_STRICT_SUMS=1 AF_PF_BURST_HOLD_MS="
         {"burst_from_idle", "AF_PF_BURST_HOLD_MS=0", HOLD "4000", "the first reply runs and every other prompt waits for it slice by slice", burst_from_idle},
