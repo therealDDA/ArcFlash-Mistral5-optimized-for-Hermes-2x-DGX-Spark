@@ -267,6 +267,8 @@ AF_RULE("AF_OWNER_FFN!=0 AF_TP2_SEQ_TRUNK=0", "AF_OWNER_FFN=1 needs AF_TP2_SEQ_T
 
 AF_KNOB(AF_DENSE_PF_TURBO, RUNTIME, SAME_BITS, 0, 0, 0, 1, "FQ5 prefill projections to BF16: specialize complete 256-row tiles at K=5632 or 3584 with four aligned scales per load. Overrides AF_OPTC_TILE only for eligible projections")
 
+AF_KNOB(AF_WY3_PF_TURBO, RUNTIME, SAME_BITS, 0, 0, 0, 1, "GDP prefill: specialize the 64-column scan for AF_GDP_WY3=3 with a four-slot ring. Other modes and V32 keep their original kernels")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

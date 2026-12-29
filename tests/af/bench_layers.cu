@@ -1073,7 +1073,8 @@ void part_gdp() {
             c.vars = {{"GDP_PIPE2", {{K::AF_GDP_PIPE2, 1}}}, {"GDP_SCAN_V32", {{K::AF_GDP_SCAN_V32, 1}}}, {"GDP_SCAN_BF16", {{K::AF_GDP_SCAN_BF16, 1}}},
                       {"WY3=1", {m1}}, {"WY3=1 V32", {m1, v32}}, {"WY3=1 V32 RING=8", {m1, v32, {K::AF_GDP_WY3_RING, 8}}},
                       {"WY3=2", {m2}}, {"WY3=2 V32", {m2, v32}}, {"WY3=2 RING=4", {m2, {K::AF_GDP_WY3_RING, 4}}},
-                      {"WY3=3", {m3}}, {"WY3=3 V32", {m3, v32}}, {"WY3=3 RING=4", {m3, {K::AF_GDP_WY3_RING, 4}}}, {"WY3=3 RING=9", {m3, {K::AF_GDP_WY3_RING, 9}}},
+                      {"WY3=3", {m3}}, {"WY3=3 V32", {m3, v32}}, {"WY3=3 RING=4", {m3, {K::AF_GDP_WY3_RING, 4}}},
+                      {"WY3=3 RING=4 TURBO", {m3, {K::AF_GDP_WY3_RING, 4}, {K::AF_WY3_PF_TURBO, 1}}}, {"WY3=3 RING=9", {m3, {K::AF_GDP_WY3_RING, 9}}},
                       {"WY3=3 V32 RING=9", {m3, v32, {K::AF_GDP_WY3_RING, 9}}},
                       {"WY3=3 SEG=4096", {m3, {K::AF_GDP_WY3_SEG, 4096}}}, {"WY3=3 SEG=2048", {m3, {K::AF_GDP_WY3_SEG, 2048}}}, {"WY3=3 SEG=1024", {m3, {K::AF_GDP_WY3_SEG, 1024}}},
                       {"WY3=3 FREE=8", {m3, {K::AF_GDP_WY3_FREE, 8}}}, {"WY3=3 FREE=16", {m3, {K::AF_GDP_WY3_FREE, 16}}}};
@@ -1113,7 +1114,8 @@ void part_gdp() {
             };
             const Setting m2{K::AF_GDP_WY3, 2}, m3{K::AF_GDP_WY3, 3};
             c.vars = {{"GDP_SCAN_V32", {{K::AF_GDP_SCAN_V32, 1}}}, {"WY3=1", {{K::AF_GDP_WY3, 1}}}, {"WY3=2", {m2}}, {"WY3=3", {m3}},
-                      {"WY3=3 RING=4", {m3, {K::AF_GDP_WY3_RING, 4}}}, {"WY3=3 RING=4 FREE=8", {m3, {K::AF_GDP_WY3_RING, 4}, {K::AF_GDP_WY3_FREE, 8}}},
+                      {"WY3=3 RING=4", {m3, {K::AF_GDP_WY3_RING, 4}}},
+                      {"WY3=3 RING=4 TURBO", {m3, {K::AF_GDP_WY3_RING, 4}, {K::AF_WY3_PF_TURBO, 1}}}, {"WY3=3 RING=4 FREE=8", {m3, {K::AF_GDP_WY3_RING, 4}, {K::AF_GDP_WY3_FREE, 8}}},
                       {"WY3=3 SEG=1024", {m3, {K::AF_GDP_WY3_SEG, 1024}}}, {"WY3=3 FREE=16", {m3, {K::AF_GDP_WY3_FREE, 16}}}};
             measure("gdp", c);
             c.vars.clear();

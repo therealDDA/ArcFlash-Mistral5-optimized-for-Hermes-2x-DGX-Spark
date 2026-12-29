@@ -4,6 +4,7 @@
 //   --empty 0,1   start from a random state, from zeros         --seq 1   one run of launches that have the lengths of --rows in turn
 //   --data        normal | decay: up to the clamp, factors become subnormal and zero | big: large values, -0, whole rows of -300 and -0
 //                 | nan, inf: one bad key channel in row --bad. The parent may then have a NaN where we have a number, see gdp_wy3.cu
+//   --turbo 1    compare AF_WY3_PF_TURBO to the same WY3 mode, check dispatch in gpuemu. Use --modes 3 --ring 4 --v32 0 --bf16 0.
 //   --bf16 0,1    AF_GDP_SCAN_BF16 in both arms: it rounds differently, so AF_GDP_WY3 has to step back
 // `--sms 48` launches the shapes of the GB10 and needs EMU_RESIDENCY=96, because the emulator has 20 SMs. With EMU_RESIDENCY=20 mode 3 can never
 // finish (it needs 21 blocks at once): the run has to end after 10 s with "trap" and not with a hang.
@@ -22,6 +23,7 @@
 #include <vector>
 
 using namespace nc;
+extern "C" __attribute__((weak)) unsigned long long gpuemu_schedule();
 using bf16 = __nv_bfloat16;
 
 namespace {
@@ -65,16 +67,26 @@ int main(int argc, char** argv) {
     std::vector<int> modes = {1, 2, 3}, rows = {32, 47, 129, 336}, v32 = {0, 1}, rings = {0}, segs = {0}, empties = {0}, seqs = {0}, bf16s = {0, 1};
     std::vector<float> bounds = {-20.0f, -1e9f};
     std::string data = "normal";
-    int rounds = 2, spare = 0, bad_row = 5;
+    int rounds = 2, spare = 0, bad_row = 5, turbo = 0, sms = 0;
+    for (int i = 1; i + 1 < argc; i += 2)
+        if (std::strcmp(argv[i], "--turbo") == 0) turbo = std::atoi(argv[i + 1]);
+    if (turbo) { modes = {3}; rings = {4}; v32 = {0}; bf16s = {0}; }
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i]; const char* v = argv[i + 1];
         if (a == "--modes") modes = ints(v); else if (a == "--rows") rows = ints(v); else if (a == "--v32") v32 = ints(v);
         else if (a == "--ring") rings = ints(v); else if (a == "--seg") segs = ints(v); else if (a == "--rounds") rounds = std::atoi(v);
-        else if (a == "--free") spare = std::atoi(v); else if (a == "--sms") set_gdp_wy3_sms_for_test(std::atoi(v));
+        else if (a == "--free") spare = std::atoi(v); else if (a == "--sms") { sms = std::atoi(v); set_gdp_wy3_sms_for_test(sms); }
+        else if (a == "--turbo") continue;
         else if (a == "--empty") empties = ints(v); else if (a == "--seq") seqs = ints(v); else if (a == "--data") data = v; else if (a == "--bad") bad_row = std::atoi(v);
         else if (a == "--bf16") bf16s = ints(v);
         else if (a == "--bound") { bounds.clear(); bounds.push_back(static_cast<float>(std::atof(v))); }
         else { std::printf("unknown option %s\n", a.c_str()); return 2; }
+    }
+    // The fused convolution epilogue copies T-3 through T-1. The engine
+    // uses the recurrent path for short prompts, this test calls WY directly.
+    if (rows.empty() || *std::min_element(rows.begin(), rows.end()) < 3) {
+        std::fprintf(stderr, "--rows needs at least three rows per launch for convolution history\n");
+        return 2;
     }
     cudaStream_t s; NC_CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     std::mt19937 g(5);
@@ -110,20 +122,43 @@ int main(int argc, char** argv) {
         }
         return r;
     };
+    // Initializing the control slab submits an extra memset. Exclude it from
+    // the schedule comparison even when the first test exercises a fallback.
+    if (turbo && gpuemu_schedule && T_max >= 16) {
+        af_set(AfKnob::AF_GDP_WY3, 1);
+        af_set(AfKnob::AF_GDP_SCAN_BF16, 0);
+        run(16, -20.0f, 1, 0);
+    }
     int bad = 0, cases = 0;
     for (int seq : seqs) for (int T : rows) for (float dlb : bounds) for (int empty : empties) for (int b16 : bf16s) {
         if (seq && T != rows[0]) continue;
         af_set(AfKnob::AF_GDP_WY3, 0); af_set(AfKnob::AF_GDP_SCAN_BF16, b16);
-        const auto ref = run(T, dlb, empty, seq);
-        double top = 0; for (float x : ref.back().ssm) top = std::max(top, static_cast<double>(std::fabs(x)));
+        auto ref = turbo ? std::vector<Result>{} : run(T, dlb, empty, seq);
         for (int m : modes) for (int v : v32) for (int ring : rings) for (int seg : segs) {
             if (m != 3 && seg != segs[0]) continue;
             if (b16 && (v != v32[0] || ring != rings[0] || seg != segs[0])) continue;
             af_set(AfKnob::AF_GDP_WY3, m); af_set(AfKnob::AF_GDP_WY3_V32, v); af_set(AfKnob::AF_GDP_WY3_RING, ring); af_set(AfKnob::AF_GDP_WY3_SEG, seg); af_set(AfKnob::AF_GDP_WY3_FREE, spare);
+            unsigned long long trace = 0;
+            if (turbo) {
+                af_set(AfKnob::AF_WY3_PF_TURBO, 0);
+                if (gpuemu_schedule) gpuemu_schedule();
+                ref = run(T, dlb, empty, seq);
+                if (gpuemu_schedule) trace = gpuemu_schedule();
+                af_set(AfKnob::AF_WY3_PF_TURBO, 1);
+            }
+            double top = 0; for (float x : ref.back().ssm) top = std::max(top, static_cast<double>(std::fabs(x)));
             const auto got = run(T, dlb, empty, seq);
+            bool wrong = false;
+            if (turbo && gpuemu_schedule) {
+                const bool changed = trace != gpuemu_schedule();
+                bool scan = false;
+                for (int k = 0; k < rounds; ++k) scan |= (seq ? rows[k % rows.size()] : T) >= 16;
+                wrong = changed != (scan && !b16 && m == 3 && !v && ring == 4 && (!sms || sms >= 14));
+                if (wrong) std::printf("unexpected turbo dispatch (changed=%d) ", changed);
+            }
             Kinds o, c, z;
             for (int k = 0; k < rounds; ++k) { o.add(ref[k].out, got[k].out, OUT); c.add(ref[k].conv, got[k].conv, 1); z.add(ref[k].ssm, got[k].ssm, 64 * 128); }
-            const bool fail = c.n != 0 || z.n != 0 || o.n != (bad_input ? o.ref_nan : 0);
+            const bool fail = wrong || c.n != 0 || z.n != 0 || o.n != (!turbo && bad_input ? o.ref_nan : 0);
             ++cases; bad += fail;
             std::printf("[%s] %s T=%d%s bound=%.0f empty=%d mode=%d v32=%d ring=%d seg=%d bf16=%d largest state %.3g", fail ? "FAIL" : "PASS", data.c_str(), T, seq ? ".." : "", dlb, empty, m, v, ring, seg, b16, top);
             if (fail || o.n || o.sub_ref || z.sub_ref) { o.print("out"); c.print("conv"); z.print("state"); }

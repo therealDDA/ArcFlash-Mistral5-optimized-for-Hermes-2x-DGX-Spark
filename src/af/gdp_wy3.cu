@@ -77,6 +77,17 @@ template <int VT> struct ScanSmem {
     uint4 S[VT][16][32];                            // left factor [v16][k8][lane]
     uint4 U[VT][6][32];
 };
+// [AF:AF_WY3_PF_TURBO] Keep the last three Q products of warps 6 and 7
+// across the barrier. One plane per scalar gives consecutive lanes consecutive banks.
+struct TurboScan : ScanSmem<4> {
+    volatile float q[3][4][64];
+};
+struct TurboSmem {
+    union { PrepSmem p; TurboScan s; };
+    int word, next;
+};
+static_assert(sizeof(TurboSmem) <= 48 * 1024, "two blocks per SM");
+// [/AF]
 template <int VT> struct Smem {
     union { PrepSmem p; ScanSmem<VT> s; };
     int word, next;
@@ -424,13 +435,14 @@ __device__ __forceinline__ void put_left(uint4* line, int g, int r, const float*
     p[2] = make_uint2(tf(c[1]), tf(c[3]));
 }
 
-template <int H, int VT, bool PIPE>
-__device__ __forceinline__ void scan_chain(const Args& a, ScanSmem<VT>& s, int& next, const int head, const int part) {
+template <int H, int VT, bool PIPE, bool TURBO = false, class Storage>
+__device__ __forceinline__ void scan_chain(const Args& a, Storage& s, int& next, const int head, const int part) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, r = lane & 3;
+    static_assert(!TURBO || (PIPE && VT == 4));
     const int v_base = part * VT * 16;
     uint32_t* ready = a.ctl->ready[head];
     auto seq = [&](int c) { return a.seq_base + static_cast<uint32_t>(c - a.s0) + 1u; };
-    auto wait_for = [&](int c) { const uint32_t *flag = &ready[c % a.ring], want = seq(c); wait_until([=] { return ld_acquire(flag) == want; }); };
+    auto wait_for = [&](int c) { const uint32_t *flag = &ready[TURBO ? (c & 3) : c % a.ring], want = seq(c); wait_until([=] { return ld_acquire(flag) == want; }); };
 
     // The state stays in registers as FP32: 16 of the 128 key columns per warp. Shared memory has it as TF32.
     float st[VT][2][4];
@@ -447,7 +459,7 @@ __device__ __forceinline__ void scan_chain(const Args& a, ScanSmem<VT>& s, int& 
     }
     uint4 wq[8];
     auto load_first = [&](int c) {
-        const Slot* sl = a.slots + head * a.ring + c % a.ring;
+        const Slot* sl = a.slots + head * (TURBO ? 4 : a.ring) + (TURBO ? (c & 3) : c % a.ring);
         #pragma unroll
         for (int q = 0; q < 8; ++q) wq[q] = __ldcg(&sl->wq[warp][q][lane]);
     };
@@ -456,31 +468,42 @@ __device__ __forceinline__ void scan_chain(const Args& a, ScanSmem<VT>& s, int& 
     load_first(a.s0);
 
     for (int c = a.s0; c < a.s1; ++c) {
-        const Slot* sl = a.slots + head * a.ring + c % a.ring;
+        const Slot* sl = a.slots + head * (TURBO ? 4 : a.ring) + (TURBO ? (c & 3) : c % a.ring);
         const bool more = c + 1 < a.s1;
 
-        // Phase 1: S W^T (warps 0..5) and S Q_dec^T (warps 6 and 7). Two rows of tiles at a time, so that VT = 4 does not run out of registers
+        // Phase 1: S W^T (warps 0..5) and S Q_dec^T (warps 6 and 7). The four-slot scan
+        // polls once before the products, then consumes each W/Q fragment across all four tiles.
+        if (TURBO && tid == 0) next = more && ld_acquire(&ready[(c + 1) & 3]) == seq(c + 1);
+        constexpr int rows = TURBO ? 4 : 2;
         float o[VT][4] = {};
         #pragma unroll
-        for (int two = 0; two < VT; two += 2) {
-            float2 ub[4] = {};                          // arrives while the 32 products run
+        for (int two = 0; two < VT; two += rows) {
+            float2 ub[2 * rows] = {};
             if (warp < 6) {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) ub[j] = __ldcg(&sl->ub[warp][v_base / 8 + 2 * two + j][lane]);
+                for (int j = 0; j < 2 * rows; ++j) ub[j] = __ldcg(&sl->ub[warp][v_base / 8 + 2 * two + j][lane]);
             }
             #pragma unroll
             for (int ks = 0; ks < 16; ++ks) {
                 const uint4 b = wq[ks >> 1];
                 #pragma unroll
-                for (int mt = two; mt < two + 2; ++mt) mma(o[mt], s.S[mt][ks][lane], (ks & 1) ? b.z : b.x, (ks & 1) ? b.w : b.y);
+                for (int mt = two; mt < two + rows; ++mt) mma(o[mt], s.S[mt][ks][lane], (ks & 1) ? b.z : b.x, (ks & 1) ? b.w : b.y);
             }
             if (warp < 6) {
                 #pragma unroll
-                for (int mt = two; mt < two + 2; ++mt) {
+                for (int mt = two; mt < two + rows; ++mt) {
                     const float2 u0 = ub[2 * (mt - two)], u1 = ub[2 * (mt - two) + 1];
                     const float u[4] = {u0.x - o[mt][0], u0.y - o[mt][1], u1.x - o[mt][2], u1.y - o[mt][3]};
                     put_left(s.U[mt][warp], g, r, u);
                 }
+            }
+        }
+        if constexpr (TURBO) {
+            if (warp >= 6) {
+                #pragma unroll
+                for (int mt = 1; mt < VT; ++mt)
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) s.q[mt - 1][k][tid - 192] = o[mt][k];
             }
         }
         // Second set of right factors, on its way while the block gathers
@@ -492,18 +515,27 @@ __device__ __forceinline__ void scan_chain(const Args& a, ScanSmem<VT>& s, int& 
             if (warp >= 6) mb[q] = __ldcg(&sl->km[10 + warp][q][lane]);
         }
         const float g_end = __ldcg(&sl->g_end);
-        if (PIPE && tid == 0) next = more && ld_acquire(&ready[(c + 1) % a.ring]) == seq(c + 1);    // as long on its way as the loads above
+        if (PIPE && !TURBO && tid == 0) next = more && ld_acquire(&ready[(c + 1) % a.ring]) == seq(c + 1);    // as long on its way as the loads above
         __syncthreads();
         const bool early = more && (!PIPE || next != 0);
+
+        // All readers of this slot have crossed the barrier. The four-slot kernel has one
+        // consumer per head. Publish its credit while the other warps update the state.
+        // Mirror the final sequence so a later V32 launch can use both counters.
+        if (TURBO && tid == 0) {
+            st_release(&a.ctl->done[head][part], seq(c));
+            if (!more) st_release(&a.ctl->done[head][1], seq(c));
+        }
 
         // Phase 2: S = g S + U K_end (all warps) and the output S Q_dec^T + U M_attn^T (warps 6 and 7)
         const int tau0 = c * B + (warp - 6) * 8 + 2 * r;
         __nv_bfloat16* row = a.out + static_cast<int64_t>(tau0) * (H * VD) + head * VD + v_base + g;
+        constexpr int batch = TURBO ? 1 : 2;
         #pragma unroll
-        for (int two = 0; two < VT; two += 2) {
-            float o2[2][4] = {};
+        for (int two = 0; two < VT; two += batch) {
+            float o2[batch][4] = {};
             #pragma unroll
-            for (int mt = two; mt < two + 2; ++mt) {
+            for (int mt = two; mt < two + batch; ++mt) {
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) { st[mt][0][k] = g_end * st[mt][0][k]; st[mt][1][k] = g_end * st[mt][1][k]; }
             }
@@ -512,21 +544,35 @@ __device__ __forceinline__ void scan_chain(const Args& a, ScanSmem<VT>& s, int& 
                 const uint4 b0 = kb[0][ks >> 1], b1 = kb[1][ks >> 1], bm = mb[ks >> 1];
                 const bool out_tile = warp == 7 || (warp == 6 && ks < 3);   // M_attn is zero behind the row's own keys: rows 0..7 end at key 23
                 #pragma unroll
-                for (int mt = two; mt < two + 2; ++mt) {
+                for (int mt = two; mt < two + batch; ++mt) {
                     const uint4 u = s.U[mt][ks][lane];
                     mma(st[mt][0], u, (ks & 1) ? b0.z : b0.x, (ks & 1) ? b0.w : b0.y);
                     mma(st[mt][1], u, (ks & 1) ? b1.z : b1.x, (ks & 1) ? b1.w : b1.y);
-                    if (out_tile) mma(o2[mt - two], u, (ks & 1) ? bm.z : bm.x, (ks & 1) ? bm.w : bm.y);
+                    if (!TURBO && out_tile) mma(o2[mt - two], u, (ks & 1) ? bm.z : bm.x, (ks & 1) ? bm.w : bm.y);
                 }
             }
             #pragma unroll
-            for (int mt = two; mt < two + 2; ++mt) {
+            for (int mt = two; mt < two + batch; ++mt) {
                 put_left(s.S[mt][warp * 2], g, r, st[mt][0]);
                 put_left(s.S[mt][warp * 2 + 1], g, r, st[mt][1]);
             }
             if (warp >= 6) {
+                if constexpr (TURBO) {
+                    // Run the triangular product separately. This keeps warp predicates
+                    // out of the state MMAs and preserves both accumulation orders.
+                    if (two > 0) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) o[two][k] = s.q[two - 1][k][tid - 192];
+                    }
+                    #pragma unroll
+                    for (int ks = 0; ks < 6; ++ks) {
+                        if (ks == 3 && warp == 6) break;
+                        const uint4 bm = mb[ks >> 1];
+                        mma(o2[0], s.U[two][ks][lane], (ks & 1) ? bm.z : bm.x, (ks & 1) ? bm.w : bm.y);
+                    }
+                }
                 #pragma unroll
-                for (int mt = two; mt < two + 2; ++mt) {
+                for (int mt = two; mt < two + batch; ++mt) {
                     if (tau0 < a.T) {
                         row[mt * 16]     = __float2bfloat16(o[mt][0] + o2[mt - two][0]);
                         row[mt * 16 + 8] = __float2bfloat16(o[mt][2] + o2[mt - two][2]);
@@ -541,8 +587,10 @@ __device__ __forceinline__ void scan_chain(const Args& a, ScanSmem<VT>& s, int& 
         if (early) load_first(c + 1);
         if (PIPE && tid == 0) {
             // Everything of chunk c was loaded before the barrier above
-            st_release(&a.ctl->done[head][part], seq(c));
-            if (VT == 4) st_release(&a.ctl->done[head][1], seq(c));
+            if constexpr (!TURBO) {
+                st_release(&a.ctl->done[head][part], seq(c));
+                if (VT == 4) st_release(&a.ctl->done[head][1], seq(c));
+            }
             if (more && !early) wait_for(c + 1);
         }
         __syncthreads();
@@ -615,6 +663,42 @@ __global__ void gdp_wy3_pipe_kernel(const Args a) {
     }
 }
 
+__launch_bounds__(256, 2)
+__global__ void gdp_wy3_turbo_kernel(const Args a) {
+    constexpr int H = WY3_HEADS;
+    __shared__ TurboSmem s;
+    const int tid = threadIdx.x;
+    if (tid == 0) s.word = static_cast<int>(atomicAdd(&a.ctl->start, 1u) - a.start_base);
+    __syncthreads();
+    const int me = s.word;
+    if (me < a.n_scan) {
+        scan_chain<H, 4, true, true>(a, s.s, s.next, me % H, me / H);
+        return;
+    }
+    const int tasks = (a.s1 - a.s0) * H;
+    uint32_t ticket = 0;
+    __syncthreads();                                // `word` is written again below
+    if (tid == 0) ticket = atomicAdd(&a.ctl->task, 1u);
+    for (;;) {
+        if (tid == 0) {
+            const int k = static_cast<int>(ticket - a.task_base);
+            if (k < tasks) {
+                const uint32_t *flag = &a.ctl->done[k % H][0], base = a.seq_base;
+                const int need = k / H - 4;
+                wait_until([=] { return static_cast<int>(ld_acquire(flag) - base) > need; });
+            }
+            s.word = k;
+        }
+        __syncthreads();
+        const int k = s.word;
+        if (k >= tasks) break;
+        const int c = a.s0 + k / H, head = k % H, at = c & 3;
+        prep_chunk<H>(a, s.p, head, c, a.slots + head * 4 + at, &ticket);
+        __syncthreads();
+        if (tid == 0) st_release(&a.ctl->ready[head][at], a.seq_base + static_cast<uint32_t>(c - a.s0) + 1u);
+    }
+}
+
 struct State {
     int sms = 0;
     Ctl* ctl = nullptr;
@@ -631,6 +715,8 @@ void launch(Args a, int mode, int macro, int seg_rows, int free_blocks, int max_
     if (mode == 3) {
         a.n_scan = n_scan;
         a.ring   = macro > 0 ? macro : std::min(max_ring, 6);
+        const auto kernel = VT == 4 && a.ring == 4 && af(AF_WY3_PF_TURBO)
+            ? gdp_wy3_turbo_kernel : gdp_wy3_pipe_kernel<H, VT>;
         const int seg = seg_rows > 0 ? std::max(1, seg_rows / B) : chunks;
         for (int c = 0; c < chunks; c += seg) {
             a.s0 = c; a.s1 = std::min(chunks, c + seg);
@@ -641,7 +727,7 @@ void launch(Args a, int mode, int macro, int seg_rows, int free_blocks, int max_
             // The counters below may only move when the ones on the GPU will. The result of this launch and not cudaGetLastError(), which would also
             // find errors that somebody else has made and ignored
             void* args[] = {&a};
-            NC_CUDA_CHECK(cudaLaunchKernel(gdp_wy3_pipe_kernel<H, VT>, dim3(n_scan + workers), dim3(256), args, 0, stream));
+            NC_CUDA_CHECK(cudaLaunchKernel(kernel, dim3(n_scan + workers), dim3(256), args, 0, stream));
             g_wy3.start += static_cast<uint32_t>(n_scan + workers);
             g_wy3.task  += static_cast<uint32_t>(tasks + workers);      // every worker ends with one number past the last chunk
             g_wy3.seq   += static_cast<uint32_t>(a.s1 - a.s0);
@@ -698,6 +784,7 @@ bool af_gdp_wy3(const __nv_bfloat16* qkv_in, int in_row_stride, const __nv_bfloa
         cudaFuncSetAttribute(gdp_wy3_macro_kernel<WY3_HEADS, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(gdp_wy3_macro_kernel<WY3_HEADS, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(gdp_wy3_pipe_kernel<WY3_HEADS, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(gdp_wy3_turbo_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(gdp_wy3_pipe_kernel<WY3_HEADS, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     }
     Args a{};
