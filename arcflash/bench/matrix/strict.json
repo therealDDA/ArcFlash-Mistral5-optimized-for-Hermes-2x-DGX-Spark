@@ -11,7 +11,8 @@
   "start-a": {"suites": ["exact 100 2049", "score 16384", "crosstalk 8 prefix queued image"], "together": true},
   "start-b": {"suites": ["exact 100 2049", "score 16384", "crosstalk 8 prefix queued image"], "together": true},
   "split": {"base": {"AF_KV_SPLIT": 2, "AF_KV_SPLIT_DECODE": 0}, "together": true},
-  "seq": {"base": {"AF_TP2_SEQ_TRUNK": 1, "AF_DSA_WIDE8": 1}, "suites": ["exact 100 2049 16385", "score 16384", "crosstalk 8 prefix"], "together": true}
+  "seq": {"base": {"AF_TP2_SEQ_TRUNK": 1, "AF_DSA_WIDE8": 1}, "suites": ["exact 100 2049 16385", "score 16384", "crosstalk 8 prefix"], "together": true},
+  "qp": {"base": {"AF_TP2_SEQ_TRUNK": 1, "AF_QP_SMQA": 1}, "suites": ["exact 100 2049 16385", "score 81920"]}
  },
  "arms": {
   "m128": {"env": {"AF_MOE_M128": 1}, "about": "expert tiles of 128 x 128"},
@@ -65,7 +66,8 @@
   "unit": {"env": {"AF_TP2_SEQ_UNIT_STRIPES": 1, "AF_OPTC_TILE": 8}, "group": "seq", "about": "one stripe per pass, and the projections of the trunk with the epilogue of preset max"},
   "apart": {"env": {"AF_RDMA_PRIO": 2}, "group": "seq", "about": "projections on streams of their own. 1 launches nothing else, only at another level"},
   "ahead": {"env": {"AF_SEQ_FFN_AHEAD": 1}, "group": "seq", "about": "shared FFN units before the expert latents"},
-  "shared8": {"env": {"AF_DSA_SHARED8": 1}, "group": "seq", "touches": ["crosstalk/8+prefix"], "about": "common pages scored once"}
+  "shared8": {"env": {"AF_DSA_SHARED8": 1}, "group": "seq", "touches": ["crosstalk/8+prefix"], "about": "common pages scored once"},
+  "qp-dsa": {"env": {"AF_QP_DSA_BATCH": 1}, "group": "qp", "about": "query-parallel SMQA: batch up to four 128-row TP2 macros (512 owned rows) per DSA index pass"}
  },
  "leaves_out": {
   "AF_MOE_CENSUS": "test-only readback of expert counts, changes overlap and batch admission timing",

@@ -393,10 +393,14 @@ __device__ __forceinline__ uint32_t to_ord(float f) {
 constexpr int BQ = 32, DH = 8, KT = 64;
 constexpr int DSA_SMEM = BQ * DH * 128 + 2 * KT * 128 + 2 * KT * 4;
 
+__device__ __forceinline__ int af_dsa_pos(int start_pos, int q, int row_gap) { // [AF:AF_QP_DSA_BATCH]
+    return start_pos + q + ((q >> 7) * row_gap);
+} // [/AF]
+
 __global__ void __launch_bounds__(256, 2) af_dsa_pipe_kernel(
     const uint8_t* __restrict__ q_fp8, const float* __restrict__ weights, const uint8_t* __restrict__ idx, const float* __restrict__ d_tau,
     Cand* __restrict__ cand, uint32_t* __restrict__ eq_keys, uint32_t* __restrict__ gt_cnt, uint32_t* __restrict__ eq_cnt, int cap,
-    int T, int start_pos, int topk, int k_parts, const uint32_t* __restrict__ page_table)
+    int T, int start_pos, int topk, int k_parts, const uint32_t* __restrict__ page_table, int row_gap)
 {
     extern __shared__ __align__(16) uint8_t smem[];
     uint32_t* s_Q   = reinterpret_cast<uint32_t*>(smem);         // [32 rows][8 heads][2 pairs of 32 byte steps][4 lanes]{a, a + 16 bytes, the same of the next step}
@@ -405,7 +409,8 @@ __global__ void __launch_bounds__(256, 2) af_dsa_pipe_kernel(
 
     const int t_base = blockIdx.x * BQ;
     if (t_base >= T) return;
-    const int max_valid = start_pos + min(t_base + BQ, T);
+    const int t_last = min(t_base + BQ, T) - 1;
+    const int max_valid = af_dsa_pos(start_pos, t_last, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     if (max_valid <= topk) return;
     const int all_tiles = (max_valid + KT - 1) / KT, per_part = (all_tiles + k_parts - 1) / k_parts;
     const int tile0 = blockIdx.y * per_part, tile1 = min(tile0 + per_part, all_tiles);
@@ -424,8 +429,9 @@ __global__ void __launch_bounds__(256, 2) af_dsa_pipe_kernel(
     }
 
     const int q0 = t_base + wq * 16 + g, q1 = q0 + 8;
-    const int lim0 = (q0 < T && start_pos + q0 + 1 > topk) ? start_pos + q0 : -1;
-    const int lim1 = (q1 < T && start_pos + q1 + 1 > topk) ? start_pos + q1 : -1;
+    const int pos0 = af_dsa_pos(start_pos, q0, row_gap), pos1 = af_dsa_pos(start_pos, q1, row_gap); // [AF:AF_QP_DSA_BATCH] [/AF]
+    const int lim0 = (q0 < T && pos0 + 1 > topk) ? pos0 : -1;
+    const int lim1 = (q1 < T && pos1 + 1 > topk) ? pos1 : -1;
     const float tau0 = (q0 < T) ? d_tau[q0] : FLT_MAX, tau1 = (q1 < T) ? d_tau[q1] : FLT_MAX;
     float w0[DH], w1[DH];
     #pragma unroll
@@ -559,9 +565,9 @@ __global__ void __launch_bounds__(256, 2) af_dsa_pipe_kernel(
 template <int MAX>
 __global__ void __launch_bounds__(256) af_dsa_certify_kernel(
     const Cand* __restrict__ cand, const uint32_t* __restrict__ eq_keys, const uint32_t* __restrict__ gt_cnt, const uint32_t* __restrict__ eq_cnt, int cap,
-    int32_t* __restrict__ topk_indices, int32_t* __restrict__ repair_ids, uint32_t* __restrict__ repair_cnt, int T, int start_pos, int topk)
+    int32_t* __restrict__ topk_indices, int32_t* __restrict__ repair_ids, uint32_t* __restrict__ repair_cnt, int T, int start_pos, int topk, int row_gap)
 {
-    const int q = blockIdx.x, tid = threadIdx.x, lane = tid & 31, len = start_pos + q + 1;
+    const int q = blockIdx.x, tid = threadIdx.x, lane = tid & 31, len = af_dsa_pos(start_pos, q, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     if (q >= T) return;
     int32_t* dst = topk_indices + static_cast<int64_t>(q) * topk;
     if (len <= topk) {
@@ -722,7 +728,7 @@ bool launch_af_smqa_prefill(
 
 void launch_af_dsa_pipe(
     const uint8_t* q_fp8, const float* weights, const uint8_t* idx_k_cache, const AfDsaCands& c, int T_macro, int start_pos, int topk, int q_tiles, int k_parts,
-    const uint32_t* page_table, cudaStream_t stream)
+    const uint32_t* page_table, cudaStream_t stream, int row_gap)
 {
     static const bool ready = [] {
         const void* f = reinterpret_cast<const void*>(af_dsa_pipe_kernel);
@@ -732,12 +738,12 @@ void launch_af_dsa_pipe(
     }();
     (void)ready;
     af_dsa_pipe_kernel<<<dim3(q_tiles, k_parts), 256, DSA_SMEM, stream>>>(
-        q_fp8, weights, idx_k_cache, c.tau, static_cast<Cand*>(c.cand), c.eq_keys, c.gt_cnt, c.eq_cnt, c.cap, T_macro, start_pos, topk, k_parts, page_table);
+        q_fp8, weights, idx_k_cache, c.tau, static_cast<Cand*>(c.cand), c.eq_keys, c.gt_cnt, c.eq_cnt, c.cap, T_macro, start_pos, topk, k_parts, page_table, row_gap);
 }
 
-void launch_af_dsa_certify(const AfDsaCands& c, int32_t* topk_indices, int32_t* repair_ids, uint32_t* repair_cnt, int T_macro, int start_pos, int topk, cudaStream_t stream) {
+void launch_af_dsa_certify(const AfDsaCands& c, int32_t* topk_indices, int32_t* repair_ids, uint32_t* repair_cnt, int T_macro, int start_pos, int topk, cudaStream_t stream, int row_gap) {
     af_dsa_certify_kernel<48><<<T_macro, 256, 0, stream>>>(
-        static_cast<const Cand*>(c.cand), c.eq_keys, c.gt_cnt, c.eq_cnt, c.cap, topk_indices, repair_ids, repair_cnt, T_macro, start_pos, topk);
+        static_cast<const Cand*>(c.cand), c.eq_keys, c.gt_cnt, c.eq_cnt, c.cap, topk_indices, repair_ids, repair_cnt, T_macro, start_pos, topk, row_gap);
 }
 
 } // namespace nc

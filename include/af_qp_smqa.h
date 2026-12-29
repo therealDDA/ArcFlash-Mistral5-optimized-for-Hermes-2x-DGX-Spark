@@ -37,6 +37,42 @@ struct QpSmqa {
         return {oi + skip, start + g + skip, real - skip};
     }
 
+    // [AF:AF_QP_DSA_BATCH] Up to four consecutive full 128-row TP2 macros (512 owned rows = DSA_MACRO_ROWS)
+    // share one strided DSA pass. Each 128-row sub-block skips the peer's 128 global positions (`gap == 128`).
+    static constexpr int dsa_batch_macros = 4;
+    static constexpr int dsa_dense_cap    = 12288;
+
+    struct Batch {
+        int owned;   // first compact query row to score
+        int pos;     // first absolute position
+        int rows;    // compact query rows in this pass (0 when all dense)
+        int gap;     // extra global-position stride per 128-row sub-block (0 or 128)
+        int macros;  // number of SeqPart macros consumed (>= 1)
+    };
+
+    static constexpr int row_pos(int start_pos, int q, int gap) {
+        return start_pos + q + ((q >> 7) * gap);
+    }
+
+    static Batch sparse_batch(const SeqPart& sp, int rank, int m, int start,
+                              int max_macros = dsa_batch_macros, int dense_cap = dsa_dense_cap) {
+        const Span first = sparse(sp, rank, m, start);
+        if (first.rows == 0) return {first.owned, first.pos, 0, 0, 1};
+        if (max_macros <= 1 || m >= sp.n_full || first.rows != SEQ_QUARTER_ROWS) {
+            return {first.owned, first.pos, first.rows, 0, 1};
+        }
+        const bool first_dense = (first.pos + first.rows) <= dense_cap;
+        int k = 1;
+        while (k < max_macros && (m + k) < sp.n_full) {
+            const Span next = sparse(sp, rank, m + k, start);
+            if (next.rows != SEQ_QUARTER_ROWS) break;
+            if (first_dense && (next.pos + next.rows) > dense_cap) break;
+            ++k;
+        }
+        return {first.owned, first.pos, k * SEQ_QUARTER_ROWS, k > 1 ? SEQ_QUARTER_ROWS : 0, k};
+    }
+    // [/AF]
+
     // The local A8 all-gather takes 256-row macros. The sequence trunk
     // specifies 512-row pairs and folds any partial last pair into a stripe.
     static int stripe_macros(int pairs) { return pairs * 2; }

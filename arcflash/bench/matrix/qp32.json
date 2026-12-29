@@ -1,0 +1,31 @@
+{
+ "name": "qp32",
+ "about": "32,768-row prefill chunk with AF_KV_ATTIC=1 (+2.0 GiB/rank KV loan) and 47/47 symmetric Option-C shadows: AF_QP_SMQA=1 alone and with AF_QP_DSA_BATCH=1 (512-row batched QP DSA, SAME_BITS)",
+ "profile": "max",
+ "allow_memory_change": true,
+ "env": {
+  "AF_CHUNK": 32768,
+  "AF_ALLOW_BIG_CHUNK": 1,
+  "AF_KV_ATTIC": 1,
+  "AF_SHADOW_SYMMETRIC": 1,
+  "AF_SHADOW_RECHECK": 1,
+  "AF_RESERVE_GIB": 4,
+  "AF_PREFIX_ENTRIES": 8,
+  "AF_GDP_WY3_RING": 4,
+  "AF_OPTC_TILE": 8,
+  "AF_RDMA_PRIO": 0
+ },
+ "suites": ["prefill 32768x2 131072x2", "needle", "score 65536 16384@3", "agree 8@4096"],
+ "arms": {
+  "qp": {
+   "env": {"AF_QP_SMQA": 1},
+   "touches": ["prefill/*"],
+   "about": "AF_QP_SMQA=1 at 32K chunk with 47/47 Option-C shadows and AF_KV_ATTIC=1"
+  },
+  "qp-dsa": {
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1},
+   "touches": ["prefill/*"],
+   "about": "AF_QP_SMQA=1 + AF_QP_DSA_BATCH=1 (512-row strided DSA macro batching, 4x fewer index passes, SAME_BITS vs qp)"
+  }
+ }
+}
