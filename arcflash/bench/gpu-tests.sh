@@ -135,12 +135,15 @@ if part kernels; then
 fi
 if part af; then
   add draft_samplers "$limit" af/draft_samplers
+  add dsa_hoist      "$limit" af/dsa_hoist
   add dsa_wide8      "$limit" af/dsa_wide8
   add fitq_ws_lazy   "$limit" af/fitq_ws lazy
   add fitq_ws_upstream "$limit" af/fitq_ws upstream
+  add gdp_scan       "$limit" af/gdp_scan
   add k4_rowfix      "$limit" af/k4_rowfix
   add nan_guard      "$limit" af/nan_guard
   add mixed_lanes    "$limit" af/mixed_lanes
+  add node_prio      "$limit" af/node_prio
   add score          "$limit" af/score
   add session_pages  "$limit" af/session_pages
   add strict_sums    "$limit" af/strict_sums
