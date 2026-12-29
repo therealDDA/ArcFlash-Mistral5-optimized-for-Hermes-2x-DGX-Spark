@@ -166,7 +166,7 @@ class Presets(unittest.TestCase):
 
     def test_shipped_presets(self):
         want = {"sprint": ("6400", "8", "5", "16", "0"), "turbo": ("16384", "8", "4", "16", "2"),
-                "agents": ("16384", "8", "4", "24", "2"), "quality": ("16384", "8", "4", "16", "2"), "max": ("16384", "8", "4", "16", "2")}
+                "agents": ("16384", "8", "4", "24", "2"), "quality": ("16384", "8", "4", "16", "2"), "max": ("16384", "8", "5", "16", "2")}
         self.assertEqual(set(C.preset_names(PRESETS)), set(want))
         all_check = {**want, "upstream": ("6400", "4", "5", "16", None)}
         for name, (pages, slots, reserve, entries, split) in all_check.items():
