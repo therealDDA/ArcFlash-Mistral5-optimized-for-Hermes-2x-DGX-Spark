@@ -213,6 +213,10 @@ AF_KNOB(AF_GDP_WY3_V32, RUNTIME, SAME_BITS, 0, 0, 0, 1, "with AF_GDP_WY3: two sc
 AF_KNOB(AF_GDP_WY3_RING, RUNTIME, SAME_BITS, 0, 0, 0, 9, "with AF_GDP_WY3: chunks of 16 rows per launch (1 and 2, automatic 4 and 3) or prepared ahead per head (3, automatic 6), 0 = automatic")
 AF_KNOB(AF_GDP_WY3_SEG, RUNTIME, SAME_BITS, 0, 0, 0, 32768, "with AF_GDP_WY3=3: rows per launch, 0 = the whole chunk. Kernels of other streams start between two launches")
 AF_KNOB(AF_GDP_WY3_FREE, RUNTIME, SAME_BITS, 0, 0, 0, 48, "with AF_GDP_WY3=2 and 3: half SMs that stay free for kernels of other streams")
+AF_KNOB(AF_OPTC_TILE, RUNTIME, SAME_BITS, 0, 0, 0, 63, "prefill projections with 5 bit weights, 256x128 tile. Sum of: 1 half of the warps converts after the barrier, 2 spread copies, 4 scales in groups of four blocks, 8 epilogue with two rows at once, 16 convert between the products of the next batch (instead of 1, with 2), 32 groups of eight row tiles. Kernels exist for 1 2 3 4 8 11 15 18 26 30")
+AF_KNOB(AF_WIN3_PIPE, RUNTIME, SAME_BITS, 0, 0, 0, 96, "prefill, TP=2: a helper stream computes wide residual, norm and int8 rows of the next rows beside the projections of the current ones. Value: blocks (512 threads each) of that pass before a GDP layer, 12 is the best on a GX10, 0 = one after the other. SMQA layers get 3.3 times as many")
+AF_KNOB(AF_FFN_PIPE, RUNTIME, SAME_BITS, 0, 0, 0, 96, "the same for the shared expert and the dense FFN: blocks of the pass that prepares the next rows beside the two matrices, 0 = one after the other. No gain on a GX10, leave it at 0")
+AF_KNOB(AF_WIN3_ROWS, RUNTIME, SAME_BITS, 1024, 1024, 512, 2048, "AF_WIN3_PIPE and AF_FFN_PIPE: rows per step, a multiple of 256. Stretches that are not longer stay as they are, so 2048 leaves nothing to do in the stripes of AF_AR_TRAIN=4. The buffer for the int8 rows holds 4096 rows, four steps of 1024")
 
 #undef AF_KNOB
 #undef AF_SKNOB

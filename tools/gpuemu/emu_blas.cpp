@@ -1,5 +1,7 @@
 // cuBLAS / cuBLASLt entry points used by the linear layers, computed on the CPU: exact f64 free f32 accumulation in
 // ascending K order. Results agree with cuBLAS to normal GEMM rounding noise, not bit for bit.
+// EMU_GEMM=shape: the order of the sum depends on m and n. cuBLAS may take another algorithm for another shape, so code that cuts the rows
+// of a GEMM in a new way and claims the same bits must fail a test. Without the option such a cut goes unnoticed.
 #include "emu_cuda.h"
 
 #include <algorithm>
@@ -23,7 +25,8 @@ void parallel(int n, const std::function<void(int, int)>& f) {
     for (int i = 0; i < T; i++) th.emplace_back([&] { for (int b; (b = nx.fetch_add(step)) < n;) f(b, std::min(n, b + step)); });
     for (auto& t : th) t.join();
 }
-f32 dot(const f32* a, const f32* b, int n) {
+f32 dot(const f32* a, const f32* b, int n, int cut = 0) {        // cut: the first `cut` products are added up on their own
+    if (cut > 0 && cut < n) return dot(a, b, cut) + dot(a + cut, b + cut, n - cut);
     float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0; int i = 0;
     for (; i + 16 <= n; i += 16) {
         s0 = vfmaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i)); s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
@@ -56,7 +59,9 @@ void gemm(int m, int n, int k, const void* A, cudaDataType ta, s64 lda, bool tra
     };
     pack(a, m, A, ta, lda, tra, sa, ea);
     { bool tr = !trb; parallel(n, [&](int r0, int r1) { for (int r = r0; r < r1; r++) { f32* q = &b[(size_t)r * k]; for (int i = 0; i < k; i++) { q[i] = get((const u8*)B + (tr ? r * ldb + i : i * ldb + r) * eb, tb); if (sb) q[i] *= ue8m0_f(sb[lt_off(r, i >> 5, k)]); } } }); }
-    parallel(n, [&](int c0, int c1) { for (int j = c0; j < c1; j++) for (int i = 0; i < m; i++) { size_t o = ((size_t)j * ldc + i) * ec; f32 v = alpha * dot(&a[(size_t)i * k], &b[(size_t)j * k], k); if (beta != 0) v += beta * get((const u8*)C + o, tc); put((u8*)D + o, tc, v); } });
+    static const bool by_shape = [] { const char* e = getenv("EMU_GEMM"); if (e && strcmp(e, "shape")) die("EMU_GEMM=%s is unknown, only shape", e); return e != nullptr; }();
+    const int cut = by_shape ? 16 + (int)(((u64)m * 0x9E3779B1u + (u64)n * 0x85EBCA77u) % 1021 * (u64)k / 1021) : 0;
+    parallel(n, [&](int c0, int c1) { for (int j = c0; j < c1; j++) for (int i = 0; i < m; i++) { size_t o = ((size_t)j * ldc + i) * ec; f32 v = alpha * dot(&a[(size_t)i * k], &b[(size_t)j * k], k, cut); if (beta != 0) v += beta * get((const u8*)C + o, tc); put((u8*)D + o, tc, v); } });
     for (int j = 0; j < n; j++) mark_init((u8*)D + (size_t)j * ldc * ec, (size_t)m * ec);
 }
 }  // namespace
