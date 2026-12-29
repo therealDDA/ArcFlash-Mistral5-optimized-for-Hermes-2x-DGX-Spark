@@ -39,7 +39,64 @@ struct Buf {     // everything the kernels write, filled with junk first
     ParallelVerifyRowDesc rows[32]; ParallelVerifyLaneDesc lanes[8];
 };
 
+static void even2_descriptors() {
+    // All four lanes computed a second token. Only lanes 0 and 2 retain
+    // it and draft a third. No discarded token may enter the trunk.
+    FusedMultiSpecCfg root{};
+    root.B = root.af_lanes = 4;
+    root.r_cap = 16;
+    root.is_master = 1;
+    root.af_flags = afm::F_ACTIVE | afm::F_EVEN2;
+    root.rho = 0.0f;
+    DraftRowStats stats[32]{};
+    for (int b = 0; b < 4; ++b) {
+        root.k_min[b] = 1;
+        root.k_max[b] = 3;
+        root.target_temp[b] = 0.8f;
+        stats[b * 4].p_max = stats[b * 4].top12_gap = 1.0f;
+        stats[b * 4 + 1].p_max = stats[b * 4 + 1].top12_gap = (b & 1) ? 0.25f : 1.0f;
+    }
+    FusedMultiSpecCfg peer = root;
+    peer.is_master = 0;
+    Buf a{}, w{};
+    g_cond.clear();
+    even2_plan_kernel<0>(stats, &root, &a.st, a.ck);
+    CHECK(a.ck[4] == 15);
+    std::copy_n(a.ck, afm::EVEN2_WORDS, w.ck);
+    for (auto* p : {&a, &w}) {
+        auto* c = p == &a ? &root : &peer;
+        g_cond.clear();
+        af_multi_decide_d1_kernel(1, 2, 4, nullptr, c, &p->st, p->ck, p->map[0], p->dd[0], &p->sm[0],
+                                  p->pack, &p->gb, &p->ts, p->rows, p->lanes);
+        CHECK(g_cond.at(1) == 4 && p->sm[0].total_rows == 4);
+        for (int b = 0; b < 4; ++b) CHECK(p->map[0][b] == b * 8 + 1);
+    }
+    even2_plan_kernel<1>(stats, &root, &a.st, a.ck);
+    std::copy_n(a.ck, afm::EVEN2_WORDS, w.ck);
+    for (auto* p : {&a, &w}) {
+        auto* c = p == &a ? &root : &peer;
+        g_cond.clear();
+        af_multi_decide_d2_kernel(2, 4, nullptr, c, &p->st, p->ck, p->map[1], p->dd[1], &p->sm[1],
+                                  p->pack, &p->gb, &p->ts, p->rows, p->lanes);
+        CHECK(g_cond.at(2) == 2 && g_cond.at(4) == 4);
+        CHECK(p->sm[1].total_rows == 2 && p->ts.total_rows == 12 && p->ck[4] == 15);
+        CHECK(p->map[1][0] == 2 && p->map[1][1] == 18);
+        int r = 0;
+        for (int b = 0; b < 4; ++b) {
+            int n = (b & 1) ? 1 : 3;
+            CHECK(p->ck[b] == n && p->gb.rows[b] == n + 1 && p->ts.rows[b] == n + 1);
+            CHECK(afm::even2_cache_rows(b, p->ck) == std::max(2, n));
+            if (c->is_master) CHECK(p->lanes[b].k == n && p->lanes[b].k_sparse == n);
+            for (int j = 0; j <= n; ++j, ++r) {
+                CHECK(p->pack[r] == b * 8 + j);
+                CHECK(p->rows[r].prop_slot == (j < n ? b * 4 + j : -1));
+            }
+        }
+    }
+}
+
 int main() {
+    even2_descriptors();
     std::mt19937 g(17);
     auto U = [&](float a, float b) { return std::uniform_real_distribution<float>(a, b)(g); };
     auto I = [&](int a, int b) { return static_cast<int>(a + g() % (b - a + 1)); };

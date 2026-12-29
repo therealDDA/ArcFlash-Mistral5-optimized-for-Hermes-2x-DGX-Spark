@@ -33,6 +33,7 @@ enum : int32_t {
     F_B8       = 8,   // AF_MULTI_B8_TP2: 5 to 8 lanes at TP=2
     F_CANON    = 16,  // AF_GRAPH_CANON: trunk graphs are shared between lane counts
     F_PREWARM  = 32,  // capture the graphs, launch nothing (AF_GRAPH_PREWARM)
+    F_EVEN2    = 64,  // AF_MULTI_EVEN2: rank 0 broadcasts the chosen depths and paid second-wave mask
 };
 
 // FusedMultiSpecCfg::af_kind
