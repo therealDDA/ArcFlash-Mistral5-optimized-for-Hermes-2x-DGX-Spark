@@ -14,7 +14,7 @@ BASE = "8300e537c9aa4bb173a377a2aa1d9ed9573b34b1"
 TAKEN = ("925c24e", "ebc654c", "59cbf15")      # pull requests 42, 56 and 57 of upstream, see CREDITS.md
 MARK = "Modified for ArcFlash"
 CODE = (".cu", ".cuh", ".cpp", ".c", ".h", ".py", ".sh", ".def")
-NEVER = re.compile(r"^(README\.md|CHANGELOG\.md|LICENSE|start.*\.sh|stop.*\.sh|start\.bat|scripts/.*|docker/.*|assets/.*|tests/.*\.py)$")
+NEVER = re.compile(r"^(LICENSE|start.*\.sh|stop.*\.sh|start\.bat|scripts/.*|docker/.*|assets/.*|tests/.*\.py)$")
 OURS = {"start-arcflash.sh", "stop-arcflash.sh"}
 
 
@@ -67,7 +67,7 @@ class Texts(unittest.TestCase):
     def test_guide_names_real_settings(self):
         known = self.known() | {"AF_NEUTRAL"}
         d = os.path.join(REPO, "arcflash/guide")
-        for p in [".github/README.md"] + ["arcflash/guide/" + n for n in sorted(os.listdir(d))]:
+        for p in ["README.md", "AGENTS.md"] + ["arcflash/guide/" + n for n in sorted(os.listdir(d))]:
             text = read(p)
             self.assertLessEqual(set(re.findall(r"\b(AF_[A-Z0-9_]*[A-Z0-9])\b", text)), known, p)
             for link in re.findall(r"\]\((?!https?:)([^)#]+)", text):
@@ -77,6 +77,9 @@ class Texts(unittest.TestCase):
 
     def test_no_private_data(self):
         private = re.compile(r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+|/Users/|(?<![\w}])/home/(?!u\b|user\b)")
+        for root_doc in ("README.md", "AGENTS.md", "TODO.md", "CHANGELOG.md", "tools/generate_charts.py"):
+            if os.path.isfile(os.path.join(REPO, root_doc)):
+                self.assertIsNone(private.search(read(root_doc)), root_doc)
         for top in ("arcflash", ".github", "licenses"):
             for d, dirs, files in os.walk(os.path.join(REPO, top)):
                 dirs[:] = [x for x in dirs if x not in ("state", "dist", "archive", "results", "__pycache__")]
