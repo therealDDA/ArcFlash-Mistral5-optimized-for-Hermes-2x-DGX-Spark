@@ -10,8 +10,9 @@
 //   --keep-gib memory of the machine that always stays free where CPU and GPU share it (default 8)
 //   --quick    fewer rows, widths and variants, and no new case after 95 s     --json  one JSON object per line, - for stdout
 //   --tiny     toy shapes, only to prove on the CPU emulator that everything runs: tools/gpuemu/run.sh -t tests/af/bench_layers.cu -- --tiny
-//   --wrong    adds a variant that is wrong on purpose, and one whose control varies now and then. The run has to print WRONG for the first
-//              one only, to count one variant without a verdict and to end with exit code 1
+//   --wrong    adds a variant that is wrong on purpose, and two whose control varies now and then: one that differs like the control, and one in
+//              1,024 words instead of one. The run has to print WRONG for the first and the last one, to count one variant without a verdict and
+//              to end with exit code 1
 //
 // Method. A sample is the time between two GPU events around the launch calls of the engine. A read of 96 MiB runs before it, which
 // empties the L2 cache and keeps the GPU busy until everything is queued. Decode batches run as a captured graph, as in the engine.
@@ -20,7 +21,8 @@
 // control against control, then every variant against control. Some upstream kernels add floats in the order of their atomics, and only
 // now and then in another one. So before a difference counts as WRONG the control gets eight more runs to show that it varies too. Then
 // there is no verdict on the bits of the knob, the last line says how many variants that concerns. A variant that is off by more than ten
-// times as much as the control ("control varies far LESS") needs a look but does not fail the run.
+// times as much as the control ("control varies far LESS") needs a look but does not fail the run. One that changes far more words than the
+// control ever did (more than four times as many and 100) is WRONG: another order of the atomics changes about as many as the control has.
 //
 // What this is not: weights, activations and routing are random, so top-k positions are spread over the whole history and expert skew is
 // an assumption (lognormal, sigma 1). The engine overlaps some of these layers on two streams and with RDMA, here each one runs alone.
@@ -485,6 +487,7 @@ void measure(const std::string& part, const Case& c) {
                 suspect = suspect || (numerics(*arms[i].v) == AfNum::SAME_BITS && differs(seen[i + 1]));
             }
             for (int i = 0; suspect && i < 8 && !differs(seen[0]); ++i) look(ctl, seen[0]);
+            for (int i = 0; suspect && i < 3 && differs(seen[0]); ++i) look(ctl, seen[0]);      // the most words that the control changes
         }
     }
     if (strict) af_set(AfKnob::AF_STRICT_SUMS, strict_before);
@@ -497,10 +500,13 @@ void measure(const std::string& part, const Case& c) {
         if (values) n += std::snprintf(t, sizeof t, "%llu words differ%s, max err %.1e", static_cast<unsigned long long>(s.words), s.where.c_str(), s.err);
         if (s.rows || !values) n += std::snprintf(t + n, sizeof t - n, "%s%u top-k sets differ%s", n ? ", " : "", s.rows, values ? "" : s.where.c_str());
         if (strict) n += std::snprintf(t + n, sizeof t - n, ", %u lists are no top-k", s.wrong);
+        const bool many = !repeats && s.words > 4 * seen[0].words + 100;
         if (!v) std::snprintf(t + n, sizeof t - n, " between two control runs");
+        else if (many) std::snprintf(t + n, sizeof t - n, " (%s)%s, the control never changed more than %llu", class_name(numerics(*v)), numerics(*v) == AfNum::SAME_BITS ? " WRONG" : "",
+                                     static_cast<unsigned long long>(seen[0].words));
         else if (!repeats) std::snprintf(t + n, sizeof t - n, s.err > 10.0 * seen[0].err || s.rows > seen[0].rows || s.wrong > seen[0].wrong ? ", control varies far LESS" : ", control varies too");
         else std::snprintf(t + n, sizeof t - n, " (%s)%s", class_name(numerics(*v)), numerics(*v) == AfNum::SAME_BITS ? " WRONG" : "");
-        if (v && numerics(*v) == AfNum::SAME_BITS) ++(repeats ? g_wrong : g_unjudged);
+        if (v && numerics(*v) == AfNum::SAME_BITS) ++(repeats || many ? g_wrong : g_unjudged);
         return t;
     };
 
@@ -583,7 +589,8 @@ void part_bandwidth() {
         k.name = "copy that varies now and then";
         auto copy = [=](bool flip) { bench_copy_kernel<<<slices(n), 512, 0, g_s>>>(b, a, n); if (flip) NC_CUDA_CHECK(cudaMemsetAsync(b, 0x5A, 1, g_s)); };
         k.run = [=] { copy(++*calls % 5 == 0); };
-        k.vars = {{"differs in the same byte", {}, [=] { copy(true); }}};
+        k.vars = {{"differs in the same byte", {}, [=] { copy(true); }},
+                  {"differs in 1,024 words", {}, [=] { copy(false); NC_CUDA_CHECK(cudaMemsetAsync(b, 0x5A, 4096, g_s)); }}};
         measure("bandwidth", k);
     }
     c.name = "cudaMemcpy, read and write";

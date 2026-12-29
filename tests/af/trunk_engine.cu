@@ -207,8 +207,8 @@ struct Rank {
         }
         PeerWatch::get().expect_close(); cmd(uint32_t(TpOp::SHUTDOWN), 0); CK(cudaDeviceSynchronize());
         if (af_strict()) {
-            const AfStrictStats st = af_strict_stats(); const bool ok = st.lists > 0 && st.wrong == 0; if (!ok) sh->bad++;
-            std::printf("  [%s] AF_STRICT_SUMS=1 on rank 0: %u DSA lists put in order, %u of them are no top-k\n", ok ? "PASS" : "FAIL", st.lists, st.wrong);
+            const AfStrictStats st = af_strict_stats(); const bool ok = st.lists > 0 && st.wrong == 0 && st.sums == 0; if (!ok) sh->bad++;
+            std::printf("  [%s] AF_STRICT_SUMS=1 on rank 0: %u DSA lists put in order, %u of them are no top-k, %u wrong row sums\n", ok ? "PASS" : "FAIL", st.lists, st.wrong, st.sums);
         }
     }
     void follow() {                                                           // the cases of run_tp_worker_loop that a prefill needs
