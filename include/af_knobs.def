@@ -220,6 +220,10 @@ AF_KNOB(AF_WIN3_PIPE, RUNTIME, SAME_BITS, 0, 0, 0, 96, "prefill, TP=2: a helper 
 AF_KNOB(AF_FFN_PIPE, RUNTIME, SAME_BITS, 0, 0, 0, 96, "the same for the shared expert and the dense FFN: blocks of the pass that prepares the next rows beside the two matrices, 0 = one after the other. No gain on a GX10, leave it at 0. Chunks that AF_TP2_SEQ_TRUNK=1 handles do not reach it")
 AF_KNOB(AF_WIN3_ROWS, RUNTIME, SAME_BITS, 1024, 1024, 512, 2048, "AF_WIN3_PIPE and AF_FFN_PIPE: rows per step, a multiple of 256. Stretches that are not longer stay as they are, so 2048 leaves nothing to do in the stripes of AF_AR_TRAIN=4. The buffer for the int8 rows holds 4096 rows, four steps of 1024")
 
+// --- Refresh the shared budget at the Option C admission point ---
+AF_KNOB(AF_SHADOW_RECHECK, BOOT, SAME_BITS, 0, 0, 0, 1, "TP=2: sample and exchange the memory budget again just before choosing the Option C copies")
+AF_RULE("AF_SHADOW_RECHECK=1 AF_SHADOW_SYMMETRIC=0", "AF_SHADOW_RECHECK=1 needs AF_SHADOW_SYMMETRIC=1")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

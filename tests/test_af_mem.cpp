@@ -6,6 +6,7 @@
 #include "af_scratch_arena.h"
 #include "af_vision_plan.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -64,6 +65,42 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.session_mib = get("sessions", 0);
     s.debt_mib = get("debt", 0);
     return s;
+}
+
+static void test_optc_budget() {
+    // The first sample would favor rank 0, the second favors rank 1.
+    // Leave the earlier peer adjustment out of the second sample.
+    constexpr uint64_t g = 1ULL << 30;
+    const auto paired = [](uint64_t free0, uint64_t debt0, uint64_t free1, uint64_t debt1, uint64_t expected) {
+        AfOptcBudget a{debt0}, b{debt1};
+        CHECK(a.shared == -1 && b.shared == -1);
+        int calls = 0;
+        CHECK(a.refresh(free0, [&](int64_t left, int64_t& other) {
+            ++calls;
+            return b.refresh(free1, [&](int64_t right, int64_t& remote) {
+                ++calls;
+                other = right;
+                remote = left;
+                return true;
+            });
+        }));
+        CHECK(calls == 2 && a.shared == b.shared && a.shared == static_cast<int64_t>(expected));
+    };
+    paired(8*g, g, 6*g, 2*g, 4*g);
+    paired(6*g, 2*g, 8*g, g, 4*g);
+    paired(7*g, g, 6*g, 0, 6*g);
+    paired(0, 0, 8*g, 0, 0);
+    paired(2*g, 3*g, 8*g, 0, 0);
+    paired(UINT64_MAX, 0, 8*g, 0, 0);
+    for (int i = 0; i <= 2048; ++i) {
+        const uint64_t delta = static_cast<uint64_t>(i) << 20;
+        const uint64_t expected = 4*g + std::min(delta, 2*g - delta);
+        paired(4*g + delta, 0, 7*g - delta, g, expected);
+    }
+    AfOptcBudget b;
+    CHECK(!b.refresh(6*g, [](int64_t, int64_t&) { return false; }));
+    CHECK(!b.refresh(6*g, [](int64_t, int64_t& peer) { peer = -1; return true; }));
+    CHECK(b.shared == -1);
 }
 
 static void test_vision_layout() {
@@ -239,6 +276,7 @@ int main(int argc, char** argv) {
         std::printf("weights %llu\nvision %llu\n", static_cast<unsigned long long>(text), static_cast<unsigned long long>(vision));
         return 0;
     }
+    test_optc_budget();
     test_vision_layout();
     test_plan();
     test_slow_prefill();

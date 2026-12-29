@@ -117,6 +117,7 @@ int NemoChonkEngine::af_shadow_step(int i) {
             af_shadow_cut_ = af_mem_sum(late);
             std::printf("[af-mem] rank %d: %.2f GiB kept free for later allocations (%s)\n", tp_.rank(), static_cast<double>(af_shadow_cut_) / GiB, af_mem_text(late).c_str());
         }
+        af_optc_budget_ = {af_shadow_cut_, -1};  // save debt before the initial peer adjustment
         if (af(AF_SHADOW_SYMMETRIC) != 0 && pair) {
             NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
             const int64_t mine = static_cast<int64_t>(af_mem_available()) - static_cast<int64_t>(af_shadow_cut_);
@@ -127,6 +128,19 @@ int NemoChonkEngine::af_shadow_step(int i) {
                 std::printf("[af-mem] rank %d: shadows are chosen with the budget of rank %d, %.2f GiB less\n", tp_.rank(), 1 - tp_.rank(), static_cast<double>(mine - peer) / GiB);
             }
         }
+    }
+    // Do this at the common phase boundary, outside the rank-local
+    // checkpoint, environment and allocation guards in the loader.
+    if (af_shadow_kinds_[i] == 2 && af(AF_SHADOW_RECHECK) && af(AF_SHADOW_SYMMETRIC) &&
+        tp_.active() && tp_.world() == 2) {
+        NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        size_t available = 0, total = 0;
+        if (device_.is_spark) available = af_mem_available();
+        else NC_CUDA_CHECK(cudaMemGetInfo(&available, &total));
+        if (!af_optc_budget_.refresh(available, [this](int64_t mine, int64_t& peer) { return af_mem_exchange(mine, peer); }))
+            throw std::runtime_error("[af-mem] failed to exchange Option C budgets");
+        std::printf("[af-mem] rank %d: Option C available %.3f GiB, debt %.3f GiB, shared %.3f GiB before reserve\n",
+                    tp_.rank(), available / GiB, af_optc_budget_.debt / GiB, af_optc_budget_.shared / GiB);
     }
     return af_shadow_kinds_[i];
 }

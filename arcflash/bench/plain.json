@@ -84,6 +84,7 @@
   "AF_SEQ_FFN_AHEAD": "Reading long prompts: starts part of the next work early instead of waiting for the experts.",
   "AF_SESSION_DISK": "Keeps conversations on disk too, so that they survive a restart.",
   "AF_SHADOW_ORDER": "Which optional copies of the model get the free memory first.",
+  "AF_SHADOW_RECHECK": "The machines compare free memory again before choosing the optional INT8 copies.",
   "AF_SHADOW_SYMMETRIC": "Both machines make the same optional copies.",
   "AF_SLOTS": "How many requests are answered at the same time.",
   "AF_SMQA_PF": "Reading long prompts: starts to fetch the next parts of the history earlier.",

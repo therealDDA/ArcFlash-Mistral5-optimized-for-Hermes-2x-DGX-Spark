@@ -923,6 +923,7 @@ private:
     AfMemItems af_mem_marks_, af_mem_shadows_, af_mem_notes_;
     int      af_shadow_kinds_[3] = {0, 1, 2};
     uint64_t af_shadow_cut_ = 0, af_shadow_mark_ = 0;
+    AfOptcBudget af_optc_budget_; // [AF:AF_SHADOW_RECHECK] [/AF]
     int      af_mem_requests_ = 0;
     std::string af_vision_error_;               // why encode_vision_image() returned false [/AF]
 };
