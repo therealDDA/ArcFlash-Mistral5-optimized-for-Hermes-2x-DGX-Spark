@@ -968,11 +968,11 @@ class Runs(Bench):
             real(stream, *a, **kw)
             sent.append(stream.body)
         self.swap(ec.Stream, "__init__", keep)
-        res = self.go("--suites", "mixed 20000", "late 40000", "burst 5", "fanout 2 4", "sessions 2", "decode c2@6000 c4+direct c8+short c2+system c3+greedy",
+        res = self.go("--suites", "mixed 20000", "late 40000", "burst 5", "fanout 2 4", "sessions 2", "image 336 1540", "decode c2@6000 c4+direct c8+short c2+system c3+greedy",
                       arms={"nothing": {"env": {"AF_NOTHING": 1}, "touches": ["*"]}})
         rec = next(r for r in res.visits.values() if r["arm"] == "nothing")
         self.assertEqual([r["case"] for r in rec["runs"]],
-                         ["mixed/20000", "late/40000", "burst/5", "fanout/2", "fanout/4", "sessions/2", "decode/c2@6000", "decode/c4+direct", "decode/c8+short", "decode/c2+system", "decode/c3+greedy"])
+                         ["mixed/20000", "late/40000", "burst/5", "fanout/2", "fanout/4", "sessions/2", "image/336", "image/1540", "decode/c2@6000", "decode/c4+direct", "decode/c8+short", "decode/c2+system", "decode/c3+greedy"])
         self.assertEqual((rec["problems"], rec["disturbed"]), ([], []))
         by = {r["case"]: r for r in rec["runs"]}
         self.assertEqual(by["fanout/4"]["cached_tokens"], 3 * 4096)

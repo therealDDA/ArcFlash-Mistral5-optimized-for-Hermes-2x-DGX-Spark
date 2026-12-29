@@ -26,7 +26,7 @@ TESTS = {"score": "likelihood of a text", "needle": "codes hidden in a long prom
 CASES = {("prefill", "tok_s"): "reading {}", ("decode", "tok_s"): "writing for {}", ("decode", "whole_tok_s"): "from the question to the last word for {}", ("mixed", "stream_tok_s"): "3 replies while a {} prompt is read",
          ("mixed", "prefill_tok_s"): "a {} prompt read beside 3 replies", ("late", "short_ttft_ms"): "wait of a short request behind a {} prompt", ("late", "prefill_tok_s"): "that {} prompt itself",
          ("burst", "last_ttft_ms"): "first word for {} short questions beside 3 replies", ("burst", "pause_ms"): "pause of 3 replies when {} short questions arrive",
-         ("fanout", "last_ttft_ms"): "first word for {} clients with a common beginning", ("sessions", "turn_ttft_ms"): "first word of a turn, {} conversations"}
+         ("fanout", "last_ttft_ms"): "first word for {} clients with a common beginning", ("sessions", "turn_ttft_ms"): "first word of a turn, {} conversations", ("image", "ttft_ms"): "first word for a picture of {} pixels"}
 ASKED = {"direct": "answered without thinking", "short": "with short questions", "system": "with a system prompt",
          "program": "writing a program", "greedy": "at temperature 0"}      # suites.ASKS
 WORDS = {"KEEP": "faster", "NO GAIN": "no gain", "HURTS": "slower", "MIXED": "faster and slower", "FAILED": "failed a check", "OPEN": "not clear", "PASSED": "checks passed", "NEEDED": "needed",
@@ -53,6 +53,8 @@ def case_name(case: str, metric: str) -> tuple[str, str]:
         what = clients(n) + (f" with {size(int(more))} each" if at else "") + (f" {ASKED[kind]}" if kind else "")
     elif suite in ("burst", "fanout", "sessions"):
         what = n
+    elif suite == "image":
+        what = f"{n} x {n}"
     else:
         what = size(int(n))
     return CASES.get((suite, metric), f"{suite} {metric} {{}}"), what

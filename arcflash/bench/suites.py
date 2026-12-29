@@ -15,6 +15,7 @@
   burst     three replies running, then N prompts of 200 tokens arrive together: their first tokens and the longest pause of the running replies
   fanout    N clients at once with a common prefix of 14,848 tokens and 1,000 tokens of their own
   sessions  N conversations of 12,000 tokens taking turns, the last turn edits text near the end
+  image     a short question with a picture of N x N pixels that the engine has never seen: the time to the first token (N: 28 to 1540 in steps of 28)
   needle    four codes hidden in N tokens
   exact     greedy replies whose token ids have to be the same in every arm
   score     likelihood of N tokens of fixed text while the engine reads them (needs AF_SCORE=1)
@@ -35,7 +36,7 @@
   paused    a cold prompt of N tokens, undisturbed and with six short requests that arrive while it is being read: the likelihood of a
             fixed text and a greedy reply, both compared between the two (needs AF_SCORE=1)
 
-prefill, decode, mixed, late, burst, fanout and sessions measure speed and run in every visit. The others are checks and run once per arm.
+prefill, decode, mixed, late, burst, fanout, sessions and image measure speed and run in every visit. The others are checks and run once per arm.
 crosstalk needs nothing but ordinary requests, so it can judge upstream's engine too.
 """
 from __future__ import annotations
@@ -69,6 +70,7 @@ DEFAULTS = {
     "burst": "5",
     "fanout": "2 4 8",              # one client alone is a cold prompt of 15,848 tokens, nearly prefill/16384
     "sessions": "4 8",
+    "image": "336x2 1540x2",
     "needle": "32768 131072",
     "exact": "100 2048 2049 16384 16385 32801 131105 repeat turns eight",
     "score": "65536 16384@3",
@@ -78,7 +80,7 @@ DEFAULTS = {
     "crosstalk": "8 24 prefix quit image queued",
     "paused": "32768 131072",
 }
-SPEED = ("prefill", "decode", "mixed", "late", "burst", "fanout", "sessions")
+SPEED = ("prefill", "decode", "mixed", "late", "burst", "fanout", "sessions", "image")
 CHECKS = ("exact", "needle", "score", "agree", "sampled", "long", "crosstalk", "paused")
 COMMANDS = ("score", "agree", "sampled", "paused")     # need the socket commands of ArcFlash
 # What has to be tested before a knob that can change tokens is called good, by class and for knobs that need more than their class
@@ -95,10 +97,10 @@ OLDER = {"defaults": {**DEFAULTS, "decode": "c1x3 c4x2 c8x2", "fanout": "1 2 4 8
 # The numbers a verdict is made from: name of the metric and which direction is better
 MAIN = {"prefill": [("tok_s", "higher")], "decode": [("tok_s", "higher"), ("whole_tok_s", "higher")], "mixed": [("stream_tok_s", "higher"), ("prefill_tok_s", "higher")],
         "late": [("short_ttft_ms", "lower"), ("prefill_tok_s", "higher")], "burst": [("last_ttft_ms", "lower"), ("pause_ms", "lower")], "fanout": [("last_ttft_ms", "lower")],
-        "sessions": [("turn_ttft_ms", "lower")]}
+        "sessions": [("turn_ttft_ms", "lower")], "image": [("ttft_ms", "lower")]}
 MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("user_tok_s", "higher"), ("ttft_ms", "lower"), ("last_ttft_ms", "lower"), ("gap_p95_ms", "lower"), ("accept_pct", "higher")],
         "mixed": [("gap_p95_ms", "lower"), ("gap_max_ms", "lower")], "late": [], "burst": [("median_ttft_ms", "lower"), ("stream_tok_s", "higher")],
-        "fanout": [("median_ttft_ms", "lower"), ("computed", "lower")], "sessions": [("worst_ttft_ms", "lower"), ("computed", "lower")]}
+        "fanout": [("median_ttft_ms", "lower"), ("computed", "lower")], "sessions": [("worst_ttft_ms", "lower"), ("computed", "lower")], "image": []}
 # decode: these count only while all clients write. A window shorter than this share of a reply says nothing
 COMMON_RATE, WINDOW = ("tok_s", "gap_p95_ms"), 0.25
 # decode: (tokens of a prompt, tokens of its reply) by kind. Startup cases use shorter replies.
@@ -340,6 +342,38 @@ def sessions(n: int, reps: int) -> Case:
 
 
 # ---- checks -----------------------------------------------------------------------------------------------------------------------------
+def pictures(p: dict, files: list, shade=0.0) -> list:
+    """Writes the pictures of a prompt where the engine reads them. `files` gets the names, the caller deletes them."""
+    out = []
+    for h, w, colour in p["images"]:
+        files.append(os.path.join(SHM, f"nc_img_ab_{uuid.uuid4().hex}.f32"))
+        with open(files[-1], "wb") as f:
+            for v in colour:
+                f.write(array.array("f", [v + shade]).tobytes() * (h * w))
+        out.append({"height": h, "width": w, "path": files[-1]})
+    return out
+
+
+def image(n: int, reps: int) -> Case:
+    if n % 28 or not 28 <= n <= 1540:
+        raise ValueError(f"image: {n} is no size, 28 to 1540 in steps of 28")
+    name = f"image/{n}"
+
+    def run(c, rep):
+        p, files = c.prompts[f"{name}/{rep}"], []
+        try:                                            # another shade every time, or the engine takes the picture it encoded before
+            s = ec.ask(c.sock, ec.Stream(p["ids"], REPLY, images=pictures(p, files, (uuid.uuid4().int % 9973) * 1e-6)), case.limit)
+        finally:
+            for f in files:
+                if os.path.exists(f):
+                    os.unlink(f)
+        r = result(name, [s], may_end=True)
+        r["metrics"] = {"ttft_ms": s.ttft_ms}
+        return [r]
+    case = Case("image", name, reps, 3.0, run, {f"{name}/{k}": {"kind": "code", "tokens": 25, "seed": f"{name}/{k}", "word": k, "colour": list(COLOURS)[k % len(COLOURS)], "side": n} for k in range(reps)})
+    return case
+
+
 def exact(names: list) -> Case:
     lengths = [int(x) for x in names if x.isdigit()]
     want = lambda n: f"exact/{n}"
@@ -577,14 +611,7 @@ def crosstalk(names: list) -> Case:
         p = c.prompts[key]
         if isinstance(p, list):
             return ec.Stream(p, REPLY, cache_before_suffix=2)           # as the HTTP server does for a direct answer: the block of thoughts is not kept
-        images = []
-        for h, w, colour in p["images"]:
-            files.append(os.path.join(SHM, f"nc_img_ab_{uuid.uuid4().hex}.f32"))
-            with open(files[-1], "wb") as f:
-                for v in colour:
-                    f.write(array.array("f", [v]).tobytes() * (h * w))
-            images.append({"height": h, "width": w, "path": files[-1]})
-        return ec.Stream(p["ids"], REPLY, images=images)
+        return ec.Stream(p["ids"], REPLY, images=pictures(p, files))
 
     def burst(c, kind, keys, b, files):
         """-> (streams of `keys`, a request that was sent before them and is not judged)"""
@@ -741,7 +768,7 @@ def expand(specs: list) -> list[Case]:
             elif suite == "long":
                 cases = [long(i[0]) for i in items]
             else:
-                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "burst": burst, "fanout": fanout, "sessions": sessions, "score": score, "agree": agree, "sampled": sampled, "paused": paused}[suite](*i) for i in items]
+                cases = [{"prefill": prefill, "decode": decode, "mixed": mixed, "late": late, "burst": burst, "fanout": fanout, "sessions": sessions, "image": image, "score": score, "agree": agree, "sampled": sampled, "paused": paused}[suite](*i) for i in items]
         for c in cases:
             out.setdefault(c.name, c)
     return list(out.values())

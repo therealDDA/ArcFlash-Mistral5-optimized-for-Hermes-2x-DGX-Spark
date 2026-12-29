@@ -111,9 +111,11 @@ class Words:
         for part in messages[-1]["content"] if isinstance(messages[-1]["content"], list) else [{"type": "text", "text": messages[-1]["content"]}]:
             if part["type"] == "text":
                 ids += self.encode_text(part["text"])
-            else:                                       # "picture:red" stands for a picture
+            else:                                       # "picture:red:0" stands for a picture
+                _, colour, side = part["image_url"]["url"].split(":")
+                h, w = (int(side), int(side)) if int(side) else PICTURE
                 ids += [10] * 12
-                images.append((*PICTURE, array.array("f", [c for v in COLOURS[part["image_url"]["url"].split(":")[1]] for c in [v / 255] * (PICTURE[0] * PICTURE[1])]).tobytes()))
+                images.append((h, w, array.array("f", [c for v in COLOURS[colour] for c in [v / 255] * (h * w)]).tobytes()))
         return [*ids, 4], images
 
     def decode_ids(self, ids, skip_special=False):
@@ -136,13 +138,14 @@ def direct(tok, content, system="") -> tuple[list, list]:
     return [*ids, *tok.empty_thinking_block()], images
 
 
-def picture(tok, colour: str) -> dict:
+def picture(tok, colour: str, side=0) -> dict:
+    """One colour everywhere, `side` pixels wide and high or as large as PICTURE."""
     if isinstance(tok, Words):
-        url = f"picture:{colour}"
+        url = f"picture:{colour}:{side}"
     else:
         from PIL import Image
         f = io.BytesIO()
-        Image.new("RGB", PICTURE[::-1], COLOURS[colour]).save(f, "PNG")
+        Image.new("RGB", (side, side) if side else PICTURE[::-1], COLOURS[colour]).save(f, "PNG")
         url = "data:image/png;base64," + base64.b64encode(f.getvalue()).decode()
     return {"type": "image_url", "image_url": {"url": url}}
 
@@ -168,7 +171,7 @@ def code(tok, want: dict, r: random.Random) -> list[int] | dict:
     body = fill(r, n - 28) + "\n\n" if n > 40 else ""
     if not colour:
         return direct(tok, front + first + body + ask)[0]
-    ids, images = direct(tok, [{"type": "text", "text": front + first + body}, picture(tok, colour), {"type": "text", "text": ask}])
+    ids, images = direct(tok, [{"type": "text", "text": front + first + body}, picture(tok, colour, want.get("side", 0)), {"type": "text", "text": ask}])
     return {"ids": ids, "images": [one_colour(*x) for x in images]}
 
 

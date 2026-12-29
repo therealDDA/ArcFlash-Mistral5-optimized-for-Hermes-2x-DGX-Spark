@@ -1,0 +1,12 @@
+{
+ "name": "vision",
+ "about": "the layers of the vision tower (3 GiB on one node) kept in memory, read from disk for every picture, or read once and freed after a minute without pictures. Counts the wait for the first word of a question with a picture",
+ "profile": "max",
+ "allow_memory_change": true,
+ "env": {"AF_CHUNK": 16384, "AF_VISION_RESIDENCY": "resident", "NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0, "NC_FITQ2_PCA_U8_SHADOW": 0},
+ "suites": ["image 336x3 1540x3", "crosstalk 2 image"],
+ "arms": {
+  "stream": {"env": {"AF_VISION_RESIDENCY": "stream"}, "touches": ["image/*", "memory"], "about": "read from disk for every picture, as in max"},
+  "cached": {"env": {"AF_VISION_RESIDENCY": "cached"}, "touches": ["image/*", "memory"], "about": "read once, freed after 60 seconds without a picture"}
+ }
+}
