@@ -74,6 +74,10 @@ void af_launch_moe_chase(const AfMoeArgs& a, const AfMoeChase& c, cudaStream_t s
 // the launch is on upstream's M64 path with og10 output, the only one that has 128 row tiles.
 void af_moe_note_path(int T, const AfMoeM128Plan& tiles, const AfMoeChase& chase, bool epi_fast, bool og10_m64);
 
+// AF_MOE_W2_NOATOMIC: one inverse permutation per top-10 routing and
+// one weighted [slot, latent] row per split. Uses stream-private FITQ buffers.
+void af_moe_w2_reduce(const float* partial, const int32_t* slot, float* out, int rows, int latent, int splits, cudaStream_t stream);
+
 // For tests: the K128 scales of the last W1 output on this stream, [slots, H/128], unless AF_MOE_CHASE ran.
 const float* af_moe_inter_scale(cudaStream_t stream);
 
