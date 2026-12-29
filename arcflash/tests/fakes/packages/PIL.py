@@ -1,5 +1,9 @@
-"""Stands in for Pillow. server/tekken_tokenizer.py only needs the name."""
+"""Stands in for Pillow. The server only needs the names."""
 
 
 class Image:
+    pass
+
+
+class UnidentifiedImageError(OSError):
     pass

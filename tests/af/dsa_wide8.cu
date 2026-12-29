@@ -65,10 +65,10 @@ struct Bench {
     void clear() { std::vector<float> h(static_cast<size_t>(MAXR) * STRIDE, UNSET); up(sc, h); std::vector<int32_t> t(MAXR * TOPK, -9); up(tk, t); }
 
     // The production launcher: scorer plus top-k
-    void run(const SmqaLaneBatch& b, int captured_lanes, bool wide, bool shared) {
+    void run(const SmqaLaneBatch& b, int captured_lanes, bool wide, bool shared, int max_rows = AF_DSA_WIDE8_MAX_ROWS) {
         af_set(AfKnob::AF_DSA_WIDE8, wide); af_set(AfKnob::AF_DSA_SHARED8, shared);
         clear(); put(b);
-        launch_dsa_indexer_score_topk_lanes_dev(q, w, batch, captured_lanes, AF_DSA_WIDE8_MAX_ROWS, 1, true, sc, tk, TOPK, s, b.total_rows, nullptr, H);
+        launch_dsa_indexer_score_topk_lanes_dev(q, w, batch, captured_lanes, max_rows, 1, true, sc, tk, TOPK, s, b.total_rows, nullptr, H);
         CU(cudaStreamSynchronize(s));
     }
 };
@@ -121,6 +121,8 @@ static void test_against_scalar(Bench& B) {
         {{100, 2045, 2047, 2049}, {4, 4, 3, 2}}, {{9000, 100, 3000, 2048}, {1, 5, 1, 3}},
         {{100, 2045, 2047, 2049, 9000, 2560, 2559, 4097}, {4, 4, 4, 4, 4, 4, 4, 4}},
         {{2815, 2816, 2817, 511, 512, 5000, 2300, 8191}, {1, 1, 1, 1, 1, 1, 1, 1}},
+        // 7 rows, an odd last row: alone, with the first rows at or below 2048 keys, across a page, next to shorter lanes, several times
+        {{9000}, {7}}, {{2043}, {7}}, {{2557}, {7}}, {{8000, 2500}, {7, 2}}, {{2044, 9001}, {7, 7}}, {{100, 2300, 5119, 2047}, {7, 7, 7, 1}},
     };
     double err = 0; long stray = 0, swaps = 0, bad = 0;
     for (const auto& c : cases) {
@@ -142,6 +144,20 @@ static void test_against_scalar(Bench& B) {
     check(err < 1e-5, "wide scorer: score error against the scalar kernel", err);
     check(stray == 0, "wide scorer: writes only the keys of scored rows", static_cast<double>(stray));
     check(bad == 0, "wide scorer: top-2048 sets equal up to ties at the threshold", static_cast<double>(swaps));
+}
+
+// Which kernel ran shows in the last bits, because the two add in another order
+static void test_row_limit(Bench& B) {
+    for (const auto& c : std::vector<std::pair<std::vector<int>, std::vector<int>>>{{{8999}, {7}}, {{4000, 3001}, {4, 7}}, {{8999}, {8}}}) {
+        const SmqaLaneBatch b = make_batch(B, c.first, c.second);
+        B.run(b, b.num_lanes, false, false, b.max_rows); const auto r = B.scores(b); const auto tr = B.selected();
+        B.run(b, b.num_lanes, true, false, b.max_rows);  const auto g = B.scores(b);
+        double err = 0; long stray = 0, swaps = 0, bad = 0;
+        compare(b, r, g, tr, B.selected(), err, stray, swaps, bad);
+        const bool wide = g != r;
+        if (b.max_rows <= 7) check(wide && err < 1e-5 && stray == 0 && bad == 0, "row limit: the wide scorer takes a lane of 7 rows", err);
+        else                 check(!wide && bad == 0, "row limit: the scalar kernel takes a lane of 8 rows");
+    }
 }
 
 static void test_shared(Bench& B) {
@@ -172,6 +188,14 @@ static void test_shared(Bench& B) {
     B.run(b, 4, true, false); const auto r = B.scores(b);
     B.run(b, 4, true, true);
     check(B.scores(b) == r, "shared prefixes: 8 rows in one group");
+    // 7 rows are padded to 8, but only an eighth row of another lane fits. Two lanes of 7 rows each read the prefix on their own
+    for (const std::vector<int>& rw : {std::vector<int>{7, 1}, {1, 7}, {7, 7}, {7, 7, 1, 1}}) {
+        SmqaLaneBatch o = make_batch(B, std::vector<int>(rw.size(), 4990), rw);
+        for (size_t l = 1; l < rw.size(); ++l) std::copy_n(B.h_tab.begin(), 19, B.h_tab.begin() + l * CTX_PAGES);
+        B.run(o, o.num_lanes, true, false); const auto r7 = B.scores(o);
+        B.run(o, o.num_lanes, true, true);
+        check(B.scores(o) == r7, "shared prefixes: lanes of 7 rows", static_cast<double>(o.total_rows));
+    }
     // Flat caches have no page table
     SmqaLaneBatch f = make_batch(B, {5000, 3000}, {2, 1});
     f.page_table[0] = f.page_table[1] = nullptr;
@@ -183,8 +207,10 @@ static void test_shared(Bench& B) {
 // Both halves of an interleaved cache, scored through local page tables that sit behind the global ones.
 static void test_split(Bench& B) {
     int wrong = 0; long n = 0;
-    for (const std::vector<int>& st : {std::vector<int>{2047, 2048, 2303, 2304}, {2559, 2560, 2561, 9000}, {2815, 3071, 3072, 100}}) {
-        const std::vector<int> rw = {2, 4, 3, 1};
+    const std::vector<std::pair<std::vector<int>, std::vector<int>>> cases = {
+        {{2047, 2048, 2303, 2304}, {2, 4, 3, 1}}, {{2559, 2560, 2561, 9000}, {2, 4, 3, 1}}, {{2815, 3071, 3072, 100}, {2, 4, 3, 1}},
+        {{2043, 2557, 8999, 3066}, {7, 7, 7, 1}}};
+    for (const auto& [st, rw] : cases) {
         SmqaLaneBatch b = make_batch(B, st, rw);
         B.run(b, 4, true, false);
         const auto full = B.scores(b);
@@ -213,6 +239,7 @@ int main() {
     warmup_sparse_mqa_kernels();
     Bench B;
     test_against_scalar(B);
+    test_row_limit(B);
     test_shared(B);
     test_split(B);
     std::printf("dsa_wide8: %d checks, %d failed\n", checks, fails);

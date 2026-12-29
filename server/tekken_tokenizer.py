@@ -30,6 +30,9 @@ except ImportError:
 PIXTRAL_MEAN = (0.48145466, 0.4578275, 0.40821073)
 PIXTRAL_STD = (0.26862954, 0.26130258, 0.27577711)
 
+# The only decoders a client's image may reach: Pillow knows many more, and hands EPS to Ghostscript
+IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")
+
 
 def load_pil_image(url_or_data: str) -> Image.Image:
     """Load an image from a data URI, HTTP(S) URL, or (opt-in) local path.
@@ -46,7 +49,7 @@ def load_pil_image(url_or_data: str) -> Image.Image:
         raw = base64.b64decode(b64)
         if len(raw) > max_bytes:
             raise ValueError(f"decoded image exceeds limit ({max_bytes} bytes)")
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        return Image.open(io.BytesIO(raw), formats=IMAGE_FORMATS).convert("RGB")
     if url_or_data.startswith(("http://", "https://")):
         if os.environ.get("NC_ALLOW_REMOTE_IMAGES", "1") == "0":
             raise ValueError("remote image URLs disabled (NC_ALLOW_REMOTE_IMAGES=0)")
@@ -55,12 +58,12 @@ def load_pil_image(url_or_data: str) -> Image.Image:
             raw = resp.read(max_bytes + 1)
         if len(raw) > max_bytes:
             raise ValueError(f"remote image exceeds limit ({max_bytes} bytes)")
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        return Image.open(io.BytesIO(raw), formats=IMAGE_FORMATS).convert("RGB")
     if os.environ.get("NC_ALLOW_LOCAL_IMAGES", "0") != "1":
         raise ValueError(
             "local image paths are disabled by default (use data URI/URL or set NC_ALLOW_LOCAL_IMAGES=1)"
         )
-    return Image.open(url_or_data).convert("RGB")
+    return Image.open(url_or_data, formats=IMAGE_FORMATS).convert("RGB")
 
 
 def preprocess_pixtral_fallback(

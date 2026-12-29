@@ -1,5 +1,7 @@
 """Exercise the HTTP handler in memory, without a model, GPU or listening socket."""
 
+import base64
+import contextlib
 import io
 import json
 import os
@@ -9,9 +11,11 @@ from http.client import HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from PIL import EpsImagePlugin, Image
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 from http_server import _parse_args, make_handler
-from tekken_tokenizer import TekkenTokenizer
+from tekken_tokenizer import TekkenTokenizer, load_pil_image
 
 
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
@@ -420,6 +424,51 @@ class ChatOptionsTest(unittest.TestCase):
         self.assertEqual((st, d["choices"][0]["finish_reason"]), (200, "length"))
         st, d = call_cmp(("a", EOS), max_tokens=2)
         self.assertEqual((st, d["choices"][0]["finish_reason"]), (200, "stop"))
+
+
+def data_url(fmt):
+    out = io.BytesIO()
+    Image.new("RGB", (8, 8), (200, 30, 30)).save(out, fmt)
+    return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+EPS = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 8 8\nshowpage\n%%EOF\n"
+EPS_URL = "data:image/png;base64," + base64.b64encode(EPS).decode()
+
+
+class ImageFormatTest(unittest.TestCase):
+    def test_png_jpeg_webp_and_gif_are_opened(self):
+        for fmt in ("PNG", "JPEG", "WEBP", "GIF"):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(load_pil_image(data_url(fmt)).size, (8, 8))
+
+    def test_another_format_is_a_400_and_never_reaches_ghostscript(self):
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            for url in (EPS_URL, data_url("BMP")):
+                with self.subTest(path=path, url=url[:40]), \
+                        patch.object(EpsImagePlugin, "Ghostscript") as ghostscript:
+                    engine, tokenizer = Mock(), Mock()
+                    tokenizer.forced_tool.return_value = None
+                    tokenizer.encode_chat.side_effect = lambda *args, **kwargs: load_pil_image(url)
+                    body = json.dumps({"model": "test", "max_tokens": 4,
+                                       "messages": [{"role": "user", "content": "Hello"}]}).encode()
+                    sock = Mock()
+                    sock.makefile.return_value = io.BytesIO(
+                        b"POST %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: %d\r\n\r\n"
+                        % (path.encode(), len(body)) + body)
+                    reply = io.BytesIO()
+                    sock.sendall.side_effect = reply.write
+                    handler = make_handler(engine, tokenizer, "test")
+                    with patch.dict(os.environ, {"API_KEY": "", "NC_API_KEY": ""}), \
+                            patch.object(handler, "log_message"), contextlib.redirect_stderr(io.StringIO()):
+                        handler(sock, ("127.0.0.1", 1), None)
+                    sock.makefile.return_value = io.BytesIO(reply.getvalue())
+                    with HTTPResponse(sock) as response:
+                        response.begin()
+                        self.assertEqual(response.status, 400)
+                        self.assertEqual(json.loads(response.read())["error"]["type"], "invalid_request_error")
+                    ghostscript.assert_not_called()
+                    engine.stream_tokens.assert_not_called()
 
 
 if __name__ == "__main__":

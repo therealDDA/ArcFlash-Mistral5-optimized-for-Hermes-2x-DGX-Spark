@@ -20,12 +20,15 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterator
 
+from PIL import UnidentifiedImageError
+
 # Prevent CPU thread oversubscription across multiprocess HTTP/tokenizer workers
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from tekken_tokenizer import TekkenTokenizer, new_call_id, split_reasoning_and_tools, split_think_prefix
+from tekken_tokenizer import (IMAGE_FORMATS, TekkenTokenizer, new_call_id, split_reasoning_and_tools,
+                              split_think_prefix)
 
 NO_TOKENIZER = 78       # [AF:TOKENIZER_CHECK] exit code of a worker that refuses to start (EX_CONFIG) [/AF]
 
@@ -652,6 +655,9 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+_BAD_IMAGE = f"unreadable image: supported formats are {', '.join(IMAGE_FORMATS)}"
+
+
 class EngineError(RuntimeError):
     """The engine refused a request with an error event, such as an image it could not read (src/main.cpp)."""
 
@@ -732,9 +738,9 @@ def _seed(body: dict[str, Any]) -> int:
     return (secrets.randbits(32) if v is None else int(v)) & 0xFFFFFFFF
 
 
-def _sse_error(message: str) -> bytes:
+def _sse_error(message: str, kind: str = "server_error") -> bytes:
     """An OpenAI-style error event and the stream's end, for a stream that cannot finish."""
-    err = {"error": {"message": message, "type": "server_error"}}
+    err = {"error": {"message": message, "type": kind}}
     return f"data: {json.dumps(err)}\n\ndata: [DONE]\n\n".encode("utf-8")
 
 
@@ -797,8 +803,26 @@ def make_handler(
             hdr = self.headers.get("Authorization", "")
             if hdr.startswith("Bearer ") and hmac.compare_digest(hdr[7:], expected):
                 return True
+            self._discard_body()
             self._send_json(401, {"error": "unauthorized"})
             return False
+
+        def _discard_body(self) -> None:
+            """Read and drop the body of a refused request. Left on a keep-alive connection, it is parsed as the next
+            request line, and http.server writes that line (the prompt) to the log."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            max_body = int(os.environ.get("NC_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
+            if "Transfer-Encoding" in self.headers or not 0 <= length <= max_body:
+                self.close_connection = True  # not worth reading, or of unknown length
+                return
+            while length > 0:
+                chunk = self.rfile.read(min(length, 65536))
+                if not chunk:
+                    break
+                length -= len(chunk)
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
@@ -855,10 +879,15 @@ def make_handler(
                     },
                 )
             else:
+                self._discard_body()  # [AF:REFUSED_BODY] [/AF]
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            # [AF:REFUSED_BODY] a body that stays unread would be the next request on this connection, so the connection closes
+            if "Transfer-Encoding" in self.headers or "Content-Length" not in self.headers:
+                self.close_connection = True
+            # [/AF]
             if path.startswith("/v1/") and not self._check_auth():
                 return
             if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
@@ -872,12 +901,15 @@ def make_handler(
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
+                self.close_connection = True  # [AF:REFUSED_BODY] [/AF]
                 self._send_json(400, {"error": "invalid Content-Length"})
                 return
             if length < 0:
+                self.close_connection = True  # [AF:REFUSED_BODY] [/AF]
                 self._send_json(400, {"error": "negative Content-Length"})
                 return
             if length > max_body:
+                self.close_connection = True  # [AF:REFUSED_BODY] [/AF]
                 self._send_json(413, {"error": f"request body too large (max {max_body} bytes)"})
                 return
             try:
@@ -1440,12 +1472,15 @@ def make_handler(
                         },
                     },
                 )
+            except UnidentifiedImageError:  # raised while the prompt is built, before any reply
+                self._send_json(400, {"error": {"message": _BAD_IMAGE, "type": "invalid_request_error",
+                                                "param": "messages", "code": "invalid_value"}})
             except EngineError as exc:
                 if not sse_open:
                     self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})  # [AF:HTTP_ERRORS] [/AF]
                 else:
                     try:
-                        self.wfile.write(_sse_error(str(exc)))
+                        self.wfile.write(_sse_error(str(exc), exc.kind()[1]))  # [AF:HTTP_ERRORS] [/AF]
                         self.wfile.flush()
                     except OSError:
                         pass
@@ -1975,12 +2010,15 @@ def make_handler(
                         "usage": usage,
                     },
                 )
+            except UnidentifiedImageError:  # raised while the prompt is built, before any reply
+                self._send_anthropic_error(400, "invalid_request_error", _BAD_IMAGE)
             except EngineError as exc:
                 if not sse_open:
                     self._send_anthropic_error(exc.kind()[0], exc.kind()[2], str(exc))  # [AF:HTTP_ERRORS] [/AF]
                 else:
                     try:
-                        self.wfile.write(f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'api_error', 'message': str(exc)}})}\n\n".encode("utf-8"))
+                        # [AF:HTTP_ERRORS] [/AF]
+                        self.wfile.write(f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': exc.kind()[2], 'message': str(exc)}})}\n\n".encode("utf-8"))
                         self.wfile.flush()
                     except OSError:
                         pass
@@ -2060,20 +2098,22 @@ def make_handler(
                 stats: dict[str, Any] = {}
                 last_token: int | None = None
                 for ev in client.stream_tokens(req):
+                    if "error" in ev:  # [AF:HTTP_ERRORS] [/AF]
+                        raise EngineError(str(ev["error"]))
                     if "token" in ev:
                         last_token = int(ev["token"])
                         if last_token != tokenizer.eos_id:
                             gen_ids.append(last_token)
                     elif ev.get("done"):
                         stats = ev
+                if not stats:  # [AF:HTTP_ERRORS] the tokens so far are no answer [/AF]
+                    raise EngineError("the engine closed the request before it finished")
                 text = tokenizer.decode_ids(gen_ids, skip_special=True)
                 p_toks = stats.get("prompt_tokens", len(prompt_ids))
                 g_toks = stats.get("generated_tokens", len(gen_ids))
-                reason = (
-                    "length"
-                    if g_toks >= max_toks and last_token != 2 and last_token not in req["stop_ids"]
-                    else "stop"
-                )
+                # [AF:HTTP_ERRORS] the engine also ends a reply early when its KV pool is full: only a stop token says stop
+                reason = "stop" if last_token == 2 or last_token in req["stop_ids"] else "length"
+                # [/AF]
                 self._send_json(
                     200,
                     {
@@ -2089,6 +2129,8 @@ def make_handler(
                         },
                     },
                 )
+            except EngineError as exc:  # [AF:HTTP_ERRORS] [/AF]
+                self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
 
