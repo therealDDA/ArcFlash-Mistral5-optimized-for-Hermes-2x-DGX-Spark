@@ -102,6 +102,10 @@ AF_KNOB(AF_MOE_CHASE_RING, RUNTIME, SAME_BITS, 8, 8, 1, 64, "ring slots of AF_MO
 AF_KNOB(AF_LMHEAD_M32, GRAPH, SAME_BITS, 0, 0, 0, 1, "read the lm_head weights once for 17 to 32 rows instead of once per 16 rows")
 // --- Optional display memory for the paged KV pool ---
 AF_KNOB(AF_KV_ATTIC, BOOT, SAME_BITS, 0, 0, 0, 1, "require an authenticated 2044 MiB spark-attic KV loan on each TP2 rank, with no RAM fallback")
+// --- KV initialization ---
+AF_KNOB(AF_KV_INIT_SYNC, BOOT, SAME_BITS, 0, 0, 0, 1, "wait once for paged KV tables and any split workspace to finish zeroing before nonblocking streams use them")
+// --- Split KV writes ---
+AF_KNOB(AF_KV_OWNER_WRITES, GRAPH, SAME_BITS, 0, 0, 0, 1, "with AF_KV_SPLIT=2 and query parallel decode: skip K/V and index stores for positions owned by the other rank")
 // --- kv ---
 AF_KNOB(AF_KV_SPLIT, BOOT, DECODE_NUM, 0, 0, 0, 2, "2 = each of two ranks stores only its own half of the K/V rows and of the DSA index (twice the pooled tokens), 0 = replicated, 1 is refused")
 AF_KNOB(AF_KV_BULK_PREFIX, BOOT, SAME_BITS, 0, 0, 0, 1, "With AF_KV_SPLIT=2 and query parallel decode, omit unused ordinal list tails from the first message when the rail count stays fixed")

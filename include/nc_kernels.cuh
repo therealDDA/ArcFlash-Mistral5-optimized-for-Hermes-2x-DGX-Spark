@@ -947,11 +947,14 @@ void launch_sparse_mqa_fp8_attn_lanes(
 // Round 4 Parallel Track P-B: Device-resident SmqaLaneBatch overloads for CUDA Graph capture!
 void warmup_sparse_mqa_kernels();
 
+// [AF:AF_KV_OWNER_WRITES] kv_rank is set only by the split query-parallel
+// path. With -1 the replicated and history-gather callers write every row.
+// [/AF]
 void launch_dsa_indexer_cache_k_only_lanes_dev(
     const __nv_bfloat16* k_normed,
     const SmqaLaneBatch* d_batch,
     int num_lanes, int max_rows, int cache_layer_idx,
-    cudaStream_t stream);
+    cudaStream_t stream, int kv_rank = -1); // [AF:AF_KV_OWNER_WRITES] [/AF]
 
 void launch_dsa_indexer_prep_and_cache_lanes_dev(
     const __nv_bfloat16* q_raw,
@@ -963,7 +966,7 @@ void launch_dsa_indexer_prep_and_cache_lanes_dev(
     const SmqaLaneBatch* d_batch,
     int num_lanes, int max_rows, int cache_layer_idx,
     cudaStream_t stream,
-    int dsa_n_heads = 4);
+    int dsa_n_heads = 4, int kv_rank = -1); // [AF:AF_KV_OWNER_WRITES] [/AF]
 
 // Round 10 P1-C: CUDA-Graph-Safe Flattened-Queue Shared-Prefix DSA Plan (4.0 KiB, 0 re-captures!)
 struct DsaSharedSpan {
@@ -1006,7 +1009,7 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     int kv_col_offset,
     const SmqaLaneBatch* d_batch,
     int num_lanes, int max_rows, int cache_layer_idx,
-    cudaStream_t stream);
+    cudaStream_t stream, int kv_rank = -1); // [AF:AF_KV_OWNER_WRITES] [/AF]
 
 void launch_sparse_mqa_fp8_attn_lanes_dev(
     const __nv_bfloat16* qkv,

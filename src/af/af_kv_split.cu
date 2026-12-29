@@ -301,7 +301,14 @@ size_t NemoChonkEngine::kvs_scratch_need() const {
 }
 
 bool NemoChonkEngine::kvs_attach(void* scratch, size_t scratch_bytes) {
-    if (!kvs_.on) return true;
+    // Device cudaMemset can return before its work on the default stream is
+    // complete. Publish the page tables (also used by replicated KV), union
+    // tables and QP workspace before any nonblocking stream can use them.
+    auto ready = [&] {
+        if (paged_kv_enabled_ && af(AF_KV_INIT_SYNC)) NC_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        return true;
+    };
+    if (!kvs_.on) return ready();
     KvsDevice& d = kvs_.dev;
     d.rank          = tp_.rank();
     d.layers        = kv_pool_.num_layers;
@@ -362,7 +369,7 @@ bool NemoChonkEngine::kvs_attach(void* scratch, size_t scratch_bytes) {
                 pages * (KV_PAGE_BYTES + INDEXER_PAGE_BYTES) / (1024.0 * 1024.0), kvs_.cfg.union_tokens, one_table ? 1 : 2, kvs_.cfg.check);
     std::fflush(stdout);
     if (kvs_.cfg.decode) kvs_qp_attach();
-    return true;
+    return ready();
 }
 
 void NemoChonkEngine::kvs_release() {

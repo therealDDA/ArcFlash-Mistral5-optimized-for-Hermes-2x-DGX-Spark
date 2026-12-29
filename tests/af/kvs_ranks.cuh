@@ -180,7 +180,7 @@ struct Rank {
             ok = e->kvs_attach(reinterpret_cast<uint8_t*>(e->scratch_.moe_o_grouped) + KVS_MOE_SKIP_BYTES, need);
         }
         d_bad = dev<unsigned int>(2); d_rows = dev<__nv_bfloat16>((size_t)4096 * 640); d_tags = dev<uint32_t>(4096);
-        CK(cudaMemset(d_bad, 0, 8));
+        CK(cudaMemsetAsync(d_bad, 0, 8, s()));  // keep the test counter on its consumer stream
         return ok;
     }
     void stop() {

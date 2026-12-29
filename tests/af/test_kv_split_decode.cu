@@ -260,6 +260,25 @@ static void graph_rank(int rank, RdmaMesh& m, const Wires& w) {
         {{"graph 1 lane long", {{0, 0, 4, 8190}}}, {"replay, crosses 2048", {{5, 0, 4, 2046}}}, {"replay, fewer rows, ties", {{1, 0, 2, 5119}}, 2, 0}},
         {{"graph 3 lanes long", {{7, 0, 4, 4606}, {6, 0, 4, 508}, {3, 0, 4, 5000}}}, {"replay, 2 lanes", {{2, 0, 4, 2700}, {0, 0, 3, 8958}}, 5, 1}},
         {{"graph 2 lanes short", {{4, 0, 1, 298}, {6, 0, 1, 512}}}, {"replay short", {{0, 0, 1, 2047}, {5, 0, 1, 0}}}}};
+    const bool owned = af(AF_KV_OWNER_WRITES);
+    if (owned) {
+        // Three lanes share a dump offset. Cross the page in opposite
+        // directions on replay, in both the K-only and Q+K index kernels.
+        shapes.push_back({{"aligned short", {{0,0,3,255}, {1,0,3,767}, {2,0,3,1279}}},
+                          {"flip owners short", {{0,0,3,511}, {1,0,3,1023}, {2,0,3,1535}}}});
+        shapes.push_back({{"aligned long", {{0,0,3,2303}, {1,0,3,2815}, {2,0,3,3327}}},
+                          {"flip owners long", {{0,0,3,2559}, {1,0,3,3071}, {2,0,3,3583}}}});
+    }
+    size_t changed = 0;
+    auto dump = [&](bool poison) {
+        const auto& d = t.b.e->kvs_.dev;
+        auto page = [&](uint8_t* base, size_t bytes) {
+            uint8_t* p = base + d.capacity * bytes;
+            if (poison) { CK(cudaMemsetAsync(p, 0xFF, bytes, s)); }
+            else for (uint8_t x : Bench::host<uint8_t>(p, bytes)) changed += x != 0xFF;
+        };
+        for (int l : {0, last}) { page(d.kv_layer(l), KV_PAGE_BYTES); page(d.idx_layer(l), INDEXER_PAGE_BYTES); }
+    };
     for (auto& sh : shapes) {
         cudaGraph_t g; cudaGraphExec_t x; bool first = true; int T0 = 0; bool lng0 = false;
         for (auto& c : sh) {
@@ -269,10 +288,14 @@ static void graph_rank(int rank, RdmaMesh& m, const Wires& w) {
             } else if (T != T0 || Bench::is_long(c) != lng0) { std::fprintf(g_out, "  the replay has another shape\n"); failed(); }
             t.inputs(c, T);
             for (int l : {0, last}) { t.layer = l; t.run_a(c); }              // scratch keeps the results of the last layer
-            t.sync(); rdma_graph_launch(m.dev(), "decode graph", x, s); t.verify(c); first = false;
+            t.sync();
+            if (owned) dump(true);
+            rdma_graph_launch(m.dev(), "decode graph", x, s); t.verify(c); first = false;
+            if (owned) dump(false);
         }
         CK(cudaGraphExecDestroy(x)); CK(cudaGraphDestroy(g));
     }
+    if (owned) check(rank, "all bytes of both K/V and index dump pages stayed poisoned", changed);
     t.report(); t.stop();
 }
 

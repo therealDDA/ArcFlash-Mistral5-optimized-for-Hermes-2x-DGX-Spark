@@ -1176,6 +1176,7 @@ bool NemoChonkEngine::kvs_qp_layer(
     const cudaStream_t st = main_stream_;
     const int R = total_rows, lng = long_ctx ? 1 : 0;
     const int mode32 = static_cast<int>(af(AF_KVS_DECODE_32H));
+    const int kv_rank = af(AF_KV_OWNER_WRITES) ? d.rank : -1;
     if (kvs_.cfg.check) {   // whatever reads the dump page gets NaN
         NC_CUDA_CHECK(cudaMemsetAsync(d.kv_layer(layer) + static_cast<size_t>(d.capacity) * KV_PAGE_BYTES, 0xFF, KV_PAGE_BYTES, st));
         NC_CUDA_CHECK(cudaMemsetAsync(d.idx_layer(layer) + static_cast<size_t>(d.capacity) * INDEXER_PAGE_BYTES, 0xFF, INDEXER_PAGE_BYTES, st));
@@ -1184,7 +1185,7 @@ bool NemoChonkEngine::kvs_qp_layer(
     if (long_ctx) {
         launch_dsa_indexer_prep_and_cache_lanes_dev(
             scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, cfg.dsa_kw_dim(),
-            scratch_.idx_q_fp8, scratch_.idx_weights, d_batch, num_lanes, max_rows, layer, st, cfg.dsa_n_heads);
+            scratch_.idx_q_fp8, scratch_.idx_weights, d_batch, num_lanes, max_rows, layer, st, cfg.dsa_n_heads, kv_rank);
         if (af(AF_DSA_WIDE8) && max_rows <= AF_DSA_WIDE8_MAX_ROWS) {
             AfDsaKeys keys;
             keys.split_rank  = d.rank;
@@ -1214,9 +1215,9 @@ bool NemoChonkEngine::kvs_qp_layer(
             af_kvs_post_queries_kernel<true><<<R, 256, 0, st>>>(ch, scratch_.smqa_qkv, q.rows, scratch_.idx_scores, scratch_.idx_topk, q.own_ord, R, lng, tag);
         else
             af_kvs_post_queries_kernel<false><<<R, 256, 0, st>>>(ch, scratch_.smqa_qkv, q.rows, scratch_.idx_scores, scratch_.idx_topk, q.own_ord, R, lng, tag);
-        if (!long_ctx) launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, d_batch, num_lanes, max_rows, layer, st);
+        if (!long_ctx) launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, d_batch, num_lanes, max_rows, layer, st, kv_rank);
         launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
-            scratch_.smqa_qkv, (KVS_HEADS + 2) * KVS_HEAD_DIM, KVS_HEADS * KVS_HEAD_DIM, d_batch, num_lanes, max_rows, layer, st);
+            scratch_.smqa_qkv, (KVS_HEADS + 2) * KVS_HEAD_DIM, KVS_HEADS * KVS_HEAD_DIM, d_batch, num_lanes, max_rows, layer, st, kv_rank);
         if (bulk) {
             af_kvs_select_kernel<true><<<R, 256, 0, st>>>(ch, q.rows, q.own_ord, scratch_.idx_topk, q.sel, q.n_sel, q.q_peer, R, lng, tag, d.h_err);
         } else if (pl_sel.ctas > 0) {

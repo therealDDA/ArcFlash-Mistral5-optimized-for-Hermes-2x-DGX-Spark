@@ -1541,6 +1541,7 @@ __global__ void dsa_indexer_cache_k_only_lanes_kernel(
     }
 }
 
+template <int KV_RANK = -1> // [AF:AF_KV_OWNER_WRITES] [/AF]
 __global__ void dsa_indexer_cache_k_only_lanes_dev_kernel(
     const __nv_bfloat16* __restrict__ k_normed,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -1550,6 +1551,9 @@ __global__ void dsa_indexer_cache_k_only_lanes_dev_kernel(
     int t = blockIdx.x;
     int l = blockIdx.y;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    // [AF:AF_KV_OWNER_WRITES] Peer positions would alias a single write-only page across lanes.
+    if (KV_RANK >= 0 && kvs_owner(batch.start_pos[l] + t) != KV_RANK) return;
+    // [/AF]
     int g_row = batch.row0[l] + t;
     int lane = threadIdx.x & 31;
     constexpr float AMAX_FLOOR = 1e-10f;
@@ -1990,6 +1994,7 @@ __global__ void sparse_mqa_fp8_attn_lanes_kernel(
 // ============================================================================
 // Round 4 Parallel Track P-B: Device-Resident SmqaLaneBatch Kernels (CUDA Graph Safe!)
 // ============================================================================
+template <int KV_RANK = -1> // [AF:AF_KV_OWNER_WRITES] [/AF]
 __global__ void sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel(
     const __nv_bfloat16* __restrict__ kv_buf,
     int row_stride, int kv_col_offset,
@@ -2000,6 +2005,9 @@ __global__ void sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel(
     int t = blockIdx.x;
     int l = blockIdx.y;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    // [AF:AF_KV_OWNER_WRITES] Peer positions would alias a single write-only page across lanes.
+    if (KV_RANK >= 0 && kvs_owner(batch.start_pos[l] + t) != KV_RANK) return;
+    // [/AF]
     int g_row = batch.row0[l] + t;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -2028,7 +2036,7 @@ __global__ void sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel(
     if (lane == 0) reinterpret_cast<float*>(row + 512)[warp] = sc;
 }
 
-template <int DSA_H>
+template <int DSA_H, int KV_RANK = -1> // [AF:AF_KV_OWNER_WRITES] [/AF]
 __global__ void dsa_indexer_prep_and_cache_lanes_dev_kernel(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ k_normed,
@@ -2071,6 +2079,9 @@ __global__ void dsa_indexer_prep_and_cache_lanes_dev_kernel(
             weights_out[g_row * DSA_H + h] = w * q_sc * WEIGHTS_SCALE;
         }
     } else if (warp == DSA_H) {
+        // [AF:AF_KV_OWNER_WRITES] Every rank still needs the Q warps, even for a remote position.
+        if (KV_RANK >= 0 && kvs_owner(batch.start_pos[l] + t) != KV_RANK) return;
+        // [/AF]
         const __nv_bfloat16* k_src = k_normed + static_cast<int64_t>(g_row) * 128;
         float v0 = __bfloat162float(k_src[lane]);
         float v1 = __bfloat162float(k_src[lane + 32]);
@@ -7265,10 +7276,14 @@ void launch_dsa_indexer_cache_k_only_lanes_dev(
     const __nv_bfloat16* k_normed,
     const SmqaLaneBatch* d_batch,
     int num_lanes, int max_rows, int cache_layer_idx,
-    cudaStream_t stream)
+    cudaStream_t stream, int kv_rank) // [AF:AF_KV_OWNER_WRITES] [/AF]
 {
     if (num_lanes <= 0 || max_rows <= 0) return;
     dim3 g(max_rows, num_lanes);
+    // [AF:AF_KV_OWNER_WRITES]
+    if (kv_rank == 0) return dsa_indexer_cache_k_only_lanes_dev_kernel<0><<<g, 32, 0, stream>>>(k_normed, d_batch, cache_layer_idx);
+    if (kv_rank == 1) return dsa_indexer_cache_k_only_lanes_dev_kernel<1><<<g, 32, 0, stream>>>(k_normed, d_batch, cache_layer_idx);
+    // [/AF]
     dsa_indexer_cache_k_only_lanes_dev_kernel<<<g, 32, 0, stream>>>(k_normed, d_batch, cache_layer_idx);
 }
 
@@ -7282,11 +7297,17 @@ void launch_dsa_indexer_prep_and_cache_lanes_dev(
     const SmqaLaneBatch* d_batch,
     int num_lanes, int max_rows, int cache_layer_idx,
     cudaStream_t stream,
-    int dsa_n_heads)
+    int dsa_n_heads, int kv_rank) // [AF:AF_KV_OWNER_WRITES] [/AF]
 {
     if (num_lanes <= 0 || max_rows <= 0) return;
     dim3 g(max_rows, num_lanes);
     if (dsa_n_heads == 8) {
+        // [AF:AF_KV_OWNER_WRITES]
+        if (kv_rank == 0) return dsa_indexer_prep_and_cache_lanes_dev_kernel<8, 0><<<g, 288, 0, stream>>>(
+            q_raw, k_normed, weights_raw, weights_stride, q_fp8_out, weights_out, d_batch, cache_layer_idx);
+        if (kv_rank == 1) return dsa_indexer_prep_and_cache_lanes_dev_kernel<8, 1><<<g, 288, 0, stream>>>(
+            q_raw, k_normed, weights_raw, weights_stride, q_fp8_out, weights_out, d_batch, cache_layer_idx);
+        // [/AF]
         dsa_indexer_prep_and_cache_lanes_dev_kernel<8><<<g, 288, 0, stream>>>(
             q_raw, k_normed, weights_raw, weights_stride, q_fp8_out, weights_out, d_batch, cache_layer_idx);
     } else {
@@ -7415,10 +7436,16 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     int kv_col_offset,
     const SmqaLaneBatch* d_batch,
     int num_lanes, int max_rows, int cache_layer_idx,
-    cudaStream_t stream)
+    cudaStream_t stream, int kv_rank) // [AF:AF_KV_OWNER_WRITES] [/AF]
 {
     if (num_lanes <= 0 || max_rows <= 0) return;
     dim3 g(max_rows, num_lanes);
+    // [AF:AF_KV_OWNER_WRITES]
+    if (kv_rank == 0) return sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel<0><<<g, 128, 0, stream>>>(
+        kv_buf, row_stride, kv_col_offset, d_batch, cache_layer_idx);
+    if (kv_rank == 1) return sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel<1><<<g, 128, 0, stream>>>(
+        kv_buf, row_stride, kv_col_offset, d_batch, cache_layer_idx);
+    // [/AF]
     sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel<<<g, 128, 0, stream>>>(
         kv_buf, row_stride, kv_col_offset, d_batch, cache_layer_idx);
 }
