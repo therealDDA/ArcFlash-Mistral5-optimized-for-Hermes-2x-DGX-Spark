@@ -1,7 +1,7 @@
 // AF_KV_SPLIT_DECODE=1 on two emulated ranks: decode rows over a split history without copying it, against a replicated engine and
 // against a double precision reference on the host.
 //
-//   tools/gpuemu/run.sh -t tests/af/test_kv_split_decode.cu [-- layer graph life strict eager far differ bulk rail]
+//   tools/gpuemu/run.sh -t tests/af/test_kv_split_decode.cu [-- layer graph life strict eager far differ bulk rail context limit]
 //
 //   layer   the device path of the graph emitters for 1 to 8 lanes and 1 to 32 rows, called outside a graph
 //   graph   the same inside a captured CUDA graph that is replayed with other lengths, with an exchange open on another stream
@@ -9,6 +9,8 @@
 //   strict  AF_STRICT_SUMS=1: the same step again gives the same bytes, in random block and thread order
 //   eager   run_sparse_mqa_layer_lanes, and its way back to the history gather above 32 rows
 //   far     positions up to EMU_KVQ_FAR (default 300000)
+//   context fixed vs compact at 1,048,576 positions with three short queries on a second lane, using AF_STRICT_SUMS
+//   limit   the same at 4,194,304, a logical indexing test with repeated pages
 //   differ  the ranks decode different rows: both must notice
 //   bulk    startup agreement, then fixed and compact replays of identical rows
 //   rail    reject a two-rail cutoff mismatch before the mesh self-tests
@@ -486,17 +488,74 @@ static void eager_rank(int rank, RdmaMesh& m, const Wires& w) {
     t.stop();
 }
 
-// Long sequences in little memory: page p of the sequence is page p % 64 of a short one. Both engines see the same keys, each 64 tokens
-// x n apart, so there are many equal scores as well.
-static void far_rank(int rank, RdmaMesh& m, const Wires& w, int tokens) {
-    Bench t; t.label = "far"; SetUp su = set_up(tokens + 512); su.pages = 192; su.gather_tokens = 1024; if (!t.start(rank, m, w, su)) return;
+// Repeat a 16,384-token prefix (64 pages, 32 split bundles) in each page table.
+// Both engines see the same keys, including many ties, without a full-sized pool.
+static void far_rank(int rank, RdmaMesh& m, const Wires& w, int tokens, bool boundary = false) {
+    const int context = boundary ? tokens : tokens + 512;
+    Bench t; t.label = boundary ? "boundary" : "far";
+    SetUp su = set_up(context); su.pages = 192; su.gather_tokens = 1024;
+    if (!t.start(rank, m, w, su)) return;
+    // Compare the wire layouts with the same list order. Without strict sums,
+    // two runs of even the fixed layout can visit the selected keys in a different order.
+    if (boundary) for (Rank* k : {&t.a, &t.b}) af_strict_prepare(k->s(), t.su.cfg.moe_latent_dim);
     t.fill({{RANDOM, 16384}, {RANDOM, 16384}}, 0);
     for (Rank* k : {&t.a, &t.b}) for (int s = 0; s < 2; ++s) {
-        auto& sp = k->e->kv_pool_.slot_pages[s]; const size_t base = sp.size(), want = k == &t.a ? kvs_pages(tokens + 512) : kvs_bundles(tokens + 512);
+        auto& sp = k->e->kv_pool_.slot_pages[s]; const size_t base = sp.size(), want = k == &t.a ? kvs_pages(context) : kvs_bundles(context);
         for (size_t p = base; p < want; ++p) sp.push_back(sp[p % base]);
         k->e->kv_pool_.sync_slot_table(s, 0, k->s()); CK(cudaStreamSynchronize(k->s()));
     }
-    t.run({"far 1 row", {{0, 0, 1, tokens - 1}}}); t.run({"far 2 lanes", {{1, 0, 2, tokens - 257}, {0, 0, 1, tokens / 2}}});
+    if (boundary) {
+        // Four rows keep both layouts on two rails at the standard cutoff.
+        // Only the first row needs a list, with all 2048 ordinals.
+        Case last{"last position and three short rows", {{0, 0, 1, tokens - 1}, {1, 0, 3, 1500}}};
+        int n; SmqaLaneBatch batch;
+        t.put_b(last, n, batch); t.inputs(last, n); t.run_a(last); t.sync();
+        const auto initial = af_strict_stats();
+        const auto& ch = m.dev();
+        const auto& q = t.b.e->kvs_.qp;
+        std::vector<uint16_t> output;
+        std::vector<int32_t> selected;
+        const int saved = af(AF_KV_BULK_PREFIX);
+        const auto before = Bench::host<unsigned long long>(ch.seq, 1)[0];
+        for (int mode : {0, 1}) {
+            if (!af_set(AfKnob::AF_KV_BULK_PREFIX, mode)) std::exit(2);
+            t.emit_b(batch, n, true, {t.layer}); t.verify(last);
+            const auto seq = Bench::host<unsigned long long>(ch.seq, 1)[0];
+            const bool compact = mode && kvs_bulk_eligible(n, true, ch.num_rails, ch.dual_rail_bytes);
+            const uint32_t want = 64 + 4 * 8192 + (compact ? 1 : 4) * 8192;
+            int bad = n != 4 || seq != before + (mode + 1) * 2;
+            if (!bad) {
+                const auto* door = ch.post[(seq - 1) % RDMA_SLOTS];
+                const auto* state = ch.post[seq % RDMA_SLOTS];
+                bad += door->seq != seq - 1 || state->seq != seq ||
+                       door->nbytes != want || state->nbytes != 64 + 4 * 16512;
+                if (!rank) std::fprintf(g_out, "    boundary %d positions, compact %d, messages %u and %u bytes per rank\n",
+                                        tokens, int(compact), door->nbytes, state->nbytes);
+            }
+            const auto rows = Bench::host<KvsRows>(q.rows, 1);
+            for (int i = 0; i < 4; ++i) {
+                bad += rows[0].len[i] != (i == 0 ? tokens : 1500 + i);
+                if (compact) bad += rows[0].ordinal_end[i] != 128;
+            }
+            const int count = Bench::host<int32_t>(q.n_sel, 1)[0];
+            bad += count < 0 || count > 2048;
+            check(rank, "last position lengths, ordinal boundaries and wire sizes", bad);
+            auto got = Bench::host<uint16_t>(t.b.e->scratch_.smqa_attn_out, size_t(n) * 4096);
+            std::vector<int32_t> keys;
+            if (count > 0 && count <= 2048) keys = Bench::host<int32_t>(q.sel, count);
+            if (!mode) { output = got; selected = keys; }
+            else {
+                check(rank, "identical boundary BF16 output", output != got);
+                check(rank, "identical ordered selections", selected != keys);
+            }
+            meet();
+        }
+        const auto final = af_strict_stats();
+        check(rank, "both boundary lists validated and ordered", final.wrong || final.lists - initial.lists != 2);
+        if (!af_set(AfKnob::AF_KV_BULK_PREFIX, saved)) std::exit(2);
+    } else {
+        t.run({"far 1 row", {{0, 0, 1, tokens - 1}}}); t.run({"far 2 lanes", {{1, 0, 2, tokens - 257}, {0, 0, 1, tokens / 2}}});
+    }
     t.report(); t.stop();
 }
 
@@ -521,10 +580,12 @@ int main(int argc, char** argv) {
     if (af_load_env()) std::exit(1);
     const char* requested_bulk = af(AF_KV_BULK_PREFIX) ? "1" : "0";
     for (auto& s : sel) {
+        const int boundary = s == "context" ? 1048576 : s == "limit" ? 4194304 : 0;
         // The rail and bulk subtests force the option on in the parent process.
         setenv("AF_KV_BULK_PREFIX", requested_bulk, 1);
         std::fprintf(g_out, "%s\n", s.c_str()); std::fflush(g_out);
-        setenv("NC_KV_POOL_PAGES", s == "far" ? std::to_string(2 * ((far + 512) / 512 + 1)).c_str() : "192", 1);
+        const int pages = boundary ? kvs_pages(boundary) : s == "far" ? 2 * ((far + 512) / 512 + 1) : 192;
+        setenv("NC_KV_POOL_PAGES", std::to_string(pages).c_str(), 1);
         auto go = [&](std::initializer_list<std::pair<const char*, const char*>> kv, const std::function<void(int, RdmaMesh&, const Wires&)>& fn) { knobs({{"AF_KV_SPLIT_DECODE", "1"}}); for (auto& p : kv) setenv(p.first, p.second, 1); if (af_load_env()) std::exit(1); two_ranks(fn); };
         if (s == "layer") {
             if (parts & 1) go({{"AF_KV_SPLIT_CHECK", "1"}}, [&](int r, RdmaMesh& m, const Wires& w) { layer_rank(r, m, w, "one lane", 1, true); });
@@ -543,6 +604,7 @@ int main(int argc, char** argv) {
         }
         else if (s == "eager")    go({{"AF_KV_SPLIT_CHECK", "1"}}, eager_rank);
         else if (s == "far")      go({}, [&](int r, RdmaMesh& m, const Wires& w) { far_rank(r, m, w, far); });
+        else if (boundary)        go({{"AF_STRICT_SUMS", "1"}, {"AF_KV_BULK_PREFIX", "1"}}, [&](int r, RdmaMesh& m, const Wires& w) { far_rank(r, m, w, boundary, true); });
         else if (s == "differ")   go({}, differ_rank);
         else { std::fprintf(g_out, "unknown test\n"); return 2; }
     }
