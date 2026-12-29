@@ -5,6 +5,7 @@
 #include "af_sha256.h"
 #include "af_stream_prio.h" // [AF:AF_RDMA_PRIO] [/AF]
 #include "af_trunk.h" // [AF]
+#include "af_win3.cuh" // [AF:AF_WIN3_PIPE] [/AF]
 #include "af_img_window.h" // [AF]
 #include "nc_kernels.cuh"
 #include "af_peer.h"
@@ -4970,6 +4971,12 @@ void NemoChonkEngine::forward_trunk_range(
             const LinearWeight& W_aux, __nv_bfloat16* Y_aux,
             __nv_bfloat16* bf16_tile, int rows, int max_tile_k, bool keep_full_out1, cudaStream_t st)
         {
+            // [AF:AF_WIN3_PIPE]
+            if (af(AF_WIN3_PIPE) != 0 &&
+                af_win3_pipe(AfWin3{wbuf, u1, w1_l, r1_ret_l, u2, ext_u2, w2_l, r2_ret_l, cfg.wide_max_forget, rd1_l, n1_w, rd2_l, n2_w, o2, &W_main, optc_w, Y_main,
+                                    &W_aux, Y_aux, bf16_tile, keep_full_out1, static_cast<int>(cfg.num_residual_streams), cfg.norm_eps},
+                             rows, max_tile_k, lt_handle_, st)) return;
+            // [/AF]
             const int c_m = static_cast<int>(W_main.fitq_code);
             uint32_t* pf_aq = nullptr;
             float* pf_asc = nullptr;

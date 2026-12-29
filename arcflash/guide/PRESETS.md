@@ -27,7 +27,7 @@ An unknown `AF_` name stops the start, with a suggestion, because a typing error
 | `AF_KV_SPLIT` | 0 | 0 | 2 | 2 | 2 | 2 |
 | `AF_SLOTS` | 4 | 8 | 8 | 8 | 8 | 8 |
 | `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 16 |
-| `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 5 |
+| `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 4 |
 | `AF_VISION_RESIDENCY` | resident | resident | resident | resident | resident | stream |
 | Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB |
 | ArcFlash fixes | off, except `AF_MULTI_K4_ROWFIX` | on | on | on | on | on |

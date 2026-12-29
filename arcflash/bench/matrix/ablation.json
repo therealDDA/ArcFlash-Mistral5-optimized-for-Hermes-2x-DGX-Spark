@@ -10,7 +10,7 @@
   "no-m128": {"env": {"AF_MOE_M128": 0}, "touches": ["prefill/*"], "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x1"]},
   "no-train": {"env": {"AF_AR_TRAIN": 0}, "touches": ["prefill/*"], "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x1"]},
   "no-a8": {"env": {"AF_A8_SUM16": 0}, "touches": ["prefill/*"], "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x1"]},
-  "no-wy3": {"env": {"AF_GDP_WY3": 0, "AF_GDP_SCAN_V32": 0}, "touches": ["prefill/*"], "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x1"]},
+  "no-wy3": {"env": {"AF_GDP_WY3": 0, "AF_GDP_WY3_RING": 0, "AF_GDP_SCAN_V32": 0}, "touches": ["prefill/*"], "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x1"]},
   "no-index": {"env": {"AF_DSA_KHOIST": 0, "AF_DSA_LDSM": 0, "AF_DSA_PIPE": 0}, "touches": ["prefill/*"], "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x1"], "about": "the three kernels of the index together"},
   "no-smqa": {"env": {"AF_SMQA_V3": 0, "AF_SMQA_SEG": 0}, "touches": ["prefill/*"], "suites": ["prefill 32768x2 131072x1 131105x1", "decode c1x1"], "about": "segments need the new attention kernel, so both go"},
   "no-stream-vision": {"env": {"AF_VISION_RESIDENCY": "resident"}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1", "image 1540x2"], "about": "the vision layers in memory, then the optional copies have less room"},
