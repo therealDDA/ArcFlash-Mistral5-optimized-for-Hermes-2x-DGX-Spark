@@ -11,6 +11,7 @@
   "AF_CHUNK": "Size of the pieces a prompt is read in. Larger is faster, but others wait longer and it needs more memory.",
   "AF_COW_STRICT": "Correction: a stored beginning can no longer be changed by the reply that made it.",
   "AF_CYCLE_TRACE": "Test tool: records where the time of each writing step goes. Not for daily use.",
+  "AF_DECODE_FQ3P5_SHADOW": "Use smaller weight copies while generating replies on two machines. Level 1 uses available memory. Level 2 requires room for all copies. Replies can change.",
   "AF_DRAFT_CAL_ALL": "Writing: better tuned guesses of the next words, for one client as well as for many.",
   "AF_DSA_AG_PACK": "Reading past 64K: sends the exchanged positions in fewer bits.",
   "AF_DSA_AG_STREAM": "Reading past 64K: exchanges positions while the next ones are computed.",

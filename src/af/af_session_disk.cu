@@ -201,6 +201,8 @@ void NemoChonkEngine::af_disk_start() {
     common.add("ssm", static_cast<int64_t>(c.shape.ssm));
     common.add("hidden", static_cast<int64_t>(c.shape.hidden));
     common.add("mode_tag", prefill_numeric_mode_tag_);
+    // A different free-memory budget can change which decode weights were used.
+    if (af_fq3p5_pairs_) common.add("fq3p5_pairs", static_cast<int64_t>(af_fq3p5_pairs_));
     common.add("mtp", rt.mtp_steps > 0 ? 1 : 0);
     common.add("model_tag", af_str(AF_SESSION_MODEL_TAG));
     for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {

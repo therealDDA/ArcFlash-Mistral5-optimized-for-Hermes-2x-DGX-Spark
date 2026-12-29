@@ -73,6 +73,27 @@ def test_split_presets_keep_headroom():
         assert a["shadows"] == b["shadows"] and a["shadows"]["optc"] < d["ranks"][0]["shadows"]["optc"], name
 
 
+def test_decode_fq3p5():
+    T, _ = mp.load_tensors()
+    assert "fq3p5" not in mp.weights(T, 0, mp.DEFAULTS)[1]
+    for mode, total in ((1, 2502860800), (2, 3034243072)):
+        cfg = dict(mp.DEFAULTS, AF_DECODE_FQ3P5_SHADOW=mode, NC_PREFILL_BF16_SHADOW=0,
+                   NC_FITQ2_PCA_U8_SHADOW=0, NC_FITQ2_OPTC_SHADOW=0)
+        sh = mp.weights(T, 0, cfg)[1]
+        reserve = int(cfg["AF_RESERVE_GIB"] * GiB)
+        assert sum(sh["fq3p5"]) == total
+        assert mp.admit(reserve + total, sh, cfg) == {"fq3p5": total}
+        assert mp.admit(reserve + 41084928, sh, cfg) == ({"fq3p5": 41084928} if mode == 1 else {})
+        key = f"AF_DECODE_FQ3P5_SHADOW={mode}"
+        d = plan(key, args=("--idle-gib", "140,135"))
+        assert d["fits"] and all(p["debt"] and p["shadows"]["fq3p5"] == total for p in d["ranks"])
+        tight = plan(*BIG, key)
+        assert tight["ranks"][0]["shadows"] == tight["ranks"][1]["shadows"]
+        if mode == 2:
+            assert not tight["fits"] and any("all decode copies" in e for e in tight["errors"])
+    assert not plan("AF_DECODE_FQ3P5_SHADOW=3")["fits"]
+
+
 def test_mtp_mxfp4():
     T, _ = mp.load_tensors()
     for rank in (0, 1):

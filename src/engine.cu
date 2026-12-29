@@ -1,7 +1,7 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_engine.h"
 #include "af_cycle_trace.cuh" // [AF:AF_CYCLE_TRACE] [/AF]
-#include "af_decode_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
+#include "af_fq3p5_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
 #include "af_knobs.h"
 #include "af_sha256.h"
 #include "af_stream_prio.h" // [AF:AF_RDMA_PRIO] [/AF]
@@ -1760,6 +1760,8 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
 
     } // [AF:AF_SHADOW_ORDER]
     } // [/AF]
+
+    if (af(AF_DECODE_FQ3P5_SHADOW)) af_prepare_fq3p5(); // [AF:AF_DECODE_FQ3P5_SHADOW] [/AF]
 
     // 3. Round 5 v5.0 (Both Track A & Track B): Complete cuBLAS BF16 warmup across ALL distinct
     //    dense (N, K) shape families + MoE router (BF16->F32) at aligned & unaligned M!
@@ -6683,7 +6685,12 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     kvs_qp_begin(d_smqa_batch, num_lanes, total_rows, long_ctx); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
     const int tp           = weights_.rt.tp_world;
-    const int n_blocks     = static_cast<int>(weights_.blocks.size());
+    // [AF:AF_DECODE_FQ3P5_SHADOW] Use the same view for prefetch, fused AR,
+    // sharded projections and GEMMs. Prompt lanes also call this emitter.
+    const auto& blocks = !af_decode_blocks_.empty() && af_fq3p5_decode(tp, total_rows)
+        ? af_decode_blocks_ : weights_.blocks;
+    // [/AF]
+    const int n_blocks     = static_cast<int>(blocks.size());
     const int gdp_h_loc    = cfg.local_gdp_heads(tp);
     const int conv_dim_loc = cfg.local_gdp_conv_dim(tp);
     const int qkvg_dim_loc = cfg.local_gdp_qkv_gate_dim(tp);
@@ -6696,7 +6703,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
 
     launch_embed_wide_init(scratch_.d_tokens, weights_.tok_embeddings, scratch_.wide_streams,
                            total_rows, cfg.dim, cfg.num_residual_streams, main_stream_);
-    const auto& b0 = weights_.blocks[0];
+    const auto& b0 = blocks[0];
     launch_wide_read_rmsnorm(scratch_.wide_streams, b0.attn_res.read_logit, b0.attn_norm,
                              scratch_.normed_a, total_rows, cfg.dim, cfg.num_residual_streams,
                              cfg.norm_eps, main_stream_);
@@ -6780,7 +6787,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         };
         mark(afcycle::INPUT);
         // [/AF]
-        const auto& blk = weights_.blocks[bi];
+        const auto& blk = blocks[bi];
         const bool is_moe = (blk.spec.ffn == FfnType::MOE);
         const bool overlap_moe_rdma = is_moe && weights_.rt.enable_shortcut_overlap;
         const bool down_fitq_sh = (blk.moe.routed_down_proj.mode == WeightQuantMode::FITQ2) && ((cfg.moe_latent_dim / tp) % 128 == 0);
@@ -6902,7 +6909,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         };
         RdmaPfPlan pl_next = pf_new();
         if (bi + 1 < n_blocks) {
-            const auto& nb = weights_.blocks[bi + 1];
+            const auto& nb = blocks[bi + 1];
             if (use_ar_v2) {
                 if (nb.spec.ffn == FfnType::MOE && enable_sharded_moe_pre_ && nb.moe.gate_weight != nullptr) {
                     LinearWeight gw{};

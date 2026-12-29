@@ -44,7 +44,7 @@ SWITCHES = ("NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_WIDE_FFN NC_GDP_WY_FUSE_CONV NC_P
             "NC_PREFILL_P2B_PIPE NC_FITQ2_MOE_OG10 NC_FITQ2_MOE_M64 NC_FITQ2_MOE_K128 NC_FITQ2_MOE_OGROUPED NC_MTP_CACHE_ONLY").split()
 DEFAULTS = {
     "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_KV_ATTIC": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
-    "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_MTP_MXFP4": 0, "AF_HTTP_WORKERS": 2,
+    "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_MTP_MXFP4": 0, "AF_DECODE_FQ3P5_SHADOW": 0, "AF_HTTP_WORKERS": 2,
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
@@ -393,6 +393,19 @@ def weights(T, rank, cfg):
         sh["u8"] = [vl * D]
     if cfg["NC_FITQ2_OPTC_SHADOW"]:
         sh["optc"] = [b for g in optc.values() for b in g]
+    mode = cfg["AF_DECODE_FQ3P5_SHADOW"]
+    if mode:
+        # Both matrices in each pair are admitted together. FITQ signs are
+        # shared. The latent copies own all rows even when decode slices them.
+        def pair(n, k):
+            return (n + k) * D * 7 // 16 + (n + D) * 4
+
+        sh["fq3p5"] = ([pair(30720 // tp, 2560 // tp)] * count["gdp"] +
+                       [pair(7168 // tp, 7168 // tp)] * count["moe"] +
+                       [pair(22528 // tp, 22528 // tp)] * count["dense"])
+        if mode == 2:
+            full = sum(sh["fq3p5"]) + count["smqa"] * pair(8192 // tp + 512, 8192 // tp) + count["moe"] * pair(L, L)
+            sh["fq3p5"] = [full]  # all or nothing
     return a, sh
 
 
@@ -689,7 +702,7 @@ LABELS = {
     "dsa": "DSA work buffers", "wy": "GDP and cohort work buffers", "rdma": "RDMA slab", "http": "HTTP workers, image ring (est)",
     "vision_arena": "vision work buffers", "vision_stream": "vision layer slots and staging", "sessions": "session staging",
     "residual": "residual (est)", "shadow_bf16": "shadow: MTP BF16", "shadow_u8": "shadow: PCA rerank u8",
-    "shadow_optc": "shadow: INT8 matrices",
+    "shadow_optc": "shadow: INT8 matrices", "shadow_fq3p5": "shadow: FQ3P5 decode",
 }
 # Items the plan knows exactly and AF_MEM_REPORT reports, compared by --compare.
 EXACT = ("weights", "vision", "kv", "kv_tables", "kv_split_aux", "slots", "prefix", "scratch", "fitq_ws", "rdma")
@@ -768,10 +781,13 @@ def image_embeddings(cfg):
 
 
 def admit(avail, shadows, cfg):
-    """The three admission blocks of warmup(), in AF_SHADOW_ORDER."""
+    """Original shadows in AF_SHADOW_ORDER, then the decode copies."""
     got = {}
     reserve = int(cfg["AF_RESERVE_GIB"] * GiB)
-    for kind in cfg["AF_SHADOW_ORDER"].split(","):
+    order = cfg["AF_SHADOW_ORDER"].split(",")
+    if "fq3p5" in shadows:
+        order.append("fq3p5")
+    for kind in order:
         budget = max(0, avail - reserve)
         if kind == "optc":
             budget = min(budget, 1200 * MiB)
@@ -790,7 +806,7 @@ def plan_rank(T, cfg, rank, table, idle_gib, residual_gib, avail_cap=None):
     idle = int(idle_gib * GiB)
     at_admission = idle - sum(early.values()) - rows["residual"]
     debt = 0
-    if cfg["AF_MEM_DEBT"]:                                           # af_mem_late(): the engine knows neither HTTP workers nor PLAN_SESSIONS_MIB
+    if cfg["AF_MEM_DEBT"] or cfg["AF_DECODE_FQ3P5_SHADOW"]:          # af_mem_late(): the engine knows neither HTTP workers nor PLAN_SESSIONS_MIB
         known = dict(late, http=int((HTTP_WORKER_MIB * 2 + IMAGE_RING_MIB) * MiB) if rank == 0 else 0, sessions=session_staging(cfg))
         debt = sum(known.values()) + sum(image.values()) + cfg["AF_MEM_DEBT_MIB"] * MiB
     budget = at_admission - debt if avail_cap is None else min(at_admission - debt, avail_cap)
@@ -811,7 +827,7 @@ def plan_rank(T, cfg, rank, table, idle_gib, residual_gib, avail_cap=None):
 
 def plan(T, cfg, table, idle, residual):
     ranks = [plan_rank(T, cfg, r, table, idle[r], residual[r]) for r in (0, 1)]
-    if cfg["AF_SHADOW_SYMMETRIC"]:
+    if cfg["AF_SHADOW_SYMMETRIC"] or cfg["AF_DECODE_FQ3P5_SHADOW"]:
         # With the same static free memory and candidate list, a second
         # exchange at Option C has the same result. Live memory can move.
         low = min(p["admission_budget"] for p in ranks)
@@ -849,6 +865,8 @@ def static_errors(cfg):
         e.append("AF_KV_ATTIC must be 0 or 1")
     elif c["AF_KV_ATTIC"] and not attic_savings(c):
         e.append("AF_KV_ATTIC requires more than 2044 MiB of KV pages before scratch")
+    if c["AF_DECODE_FQ3P5_SHADOW"] not in (0, 1, 2):
+        e.append("AF_DECODE_FQ3P5_SHADOW must be 0, 1 or 2")
     if c["AF_MTP_MXFP4"] not in (0, 1):
         e.append("AF_MTP_MXFP4 must be 0 or 1")
     if c["AF_QP_SMQA"] not in (0, 1):
@@ -877,6 +895,8 @@ def static_errors(cfg):
 def memory_errors(p, cfg, notes):
     """Refuses when the reserve cannot be kept even without the optional shadows, or when an image would go below the hard floor."""
     e, g, reserve = [], GiB, cfg["AF_RESERVE_GIB"]
+    if cfg["AF_DECODE_FQ3P5_SHADOW"] == 2 and not p["shadows"].get("fq3p5"):
+        e.append(f"rank {p['rank']}: AF_DECODE_FQ3P5_SHADOW=2 requires room for all decode copies")
     without = p["steady"] + sum(p["shadows"].values())
     if without < reserve * g:
         e.append(f"rank {p['rank']}: {without / g:.2f} GiB stay free without any optional shadow, AF_RESERVE_GIB is {reserve:g}")

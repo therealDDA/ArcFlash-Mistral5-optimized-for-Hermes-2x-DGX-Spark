@@ -314,6 +314,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     test_optc_budget();
+    const auto pair = [](int n, int k) { return af_fq3p5_bytes(n, 5632) + af_fq3p5_bytes(5632, k); };
+    const auto tier = 40 * pair(15360, 1280) + 36 * pair(3584, 3584) + 4 * pair(11264, 11264);
+    CHECK(tier == 2502860800ULL);
+    CHECK(tier + 12 * pair(4608, 4096) + 36 * pair(1536, 1536) == 3034243072ULL);
+    CHECK(!af_fq3p5_bytes(0, 128) && !af_fq3p5_bytes(128, 120));
     test_vision_layout();
     test_plan();
     test_slow_prefill();

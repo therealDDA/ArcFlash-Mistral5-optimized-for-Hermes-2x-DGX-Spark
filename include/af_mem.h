@@ -29,6 +29,9 @@ inline bool nc_env_on(const char* name, bool def) {
 // MemAvailable of /proc/meminfo in bytes, 0 when it cannot be read.
 uint64_t af_mem_available();
 
+// A decode copy owns its packed tiles and one scale per row. Signs are shared.
+uint64_t af_fq3p5_bytes(int n, int k);
+
 // A peer adjustment made earlier in startup is not an allocation. Keep only
 // the local debt for the next sample. A failed memory probe (zero) leaves
 // both ranks with no room for optional matrices. -1 keeps the original path.
