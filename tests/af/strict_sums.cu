@@ -135,11 +135,14 @@ void ffn_cases() {
     pair("ffn prefill int8 256x128", o1, o2, MAX_M, 1);
     pair("ffn6 decode, 6 bit W2 has no row sum", w1, w6, 12);
     pair("ffn6 prefill, 6 bit W2 has no row sum", w1, w6, MAX_M);
-    // The decode graphs quantise the rows in the kernel before. Here the pair in front leaves them where W1 expects them. Only the
-    // strict launcher starts from a sum of its own, upstream adds to a sum that the kernel before has cleared.
+    // The decode graphs quantise the rows in the kernel before, which also clears the sum that W1 adds to. Here the pair in front leaves the rows
+    // where W1 expects them, and the sum is cleared by hand: the strict launcher keeps one that has more in it, and counts it.
     g_cases.push_back({"ffn decode M=12, rows quantised before", false, true, {}, [=] {
         launch_fitq_ffn_pair(x, *w1, *w2, y, 12, 16.0f, g_s);
-        if (af_strict()) launch_fitq_ffn_pair_prequant(*w1, *w2, y, 12, 16.0f, g_s);
+        uint32_t* q; float *sc, *sum, *sum2;
+        get_fitq_a8_buffers(g_s, q, sc, sum, sum2);
+        NC_CUDA_CHECK(cudaMemsetAsync(sum2, 0, 12 * sizeof(float), g_s));
+        launch_fitq_ffn_pair_prequant(*w1, *w2, y, 12, 16.0f, g_s);
     }, collect(12), {}});
 
     constexpr int S = 3;                                         // streams of the wide residual
@@ -402,22 +405,34 @@ void check_row_sums() {
     constexpr int M = 7, N = 11264;                              // the feed forward width of one rank of Flash
     const auto q = words(static_cast<size_t>(M) * N / 4);
     const auto sc = floats(static_cast<size_t>(M) * (N / 128), 1e-4f, 0.3f);
-    auto* d_sum = dev(std::vector<float>(M, 123.0f));            // whatever was there before does not count
-    af_strict_row_sums(dev(q), dev(sc), d_sum, M, N, g_s);
-    sync();
-    const auto got = host(d_sum, M);
-    int bad = 0;
-    for (int m = 0; m < M; ++m) {
+    const auto sum_of = [&](int m, bool backwards) {
         volatile float sum = 0.0f;
-        for (int b = 0; b < N / 128; ++b) {
+        for (int k = 0; k < N / 128; ++k) {
+            const int b = backwards ? N / 128 - 1 - k : k;
             int v = 0;
             for (int i = 0; i < 128; ++i) v += reinterpret_cast<const int8_t*>(q.data())[(static_cast<size_t>(m) * N) + b * 128 + i];
             volatile float add = sc[static_cast<size_t>(m) * (N / 128) + b] * static_cast<float>(v);
             sum = sum + add;
         }
-        bad += std::memcmp(const_cast<const float*>(&sum), &got[m], 4) != 0;
+        return static_cast<float>(sum);
+    };
+    std::vector<float> before(M);                                // what the normal kernel wrote, in another order
+    for (int m = 0; m < M; ++m) before[m] = sum_of(m, true);
+    before[2] += *std::max_element(sc.begin() + 2 * (N / 128), sc.begin() + 3 * (N / 128));     // one INT8 value of one block is off by one
+    before[5] = std::nanf("");
+    const uint32_t wrong = af_strict_stats().sums;
+    auto* d_sum = dev(before);
+    af_strict_row_sums(dev(q), dev(sc), d_sum, M, N, g_s);
+    sync();
+    const auto got = host(d_sum, M);
+    int bad = 0, kept = 0;
+    for (int m = 0; m < M; ++m) {
+        const float sum = sum_of(m, false);
+        if (m == 2 || m == 5) kept += std::memcmp(&before[m], &got[m], 4) == 0;
+        else bad += std::memcmp(&sum, &got[m], 4) != 0;
     }
     check(bad == 0, "row sums equal the sum of the host over blocks 0, 1, 2, ...");
+    check(kept == 2 && af_strict_stats().sums - wrong == 2, "a row sum that no order gives stays as it is and is counted");
 }
 
 void check_cases() {
@@ -533,7 +548,7 @@ int run_checks() {
     const AfStrictStats s0 = af_strict_stats();
     check_cases();
     const AfStrictStats s1 = af_strict_stats();
-    check(s1.wrong == s0.wrong, "no list of an upstream kernel was wrong");
+    check(s1.wrong == s0.wrong && s1.sums == s0.sums, "no list and no row sum of an upstream kernel was wrong");
     check(s1.lists > s0.lists && s1.ties > s0.ties && s1.rescans > s0.rescans, "there were lists with ties at the edge (" + std::to_string(s1.ties - s0.ties) + " of " +
           std::to_string(s1.lists - s0.lists) + ") and rows that were scored again (" + std::to_string(s1.rescans - s0.rescans) + ")");
     check_broken_list();

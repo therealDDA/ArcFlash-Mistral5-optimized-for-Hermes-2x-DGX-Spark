@@ -25,10 +25,12 @@ namespace {
 constexpr int MAX_BLOCKS = 1024;   // 128 wide blocks of a feed forward row (Flash has 88 per rank)
 constexpr int MAX_TOPK   = 2048;   // a power of two, the sort below needs one
 
+enum Stat { LISTS, TIES, RESCANS, WRONG, SUMS, N_STATS };
+
 // ---------------------------------------------------------------------------------------------------------------------
 // sums
 // ---------------------------------------------------------------------------------------------------------------------
-__global__ void af_strict_row_sum_kernel(const uint32_t* __restrict__ a8_q, const float* __restrict__ a8_scale, float* __restrict__ a8_sum, int N) {
+__global__ void af_strict_row_sum_kernel(const uint32_t* __restrict__ a8_q, const float* __restrict__ a8_scale, float* __restrict__ a8_sum, int N, uint32_t* stats) {
     const int m = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, blocks = N >> 7;
     const uint32_t* q  = a8_q + static_cast<int64_t>(m) * (N >> 2);
     const float*    sc = a8_scale + static_cast<int64_t>(m) * blocks;
@@ -42,9 +44,12 @@ __global__ void af_strict_row_sum_kernel(const uint32_t* __restrict__ a8_q, cons
     }
     __syncthreads();
     if (tid == 0) {
-        float sum = 0.0f;
-        for (int b = 0; b < blocks; ++b) sum = __fadd_rn(sum, s_part[b]);
-        a8_sum[m] = sum;
+        float sum = 0.0f, size = 0.0f;
+        for (int b = 0; b < blocks; ++b) { sum = __fadd_rn(sum, s_part[b]); size = __fadd_rn(size, fabsf(s_part[b])); }
+        // Each addition rounds by 2^-24 of `size` at most, in either order. Values that are not finite have no such limit
+        const float room = __fmul_rn(size, static_cast<float>(blocks) * 1.1920929e-7f);
+        if (size <= 3.4e38f && !(fabsf(a8_sum[m] - sum) <= room)) atomicAdd(stats + SUMS, 1u);
+        else a8_sum[m] = sum;
     }
 }
 
@@ -79,8 +84,6 @@ __global__ void af_strict_reduce_slots_kernel(const float* __restrict__ slots, c
 // ---------------------------------------------------------------------------------------------------------------------
 // DSA top-k lists
 // ---------------------------------------------------------------------------------------------------------------------
-enum Stat { LISTS, TIES, RESCANS, WRONG, N_STATS };
-
 __device__ __forceinline__ uint32_t ord_of(float f) {   // float_to_ord of sparse_mqa_kernels.cu, larger score, larger number, but -0 is 0:
     uint32_t u = __float_as_uint(f);                    // some of the kernels before this one compare floats
     if (u == 0x80000000u) u = 0u;
@@ -403,7 +406,7 @@ void af_strict_prepare(cudaStream_t stream, int latent_dim) {
 void af_strict_row_sums(const uint32_t* a8_q, const float* a8_scale, float* a8_sum, int M, int N, cudaStream_t stream) {
     if (M <= 0) return;
     if ((N >> 7) > MAX_BLOCKS || (N & 127) != 0) throw std::runtime_error("AF_STRICT_SUMS: feed forward width " + std::to_string(N) + " is not supported");
-    af_strict_row_sum_kernel<<<M, 256, 0, stream>>>(a8_q, a8_scale, a8_sum, N);
+    af_strict_row_sum_kernel<<<M, 256, 0, stream>>>(a8_q, a8_scale, a8_sum, N, stats_mem());
 }
 
 AfStrictSlots af_strict_slots(int total_slots, int L, cudaStream_t stream) {
@@ -448,18 +451,19 @@ void af_strict_draft_pairs(const float* logits, int B, int cols, int col0, int m
 
 AfStrictStats af_strict_stats() {
     const volatile uint32_t* p = stats_mem();
-    return {p[LISTS], p[TIES], p[RESCANS], p[WRONG]};
+    return {p[LISTS], p[TIES], p[RESCANS], p[WRONG], p[SUMS]};
 }
 
 void af_strict_report(int rank) {
     if (!af_strict()) return;
     static uint32_t last = 0;
     const AfStrictStats s = af_strict_stats();
-    const uint32_t now = s.lists + s.rescans + s.wrong;
+    const uint32_t now = s.lists + s.rescans + s.wrong + s.sums;
     if (now == last) return;
     last = now;
     std::fprintf(stderr, "[af] strict, rank %d: %u top-k lists in order, %u of them with ties at the edge, %u scored again, %u WRONG%s\n", rank, s.lists, s.ties,
                  s.rescans, s.wrong, s.wrong != 0 ? " (not a correct top-k, left as they were, this run need not repeat)" : "");
+    if (s.sums != 0) std::fprintf(stderr, "[af] strict, rank %d: %u row sums of the feed forward layers are WRONG (no order of the additions gives them, left as they were)\n", rank, s.sums);
 }
 
 double af_strict_ms(double measured, double nominal) { return af_strict() ? nominal : measured; }

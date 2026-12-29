@@ -4,8 +4,10 @@
 // engine itself chooses between the 256x128 and the 128x128 kernel. All other parts force the 256x128 kernel.
 // EMU_FADD=exact because upstream adds the row sums of the second matrix with atomicAdd over the column tiles, in the order of arrival.
 // The program sets EMU_GEMM=shape itself: a cuBLAS GEMM may give a row other bits when it gets another number of rows, on hardware it does.
+// With AF_STRICT_SUMS=1 part pair counts the row sums that no order of the additions gives, as matrix strict does on hardware.
 // Order of the streams: EMU_ORDER=1 EMU_FADD=exact tools/gpuemu/run.sh -t tests/af/optc_tiles.cu -- pipe ffnpipe engine small
 #include "af_knobs.h"
+#include "af_strict_sums.cuh"
 #include "af_win3.cuh"
 #include "nc_kernels.cuh"
 
@@ -422,6 +424,7 @@ int main(int argc, char** argv) {
     if (wanted("pipe")) part_pipe();
     if (wanted("ffnpipe")) part_ffnpipe();
     if (wanted("engine")) part_engine();
+    if (af_strict() && af_strict_stats().sums != 0) { std::printf("  [FAIL] AF_STRICT_SUMS=1 found %u row sums that no order of the additions gives\n", af_strict_stats().sums); ++g_fail; }
     std::printf("%s: %d comparisons, %d failures\n", g_fail || !g_done ? "FAILED" : "all passed", g_done, g_fail);
     return g_fail || !g_done ? 1 : 0;
 }

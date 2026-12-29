@@ -19,7 +19,8 @@ bool af_strict();   // the switch, read when a launch is made (or captured)
 void af_strict_prepare(cudaStream_t stream, int latent_dim);
 
 // a8_sum[m] = sum over the 128 wide blocks b = 0, 1, ... of a8_scale[m][b] * (sum of the INT8 values of the block), which is what the
-// feed forward kernels add up in arrival order. This is their own result for one possible order.
+// feed forward kernels add up in arrival order. This is their own result for one possible order. The sum of the normal kernel goes in and is checked:
+// if no order of these additions can give it, it stays as it is and is counted, so that this switch never hides a wrong sum.
 void af_strict_row_sums(const uint32_t* a8_q, const float* a8_scale, float* a8_sum, int M, int N, cudaStream_t stream);
 
 // One output row per expert slot instead of one per token. The W2 kernels get `id` (0, 1, 2, ...) as their list of target rows and
@@ -61,6 +62,7 @@ void af_strict_draft_pairs(const float* logits, int B, int cols, int col0, int m
 
 struct AfStrictStats {
     uint32_t lists, ties, rescans, wrong;   // rows put in order, of these with ties at the edge, scored again, not a correct top-k
+    uint32_t sums;                          // row sums of the feed forward layers that no order gives
 };
 AfStrictStats af_strict_stats();
 void          af_strict_report(int rank);   // one line on stderr when the numbers have changed
