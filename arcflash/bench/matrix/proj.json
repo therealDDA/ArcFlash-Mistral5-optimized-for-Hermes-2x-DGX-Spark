@@ -4,7 +4,7 @@
  "profile": "max",
  "env": {"NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0, "NC_FITQ2_PCA_U8_SHADOW": 0, "AF_OPTC_TILE": 0, "AF_WIN3_PIPE": 0, "AF_FFN_PIPE": 0},
  "suites": ["prefill 32768x2 131072x2"],
- "groups": {"trunk-off": {"base": {"AF_TP2_SEQ_TRUNK": 0, "AF_AR_TRAIN": 0}}},
+ "groups": {"trunk-off": {"base": {"AF_TP2_SEQ_TRUNK": 0, "AF_AR_TRAIN": 0, "AF_QP_SMQA": 0, "AF_QP_DSA_BATCH": 0, "AF_QP_SMQA_TURBO": 0, "AF_QP_LOCAL_FFN": 0, "AF_OWNER_FFN": 0}}},
  "arms": {
   "tile": {"env": {"AF_OPTC_TILE": 8}, "touches": ["prefill/*"], "proven_by": "strict", "about": "two rows at once at the end of a tile, as in max"},
   "tile11": {"env": {"AF_OPTC_TILE": 11}, "touches": ["prefill/*"], "proven_by": "strict", "about": "the same, and half of the warps convert the weights later, with spread copies"},

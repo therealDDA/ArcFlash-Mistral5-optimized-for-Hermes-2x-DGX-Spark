@@ -193,7 +193,7 @@ class Presets(unittest.TestCase):
             with self.subTest(name):
                 p = plan(cli={"AF_PROFILE": name}, reg=reg)
                 self.assertEqual(p["errors"], [])
-                want = {} if name == "sprint" else dict(memory, AF_SHADOW_RECHECK="0" if name == "max" else "1")
+                want = {} if name == "sprint" else memory
                 for n, v in want.items():
                     self.assertEqual(p["knobs"][n]["value"], v, n)
                 if name != "max":

@@ -3,6 +3,10 @@
  "about": "Isolated hardware ABBA for staged feat/v2-stage decode and boot candidates on top of preset max with AF_SHADOW_RECHECK=1 locking symmetric 47/47 Option-C shadows across every boot",
  "profile": "max",
  "env": {
+  "AF_MULTI_COPY6": 0,
+  "AF_FITQ_SK2": 0,
+  "AF_DECODE_FQ3P5_SHADOW": 0,
+  "AF_ARENA_QB_SLIM": 0,
   "AF_SHADOW_SYMMETRIC": 1,
   "AF_SHADOW_RECHECK": 1
  },

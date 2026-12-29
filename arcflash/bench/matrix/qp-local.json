@@ -3,6 +3,7 @@
  "about": "Keep FFN inputs on the query owner at a matched 26,624-row chunk and 4M pool. Both arms use the same attention and shared weights.",
  "profile": "max",
  "env": {
+  "AF_QP_LOCAL_FFN": 0,
   "AF_KV_ATTIC": 1,
   "AF_SHADOW_SYMMETRIC": 1,
   "AF_SHADOW_RECHECK": 1,

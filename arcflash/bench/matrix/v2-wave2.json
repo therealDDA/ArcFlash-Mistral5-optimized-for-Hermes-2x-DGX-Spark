@@ -4,6 +4,10 @@
  "profile": "max",
  "allow_memory_change": true,
  "env": {
+  "AF_MULTI_COPY6": 0,
+  "AF_FITQ_SK2": 0,
+  "AF_DECODE_FQ3P5_SHADOW": 0,
+  "AF_ARENA_QB_SLIM": 0,
   "AF_KV_ATTIC": 1,
   "AF_SHADOW_SYMMETRIC": 1,
   "AF_SHADOW_RECHECK": 1
