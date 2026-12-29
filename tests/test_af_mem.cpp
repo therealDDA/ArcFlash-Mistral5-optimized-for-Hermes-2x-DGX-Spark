@@ -55,6 +55,7 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.pf_cursor = get("cursor", 0) != 0;
     s.ffn_full = get("ffn_full", 0) != 0;
     s.ws_lazy = get("lazy", 0) != 0;
+    s.win3_pipe = get("win3", 0) != 0;
     s.vision = get("vision", 1) != 0;
     s.vision_rank = static_cast<int>(get("vision_rank", 1));
     s.vis_compact = get("compact", 0) != 0;
@@ -110,6 +111,10 @@ static void test_plan() {
     s.rank = 1; s.vis_alias = true; s.vis_compact = true; s.vis_streamed = true;
     CHECK(item(af_mem_late(s), "vision_arena") == 0 && item(af_mem_late(s), "vision_stream") == (32ULL << 20) && item(af_mem_late(s), "http") == 0);
     CHECK(item(af_mem_early(s, err), "scratch") >= item(arena, "scratch") && err.empty());
+    const uint64_t cublas = item(af_mem_late(s), "cublas");
+    s.win3_pipe = true;
+    CHECK(cublas == (96ULL << 20) && item(af_mem_late(s), "cublas") == cublas + (64ULL << 20));  // two helper streams
+    s.win3_pipe = false;
     s.max_batch = 1000;
     CHECK(af_mem_early(s, err).empty() || err.empty());
 }
@@ -190,6 +195,7 @@ static void test_setup() {
         return s;
     };
     const AfMemSetup off = with({});
+    CHECK(!off.win3_pipe && with({{"AF_WIN3_PIPE", "12"}}).win3_pipe && !with({{"AF_FFN_PIPE", "16"}}).win3_pipe);
     CHECK(off.arena == 0 && !off.canary && !off.vis_alias && !off.vis_streamed && off.vision_rank == 1);
     CHECK(with({{"AF_VISION_RESIDENCY", "cached"}}).vis_streamed && with({{"AF_VISION_RESIDENCY", "stream"}}).vis_streamed);
     for (const char* bad : {"resident", "Stream", "streamed", "cache", ""}) CHECK(!with({{"AF_VISION_RESIDENCY", bad}}).vis_streamed);

@@ -43,7 +43,7 @@ struct AfMemSetup {
     bool     canary = false, moe_early = false, seq_trunk = false, prefill_yield = false;
     bool     pf_cursor = false;       // AF_PF_CURSOR_TP2: 4096 cursor rows instead of 2048
     bool     ffn_full = false;        // AF_FFN_ROWS_FIX away from the pipelined prefill path: normed_ffn and ffn_inter hold a whole chunk
-    bool     ws_lazy = false;
+    bool     ws_lazy = false, win3_pipe = false;  // AF_FITQ_WS_LAZY, AF_WIN3_PIPE
     bool     vision = true;           // the checkpoint has a vision tower
     int      vision_rank = 1;
     bool     vis_compact = false, vis_alias = false, vis_streamed = false;
