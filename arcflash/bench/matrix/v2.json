@@ -1,0 +1,42 @@
+{
+ "name": "v2",
+ "about": "Isolated hardware ABBA for staged feat/v2-stage decode and boot candidates on top of preset max with AF_SHADOW_RECHECK=1 locking symmetric 47/47 Option-C shadows across every boot",
+ "profile": "max",
+ "env": {
+  "AF_SHADOW_SYMMETRIC": 1,
+  "AF_SHADOW_RECHECK": 1
+ },
+ "suites": ["decode c1x2 c4x3 c4+programx2 c8x1", "agree 1@4096"],
+ "arms": {
+  "moedet": {
+   "env": {"AF_MOE_W2_NOATOMIC": 1},
+   "touches": ["decode/*", "agree/*"],
+   "about": "PR #68 deterministic top-10 slot-reduce MoE W2 decode (T<=16, decode-guarded)"
+  },
+  "sk2": {
+   "env": {"AF_FITQ_SK2": 1},
+   "touches": ["decode/*", "agree/*"],
+   "about": "PR #63 split-K sk=3->2 on targeted TP2 decode projections (M>8, N>>7=17..32, K>=768)"
+  },
+  "copy6": {
+   "env": {"AF_MULTI_COPY6": 1},
+   "touches": ["decode/c4", "decode/c4+program", "decode/c8"],
+   "about": "PR #64 copy-aware fused multi-lane verify K<=6 (zero MTP waves on all-copy)"
+  },
+  "copy6m": {
+   "env": {"AF_MULTI_COPY6": 1, "AF_MULTI_MIXED": 3},
+   "touches": ["decode/c4", "decode/c4+program", "decode/c8"],
+   "about": "PR #64 copy-aware fused multi-lane verify K<=6 with AF_MULTI_MIXED=3 (DSA crossings + MTP mixing)"
+  },
+  "ar16": {
+   "env": {"AF_AR_A8_EXACT": 1},
+   "touches": ["decode/*", "agree/*"],
+   "about": "PR #67 exact 16-warp FQ5 A8 decode reduction order"
+  },
+  "combo": {
+   "env": {"AF_MOE_W2_NOATOMIC": 1, "AF_FITQ_SK2": 1, "AF_MULTI_COPY6": 1},
+   "touches": ["decode/*", "agree/*"],
+   "about": "Combined PR #68 + #63 SK2 + #64 Copy6 decode stack"
+  }
+ }
+}
