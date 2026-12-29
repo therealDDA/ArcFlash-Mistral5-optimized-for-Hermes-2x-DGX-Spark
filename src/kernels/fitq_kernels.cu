@@ -1594,7 +1594,7 @@ __global__ void fitq_a8_imma_splitk_kernel(
 //   grid = dim3(N >> 7, split_k). When split_k == 1: zero global partial, zero atomic!
 //   When split_k > 1: last arriving CTA reduces L2-hot partials via ld.global.cg, resets arrive=0,
 //   runs fused WHT-128 + sign_out + ACCUM_Y (ZERO extra kernel launch, 100% CUDA-graph safe!).
-template <int CODE, int NM, bool ACCUM_Y>
+template <int CODE, int NM, bool ACCUM_Y, bool PDL = false> // [AF:AF_DENSE_PDL] [/AF]
 __global__ void fitq_a8_imma_decode_n128_kernel(
     const uint32_t* __restrict__ A_q,       // [M, K/4]
     const float* __restrict__ A_scale,      // [M, K/128]
@@ -1654,9 +1654,18 @@ __global__ void fitq_a8_imma_decode_n128_kernel(
         cp_async_commit();
     };
 
+    // [AF:AF_DENSE_PDL] Launch only the first immutable weight group
+    // early. Even an empty K partition must wait before the epilogue.
+    if constexpr (PDL) {
+        static_assert(NM == 1);
+        if (n_loc > 0) issue_k128(tile_row + static_cast<int64_t>(kb_beg << 3) * W_WORDS, 0);
+        cudaGridDependencySynchronize();
+        asm volatile("" ::: "memory");
+    }
+    // [/AF]
     if (n_loc > 0) {
         const uint32_t* base_src = tile_row + static_cast<int64_t>(kb_beg << 3) * W_WORDS;
-        issue_k128(base_src, 0);
+        if constexpr (!PDL) issue_k128(base_src, 0); // [AF:AF_DENSE_PDL] [/AF]
 
         for (int lk = 0; lk < n_loc; ++lk) {
             const int st = lk & 1;
@@ -8053,6 +8062,24 @@ void dispatch_a8_imma_decode_n128(
     const int n_blk   = W.N >> 7;
     const int split_k = choose_decode_n128_split_k(W.N, W.K, M);
     dim3 grid(n_blk, split_k);
+    // [AF:AF_DENSE_PDL] The producer stays ordinary and triggers implicitly.
+    // Its output, both split buffers and any old Y are first read after wait.
+    if (af_dense_pdl(af(AF_DENSE_PDL), M, W.N, W.K)) {
+        cudaLaunchAttribute opt{};
+        opt.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        opt.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = dim3(256);
+        cfg.stream = stream;
+        cfg.attrs = &opt;
+        cfg.numAttrs = 1;
+        NC_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fitq_a8_imma_decode_n128_kernel<CODE, 1, ACCUM_Y, true>,
+            A_q, A_scale, A_sum, st, W.fitq_s_row, W.fitq_sign_out, Y_out,
+            sk_partial, sk_arrive, M, W.N, W.K));
+        return;
+    }
+    // [/AF]
     if (M <= 8) {
         fitq_a8_imma_decode_n128_kernel<CODE, 1, ACCUM_Y><<<grid, 256, 0, stream>>>(
             A_q, A_scale, A_sum, st, W.fitq_s_row, W.fitq_sign_out, Y_out,
