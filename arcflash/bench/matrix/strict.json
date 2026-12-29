@@ -62,7 +62,7 @@
   "split-check": {"env": {"AF_KV_SPLIT_CHECK": 1}, "group": "split", "about": "with the page table check"},
   "split-moe": {"env": {"AF_KV_SPLIT_SCRATCH": "moe"}, "group": "split", "about": "no buffer of its own"},
   "stripe": {"env": {"AF_TP2_SEQ_STRIPE_PAIRS": 8}, "group": "seq", "about": "longer stripes"},
-  "unit": {"env": {"AF_TP2_SEQ_UNIT_STRIPES": 1}, "group": "seq", "about": "one stripe per pass"},
+  "unit": {"env": {"AF_TP2_SEQ_UNIT_STRIPES": 1, "AF_OPTC_TILE": 8}, "group": "seq", "about": "one stripe per pass, and the projections of the trunk with the epilogue of preset max"},
   "apart": {"env": {"AF_RDMA_PRIO": 2}, "group": "seq", "about": "projections on streams of their own. 1 launches nothing else, only at another level"},
   "ahead": {"env": {"AF_SEQ_FFN_AHEAD": 1}, "group": "seq", "about": "shared FFN units before the expert latents"},
   "shared8": {"env": {"AF_DSA_SHARED8": 1}, "group": "seq", "touches": ["crosstalk/8+prefix"], "about": "common pages scored once"}
