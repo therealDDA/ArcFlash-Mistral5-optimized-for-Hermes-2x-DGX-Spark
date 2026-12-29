@@ -1,0 +1,13 @@
+{
+ "name": "fast",
+ "about": "two ways to keep the network and the shared experts from waiting while a long prompt is read. prio1 also moves decoding one level down, so C1, C4 and C8 count",
+ "profile": "max",
+ "env": {"NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0, "NC_FITQ2_PCA_U8_SHADOW": 0},
+ "suites": ["prefill 32768x2 131072x1", "decode c1x2 c4x2 c8x2", "exact 2049 16385"],
+ "arms": {
+  "prio1": {"env": {"AF_RDMA_PRIO": 1}, "touches": ["prefill/*", "decode/*"], "about": "main stream one level below the RDMA stream"},
+  "prio2": {"env": {"AF_RDMA_PRIO": 2}, "touches": ["prefill/*"], "about": "only the projections one level lower"},
+  "ahead1": {"env": {"AF_SEQ_FFN_AHEAD": 1}, "touches": ["prefill/*"], "about": "two shared FFN units before the expert latents"},
+  "ahead1-prio1": {"env": {"AF_SEQ_FFN_AHEAD": 1, "AF_RDMA_PRIO": 1}, "touches": ["prefill/*", "decode/*"], "about": "both, against the same control"}
+ }
+}
