@@ -96,6 +96,7 @@
   "AF_SMQA_SEG_ROWS": "Reading long prompts: how many words share a part of the history at a time.",
   "AF_SMQA_V3": "Reading: looks up all chosen earlier words of a row at once instead of one after the other.",
   "AF_STOP_CATCHUP": "Correction: a reply that was stopped can be continued at full speed.",
+  "AF_TENSOR_PAGES": "Startup: read the pages for each weight tensor when needed and release them after copying.",
   "AF_TP2_RECV_SPIN": "The second machine waits for commands without going to sleep, so it reacts sooner.",
   "AF_TP2_SEQ_STRIPE_PAIRS": "Fine tuning of AF_TP2_SEQ_TRUNK: the size of the pieces.",
   "AF_TP2_SEQ_TRUNK": "Reading: each machine keeps only its own half of the rows, so less has to be exchanged.",

@@ -1,5 +1,6 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "af_knobs.h"
+#include "af_tensor_pages.h" // [AF:AF_TENSOR_PAGES] [/AF]
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
@@ -264,8 +265,32 @@ struct MappedShard {
     uint64_t data_start = 0;
 };
 
+// [AF:AF_TENSOR_PAGES] Keep mapped uploads live until their stream is done.
+// A group can include a matrix plus scales, or a stack of Q/K/V slices.
+// The destructor also covers an early return with copies already queued.
+struct AfPageUploads {
+    const AfTensorPages& pages;
+    cudaStream_t stream;
+    std::vector<AfTensorPages::Read> reads;
+
+    AfPageUploads(const AfTensorPages& p, cudaStream_t s) : pages(p), stream(s) {}
+    void hold(const void* ptr, size_t bytes) {
+        if (pages.enabled()) reads.emplace_back(pages.read(ptr, bytes));
+    }
+    ~AfPageUploads() {
+        if (!reads.empty() && pages.evicting()) {
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
+};
+// [/AF]
+
 class SafetensorsArchive {
 public:
+    // [AF:AF_TENSOR_PAGES]
+    explicit SafetensorsArchive(bool evict) : pages(af(AF_TENSOR_PAGES) != 0, evict) {}
+    AfTensorPages pages;
+    // [/AF]
     ~SafetensorsArchive() { close_all(false); }
 
     bool open_dir(const std::string& dir) {
@@ -305,8 +330,11 @@ public:
                 std::fprintf(stderr, "[loader] mmap failed for %s\n", fpath.c_str());
                 return false;
             }
-            madvise(base, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
-            posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            // [AF:AF_TENSOR_PAGES] Avoid whole-file lookahead for rank-local slices.
+            pages.add(fd, base, static_cast<size_t>(st.st_size));
+            madvise(base, static_cast<size_t>(st.st_size), pages.enabled() ? MADV_RANDOM : MADV_SEQUENTIAL);
+            posix_fadvise(fd, 0, 0, pages.enabled() ? POSIX_FADV_RANDOM : POSIX_FADV_SEQUENTIAL);
+            // [/AF]
             uint64_t hlen = 0;
             std::memcpy(&hlen, base, sizeof(uint64_t));
             if (8 + hlen > static_cast<uint64_t>(st.st_size)) {
@@ -318,6 +346,7 @@ public:
             int shard_idx = static_cast<int>(shards_.size());
             shards_.push_back({fd, base, static_cast<size_t>(st.st_size), 8 + hlen});
 
+            auto header_pages = pages.read(base, 8 + hlen); // [AF:AF_TENSOR_PAGES] [/AF]
             std::string header(static_cast<const char*>(base) + 8, static_cast<size_t>(hlen));
             if (!parse_header(header, shard_idx)) {
                 std::fprintf(stderr, "[loader] Failed to parse safetensors header in %s\n", fpath.c_str());
@@ -530,6 +559,10 @@ T* upload_tensor(const SafetensorsArchive& arc, ModelWeights& w, const std::stri
         return nullptr;
     }
     void* dst = alloc_gpu(w, tv->data_size);
+    // [AF:AF_TENSOR_PAGES]
+    AfPageUploads uploads(arc.pages, stream);
+    uploads.hold(arc.ptr(*tv), tv->data_size);
+    // [/AF]
     NC_CUDA_CHECK(cudaMemcpyAsync(dst, arc.ptr(*tv), tv->data_size, cudaMemcpyHostToDevice, stream));
     return static_cast<T*>(dst);
 }
@@ -550,6 +583,10 @@ T* upload_tensor_slice(const SafetensorsArchive& arc, ModelWeights& w, const std
         return nullptr;
     }
     void* dst = alloc_gpu(w, bytes);
+    // [AF:AF_TENSOR_PAGES]
+    AfPageUploads uploads(arc.pages, stream);
+    uploads.hold(arc.ptr(*tv) + byte_off, bytes);
+    // [/AF]
     NC_CUDA_CHECK(cudaMemcpyAsync(dst, arc.ptr(*tv) + byte_off, bytes, cudaMemcpyHostToDevice, stream));
     return static_cast<T*>(dst);
 }
@@ -664,6 +701,12 @@ bool load_fitq2_pieces(
         const int nt_nr  = nr / 16;
         const int kt_c0  = c0 / 16;
         const int nt_dst0 = row_off / 16;
+        // [AF:AF_TENSOR_PAGES] The file is K-major. Keep the span through
+        // the last selected N tile until all repack threads have joined.
+        const size_t tile_bytes = static_cast<size_t>(W_words) * sizeof(uint32_t);
+        const auto* first_tile = src_st + (static_cast<size_t>(kt_c0) * full_nt + nt_r0) * W_words;
+        auto st_pages = arc.pages.read(first_tile, af_strided_bytes(k_tiles, full_nt * tile_bytes, nt_nr * tile_bytes));
+        // [/AF]
         const int n_threads = (static_cast<size_t>(nt_nr) * k_tiles >= 4096) ? 8 : 1;
         auto copy_range = [&](int nt_beg, int nt_end) {
             for (int nt = nt_beg; nt < nt_end; ++nt) {
@@ -691,6 +734,7 @@ bool load_fitq2_pieces(
 
         // Pre-multiply s_row by unit
         const float* src_sr = reinterpret_cast<const float*>(arc.ptr(*tv_sr)) + r0;
+        auto sr_pages = arc.pages.read(src_sr, nr * sizeof(float)); // [AF:AF_TENSOR_PAGES] [/AF]
         for (int r = 0; r < nr; ++r) {
             h_srow[row_off + r] = src_sr[r] * unit;
         }
@@ -702,6 +746,7 @@ bool load_fitq2_pieces(
                 return false;
             }
             const uint32_t* src_so = reinterpret_cast<const uint32_t*>(arc.ptr(*tv_so)) + (r0 / 32);
+            auto so_pages = arc.pages.read(src_so, (nr / 32) * sizeof(uint32_t)); // [AF:AF_TENSOR_PAGES] [/AF]
             std::memcpy(h_out_signs.data() + (row_off / 32), src_so, static_cast<size_t>(nr / 32) * sizeof(uint32_t));
         }
 
@@ -721,6 +766,10 @@ bool load_fitq2_pieces(
     }
     const size_t si_bytes = static_cast<size_t>(K / 32) * sizeof(uint32_t);
     out.fitq_sign_in = static_cast<uint32_t*>(alloc_gpu(w, si_bytes));
+    // [AF:AF_TENSOR_PAGES]
+    AfPageUploads signs(arc.pages, stream);
+    signs.hold(reinterpret_cast<const uint32_t*>(arc.ptr(*tv_si)) + (col_start_common / 32), si_bytes);
+    // [/AF]
     NC_CUDA_CHECK(cudaMemcpyAsync(
         out.fitq_sign_in,
         reinterpret_cast<const uint32_t*>(arc.ptr(*tv_si)) + (col_start_common / 32),
@@ -782,6 +831,7 @@ bool load_linear_pieces(
     }
 
     size_t row_off = 0;
+    AfPageUploads uploads(arc.pages, stream); // [AF:AF_TENSOR_PAGES] [/AF]
     bool has_ckpt_scales = (target_mode == WeightQuantMode::MXFP8);
     for (const auto& pc : pieces) {
         if (pc.scale_name.empty() || !arc.find(pc.scale_name)) {
@@ -818,6 +868,9 @@ bool load_linear_pieces(
 
         const uint8_t* src = arc.ptr(*tv) +
             (static_cast<size_t>(r0) * full_cols + static_cast<size_t>(c0)) * sizeof(__nv_bfloat16);
+        // [AF:AF_TENSOR_PAGES]
+        uploads.hold(src, af_strided_bytes(nr, full_cols * sizeof(__nv_bfloat16), K * sizeof(__nv_bfloat16)));
+        // [/AF]
         if (c0 == 0 && nc == full_cols) {
             NC_CUDA_CHECK(cudaMemcpyAsync(
                 bf16_dst + row_off * K, src,
@@ -838,6 +891,9 @@ bool load_linear_pieces(
             int local_bk = K / 32;
             const uint8_t* ssrc = arc.ptr(*sv) +
                 (static_cast<size_t>(r0) * full_bk + static_cast<size_t>(c0 / 32)) * sizeof(float);
+            // [AF:AF_TENSOR_PAGES]
+            uploads.hold(ssrc, af_strided_bytes(nr, full_bk * sizeof(float), local_bk * sizeof(float)));
+            // [/AF]
             if (c0 == 0 && local_bk == full_bk) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(
                     staging_qscale + row_off * local_bk, ssrc,
@@ -1221,6 +1277,19 @@ bool load_moe_layer_fitq2(
             workers.emplace_back([&, ti, e0, eb]() {
                 for (int i = ti; i < eb; i += n_threads) {
                     const auto& p = ep_ptrs[e0 + i];
+                    // [AF:AF_TENSOR_PAGES] Each worker holds only its own expert.
+                    // W1 strides the K-major file. W2 selects contiguous K tiles.
+                    const size_t tile = W_WORDS * sizeof(uint32_t);
+                    auto w1st = arc.pages.read(p.w1_st + static_cast<size_t>(nt_h_start) * W_WORDS,
+                        af_strided_bytes(nt_l, full_nt_w1 * tile, nt_h_local * tile));
+                    auto w1sr = arc.pages.read(p.w1_sr + H_start, H_local * sizeof(float));
+                    auto w1so = arc.pages.read(p.w1_so + H_start / 32, W1_SO_WORDS * sizeof(uint32_t));
+                    auto w2st = arc.pages.read(p.w2_st + static_cast<size_t>(nt_h_start) * nt_l * W_WORDS,
+                        W2_ST_WORDS * sizeof(uint32_t));
+                    auto w2sr = arc.pages.read(p.w2_sr, L * sizeof(float));
+                    auto w2si = arc.pages.read(p.w2_si + H_start / 32, W1_SO_WORDS * sizeof(uint32_t));
+                    auto w2so = arc.pages.read(p.w2_so, W2_SO_WORDS * sizeof(uint32_t));
+                    // [/AF]
                     // W1 (gate_up): src [nt_l, full_nt_w1, 28] -> dst [nt_h_local, nt_l, 28]
                     uint32_t* d_w1 = h_w1_st.data() + static_cast<size_t>(i) * W1_ST_WORDS;
                     for (int nt = 0; nt < nt_h_local; ++nt) {
@@ -1411,6 +1480,14 @@ bool load_moe_layer(
                 }
                 for (int i = ti; i < eb; i += n_threads) {
                     int e = e0 + i;
+                    // [AF:AF_TENSOR_PAGES] Packed W2 and its scales are sliced by column.
+                    auto w1pages = arc.pages.read(w1_ptrs[e] + W1_ROW_OFF, W1_BYTES);
+                    auto s1pages = arc.pages.read(s1_ptrs[e] + S1_ROW_OFF, S1_BYTES);
+                    auto w2pages = arc.pages.read(w2_ptrs[e] + W2_COL_OFF_B,
+                        af_strided_bytes(L, W2_FULL_ROW_B, W2_LOCAL_ROW_B));
+                    auto s2pages = arc.pages.read(s2_ptrs[e] + S2_COL_OFF_B,
+                        af_strided_bytes(L, S2_FULL_ROW_B, S2_LOCAL_ROW_B));
+                    // [/AF]
                     std::memcpy(h_w1.data() + static_cast<size_t>(i) * W1_BYTES, w1_ptrs[e] + W1_ROW_OFF, W1_BYTES);
                     std::memcpy(h_s1.data() + static_cast<size_t>(i) * S1_BYTES, s1_ptrs[e] + S1_ROW_OFF, S1_BYTES);
                     if (use_w2_kmajor) {
@@ -1662,7 +1739,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         return false;
     }
 
-    SafetensorsArchive arc;
+    SafetensorsArchive arc(rt.evict_page_cache); // [AF:AF_TENSOR_PAGES] [/AF]
     if (!arc.open_dir(rt.model_dir)) return false;
     if (g_af_admit && !g_af_admit(cfg, arc.sizes())) return false; // [AF:AF_MEM_ADMIT] nothing is allocated yet [/AF]
 
@@ -1811,6 +1888,9 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             int nr = std::min(MAX_STAGING_ROWS, vocab_local - r0);
             int global_r0 = vocab_row0 + r0;
             size_t chunk_bytes = static_cast<size_t>(nr) * D * sizeof(__nv_bfloat16);
+            // [AF:AF_TENSOR_PAGES] The chunk already has a stream sync before leaving this scope.
+            auto head_pages = arc.pages.read(src_base + static_cast<size_t>(global_r0) * D * 2, chunk_bytes);
+            // [/AF]
             NC_CUDA_CHECK(cudaMemcpyAsync(
                 staging_bf16, src_base + static_cast<size_t>(global_r0) * D * 2,
                 chunk_bytes, cudaMemcpyHostToDevice, stream));
@@ -1973,6 +2053,14 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             const TensorView* kc = arc.find(mpfx + ".attention.k_conv1d.weight");
             const TensorView* vc = arc.find(mpfx + ".attention.v_conv1d.weight");
             if (!qc || !kc || !vc) { cleanup_staging(); return false; }
+            // [AF:AF_TENSOR_PAGES] Stack three rank-local slices in one stream.
+            AfPageUploads conv_pages(arc.pages, stream);
+            for (const auto& piece : {std::make_pair(qc, gdp_q_loc), std::make_pair(kc, gdp_k_loc),
+                                      std::make_pair(vc, gdp_v_loc)}) {
+                const size_t bytes = static_cast<size_t>(piece.second) * 4 * sizeof(__nv_bfloat16);
+                conv_pages.hold(arc.ptr(*piece.first) + rank * bytes, bytes);
+            }
+            // [/AF]
             NC_CUDA_CHECK(cudaMemcpyAsync(
                 blk.gdp.conv_weight,
                 arc.ptr(*qc) + static_cast<size_t>(rank) * gdp_q_loc * 4 * sizeof(__nv_bfloat16),
@@ -2153,6 +2241,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
 
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     cleanup_staging();
+    arc.pages.report(); // [AF:AF_TENSOR_PAGES] [/AF]
     arc.close_all(rt.evict_page_cache);
     malloc_trim(0);
 

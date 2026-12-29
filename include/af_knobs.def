@@ -169,6 +169,8 @@ AF_RULE("AF_SESSION_DISK!=0 AF_TURN_CKPT=0", "AF_SESSION_DISK=1 needs the fixes 
 AF_RULE("AF_SESSION_DISK!=0 AF_IMG_SHA=0", "AF_SESSION_DISK=1 needs the fixes AF_ORDERED_UPLOAD, AF_KV_TXN, AF_COW_STRICT, AF_TURN_CKPT and AF_IMG_SHA, or wrong text could be stored. AF_IMG_SHA is off")
 AF_RULE("AF_SESSION_DISK!=0 AF_ADMIT_PAGES=0", "AF_SESSION_DISK=1 needs AF_ADMIT_PAGES, which finds room for the pages that are read")
 AF_KNOB(AF_THINK_COMMIT_FIX, RUNTIME, FIX, 0, 1, 0, 1, "commit only the emitted drafts when the thinking budget closes a reply's reasoning")
+// --- mmap checkpoint loader ---
+AF_KNOB(AF_TENSOR_PAGES, BOOT, SAME_BITS, 0, 0, 0, 1, "populate mapped tensor slices before use and release them after CPU or GPU copies when page eviction is enabled")
 // --- mem ---
 AF_KNOB(AF_SCRATCH_ARENA, BOOT, SAME_BITS, 0, 0, 0, 2, "phase bound scratch buffers share one allocation (include/af_arena.def): 1 = for the features that are on at startup, 2 = also for AF_MOE_EARLY and AF_PREFILL_YIELD switched on later")
 AF_KNOB(AF_SCRATCH_POISON, BOOT, SAME_BITS, 0, 0, 0, 2, "debug, very slow: overwrite every scratch byte that the arena table calls dead at the start of each prefill phase, also without the arena. 2 = also stop when a phase wrote to a buffer that the table does not list for it")
