@@ -847,7 +847,7 @@ void part_gdp() {
         };
         c.run = [=] { launch_gdp_fused_conv_wy(gate, QKVG, conv, conv_st, dec, A_log, dt, ssm_st, attn, T, g_s, 0, -1, GDP_H, DECAY_LB); };
         c.outs = {{"out", attn, static_cast<size_t>(T) * GDP_OUT * 2, 'h'}, {"conv", conv_st, conv_n * 2, 'h', 0, true}, {"ssm", ssm_st, ssm_n * 4, 'f', 0, true}};
-        if (T >= 256) c.vars = {{"GDP_PIPE2", {{AfKnob::AF_GDP_PIPE2, 1}}}};
+        if (T >= 256) c.vars = {{"GDP_PIPE2", {{AfKnob::AF_GDP_PIPE2, 1}}}, {"GDP_SCAN_V32", {{AfKnob::AF_GDP_SCAN_V32, 1}}}};
         measure("gdp", c);
         c.prep = nullptr; c.vars.clear();
         c.name = "GDP gate, norm and wo"; c.bytes = wo.data_bytes() + 2.0 * T * (2 * GDP_OUT + D);
@@ -916,6 +916,33 @@ Attention attention(Pool& m, int pages, bool decode) {
         launch_sparse_mqa_write_fp8_kv_strided(q, SMQA_QKV, ATT_Q, a.kv, n, p, g_s, nullptr);
     }
     return a;
+}
+
+// Lists as the scorer writes them: eight parts of the history, each walked upwards, taken in turn. With probability `common` a row takes the
+// position that the 64 rows of its group share.
+__global__ void bench_shared_sets_kernel(int32_t* topk, int T, int start, int k, float common) {
+    const int t = blockIdx.x, len = start + t + 1, base = start + (t & ~63) + 1, from = base > k ? base : len;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        const int s = (i & 7) * (k / 8) + (i >> 3);                              // one position out of each of k equal stretches
+        const long long lo = static_cast<long long>(s) * from / k, hi = static_cast<long long>(s + 1) * from / k;
+        const uint64_t mine = mix64(static_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ull + s), group = mix64(static_cast<uint64_t>(t / 64) * 0xD1342543DE82EF95ull + s + 77);
+        const double u = static_cast<double>(((mine >> 40) < static_cast<uint64_t>(common * 16777216.0f) ? group : mine) & 0xffffffu) / 16777216.0;
+        const long long at = lo + static_cast<long long>(u * static_cast<double>(hi - lo));
+        topk[static_cast<size_t>(t) * k + i] = len <= k ? (i < len ? i : -1) : static_cast<int32_t>(at);
+    }
+}
+std::vector<Variant> attention_variants(int T) {
+    using K = AfKnob;
+    auto v = [](const char* name, int mode, int seg, int rows, int pf) {
+        return Variant{name, {{K::AF_SMQA_V3, mode}, {K::AF_SMQA_SEG, seg}, {K::AF_SMQA_SEG_ROWS, rows}, {K::AF_SMQA_PF, pf}}};
+    };
+    if (g_opt.tiny) return {v("V3=1", 1, 0, 384, 0), v("V3=2 PF=2", 2, 0, 384, 2), v("V3=1 SEG=8 R=256", 1, 8, 256, 0), v("V3=2 SEG=16 R=128 PF=2", 2, 16, 128, 2), v("V3=2 SEG=-1 R=256", 2, -1, 256, 0)};
+    std::vector<Variant> r = {v("V3=1", 1, 0, 384, 0), v("V3=2", 2, 0, 384, 0), v("V3=2 PF=3", 2, 0, 384, 3),
+                              v("V3=1 SEG=8 R=384", 1, 8, 384, 0), v("V3=2 SEG=8 R=384", 2, 8, 384, 0), v("V3=2 SEG=8 R=192", 2, 8, 192, 0),
+                              v("V3=2 SEG=8 R=768", 2, 8, 768, 0), v("V3=2 SEG=16 R=384", 2, 16, 384, 0), v("V3=2 SEG=4 R=384", 2, 4, 384, 0),
+                              v("V3=2 SEG=4 R=768", 2, 4, 768, 0), v("V3=2 SEG=8 R=384 PF=3", 2, 8, 384, 3), v("V3=2 SEG=-1 R=384", 2, -1, 384, 0)};
+    if (T < 2048) r.resize(3);
+    return r;
 }
 
 void part_smqa() {
@@ -992,8 +1019,12 @@ void part_smqa() {
         c.post = [=] { index(T, start, 1, *packed); };                           // the rows of the peer, by the same plan
         // Compared by sets: the scorer writes a row in the order of its atomics
         c.outs = {{"topk", topk, static_cast<size_t>(T) * TOPK * 4, 'w', TOPK}};
+        // The control has AF_DSA_KHOIST=1, the new baseline. Past 12288 positions only AF_DSA_PIPE acts, so there is nothing to see without a history
+        af_set(AfKnob::AF_DSA_KHOIST, 1);
+        const auto pipe = [](int v) { return Setting{AfKnob::AF_DSA_PIPE, v}; };
+        c.vars = {{"DSA_PIPE=1 scorer", {pipe(1)}}, {"DSA_PIPE=2 selection", {pipe(2)}}, {"DSA_PIPE=3", {pipe(3)}}};
         if (T >= g_dim.sp_min && start + T > 65535 && af_dsa_high_bits(static_cast<int64_t>(start) + T) >= 0) {
-            c.vars = {{"DSA_AG_PACK rounds", {}, [=] { *packed = true; index(T, start, 0, true); }}};
+            c.vars.push_back({"DSA_PIPE=3 AG_PACK rounds", {pipe(3)}, [=] { *packed = true; index(T, start, 0, true); }});
         }
         measure("smqa", c);
         index(T, start, 0, false); index(T, start, 1, false);                    // the second call supplies the rows that RDMA would bring
@@ -1002,6 +1033,20 @@ void part_smqa() {
         c.bytes = 0.0;                                                           // depends on how the selected rows overlap
         c.run = [=] { attend(T, start); };
         c.outs = {{"out", out, static_cast<size_t>(T) * D * 2, 'h'}};
+        c.vars = attention_variants(T);
+        measure("smqa", c);
+        // Rows of a text share most of their selected positions with their neighbours, random keys and queries do not
+        if (h == 1 && start + T > 2 * TOPK) {
+            bench_shared_sets_kernel<<<T, 256, 0, g_s>>>(topk, T, start, TOPK, 0.7f);
+            c.name = "attention, shared sets " + std::to_string(start / 1024) + "K";
+            measure("smqa", c);
+        }
+        c.vars.clear(); c.outs.clear();
+        c.name = "KV write and wo alone " + std::to_string(start / 1024) + "K";  // inside both arms of the attention rows
+        c.run = [=] {
+            launch_sparse_mqa_write_fp8_kv_strided(qkv, SMQA_QKV, ATT_Q, a.kv, T, start, g_s, pt);
+            launch_linear(g_lt, att, a.wo, out, wdq, g_dim.w_dequant, T, false, g_s);
+        };
         measure("smqa", c);
     }
 }
@@ -1186,10 +1231,11 @@ void projection() {
                 return points > 0;
             };
             bool ok = true;
+            const bool everywhere = std::any_of(g_records.begin(), g_records.end(), [&](const Record& r) { return r.rows == T && r.x == 0.0 && r.variant == v && r.name.compare(0, p.name.size(), p.name) == 0; });
             for (int c = 0; c < chunks && ok; ++c) {
                 const double start = hist ? static_cast<double>(c) * T * g_dim.hist[1] / PROMPT : 0.0;
                 if (experts) for (const auto& w : kExpertWidths) ok = ok && add(static_cast<double>(w.first) * g_dim.H / 3584.0, true, w.second);
-                else ok = add(start, !hist || v == "upstream" || start + T > 65535, p.layers);       // the knob of the index acts on positions past 64K only
+                else ok = add(start, !hist || v == "upstream" || start + T > 65535 || everywhere, p.layers);     // AF_DSA_AG_PACK acts on positions past 64K only
             }
             if (!ok) {
                 if (v == "upstream") { missing += (missing.empty() ? "" : "; ") + p.name; missing_json += (missing_json.empty() ? "\"" : ",\"") + p.name + "\""; }

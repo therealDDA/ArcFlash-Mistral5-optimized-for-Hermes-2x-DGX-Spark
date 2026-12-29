@@ -196,6 +196,11 @@ AF_KNOB(AF_PF_PACK, BOOT, PREFILL_NUM, 0, 0, 0, 8192, "TP=2 FITQ2: under AF_PF_B
 // --- prefill kernels (GB10-proven SAME_BITS) ---
 AF_KNOB(AF_DSA_KHOIST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill DSA 8-head FP8 indexer: hoist shared MQA key tile s_K out of head loop (8x fewer s_K SMEM loads)")
 AF_KNOB(AF_GDP_SCAN_V32, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill GDP WY scan: 32-column V tile per CTA (40 CTAs, 59.9 KiB SMEM, 1.91x fewer FP32 slab reads)")
+AF_KNOB(AF_SMQA_V3, RUNTIME, SAME_BITS, 0, 0, 0, 2, "prefill attention with 16 local heads: read and translate the selected positions of a row up front. 1 = 4 warps per block as before, 2 = 8 warps")
+AF_KNOB(AF_SMQA_SEG, RUNTIME, SAME_BITS, 0, 0, -1, 64, "with AF_SMQA_V3: tiles of 32 selected keys that a group of rows works through before the next ones, so that the group reads the history from memory once. 0 = whole rows, -1 = by the length of the history")
+AF_KNOB(AF_SMQA_SEG_ROWS, RUNTIME, SAME_BITS, 384, 384, 128, 1024, "with AF_SMQA_SEG: rows per group")
+AF_KNOB(AF_SMQA_PF, RUNTIME, SAME_BITS, 0, 0, 0, 16, "with AF_SMQA_V3: prefetch keys and values into the L2 this many tiles ahead")
+AF_KNOB(AF_DSA_PIPE, RUNTIME, SAME_BITS, 0, 0, 0, 3, "prefill DSA 8-head FP8 scorer past 12288 positions: 1 = places in the list are used one tile after they were asked for, one barrier per tile, wide loads of Q. 2 = top-k selection from registers. 3 = both")
 
 #undef AF_KNOB
 #undef AF_SKNOB
