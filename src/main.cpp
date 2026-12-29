@@ -32,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -520,6 +521,17 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
         close(srv);
         std::exit(EXIT_FAILURE);
     }
+    // [AF:AF_KV_ATTIC] When rank 0 runs as root to authenticate with spark-attic, hand socket ownership to the host user.
+    if (geteuid() == 0) {
+        if (const char* owner = std::getenv("AF_IPC_OWNER")) {
+            unsigned long uid = 0, gid = 0;
+            if (std::sscanf(owner, "%lu:%lu", &uid, &gid) == 2) {
+                (void)chown(sock_path.c_str(), static_cast<uid_t>(uid), static_cast<gid_t>(gid));
+                (void)chmod(sock_path.c_str(), 0600);
+            }
+        }
+    }
+    // [/AF]
     if (listen(srv, 256) != 0) {
         std::perror("listen");
         close(srv);

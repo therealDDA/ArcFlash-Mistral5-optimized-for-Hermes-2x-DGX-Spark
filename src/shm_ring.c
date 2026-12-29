@@ -1,3 +1,4 @@
+/* Modified for ArcFlash (2026), see NOTICE. */
 #define _GNU_SOURCE
 #include "nc_shm_ring.h"
 
@@ -94,6 +95,15 @@ nc_shm_ring_t* nc_shm_ring_create(const char* shm_name) {
 
     int fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) return NULL;
+    /* [AF:AF_KV_ATTIC] Hand shm ring ownership to invoking host user when rank 0 runs as root for spark-attic. */
+    if (geteuid() == 0) {
+        const char* owner = getenv("AF_IPC_OWNER");
+        unsigned long uid = 0, gid = 0;
+        if (owner && sscanf(owner, "%lu:%lu", &uid, &gid) == 2) {
+            (void)fchown(fd, (uid_t)uid, (gid_t)gid);
+        }
+    }
+    /* [/AF] */
 
     size_t sz = ring_total_bytes();
     if (ftruncate(fd, (off_t)sz) != 0) {
