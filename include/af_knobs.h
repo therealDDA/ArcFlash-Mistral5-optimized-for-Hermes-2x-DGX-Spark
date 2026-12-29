@@ -62,7 +62,7 @@ uint64_t    af_digest();
 // One bit per PREFILL_NUM knob, set while it differs from its off value. The engine puts them into the numeric mode tag of every stored
 // prefix. A prompt may still mix the paths that one setting allows (a chunk of an idle engine and one beside running replies), so the tag
 // names the setting and not a path.
-constexpr int AF_PREFILL_TAG_BITS = 11;
+constexpr int AF_PREFILL_TAG_BITS = 12;
 uint32_t af_prefill_num_bits();
 
 // The AF_RULE lines of the registry. arcflash/lib/af_config.py applies the same ones before it starts anything.

@@ -47,7 +47,14 @@ static uint64_t session_without_pack() {
 template<int cap> static void pack_limit() {
     Bench b(8, 16384, 8192);
     CHECK((af_session_numerics() == session_without_pack()) == (cap == 0), "cap %d, wrong disk identity", cap);
-    CHECK(bool(af_prefill_num_bits() & (1u << (AF_PREFILL_TAG_BITS - 1))) == (cap != 0), "cap %d, wrong tag", cap);
+    uint32_t pack_bit = 0;
+    for (int i = 0, b = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
+        const auto k = static_cast<AfKnob>(i);
+        if (af_info(k).numerics != AfNum::PREFILL_NUM) continue;
+        if (k == AfKnob::AF_PF_PACK) { pack_bit = 1u << b; break; }
+        ++b;
+    }
+    CHECK(pack_bit != 0 && bool(af_prefill_num_bits() & pack_bit) == (cap != 0), "cap %d, wrong tag", cap);
     std::vector<Ask> asks;
     for (int n : {257, 2048, 2048, 2048, 2048, 2047, 2048, 2049})
         asks.push_back(nan_ask(3200 + static_cast<int>(asks.size()), n, 12));

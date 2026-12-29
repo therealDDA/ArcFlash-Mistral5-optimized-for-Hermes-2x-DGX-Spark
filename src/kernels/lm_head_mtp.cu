@@ -4308,6 +4308,40 @@ void launch_pca_draft_dist_local(
         : ((K_local >= num_tiles * 16) ? 16 : 8);
     const int eff_K = num_tiles * top_per_tile;
 
+    // [AF:AF_PCA_B8_ONEPASS] Single pass over V_r and U_r_fp8 for B_d=5..8 on tile_rows=512 (SMEM <= 28 KiB, SAME_BITS)
+    if (af(AF_PCA_B8_ONEPASS) != 0 && B_d >= 5 && B_d <= 8 && tile_rows == 512) {
+        int proj_grid = (pca.rank + 3) / 4;
+        if (B_d == 5)      pca_project_h_batched_kernel<5><<<proj_grid, 128, 0, stream>>>(h_batch, pca.V_r, d_pca_h_proj, pca.rank, pca.dim);
+        else if (B_d == 6) pca_project_h_batched_kernel<6><<<proj_grid, 128, 0, stream>>>(h_batch, pca.V_r, d_pca_h_proj, pca.rank, pca.dim);
+        else if (B_d == 7) pca_project_h_batched_kernel<7><<<proj_grid, 128, 0, stream>>>(h_batch, pca.V_r, d_pca_h_proj, pca.rank, pca.dim);
+        else               pca_project_h_batched_kernel<8><<<proj_grid, 128, 0, stream>>>(h_batch, pca.V_r, d_pca_h_proj, pca.rank, pca.dim);
+
+        if (top_per_tile == 8) {
+            if (B_d == 5)      pca_fused_shortlist_r256_tile512_kernel<5, 8><<<num_tiles, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (B_d == 6) pca_fused_shortlist_r256_tile512_kernel<6, 8><<<num_tiles, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (B_d == 7) pca_fused_shortlist_r256_tile512_kernel<7, 8><<<num_tiles, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else               pca_fused_shortlist_r256_tile512_kernel<8, 8><<<num_tiles, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+        } else {
+            if (B_d == 5)      pca_fused_shortlist_r256_tile512_kernel<5, 4><<<num_tiles, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (B_d == 6) pca_fused_shortlist_r256_tile512_kernel<6, 4><<<num_tiles, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else if (B_d == 7) pca_fused_shortlist_r256_tile512_kernel<7, 4><<<num_tiles, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+            else               pca_fused_shortlist_r256_tile512_kernel<8, 4><<<num_tiles, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
+        }
+
+        if (lm_head_local.mode == WeightQuantMode::FITQ2) {
+            launch_fitq_pca_rerank(h_batch, lm_head_local, d_pca_short_ids, d_pca_short_logits, B_d, eff_K, stream);
+        } else {
+            dim3 rerank_grid((eff_K + 7) / 8, B_d);
+            if (lm_head_local.mode == WeightQuantMode::MXFP8) {
+                pca_rerank_batched_kernel<1><<<rerank_grid, 256, 0, stream>>>(
+                    h_batch, lm_head_local.data, lm_head_local.scale, d_pca_short_ids, d_pca_short_logits, eff_K, lm_head_local.K);
+            } else {
+                pca_rerank_batched_kernel<0><<<rerank_grid, 256, 0, stream>>>(
+                    h_batch, lm_head_local.data, nullptr, d_pca_short_ids, d_pca_short_logits, eff_K, lm_head_local.K);
+            }
+        }
+    } else
+    // [/AF]
     for (int b0 = 0; b0 < B_d; b0 += 4) {
         const int bc = (B_d - b0 >= 4) ? 4 : (B_d - b0);
         const __nv_bfloat16* h_sub = h_batch + static_cast<size_t>(b0) * pca.dim;
