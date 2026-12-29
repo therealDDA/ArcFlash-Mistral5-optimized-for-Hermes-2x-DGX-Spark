@@ -76,6 +76,7 @@
   "AF_CYCLE_TRACE": "diagnostic timings, can change when requests join the same batch",
   "AF_SCORE AF_ALLOW_RUNTIME_KNOBS": "the benchmark itself needs them",
   "AF_SCRATCH_POISON AF_SCRATCH_CANARY": "debug switches for the emulator, very slow",
+  "AF_MTP_TRACE_*": "writes a file of training records",
   "AF_TINY_MODEL AF_E2E_TAP": "tests without the real model"
  }
 }

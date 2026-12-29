@@ -1353,6 +1353,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     }
     // [/AF]
     if (!seq_attach()) return false;        // [AF:SEQ_TRUNK] [/AF]
+    if (!af_mtp_setup()) return false;      // [AF:MTP_ADAPTER] [/AF]
     af_mem_mark("scratch"); // [AF:AF_MEM_REPORT] [/AF]
     prepare_prefill_dense_weights();
     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
@@ -7438,11 +7439,12 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
 
     // 3. Capture or replay unified 4-rank MTP + Draft Head + Distributed Sampling CUDA Graph!
     auto emit_body = [&]() {
+        if (use_pca && draft_depth == 0) af_mtp_anchor(B_d, d_descs); // [AF:MTP_ADAPTER] [/AF]
         emit_mtp_dev_kernels_flash_tp(B_d, long_ctx, scratch_.d_smqa_lane_batch + draft_depth, use_pca);
         if (use_pca) {
             // Round 3 P1: Sharded PCA-256 + Exact MXFP8 Rerank + 1-Hop Indexed Draft Gather!
             launch_pca_draft_dist_local(
-                scratch_.mtp_hidden, B_d, weights_.pca_draft_head, weights_.lm_head,
+                af_mtp_head_in(B_d, d_descs), B_d, weights_.pca_draft_head, weights_.lm_head, // [AF:MTP_ADAPTER] [/AF]
                 d_descs, max_local_k,
                 scratch_.pca_h_proj, scratch_.pca_short_ids, scratch_.pca_short_logits,
                 scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
@@ -7664,11 +7666,12 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                     scratch_.d_verify_window, scratch_.d_idx_map + d_abs * stride_map,
                     scratch_.d_tokens, B_d, main_stream_);
             }
-            emit_mtp_dev_kernels_flash_tp(B_d, long_ctx, scratch_.d_smqa_lane_batch + d_abs, use_pca);
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs * num_slots;
+            if (use_pca && d_abs == 0) af_mtp_anchor(B_d, d_dd); // [AF:MTP_ADAPTER] [/AF]
+            emit_mtp_dev_kernels_flash_tp(B_d, long_ctx, scratch_.d_smqa_lane_batch + d_abs, use_pca);
             if (use_pca) {
                 launch_pca_draft_dist_local(
-                    scratch_.mtp_hidden, B_d, weights_.pca_draft_head, weights_.lm_head,
+                    af_mtp_head_in(B_d, d_dd), B_d, weights_.pca_draft_head, weights_.lm_head, // [AF:MTP_ADAPTER] [/AF]
                     d_dd, max_local_k,
                     scratch_.pca_h_proj, scratch_.pca_short_ids, scratch_.pca_short_logits,
                     scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
@@ -8470,6 +8473,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                     scratch_.d_verify_window, scratch_.d_idx_map + map_slot * stride_map,
                     scratch_.d_tokens, 1, main_stream_);
             }
+            if (d_abs == 0) af_mtp_anchor(1, scratch_.d_draft_descs); // [AF:MTP_ADAPTER] [/AF]
             emit_mtp_dev_kernels_flash_tp(1, long_ctx, scratch_.d_smqa_lane_batch + smqa_slot, /*use_pca=*/true);
             if (dump_mtp_h && d_abs == 0 && s_dump_host != nullptr) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(
@@ -8480,7 +8484,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs;
             if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->wave[d_abs].pca, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_pca_draft_dist_local(
-                scratch_.mtp_hidden, 1, weights_.pca_draft_head, weights_.lm_head,
+                af_mtp_head_in(1, d_dd), 1, weights_.pca_draft_head, weights_.lm_head, // [AF:MTP_ADAPTER] [/AF]
                 d_dd, max_local_k,
                 scratch_.pca_h_proj, scratch_.pca_short_ids, scratch_.pca_short_logits,
                 scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
@@ -9572,11 +9576,12 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                     scratch_.d_verify_window, scratch_.d_idx_map + d_abs * stride_map,
                     scratch_.d_tokens, m_act, main_stream_);
             }
+            if (d_abs == 0) af_mtp_anchor(m_act, scratch_.d_draft_descs); // [AF:MTP_ADAPTER] [/AF]
             emit_mtp_dev_kernels_flash_tp(m_act, long_ctx, scratch_.d_smqa_lane_batch + d_abs, /*use_pca=*/true);
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs * num_slots;
             if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->wave[d_abs].pca, main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
             launch_pca_draft_dist_local(
-                scratch_.mtp_hidden, m_act, weights_.pca_draft_head, weights_.lm_head,
+                af_mtp_head_in(m_act, d_dd), m_act, weights_.pca_draft_head, weights_.lm_head, // [AF:MTP_ADAPTER] [/AF]
                 d_dd, max_local_k,
                 scratch_.pca_h_proj, scratch_.pca_short_ids, scratch_.pca_short_logits,
                 scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
@@ -16804,6 +16809,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess.committed_tokens.push_back(verify_window[b][c]);
             }
             af_tap(sess, true, scratch_.final_hidden + static_cast<size_t>(r0) * D, pos_before[b] + 1, committed_count[b]); // [AF:E2E_TAP] [/AF]
+            // [AF:MTP_ADAPTER] Positions the verifier decided: those it accepted and the first it rejected, as far as the MTP drafted them.
+            // sess.d_mtp_hidden still is the state the draft started from.
+            if (af_mtp_out_.active() && !used_copy_draft[b]) {
+                for (int d = 0; d < std::min(k, gpu_drafted_k[b]) && d <= tau && af_row_bad[r0 + d] == ROW_OK; ++d) {
+                    af_mtp_trace_row(b, d, d < tau, params.temperature, sess.d_mtp_hidden, scratch_.final_hidden + static_cast<size_t>(r0 + d) * D);
+                }
+            }
+            // [/AF]
 
             // [AF:AF_MULTI_K0] The graph always writes the snapshot ring, also for a lane with one row.
             if (k == 0 && ran_fused_multi) {
@@ -16851,6 +16864,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
 
         generation_tokens_total_.fetch_add(static_cast<uint64_t>(total_newly_emitted), std::memory_order_relaxed);
+        if (af_mtp_out_.active()) af_mtp_trace_flush(); // [AF:MTP_ADAPTER] [/AF]
 
         // [AF:AF_MTP_CATCHUP_NOBCAST] Before COMMIT_GDP, which replaces the slot states this reads. The hidden states of the
         // trunk pass survive it: neither rank's cache-only pass writes final_hidden.

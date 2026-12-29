@@ -1,0 +1,11 @@
+{
+ "name": "mtp",
+ "about": "AF_MTP_ADAPTER (DECODE_NUM): the trained correction of the drafter. Look at accept_pct and tok_s. agree and sampled look for replies that got worse, which the verifier should rule out. The file has to be in the model folder of both machines",
+ "profile": "max",
+ "blocks": 2,
+ "suites": ["decode c1x3 c4x2 c8x1", "agree 1 8", "sampled 4x4"],
+ "arms": {
+  "r128": {"env": {"AF_MTP_ADAPTER": "/model/mtp_adapter_r128.bin"}, "touches": ["decode/*", "agree/*", "sampled/*"]},
+  "r256": {"env": {"AF_MTP_ADAPTER": "/model/mtp_adapter_r256.bin"}, "touches": ["decode/*", "agree/*", "sampled/*"]}
+ }
+}

@@ -1,5 +1,6 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "af_knobs.h"
+#include "af_mtp_adapter.h" // [AF:MTP_ADAPTER] [/AF]
 #include "af_tensor_pages.h" // [AF:AF_TENSOR_PAGES] [/AF]
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
@@ -1716,6 +1717,25 @@ bool load_pca_sidecar(const std::string& path, ModelWeights& w, cudaStream_t str
     return true;
 }
 
+// [AF:MTP_ADAPTER] The offsets of the payload are multiples of 16, so the file goes to the device in one piece
+bool load_mtp_adapter(const std::string& path, ModelWeights& w, cudaStream_t stream) {
+    AfMtpAdapter a;
+    if (const std::string why = af_mtp_adapter_read(path, w.cfg.dim, a); !why.empty()) {
+        std::fprintf(stderr, "[loader] AF_MTP_ADAPTER: %s.\n", why.c_str());
+        return false;
+    }
+    const AfMtpAdapterLayout l = a.at();
+    const auto* p = static_cast<const uint8_t*>(alloc_gpu(w, l.bytes));
+    NC_CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(p), a.payload.data(), l.bytes, cudaMemcpyHostToDevice, stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto bf = [&](size_t off) { return reinterpret_cast<const __nv_bfloat16*>(p + off); };
+    w.mtp_adapter = MtpAdapterWeights{true, a.dim, a.rank, a.depths, bf(l.A), bf(l.C), bf(l.B), reinterpret_cast<const float*>(p + l.b),
+                                      bf(l.alpha), bf(l.beta), bf(l.g)};
+    std::printf("[loader] Loaded MTP hidden adapter %s (rank %d, %d depths, %.2f MiB).\n", path.c_str(), a.rank, a.depths, l.bytes / (1024.0 * 1024.0));
+    return true;
+}
+// [/AF]
+
 bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream_t stream) {
     w.rt = rt;
     load_params_json(rt.model_dir, w.cfg);
@@ -2238,6 +2258,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             load_pca_sidecar(rt.pca_sidecar_path, w, stream, 0, cfg.vocab_size, 1024);
         }
     }
+    if (!af_str(AF_MTP_ADAPTER).empty() && !load_mtp_adapter(af_str(AF_MTP_ADAPTER), w, stream)) return false; // [AF:MTP_ADAPTER] [/AF]
 
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     cleanup_staging();
