@@ -67,7 +67,7 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_weight_overlay
 # ArcFlash host tests: tests/test_af_*.cpp, linked with the host-only sources in src/af/*.cpp
 AF_HOST_TESTS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%,$(sort $(wildcard tests/test_af_*.cpp)))
 

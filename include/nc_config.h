@@ -186,6 +186,7 @@ inline int int4_group_size(WeightQuantMode m) {
 
 struct RuntimeConfig {
     std::string model_dir;
+    std::string weight_overlay_path;  // Optional .safetensors overlay (or dir with overlay.safetensors)
     std::string pca_sidecar_path;     // Optional PCA-64 draft LM head sidecar
     std::string prepared_cache_path;  // Optional pre-packed binary weight cache
 

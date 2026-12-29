@@ -474,5 +474,22 @@ class RefusedKeyTest(unittest.TestCase):
         engine.stream_tokens.assert_not_called()
 
 
+class PeerResetTest(unittest.TestCase):
+    def test_connection_reset_on_idle_keepalive_closes_quietly(self):
+        class ResettingReader:
+            def readline(self, _limit=-1):
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+            def close(self):
+                pass
+
+        engine = Mock()
+        sock = Mock()
+        sock.makefile.side_effect = [ResettingReader(), io.BytesIO()]
+        handler = make_handler(engine, Mock(), "test")
+        # Must not raise ConnectionResetError out of BaseHTTPRequestHandler.handle()
+        handler(sock, ("127.0.0.1", 1), None)
+
+
 if __name__ == "__main__":
     unittest.main()

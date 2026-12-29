@@ -43,8 +43,8 @@ void print_change(int rank, const AfKnobWire* w, size_t n) {
 // ---- socket thread ----------------------------------------------------------------------------------------------------------------
 
 bool NemoChonkEngine::af_has_vision() const {
-    // Upstream looks at the weights of rank 0, which has none when the encoder is on rank 1
-    return af(AF_HEALTH) ? has_vision_ : (weights_.vision && weights_.vision->loaded);
+    // Upstream #48 now reports has_vision_ directly so TP=2/TP=4 remote vision reports true.
+    return has_vision_;
 }
 
 std::string NemoChonkEngine::af_health_fields() const {

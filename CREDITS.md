@@ -21,24 +21,29 @@ An idea is listed only when it is in the code. No source file of these projects 
 | [PlusTen-AI/Mistral-5-Flash-TP2](https://github.com/PlusTen-AI/Mistral-5-Flash-TP2) @ `49b57c5f`, Apache-2.0 | K/V rows split between the ranks by position, owner = bit 8 of the position, so that both ranks scan half of the index | `AF_KV_SPLIT=2` |
 | same | both ranks compare a digest of their settings, and a watch for stalled steps | `AF_LOG_KNOBS`, `AF_STALL_SEC` |
 
-## Fixes from open pull requests of NemoChonk-Engine
+## Fixes from pull requests and issues of NemoChonk-Engine
 
-Not merged upstream when they were taken over (December 28, 2026).
+Ported from upstream PRs and issues (December 28-29, 2026).
 
-| Pull request | By | Here |
+| PR / Issue | By | Here |
 |---|---|---|
+| [#39](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/39) | DevRico003 | taken over (`fb6384b`, `c60f5e7`): return HTTP 200 plain text without `tool_calls` on malformed forced tool output in `/v1/chat/completions` (JSON and SSE) |
 | [#42](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/42) | MiaDash Agent | taken over: earlier reasoning stays in the prompt, so that a follow-up finds its stored prefix. `NC_DROP_OLD_REASONING=1` drops it as upstream does |
+| [#48](https://github.com/MiaAI-Lab/NemoChonk-Engine/issues/48) | ai-ag2026 (fixed by MiaAI-Lab) | taken over (`e56d157`): `/health` reports `engine.has_vision()` unconditionally so TP=2/TP=4 remote vision reports `true` |
 | [#51](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/51) | Alexbob0 | taken over: router scores that are not numbers cannot name an expert outside the table. Its row count is not used, because `AF_MULTI_K0` allows lanes with a single row |
+| [#52](https://github.com/MiaAI-Lab/NemoChonk-Engine/issues/52) | patrykorwat (implemented by MiaAI-Lab) | taken over (`0c27825`, `e56d157`): zero-copy `--weight-overlay` safetensors loader with metadata validation and stale `.qscale_weight` invalidation |
+| [#53](https://github.com/MiaAI-Lab/NemoChonk-Engine/issues/53) | rami-dabain (fixed by MiaAI-Lab) | taken over (`75d4274`): close quietly on peer connection resets (`ConnectionResetError` / `BrokenPipeError` / `ConnectionAbortedError`) in `http_server.py` |
 | [#55](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/55) | csillag | only its idea for the server: `/v1/completions` reports an error of the engine as an error. Ours also covers an engine that disappears. What the pull request changes in the engine is covered by `AF_KV_TXN` and `AF_ADMIT_PAGES` |
 | [#56](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/56) | csillag | taken over: the body of a request with a wrong key is read away, so that the prompt is not taken for the next request and logged. Other refused requests close the connection here |
 | [#57](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/57) | csillag | taken over: only PNG, JPEG, WEBP and GIF pictures are opened |
 | [#60](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/60) | rolliejg | only its reach: the pull request scores up to 8 rows of a lane in one pass, so `AF_DSA_WIDE8` now takes 7 and not 6. Its kernel is not used, because ours also scores the half of the keys that a rank holds with `AF_KV_SPLIT` |
 | [#61](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/61) | KaguyaGames | per-tensor page populate/evict during weight loading, gated behind `AF_TENSOR_PAGES=1` |
-| [#62](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/62) | rolliejg | exact turn checkpointing (`cache_before_suffix` / `turn_checkpoint_pos`), gated behind `AF_TURN_EXACT=1` |
-| [#63](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/63) | hackenschere | offline FITQ 2.0 FQ6 PCA sidecar builder (`tools/af_pca.py`) and `decode_n128` split-K `sk=2` projections (`AF_FITQ_SK2=1`, promoted in `max`) |
+| [#62](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/62) | rolliejg | exact turn checkpointing (`cache_before_suffix` / `turn_checkpoint_pos`), gated behind `AF_TURN_EXACT=1`, plus `cf68085` balanced-tail `std::min(..., next_prefill_chunk_len(...))` guard |
+| [#63](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/63) | hackenschere | offline FITQ 2.0 FQ6 PCA sidecar builder (`tools/af_pca.py`) and `decode_n128` split-K `sk=2` projections (`AF_FITQ_SK2=1`, promoted in `max`; default stays `sk=3` matching `cf68085`) |
 | [#64](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/64) | hackenschere | copy-aware fused multi-lane verify and `K<=6` draft layout on TP=2 (`AF_MULTI_COPY6=1`, promoted in `max`) |
-| [#67](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/67) | hackenschere | exact 16-warp FQ5 A8 sum reduction order (`AF_AR_A8_EXACT=1`) |
+| [#67](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/67) | hackenschere | exact 16-warp FQ5 A8 sum reduction order (`AF_AR_A8_EXACT=1`), plus `cf68085` `nullptr` `out1_normed` at AR#1 A8-fused call sites to avoid dead BF16 writes |
 | [#68](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/68) | hackenschere | opt-in no-atomic decode MoE W2 slot partials and deterministic ordered reduction (`AF_MOE_W2_NOATOMIC=1`; ordered reduction also reused by `AF_MOE_THIN`) |
+| [#71](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/71) | Nipale-ai | draft finalize WAR race `__syncthreads()` fixes (`ba675a1`): adds `arena_counts` clamping barriers in `dense_draft_finalize_kernel` and `dist_draft_finalize_kernel` alongside `AF_DRAFT_SYNC_FIX` |
 
 `AF_MULTI_K4_ROWFIX`, `AF_STOP_CATCHUP` and `AF_ORDERED_UPLOAD` were written here before we saw the pull requests that correct the same faults: #46, #47 and #43.
 

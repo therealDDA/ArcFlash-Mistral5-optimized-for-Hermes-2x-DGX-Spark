@@ -756,6 +756,12 @@ def make_handler(
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
 
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                self.close_connection = True
+
         def _cors_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -1397,17 +1403,21 @@ def make_handler(
                     return
 
                 if forced:
-                    try:
-                        if stats.get("tool_header") is not True:
-                            raise ValueError("Missing engine confirmation")
-                        tool_calls = [forced.parse(tokenizer, gen_ids)]
-                    except (ValueError, RecursionError):
+                    if not stats or stats.get("tool_header") is not True:
                         self._send_json(502, {"error": {
                             "type": "server_error", "code": "invalid_tool_call",
                             "message": "The model did not complete a valid call to the requested function.",
                         }})
                         return
-                    reasoning, content = None, None
+                    try:
+                        tool_calls = [forced.parse(tokenizer, gen_ids)]
+                        reasoning, content = None, None
+                    except (ValueError, RecursionError):
+                        # Return a plain text 200 response with no tool_calls so OpenAI SDK clients can retry formatting.
+                        raw_ids = [t for t in gen_ids if t != tokenizer.eos_id]
+                        reasoning = None
+                        content = tokenizer.decode_ids(raw_ids, skip_special=True).strip()
+                        tool_calls = []
                 else:
                     reasoning, content, tool_calls = tokenizer.split_reply(
                         [think_ids[0], *gen_ids] if open_think else gen_ids)
@@ -1435,11 +1445,16 @@ def make_handler(
                 }
                 if forced and body.get("stream", False):
                     base = {"id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_name}
-                    delta = {"role": "assistant", "tool_calls": [{"index": 0, **tool_calls[0]}]}
+                    if tool_calls:
+                        delta = {"role": "assistant", "tool_calls": [{"index": 0, **tool_calls[0]}]}
+                        finish = "tool_calls"
+                    else:
+                        delta = {"role": "assistant", "content": content or ""}
+                        finish = "stop" if saw_eos else "length"
                     first = {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
                     last = {
                         **base, "usage": usage,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                     }
                     events = f"data: {json.dumps(first)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n"
                     self._send_text(200, events, "text/event-stream")

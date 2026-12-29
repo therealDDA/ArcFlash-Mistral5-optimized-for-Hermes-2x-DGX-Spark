@@ -7019,7 +7019,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             launch_rdma_fused_allreduce_wide_residual(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr, nullptr, 0,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_dense_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 pf_ffn_ptr, pf_ffn_bytes, false, use_ar_v2 ? &pl_mid : nullptr,
@@ -7067,7 +7068,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr,
                 nullptr, 0,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_shared_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 nullptr, 0u, false, &pl_zero,
@@ -7154,7 +7156,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr,
                 scratch_.moe_latent_o, cfg.moe_latent_dim,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_shared_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 pf_sh_ptr, pf_sh_bytes, false, use_ar_v2 ? &pl_mid : nullptr,
@@ -14784,7 +14787,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (pos < sess.af_stable_stop) af_target = sess.af_stable_stop;
                 int len = std::min(cur_len, af_target - pos);
                 if (!used_lookahead_plan && !use_balanced_pf && !use_pf_cur_v2 && !af_balanced) {
-                    len = next_prefill_chunk_len(pos, af_target, chunk_sz, sess.af_turn_pos);
+                    len = std::min(len, next_prefill_chunk_len(pos, af_target, chunk_sz, sess.af_turn_pos));
                 } else if (pos < sess.af_turn_pos && pos + len > sess.af_turn_pos) {
                     len = sess.af_turn_pos - pos;
                 }

@@ -2147,6 +2147,7 @@ __global__ void dense_draft_finalize_kernel(
 
     int32_t raw_cnt = arena_counts[d.prop_slot];
     int32_t cnt = (raw_cnt < SPARSE_DRAFT_MAX_K) ? raw_cnt : SPARSE_DRAFT_MAX_K;
+    __syncthreads(); // Prevent WAR race on arena_counts[d.prop_slot] before tid == 0 clamps it.
     if (tid == 0) arena_counts[d.prop_slot] = cnt;
 
     int32_t* out_ids   = arena_ids + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
@@ -3289,6 +3290,7 @@ __global__ void dist_draft_finalize_kernel(
 
     int32_t raw_cnt = arena_counts[d.prop_slot];
     int32_t cnt = (raw_cnt < SPARSE_DRAFT_MAX_K) ? raw_cnt : SPARSE_DRAFT_MAX_K;
+    __syncthreads(); // Prevent WAR race on arena_counts[d.prop_slot] before tid == 0 clamps it.
     if (tid == 0) arena_counts[d.prop_slot] = cnt;
 
     int32_t*  out_ids   = arena_ids     + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;

@@ -277,6 +277,7 @@ public:
 
     const DeviceProfile& device() const { return device_; }
     const ModelWeights& weights() const { return weights_; }
+    bool has_vision() const { return has_vision_; }
 
 private:
     void allocate_scratchpads();

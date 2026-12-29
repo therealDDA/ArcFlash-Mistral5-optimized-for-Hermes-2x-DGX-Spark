@@ -5,6 +5,7 @@
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
+#include "nc_weight_overlay.h"
 #include "af_mem.h" // [AF:MEM]
 #include "af_vision_stream.h" // [/AF]
 
@@ -349,13 +350,68 @@ public:
 
             auto header_pages = pages.read(base, 8 + hlen); // [AF:AF_TENSOR_PAGES] [/AF]
             std::string header(static_cast<const char*>(base) + 8, static_cast<size_t>(hlen));
-            if (!parse_header(header, shard_idx)) {
+            if (!parse_header(header, shard_idx, tensors_)) {
                 std::fprintf(stderr, "[loader] Failed to parse safetensors header in %s\n", fpath.c_str());
                 return false;
             }
         }
         std::printf("[loader] Indexed %zu tensors across %zu safetensors shards.\n",
                     tensors_.size(), shards_.size());
+        return true;
+    }
+
+    bool apply_overlay(const std::string& overlay_path) {
+        if (overlay_path.empty()) return true;
+        std::string fpath = resolve_weight_overlay_path(overlay_path);
+        int fd = open(fpath.c_str(), O_RDONLY);
+        if (fd < 0) {
+            std::fprintf(stderr, "[loader] Failed to open weight overlay: %s\n", fpath.c_str());
+            return false;
+        }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < 16) {
+            close(fd);
+            std::fprintf(stderr, "[loader] Invalid weight overlay file: %s\n", fpath.c_str());
+            return false;
+        }
+        void* base = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+        if (base == MAP_FAILED) {
+            close(fd);
+            std::fprintf(stderr, "[loader] mmap failed for weight overlay: %s\n", fpath.c_str());
+            return false;
+        }
+        madvise(base, static_cast<size_t>(st.st_size), pages.enabled() ? MADV_RANDOM : MADV_SEQUENTIAL);
+        posix_fadvise(fd, 0, 0, pages.enabled() ? POSIX_FADV_RANDOM : POSIX_FADV_SEQUENTIAL);
+        uint64_t hlen = 0;
+        std::memcpy(&hlen, base, sizeof(uint64_t));
+        if (8 + hlen > static_cast<uint64_t>(st.st_size)) {
+            munmap(base, static_cast<size_t>(st.st_size));
+            close(fd);
+            std::fprintf(stderr, "[loader] Truncated header in weight overlay: %s\n", fpath.c_str());
+            return false;
+        }
+        pages.add(fd, base, static_cast<size_t>(st.st_size)); // [AF:AF_TENSOR_PAGES] [/AF]
+
+        int shard_idx = static_cast<int>(shards_.size());
+        shards_.push_back({fd, base, static_cast<size_t>(st.st_size), 8 + hlen});
+
+        auto header_pages = pages.read(base, 8 + hlen); // [AF:AF_TENSOR_PAGES] [/AF]
+        std::string header(static_cast<const char*>(base) + 8, static_cast<size_t>(hlen));
+        std::unordered_map<std::string, TensorView> overlay_tensors;
+        if (!parse_header(header, shard_idx, overlay_tensors)) {
+            std::fprintf(stderr, "[loader] Failed to parse safetensors header in overlay %s\n", fpath.c_str());
+            return false;
+        }
+
+        OverlayApplyStats stats{};
+        if (!validate_and_apply_weight_overlay(tensors_, overlay_tensors, fpath, &stats)) {
+            return false;
+        }
+        std::printf("[loader] Applied weight overlay %s (%zu tensors overridden%s).\n",
+                    fpath.c_str(), stats.overridden,
+                    stats.qscales_invalidated > 0
+                        ? (", " + std::to_string(stats.qscales_invalidated) + " base qscales invalidated").c_str()
+                        : "");
         return true;
     }
 
@@ -470,7 +526,8 @@ private:
         }
     }
 
-    bool parse_header(const std::string& s, int shard_idx) {
+    bool parse_header(const std::string& s, int shard_idx,
+                      std::unordered_map<std::string, TensorView>& out_map) {
         size_t i = 0;
         skip_ws(s, i);
         if (i >= s.size() || s[i] != '{') return false;
@@ -532,7 +589,7 @@ private:
                     skip_ws(s, i);
                     if (i < s.size() && s[i] == ',') ++i;
                 }
-                tensors_.emplace(std::move(key), std::move(tv));
+                out_map.emplace(std::move(key), std::move(tv));
             }
             skip_ws(s, i);
             if (i < s.size() && s[i] == ',') ++i;
@@ -1790,6 +1847,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
 
     SafetensorsArchive arc(rt.evict_page_cache); // [AF:AF_TENSOR_PAGES] [/AF]
     if (!arc.open_dir(rt.model_dir)) return false;
+    if (!rt.weight_overlay_path.empty() && !arc.apply_overlay(rt.weight_overlay_path)) return false;
     if (g_af_admit && !g_af_admit(cfg, arc.sizes())) return false; // [AF:AF_MEM_ADMIT] nothing is allocated yet [/AF]
 
     const bool is_fitq2 = (arc.find("output.weight.streams") != nullptr);
