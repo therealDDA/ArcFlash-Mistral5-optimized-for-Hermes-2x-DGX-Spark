@@ -189,6 +189,25 @@ uint32_t af_prefill_num_bits() {
     return bits;
 }
 
+bool af_session_knob(AfKnob key) {
+    const auto& k = af_info(key);
+    if (af_get(key) == k.off) return false;
+    return k.numerics == PREFILL_NUM || k.numerics == DECODE_NUM || (k.numerics == FIX && k.lo == 0 && k.hi == 1);
+}
+
+uint64_t af_session_numerics(uint32_t mode_tag) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto add = [&h](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+    add(mode_tag);
+    for (int i = 0; i < kCount; ++i) {
+        const auto k = static_cast<AfKnob>(i);
+        if (!af_session_knob(k)) continue;
+        add(static_cast<uint64_t>(i));  // apart from the value, or one knob at 2 would look like the next one at 1
+        add(static_cast<uint64_t>(af_get(k)));
+    }
+    return h;
+}
+
 std::string af_dump(bool only_changed) {
     ensure_loaded();
     std::string out;

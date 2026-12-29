@@ -939,6 +939,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt_in) {
     trunk_graph_enabled_ = mtp_graph_enabled_ = mtp_cache_only_graph_enabled_ = false;
     tp4_trunk_graph_enabled_ = tp4_mtp_graph_enabled_ = tp4_graph_dedup_warmed_ = enable_dist_stoch_verify_ = true;
     device_.is_spark = true;
+    prefill_numeric_mode_tag_ = static_cast<uint32_t>(env_int("TOY_TAG", 0));   // upstream's part of it
+    af_update_mode_tag();
 
     paged_kv_enabled_ = true;
     const int n_tot = c.n_smqa_total_layers();

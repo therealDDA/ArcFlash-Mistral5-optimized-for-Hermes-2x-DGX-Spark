@@ -1197,7 +1197,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         ((static_cast<uint32_t>(weights_.rt.gdp_quant) & 0x7u) << 12) |
         ((static_cast<uint32_t>(weights_.rt.trunk_quant) & 0x7u) << 15) |
         ((static_cast<uint32_t>(weights_.rt.lm_head_quant) & 0x7u) << 18));
-    af_update_mode_tag(); // [AF:KNOBS] [/AF]
+    af_update_mode_tag(); // [AF:KNOBS] adds bits that the fields above leave free, see af_mode_tag() [/AF]
 
     if (is_flash_tp) {
         weights_.rt.enable_rdma_mesh        = tp_.rdma_active();

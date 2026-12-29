@@ -79,7 +79,7 @@ struct AfSessionDisk {
     std::unique_ptr<SessionTier> tier;
     std::vector<Write> writes;
     std::vector<Read>  reads;
-    uint64_t numerics = 0;          // of the settings that the stored bytes were computed with
+    uint64_t numerics = 0;          // af_session_numerics() of the settings that the stored bytes were computed with
     bool keep_all = false, off = false, closing = false;
     std::vector<uint64_t> yielded;  // reads that gave their pages back since the last round
     Clock::time_point start_by{};   // requests wait until then for a tier that is still starting
@@ -91,8 +91,5 @@ struct AfSessionDisk {
     std::atomic<int>  missed{0};    // prefixes that had to leave RAM before they were written
     ~AfSessionDisk() { if (tier) tier->stop(); }
 };
-
-// Digest of all settings that change what a prefill or a decode step stores
-uint64_t af_session_numerics();
 
 } // namespace nc
