@@ -91,7 +91,13 @@ void run(int rank, const RdmaDevChannel& ch, cudaStream_t s, int T, int D) {
     auto packed = [&](const std::string& what) {
         check(rank, tag + what + ": A8 rows of each unit, nothing else written", differences(want_q, lq.get()) + differences(want_sc, lsc.get()) + differences(want_su, lsu.get()) + lq.guard() + lsc.guard() + lsu.guard());
     };
-    auto blank = [&] { CK(cudaMemset(lq.p, 0x67, lq.n * 4)); CK(cudaMemset(lsc.p, 0x67, lsc.n * 4)); CK(cudaMemset(lsu.p, 0x67, lsu.n * 4)); };
+    // The producer uses a nonblocking stream. A default-stream memset could
+    // otherwise overwrite the rows between quantization and comparison.
+    auto blank = [&] {
+        CK(cudaMemsetAsync(lq.p, 0x67, lq.n * sizeof(*lq.p), s));
+        CK(cudaMemsetAsync(lsc.p, 0x67, lsc.n * sizeof(*lsc.p), s));
+        CK(cudaMemsetAsync(lsu.p, 0x67, lsu.n * sizeof(*lsu.p), s));
+    };
     blank(); got.put(wide);
     const RdmaA8Owned rows{sign, lq, lsc, lsu, st.per_unit * st.stripe, st.n_units()};
     launch_rdma_reducescatter_bf16_wide_owned(ch, got, part, wl, rl, forget, r1, n1, nullptr, T, D, S, eps, s, nullptr, nullptr, nullptr, 2, ev.data(), count, &rows);
