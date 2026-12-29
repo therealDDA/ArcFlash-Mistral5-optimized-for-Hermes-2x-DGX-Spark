@@ -708,7 +708,7 @@ static void score_packed() {
     for (int i = 0; i < 2; ++i) ts.emplace_back([&b, &said, i] {
         std::string ids;
         for (int t : text(1820 + i, 120 + 40 * i)) ids += (ids.empty() ? "" : ",") + std::to_string(t);
-        said[static_cast<size_t>(i)] = admin(b, ("\"score\",\"ids\":[" + ids + "]").c_str());
+        said[static_cast<size_t>(i)] = admin(b, ("\"score\",\"ids\":[" + ids + (i ? "],\"gap\":true" : "]")).c_str());
     });
     Ask a;
     a.prompt = text(1830, 90);
@@ -720,6 +720,9 @@ static void score_packed() {
     b.finish();
     b.expect(a, *r);
     for (const auto& s : said) CHECK(has(s, "\"ok\":true"), "%s", s.c_str());
+    std::string gaps = ",\"gap\":[0";                                           // the toy gives every row its position
+    for (int i = 1; i < 159; ++i) gaps += "," + std::to_string(i);
+    CHECK(!has(said[0], "gap") && has(said[1], (gaps + "]}\n").c_str()), "%s\n%s", said[0].c_str(), said[1].c_str());
     CHECK(toy.scored == 119 + 159 && toy.score_bad == 0, "%ld rows, %ld wrong", toy.scored.load(), toy.score_bad.load());
 }
 

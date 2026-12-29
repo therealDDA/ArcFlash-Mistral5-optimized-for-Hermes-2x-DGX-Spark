@@ -20,6 +20,7 @@ nothing. Speeds, tokens and faults come from FAKE_STATE/sim.json, the knobs from
             likelihoods, other tokens from number 5 on
   noise     1e-6: likelihoods that differ by this from run to run, while AF_STRICT_SUMS is off or, with "restless", always
   wild      9.0: tokens of a reply that an exact model would not say (see tokens) are this many nats less likely when the reply is scored
+  no_score_gap   true: emulate an older engine with no gap field in the score command
   by_start  1e-9: likelihoods that differ by this from one start to the next
   rounded   likelihoods without "digits", as older engines
   ends      7: every reply ends after this many tokens with the end token, as those of a real model, "cut": it stops there without that token
@@ -251,6 +252,8 @@ class Engine:
             if self.admin:
                 d |= {"af_admin": 1, "af_progress": self.generated, "af_idle_ms": 0, "af_epoch": self.epoch, "af_runtime_knobs": int(self.on("AF_ALLOW_RUNTIME_KNOBS")),
                       "af_score": int(self.on("AF_SCORE")), "af_digest": self.digest()}
+                if not SIM.get("no_score_gap"):
+                    d["af_score_gap"] = 1
             if self.disk:
                 d["session_disk"] = self.disk.health()
             return load("health.json", {**d, "max_slots": self.slots, "active_sessions": len(self.lanes), "pending_requests": len(self.pending), "max_seq_len": 1048576,
@@ -339,6 +342,8 @@ class Engine:
         if name == "score":
             if not self.on("AF_SCORE"):
                 return no("needs AF_SCORE=1 at the start")
+            if SIM.get("no_score_gap") and "gap" in d:
+                return no("unknown field gap")
             r = self.enqueue({"prompt_ids": d["ids"], "max_tokens": 1, "score": True}, None)
             r["done"].wait()
             if r["cached"]:
@@ -351,9 +356,16 @@ class Engine:
             add += SIM.get("by_start", 0) * self.born
             nll = [round((i * 7919 % 1000) / 250 + add, 9) for i in range(len(d["ids"]) - 1)]
             top = self.first_choices(d["ids"])
-            if x := SIM.get("wild"):
-                nll = [v + x * (i + 1 >= self.known and d["ids"][i + 1] != top[i]) for i, v in enumerate(nll)]
-            return {"ok": True, **({} if SIM.get("rounded") else {"digits": 9}), "scored": len(nll), "mean_nll": sum(nll) / len(nll), "prefill_ms": r["ms"], "nll": nll, "top": top}
+            if SIM.get("wild") or d.get("gap"):
+                gap = [SIM.get("wild", 0) if i + 1 >= self.known and d["ids"][i + 1] != top[i] else 0 for i in range(len(nll))]
+                nll = [v + x for v, x in zip(nll, gap)]
+            reply = {"ok": True, **({} if SIM.get("rounded") else {"digits": 9}), "scored": len(nll), "mean_nll": sum(nll) / len(nll),
+                     "prefill_ms": r["ms"], "nll": nll}
+            if d.get("top"):
+                reply["top"] = top
+            if d.get("gap"):
+                reply["gap"] = gap
+            return reply
         return no(f"unknown command {name}")
 
     # ---- scheduler ----

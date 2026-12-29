@@ -789,7 +789,7 @@ std::string run_pixtral_vision_encode(cublasLtHandle_t, const VisionWeights&, co
 void ModelWeights::free_all() {}
 bool NemoChonkEngine::af_prewarm_step() { return tp_.rank() == 0 && toy_on_idle && toy_on_idle(); }
 // The rows of one call are consecutive positions of one text.
-void af_launch_score(const float* logits, int V, int rows, const int32_t* target, float* nll, int32_t* top, cudaStream_t s) {
+void af_launch_score(const float* logits, int V, int rows, const int32_t* target, float* nll, int32_t* top, cudaStream_t s, float* gap) {
     on_stream(s, [=] {
         int first = 0;
         for (int i = 0; i < rows; ++i) {
@@ -800,6 +800,7 @@ void af_launch_score(const float* logits, int V, int rows, const int32_t* target
             if (r.kind != 1 || r.pos != first + i) ++toy.score_bad;
             nll[i] = 1.0f;
             top[i] = target[i];
+            if (gap) gap[i] = static_cast<float>(r.pos);                // tells whether it reaches its place in the reply
         }
     });
 }

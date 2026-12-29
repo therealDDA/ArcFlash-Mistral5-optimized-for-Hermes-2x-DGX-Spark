@@ -5,6 +5,7 @@
 //   {"af":"knobs","set":{"AF_X":1}}       changes RUNTIME knobs on both ranks once no request is active (AF_ALLOW_RUNTIME_KNOBS=1)
 //   {"af":"clear_prefixes"}               forgets every stored prefix, same condition
 //   {"af":"score","ids":[...]}            negative log likelihood of every prompt token after the first (AF_SCORE=1)
+//                                         "top":true adds the first choice, "gap":true adds its logit minus the target logit
 //   {"af":"drain","seconds":30}           waits until no request is active, see af_try_drain
 // "seconds" limits the wait of every command. A reply is {"ok":true,...} or {"ok":false,"error":"..."}.
 // The HTTP server never forwards such a line: it builds its own JSON from checked fields.
@@ -43,6 +44,7 @@ struct AfCommand {
     std::vector<int> ids;
     double seconds = 0;                                     // 0 = not given
     bool top = false;                                       // score: also return the most likely token of every row
+    bool gap = false;                                       // score: distance below that choice in nats, before temperature
     std::string error;                                      // why the line cannot be used, empty if it can
 };
 
@@ -111,6 +113,7 @@ bool af_try_drain(E& e, double seconds, bool& refusing, long) {
 struct AfScoreSink {
     std::vector<float> nll;
     std::vector<int32_t> top;
+    std::vector<float> gap;                                 // empty unless the caller asked for it
 };
 std::string af_score_reply(const AfScoreSink& s, int cached, double ms, bool with_top);
 

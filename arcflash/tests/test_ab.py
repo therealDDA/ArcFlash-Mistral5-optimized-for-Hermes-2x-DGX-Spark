@@ -662,11 +662,57 @@ class Runs(Bench):
         self.assertEqual(res.decision("lanes")[0], "KEEP", self.text)
         self.assertEqual([(r["case"], r["rows"], r["impossible"], len(r["reply_nll"])) for r, *_ in res.sampled("lanes")], [("sampled/1", 512, 0, 2), ("sampled/8", 2048, 0, 8)])
         self.assertIn("sampled/8: 0 of 2048 tokens cannot come from sampling (0 unlikely ones looked at)", self.text)
-        shutil.rmtree(self.out)
-        self.sim(**sim, tokens={"AF_LANES": 0.02})
-        res = run()
-        self.assertEqual(res.decision("lanes")[0], "FAILED", self.text)
-        self.assertRegex(res.decision("lanes")[1], r"sampled/1: 12 of 512 tokens are so unlikely that sampling cannot give them, the control would have at most 3")
+        for older in (False, True):                                     # an engine without the gaps gives the same verdict
+            shutil.rmtree(self.out)
+            self.sim(**sim, tokens={"AF_LANES": 0.02}, no_score_gap=older)
+            res = run()
+            self.assertEqual(res.decision("lanes")[0], "FAILED", self.text)
+            self.assertRegex(res.decision("lanes")[1], r"sampled/1: 12 of 512 tokens are so unlikely that sampling cannot give them, the control would have at most 3")
+
+    def test_sampled_checks_every_gap_and_keeps_the_older_engine_path(self):
+        pair = FakePair(self.dir, print)
+        case = suites.sampled(1, tokens=128)
+        prompt = list(range(1, 42))
+
+        def run(wild, legacy=False):
+            self.sim(tokens={"AF_LANES": 1}, wild=wild, no_score_gap=legacy)
+            env = {"AF_LANES": "1", "AF_SCORE": "1", "AF_ALLOW_RUNTIME_KNOBS": "1"}
+            plan = pair.boot("sprint", env, False)["plan"]
+            sock = plan["settings"]["AF_RUN_DIR"]["value"] + "/engine.sock"
+            return case.run(suites.Context(sock, {"sampled/1/0/0": prompt}, list), 0)[0]
+
+        # All but the first token differ from the first choice. Only the older engine re-reads truncated prompts.
+        new, old = run(9), run(9, legacy=True)
+        self.assertEqual(new["reply_nll"], old["reply_nll"])
+        self.assertEqual(new["prompt_tokens"], 2 * len(prompt) + 128)
+        self.assertGreater(old["prompt_tokens"], new["prompt_tokens"])
+        self.assertEqual((new["unlikely"], new["looked"], new["impossible"]), (127, 127, 127))
+        self.assertEqual((old["unlikely"], old["looked"], old["impossible"]), (127, 80, 80))
+        self.assertAlmostEqual(new["furthest"], 9 - suites.FLOOR)
+        at_cut = run(suites.FLOOR)
+        self.assertEqual((at_cut["unlikely"], at_cut["looked"], at_cut["impossible"], at_cut["furthest"]), (0, 0, 0, 0))
+        allowed = run(suites.FLOOR + suites.LOOSE)
+        self.assertEqual((allowed["unlikely"], allowed["looked"], allowed["impossible"]), (127, 127, 0))
+
+    def test_sampled_takes_the_gaps_of_the_reply_and_refuses_unusable_ones(self):
+        case, cut = suites.sampled(1, tokens=5), suites.FLOOR + suites.LOOSE
+        above = lambda x: math.nextafter(x, math.inf)
+
+        def drive(sock, streams, limit):
+            streams[0].tokens, streams[0].done = [11, 12, 13, 14, 15], {"prompt_tokens": 3, "generated_tokens": 5}
+
+        def run(gap):
+            self.swap(ec, "command", lambda sock, name, limit, **kw: {"nll": [0, 0, 2, 4, 6, 8, 10], **({} if gap is None else {"gap": gap})} if name == "score" else {})
+            return case.run(suites.Context("", {"sampled/1/0/0": [1, 2, 3]}, list), 0)[0]
+        self.swap(ec, "drive", drive)
+        self.swap(ec, "health", lambda sock: {"af_score_gap": 1})
+        # Three tokens of prompt: the first two rows belong to them, however far from the first choice they are
+        r = run([80, 100, suites.FLOOR, above(suites.FLOOR), cut, above(cut), 0])
+        self.assertEqual((r["rows"], r["reply_nll"], r["unlikely"], r["looked"], r["impossible"]), (5, [6], 3, 3, 1))
+        self.assertAlmostEqual(r["furthest"], suites.LOOSE)
+        for bad in (None, [], [0] * 6, [0] * 8, [0] * 6 + [-1], [0] * 6 + [math.nan], [0] * 6 + [math.inf], [0] * 6 + [None], [0] * 6 + [True]):
+            with self.subTest(bad), self.assertRaises(ec.Refused):
+                run(bad)
 
     def test_a_gain_without_a_quality_test_is_no_keep(self):
         self.sim(effects={"AF_LANES": {"decode": 0.06}, "AF_WIDE": {"prefill": 0.08}})

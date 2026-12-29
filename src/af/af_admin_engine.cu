@@ -52,7 +52,7 @@ std::string NemoChonkEngine::af_health_fields() const {
     std::string out = ",\"af_admin\":1,\"af_progress\":" + std::to_string(af_progress_count());
     if (tp_.active()) out += ",\"af_idle_ms\":" + std::to_string(af_idle_ms());
     out += ",\"af_epoch\":" + std::to_string(af_epoch()) + ",\"af_runtime_knobs\":" + std::to_string(af(AF_ALLOW_RUNTIME_KNOBS)) +
-           ",\"af_score\":" + std::to_string(af(AF_SCORE));
+           ",\"af_score\":" + std::to_string(af(AF_SCORE)) + ",\"af_score_gap\":1";
     char b[48];
     std::snprintf(b, sizeof(b), ",\"af_digest\":\"%016llx\"", static_cast<unsigned long long>(af_digest()));
     return out + b;
@@ -112,6 +112,7 @@ std::string NemoChonkEngine::af_admin(const std::string& line) {
         auto sink = std::make_shared<AfScoreSink>();
         sink->nll.assign(static_cast<size_t>(n - 1), std::numeric_limits<float>::quiet_NaN());
         sink->top.assign(static_cast<size_t>(n - 1), -1);
+        if (c.gap) sink->gap.assign(sink->nll.size(), std::numeric_limits<float>::quiet_NaN());
         auto done = std::make_shared<std::promise<GenerationStats>>();
         auto got = done->get_future();
         ConcurrentRequest req;
@@ -180,19 +181,22 @@ void NemoChonkEngine::af_score_rows(ConcurrentRequest& req, int pos, int row0, i
     AfScoreSink& s = *req.af_score;
     n = std::min(n, static_cast<int>(req.prompt_ids.size()) - 1 - pos);     // the last token has no successor in the prompt
     if (n <= 0) return;
-    int32_t* d_ids = nullptr;                                               // targets, NLL, top token
-    NC_CUDA_CHECK(cudaMalloc(&d_ids, static_cast<size_t>(n) * 3 * sizeof(int32_t)));
+    int32_t* d_ids = nullptr;                                               // targets, NLL, top token, optional gap
+    NC_CUDA_CHECK(cudaMalloc(&d_ids, static_cast<size_t>(n) * (s.gap.empty() ? 3 : 4) * sizeof(int32_t)));
     float*   d_nll = reinterpret_cast<float*>(d_ids + n);
     int32_t* d_top = d_ids + 2 * static_cast<size_t>(n);
+    float*   d_gap = s.gap.empty() ? nullptr : reinterpret_cast<float*>(d_top + n);
     NC_CUDA_CHECK(cudaMemcpyAsync(d_ids, req.prompt_ids.data() + pos + 1, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
     const int step = std::min(SCORE_ROWS, scratch_.max_logits_rows);
     for (int i = 0; i < n; i += step) {
         const int m = std::min(step, n - i);
         run_lm_head_logits(scratch_.final_hidden + static_cast<size_t>(row0 + i) * weights_.cfg.dim, m, false, 0, row0 + i);
-        af_launch_score(scratch_.logits_f32, weights_.cfg.vocab_size, m, d_ids + i, d_nll + i, d_top + i, main_stream_);
+        af_launch_score(scratch_.logits_f32, weights_.cfg.vocab_size, m, d_ids + i, d_nll + i, d_top + i, main_stream_,
+                        d_gap ? d_gap + i : nullptr);
     }
     NC_CUDA_CHECK(cudaMemcpyAsync(s.nll.data() + pos, d_nll, static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost, main_stream_));
     NC_CUDA_CHECK(cudaMemcpyAsync(s.top.data() + pos, d_top, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
+    if (d_gap) NC_CUDA_CHECK(cudaMemcpyAsync(s.gap.data() + pos, d_gap, static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost, main_stream_));
     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
     NC_CUDA_CHECK(cudaFree(d_ids));
 }

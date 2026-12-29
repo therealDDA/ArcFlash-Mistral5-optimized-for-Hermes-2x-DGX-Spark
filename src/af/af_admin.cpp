@@ -156,6 +156,8 @@ AfCommand af_parse_command(const std::string& line) {
                 if (*e != '\0' || !(c.seconds > 0 && c.seconds <= 86400)) r.fail("seconds must be a number above 0 and up to 86400");
             } else if (key == "top") {
                 c.top = v == "true" || v == "1";
+            } else if (key == "gap") {
+                c.gap = v == "true" || v == "1";
             } else {
                 r.fail("unknown field");
                 r.err += " " + key;
@@ -312,17 +314,26 @@ std::string af_score_reply(const AfScoreSink& s, int cached, double ms, bool wit
     std::snprintf(b, sizeof(b), "{\"ok\":true,\"digits\":9,\"scored\":%zu,\"mean_nll\":%.9g,\"prefill_ms\":%.3f,\"nll\":[", s.nll.size(),
                   s.nll.empty() ? 0.0 : sum / static_cast<double>(s.nll.size()), ms);
     std::string out = b;
-    out.reserve(out.size() + s.nll.size() * (with_top ? 21 : 14) + 32);
+    out.reserve(out.size() + s.nll.size() * (with_top ? 21 : 14) + s.gap.size() * 14 + 32);
     // Nine digits give every float back exactly, so that two replies can be compared bit by bit.
-    for (size_t i = 0; i < s.nll.size(); ++i) {
-        const int n = std::snprintf(b, sizeof(b), "%s%.9g", i ? "," : "", static_cast<double>(s.nll[i]));
-        out.append(b, static_cast<size_t>(n));
-    }
-    out += "]";
+    auto append_values = [&](const std::vector<float>& values) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            const int n = std::snprintf(b, sizeof(b), "%s%.9g", i ? "," : "", static_cast<double>(values[i]));
+            out.append(b, static_cast<size_t>(n));
+        }
+        out += "]";
+    };
+    append_values(s.nll);
     if (with_top) {
         out += ",\"top\":[";
         for (size_t i = 0; i < s.top.size(); ++i) out += (i ? "," : "") + std::to_string(s.top[i]);
         out += "]";
+    }
+    if (!s.gap.empty()) {
+        if (s.gap.size() != s.nll.size()) return af_error_reply("wrong number of score gaps");
+        for (float v : s.gap) if (!std::isfinite(v) || v < 0) return af_error_reply("invalid score gap");
+        out += ",\"gap\":[";
+        append_values(s.gap);
     }
     return out + "}\n";
 }
