@@ -1,6 +1,6 @@
 {
  "name": "even2",
- "about": "AF_MULTI_EVEN2=1 (DECODE_NUM) with four clients: drops or keeps second guesses so that a step has an even number of rows. The gain to expect is 1.9 to 3.5% (estimate). One run of two blocks calls a gain of 4% a win about 8 times in 10, 3.3% 7 times and 2% 3 times (simulated with the spread of recorded visits of max). If it is OPEN, use --blocks 4. decode/c8 cannot change and shows the drift. sampled is a coarse check: it finds replies that became less likely, no small shift. Judge the arm by its speed only, accept_pct leaves out the guesses that it drops",
+ "about": "AF_MULTI_EVEN2=1 (DECODE_NUM) with four clients: drops or keeps second guesses so that a step has an even number of rows. The gain to expect is 1.9 to 3.5% (estimate). One run of two blocks calls a gain of 4% a win about 8 times in 10, 3.3% 6 to 7 times and 2% 3 times (simulated with the spread of recorded visits of max). If it is OPEN, use --blocks 4. decode/c8 has four clients only for moments at its start and end, so it shows the drift. sampled is a coarse check: it finds replies that became less likely, no small shift. Judge the arm by its speed only, accept_pct leaves out the guesses that it drops",
  "profile": "max",
  "blocks": 2,
  "env": {

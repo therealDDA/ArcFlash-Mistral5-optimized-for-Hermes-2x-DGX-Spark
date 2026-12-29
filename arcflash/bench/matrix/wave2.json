@@ -1,6 +1,6 @@
 {
  "name": "wave2",
- "about": "the second round of kernels on top of max. same: five knobs that must not change a bit, bf16: AF_GDP_SCAN_BF16 (PREFILL_NUM) in place of AF_GDP_SCAN_V32. Speed, needle, likelihood and agreement are measured here. The bits of the knobs in same are compared by matrix strict: without AF_STRICT_SUMS two starts with equal settings can write other tokens, so exact and score/65536 would blame that arm for nothing",
+ "about": "the second round of kernels against preset max without them. same: five knobs that must not change a bit, bf16: AF_GDP_SCAN_BF16 (PREFILL_NUM) in place of AF_GDP_SCAN_V32. Speed, needle, likelihood and agreement are measured here. The bits of the knobs in same are compared by matrix strict: without AF_STRICT_SUMS two starts with equal settings can write other tokens, so exact and score/65536 would blame that arm for nothing",
  "profile": "max",
  "env": {
   "AF_GDP_PIPE2": 0,
