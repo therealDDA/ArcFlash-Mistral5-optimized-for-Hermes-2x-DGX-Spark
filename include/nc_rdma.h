@@ -214,6 +214,16 @@ void launch_rdma_reducescatter_bf16_rows(
     int T, int L,
     cudaStream_t stream);
 
+// [AF:AF_OWNER_FFN] A8 output of the reduce-scatter below for the rows of this rank. Row r of macro m goes to row
+// OwnerFfn::a8_row(m, unit_rows, n_units) + r. Rows past T are not written.
+struct RdmaA8Owned {
+    const uint32_t* sign_in = nullptr;          // [D/32]
+    uint32_t* aq = nullptr;                     // [T, D/4]
+    float *asc = nullptr, *asum = nullptr;      // [T, D/128], [T]
+    int unit_rows = 0, n_units = 0;
+};
+// [/AF]
+
 // Round 20 Bet 2b/3: RS-Only + WideResidual + Read1 (optional Read2) RMSNorm -> compact owner rows (drops AG!)
 void launch_rdma_reducescatter_bf16_wide_owned(
     const RdmaDevChannel& ch,
@@ -230,7 +240,8 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     const __nv_bfloat16* read2_logit = nullptr,
     const __nv_bfloat16* norm2_weight = nullptr,
     __nv_bfloat16* out2_owned = nullptr,
-    int stripe_step_macros = 0, cudaEvent_t* stripe_events = nullptr, int max_stripe_events = 0); // [AF:AF_QP_SMQA] [/AF]
+    int stripe_step_macros = 0, cudaEvent_t* stripe_events = nullptr, int max_stripe_events = 0, // [AF:AF_QP_SMQA] [/AF]
+    const RdmaA8Owned* a8 = nullptr); // [AF:AF_OWNER_FFN] read 1 as A8, out1_owned and read 2 stay optional [/AF]
 
 // [AF:AF_QP_SMQA] Split history may place KV and index rows on different physical pages.
 void launch_rdma_smqa_kv_idx_allgather(
@@ -358,7 +369,10 @@ void launch_rdma_wide_local_ag_a8(
     int max_stripe_events = 0,
     cudaEvent_t last_pack_event = nullptr,
     const __nv_bfloat16* in_owned_b = nullptr,
-    bool round_pair = false); // [AF:AF_QP_SMQA] round the local WO sum as in TP2 reduce-scatter [/AF]
+    bool round_pair = false, // [AF:AF_QP_SMQA] round the local WO sum as in TP2 reduce-scatter [/AF]
+    // [AF:AF_OWNER_FFN] two ranks: in_owned and in_owned_b are the partial results of rank 0 and rank 1 for the owned rows. The
+    // kernel of launch_rdma_allreduce_bf16_rs_ag_wide_a8 adds them, so every output has the bits of the distributed sum.
+    bool pair_as_reduce = false); // [/AF]
 
 // Round 20 Bet 2: Owner-FFN Local WideResidual + Pure BF16 Row AG (non-GDP next block / final block)
 void launch_rdma_wide_local_ag_bf16(

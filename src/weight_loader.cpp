@@ -1175,6 +1175,16 @@ bool load_moe_layer_fitq2(
                            ls + ".in.shared_experts.w2.signs", D, SH_local, moe.shared_w2, stream))
         return false;
 
+    // [AF:AF_OWNER_FFN] The other half of the shared expert, in packed form and with its own signs and scales.
+    if (tp == 2 && has_wide_shortcut && af(AF_OWNER_FFN)) {
+        const int other = (1 - rank) * SH_local;
+        if (!load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w1.weight", "", other, SH_local, 0, D}},
+                               ls + ".in.shared_experts.w1.signs", SH_local, D, moe.peer_w1, stream) ||
+            !load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w2.weight", "", 0, D, other, SH_local}},
+                               ls + ".in.shared_experts.w2.signs", D, SH_local, moe.peer_w2, stream)) return false;
+    }
+    // [/AF]
+
     // Round 20 Bet 2 (FITQ2 TP=4 main MoE layers only): Load-and-expand full shared.w1/w2 Option-C INT8 shadows
     // (+2.37 GiB net after zero-copy aliasing shared_w1.fitq_optc_shadow and adjusting sym_cap in engine.cu).
     static const bool env_owner_ffn_shadow = []() {

@@ -16,6 +16,11 @@
 //     moe   [last n_] router, top-k, routed_down for the next block -> short_ -> rdma -> short_all_
 //   block without FFN: the reduction of mixer_out feeds the next mixer directly.
 //
+// AF_OWNER_FFN=1, blocks with experts: the A8 rows for the FFN stay on their owner (behind an AF_QP_SMQA mixer they are still
+// gathered, and each unit quantises its own set), the expert latents are reduce-scattered, and per
+// unit moe runs FFN pair and routed_up slice of both ranks on the owned rows. The reduction of the unit is then local, only the rows
+// for the next mixer travel. Streams, events and the order of the collectives stay as above.
+//
 // AF_RDMA_PRIO=2 gives a fourth stream, one priority level below main and rdma, and takes the projections away from main:
 //     main        expand the next projection -> expanded_; [last n_] decay/beta -> db_
 //     proj | moe  [expanded_] per stripe: [n_] next projection -> projected_            (GDP on proj, SMQA on moe)
@@ -40,6 +45,22 @@ size_t s8_bytes(const LinearWeight& W) { return W.mode == WeightQuantMode::FITQ2
 bool expandable(const LinearWeight& W) {
     return W.mode == WeightQuantMode::FITQ2 && W.fitq_optc_shadow == nullptr && W.data != nullptr && wide_code(W) && blocks128(W);
 }
+
+// [AF:AF_OWNER_FFN] The other rank's half of a matrix goes through the same kernels as the local one.
+bool same_kind(const LinearWeight& a, const LinearWeight& b) {
+    return a.N == b.N && a.K == b.K && a.fitq_code == b.fitq_code && a.data != nullptr && a.fitq_s_row != nullptr && fitq_rot(a) && expandable(a);
+}
+OwnerFfn::Slots plan_owner(const ModelWeights& w) {
+    size_t w1 = 0, w2 = 0, up = 0;
+    for (const auto& b : w.blocks) {
+        if (b.spec.ffn != FfnType::MOE) continue;
+        w1 = std::max(w1, s8_bytes(b.moe.shared_w1));
+        w2 = std::max(w2, s8_bytes(b.moe.shared_w2));
+        up = std::max(up, s8_bytes(b.moe.routed_up_proj) / SEQ_TRUNK_WORLD);
+    }
+    return OwnerFfn::Slots(w1, w2, up);
+}
+// [/AF]
 
 SeqSlots plan_slots(const ModelWeights& w) {
     size_t mixer = 0, w2 = 0, up = 0, down = 0, next = 0;
@@ -131,6 +152,7 @@ std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int 
             if (!m.experts.is_fitq2 || !fitq_rot(m.shared_w1) || !fitq_rot(m.shared_w2) || !fitq_rot(m.routed_up_proj)) return "experts, shared expert or routed_up are not FITQ2" + at;
             if (!wide_code(m.routed_up_proj) || !blocks128(m.routed_up_proj)) return "routed_up cannot be split by columns" + at;
             if (m.shortcut_read_logit == nullptr || m.shortcut_norm == nullptr) return "the expert input has no reader of its own" + at;
+            if (b.owner_ffn && (!same_kind(m.peer_w1, m.shared_w1) || !same_kind(m.peer_w2, m.shared_w2))) return "AF_OWNER_FFN: the other half of the shared expert is missing or of another kind" + at;
         } else if (k.spec.ffn == FfnType::DENSE) {
             if (!fitq_rot(k.dense_ffn.w1) || !fitq_rot(k.dense_ffn.w2)) return "the dense FFN is not FITQ2" + at;
         }
@@ -139,6 +161,8 @@ std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int 
     if (slots.end > b.w_dequant_bytes) return "the weight expansions do not fit into the dequant scratch";
     if (b.qp_smqa && slots.next + QpSmqa::bytes(D) > b.w_dequant_bytes)
         return "AF_QP_SMQA projections do not fit in scratch";
+    if (b.owner_ffn && plan_owner(w).end > b.moe_inter_bytes)
+        return "AF_OWNER_FFN needs " + std::to_string(plan_owner(w).end) + " bytes of expert scratch for the weight expansions, raise MAX_BATCH";
     const size_t own = static_cast<size_t>(b.max_batch / SEQ_TRUNK_WORLD);
     if (own * (static_cast<size_t>(c.gdp_n_v_heads * (1 + c.gdp_num_householder)) * 2 + static_cast<size_t>(c.moe_top_k) * 8) > b.gdp_norm_out_bytes)
         return "gdp_norm_out is too small for the owned rows";
@@ -151,6 +175,7 @@ void SeqTrunk::init(const ModelWeights& w, const SeqTrunkBufs& b, int stripe_pai
     unit_stripes_ = std::max(1, unit_stripes);
     ffn_ahead_    = std::max(0, ffn_ahead);
     slots_ = plan_slots(w);
+    if (b.owner_ffn) own_slots_ = plan_owner(w);
 
     // A rank owns at most max_batch / 2 rows: max_batch is a multiple of the 256 row macro (seq_batch_refusal).
     const size_t own = static_cast<size_t>(b.max_batch / SEQ_TRUNK_WORLD), D = static_cast<size_t>(w.cfg.dim);
@@ -270,6 +295,7 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         const bool is_moe = blk.spec.ffn == FfnType::MOE, is_none = blk.spec.ffn == FfnType::NONE;
         const bool smqa   = blk.spec.mixer != MixerType::GDP;
         const bool qp = smqa && b_.qp_smqa;
+        const bool owner = is_moe && b_.owner_ffn;   // [AF:AF_OWNER_FFN]
         bool deferred = false;
 
         if (mark) mark(bi, false);
@@ -303,11 +329,17 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
             LinearWeight w1 = is_moe ? blk.moe.shared_w1 : blk.dense_ffn.w1;
             LinearWeight w2 = is_moe ? blk.moe.shared_w2 : blk.dense_ffn.w2;
             if (qp) {
+                // [AF:AF_OWNER_FFN] also keeps the BF16 rows, from which each unit quantises its own set
                 launch_rdma_wide_local_ag_a8(
                     ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, w1.fitq_sign_in,
-                    aq, asc, asum, nullptr, nullptr, nullptr, nullptr, T, D, S, eps, st.rdma, 0, nullptr,
+                    aq, asc, asum, owner ? own_b_ : nullptr, nullptr, nullptr, nullptr, T, D, S, eps, st.rdma, 0, nullptr,
                     QpSmqa::stripe_macros(stripe_pairs_), a_.data(), last_stripe, nullptr, b_.mixer_out + QpSmqa::partial(n_owned, 1, D),
                     /*round_pair=*/true);
+            } else if (owner) {   // [AF:AF_OWNER_FFN]
+                const RdmaA8Owned rows{w1.fitq_sign_in, aq, asc, asum, sp.per_unit * sp.stripe, sp.n_units()};
+                launch_rdma_reducescatter_bf16_wide_owned(
+                    ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, nullptr,
+                    T, D, S, eps, st.rdma, nullptr, nullptr, nullptr, QpSmqa::stripe_macros(stripe_pairs_), a_.data(), last_stripe, &rows);
             } else {
                 launch_rdma_allreduce_bf16_rs_ag_wide_a8(
                     ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, w1.fitq_sign_in,
@@ -320,18 +352,29 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
                     launch_moe_fitq2_reduce_og10(b_.moe_o_grouped, reinterpret_cast<const int32_t*>(b_.moe_x_grouped), b_.topk_ids, blk.moe.experts,
                                                  b_.latent_o, T, reduce_grid(), st.rdma);
                 }
-                allreduce(b_.latent_o, static_cast<size_t>(T) * static_cast<size_t>(L), st.rdma);
+                if (owner) launch_rdma_reducescatter_bf16_rows(ch, b_.latent_o, own_latent_, T, L, st.rdma);   // [AF:AF_OWNER_FFN] free since the gather of this block
+                else       allreduce(b_.latent_o, static_cast<size_t>(T) * static_cast<size_t>(L), st.rdma);
                 record(latent_, st.rdma);
             }
 
             // The mixer has read its own expansion at offset 0 by now, so the FFN may use that range.
             wait(st.moe, mixed_);
             const uint4* up_slice = nullptr;
+            const int half = L / SEQ_TRUNK_WORLD, other = 1 - ch.rank;
+            LinearWeight peer1, peer2;   // [AF:AF_OWNER_FFN]
+            const uint4* peer_up = nullptr;
             if (is_moe) {
                 w2 = expanded(w2, slot(slots_.w2), st.moe);
                 launch_fitq_expand_optc_s8_kslice(blk.moe.routed_up_proj, slot(slots_.up), ch.rank * (L / SEQ_TRUNK_WORLD), L / SEQ_TRUNK_WORLD, st.moe);
                 up_slice = slot(slots_.up);
                 if (s8_bytes(w1) <= b_.moe_inter_bytes) w1 = expanded(w1, reinterpret_cast<uint4*>(b_.moe_inter), st.moe);
+                if (owner) {   // [AF:AF_OWNER_FFN]
+                    auto at = [&](size_t off) { return reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(b_.moe_inter) + off); };
+                    peer1 = expanded(blk.moe.peer_w1, at(own_slots_.peer_w1), st.moe);
+                    peer2 = expanded(blk.moe.peer_w2, at(own_slots_.peer_w2), st.moe);
+                    launch_fitq_expand_optc_s8_kslice(blk.moe.routed_up_proj, at(own_slots_.peer_up), other * half, half, st.moe);
+                    peer_up = at(own_slots_.peer_up);
+                }   // [/AF]
             } else {
                 // Without a next mixer the whole dequant scratch is free. moe_inter may hold out_final then, so it is not used.
                 uint8_t* base = nb == nullptr ? dq : reinterpret_cast<uint8_t*>(b_.moe_inter);
@@ -344,6 +387,37 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
             // [AF:AF_SEQ_FFN_AHEAD] The FFN of a unit needs its own rows (a_) and nothing of the experts, so the first units run while the latents
             // are still on their way: F0 F1 [latent_] U0 U1 F2 U2 ... with 1. A unit is only touched by its own FFN, routed_up and reduction.
             const int ahead = is_moe ? std::min(ffn_ahead_, sp.n_units() - 1) : 0;
+            // [AF:AF_OWNER_FFN] Rows [r0, r0 + rows) of the chunk, as the rows this rank owns of them: `own` counts them from owned row
+            // r0 / 2 on. partial(k) is what rank k would have added to the reduce-scatter.
+            auto partial = [&](int k, int r0) { return b_.shared_out + OwnerFfn::partial(b_.max_batch, k, D) + static_cast<size_t>(r0 / SEQ_TRUNK_WORLD) * d; };
+            auto owner_ffn = [&](int r0, int rows) {
+                const int own = SeqPart(rows, SEQ_TRUNK_WORLD).n_valid(ch.rank);
+                const size_t f = static_cast<size_t>(r0);
+                uint32_t* q = aq + f * (d >> 2);
+                float *sc = asc + f * (d >> 7), *su = asum + f;
+                if (qp) launch_fitq_a8_rows(own_b_ + f / SEQ_TRUNK_WORLD * d, w1, q, sc, su, own, st.moe);
+                launch_fitq_ffn_pair_a8_prefill(q, sc, su, w1, w2, partial(ch.rank, r0), own, cfg.clamp_scale, st.moe);
+                launch_fitq_ffn_pair_a8_prefill(q, sc, su, peer1, peer2, partial(other, r0), own, cfg.clamp_scale, st.moe);
+            };
+            auto owner_up = [&](int r0, int rows) {
+                const int own = SeqPart(rows, SEQ_TRUNK_WORLD).n_valid(ch.rank);
+                const bf16* x = own_latent_ + static_cast<size_t>(r0 / SEQ_TRUNK_WORLD) * static_cast<size_t>(L);
+                for (int k : {ch.rank, other}) {
+                    launch_fitq_rmsnorm_linear_kslice_accum(x, blk.moe.routed_norm, eps, blk.moe.routed_up_proj, k == ch.rank ? up_slice : peer_up,
+                                                            partial(k, r0), own, k * half, half, st.moe, /*accumulate_y=*/true);
+                }
+            };
+            auto owner_reduce = [&](const WideResidualParams& res, const DecoderBlockWeights& next, int r0, int rows, cudaEvent_t* ev, int n_ev) {
+                const size_t r = static_cast<size_t>(r0), o = r / SEQ_TRUNK_WORLD;
+                const bool two = next.spec.ffn == FfnType::MOE;
+                launch_rdma_wide_local_ag_a8(
+                    ch, wide + r * static_cast<size_t>(S) * d, partial(0, r0), res.write_logit, res.retention_logit, forget, next.attn_res.read_logit, next.attn_norm,
+                    next.gdp.wqkv_gate.fitq_sign_in, aq + r * (d >> 2), asc + r * (d >> 7), asum + r, own_a_ + o * d, two ? next.moe.shortcut_read_logit : nullptr,
+                    two ? next.moe.shortcut_norm : nullptr, two ? own_b_ + o * d : nullptr, rows, D, S, eps, st.rdma, 0, nullptr,
+                    QpSmqa::stripe_macros(stripe_pairs_), ev, n_ev - 1, nullptr, partial(1, r0), /*round_pair=*/false, /*pair_as_reduce=*/true);
+                record(ev[n_ev - 1], st.rdma);
+            };
+            // [/AF]
             int       next_ffn = 0;   // units below this one have their FFN launched
             for (int u = 0; u < sp.n_units(); ++u) {
                 const int    r0 = sp.unit_base(u), rows = sp.unit_rows(u), s0 = sp.unit_stripe0(u), ns = sp.unit_n_stripes(u);
@@ -352,16 +426,19 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
                 for (; next_ffn <= std::max(u, ahead); ++next_ffn) {
                     const size_t f = static_cast<size_t>(sp.unit_base(next_ffn));
                     wait(st.moe, a_[static_cast<size_t>(sp.unit_stripe0(next_ffn) + sp.unit_n_stripes(next_ffn) - 1)]);
+                    if (owner) { owner_ffn(sp.unit_base(next_ffn), sp.unit_rows(next_ffn)); continue; }   // [AF:AF_OWNER_FFN]
                     launch_fitq_ffn_pair_a8_prefill(aq + f * (d >> 2), asc + f * (d >> 7), asum + f, w1, w2, b_.shared_out + f * d, sp.unit_rows(next_ffn), cfg.clamp_scale, st.moe);
                 }
                 if (is_moe) {
                     if (u == 0) wait(st.moe, latent_);
+                    if (owner) owner_up(r0, rows); else   // [AF:AF_OWNER_FFN]
                     launch_fitq_rmsnorm_linear_kslice_accum(b_.latent_o + r * static_cast<size_t>(L), blk.moe.routed_norm, eps, blk.moe.routed_up_proj, up_slice,
                                                             y, rows, ch.rank * (L / SEQ_TRUNK_WORLD), L / SEQ_TRUNK_WORLD, st.moe, /*accumulate_y=*/true);
                 }
                 record(y_[static_cast<size_t>(u)], st.moe);
                 wait(st.rdma, y_[static_cast<size_t>(u)]);
                 // Overwrites the A8 rows of this unit only, which the FFN pair above was the last to read.
+                if (owner) owner_reduce(blk.ffn_res, *nb, r0, rows, n_.data() + s0, ns); else   // [AF:AF_OWNER_FFN]
                 reduce_for_next(b_.shared_out, blk.ffn_res, nb, r0, rows, n_.data() + s0, ns);
             }
         }

@@ -72,6 +72,7 @@
   "AF_NODE_PRIO_TP2": "Writing for several clients: the expert layers let other work, like the exchange between the machines, go first.",
   "AF_OPTC_TILE": "Reading: another program for products with the 3.5-bit weights, with the same results.",
   "AF_ORDERED_UPLOAD": "Correction: requests that arrive together can no longer get each other's text.",
+  "AF_OWNER_FFN": "Reading long prompts: each machine finishes one more step for its own words, so less has to travel between them. Costs 0.85 GiB.",
   "AF_PCA_B8_ONEPASS": "Writing for 5 to 8 clients: scores the draft shortlist in one pass instead of two.",
   "AF_PF_BURST_HOLD_MS": "Short questions that arrive together while nothing runs are all read first, then all replies are written.",
   "AF_PF_CURSOR_TP2": "Reads a new prompt in larger pieces while others are being answered.",

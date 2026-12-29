@@ -1,5 +1,6 @@
 // Host planning of the two-rank prefill trunk (include/af_seq_plan.h): stripes and units of every chunk length up to 32768,
 // weight expansion slots, MAX_BATCH limits and the comparison of the settings of both ranks.
+#include "af_owner_ffn.h"
 #include "af_seq_plan.h"
 
 #include <algorithm>
@@ -52,11 +53,47 @@ static void check_slots() {
     CHECK(SeqSlots(sizes[0][0], sizes[0][1], sizes[0][2], sizes[0][3], sizes[0][4]).end <= 128 * MiB, "the 422B model does not fit the dequant scratch");
 }
 
+// AF_OWNER_FFN: the owned rows of a unit are packed from its first row on, inside the unit, in the order of the compact rows of
+// the chunk. Both partials of any chunk stay inside their half of the output buffer.
+static void check_owner(int T, int pairs, int per_unit) {
+    const SeqStripes s(T, pairs, per_unit);
+    const SeqPart whole(T, SEQ_TRUNK_WORLD);
+    const int unit_rows = s.per_unit * s.stripe;
+    int m = 0;
+    for (int u = 0; u < s.n_units(); ++u) {
+        const SeqPart part(s.unit_rows(u), SEQ_TRUNK_WORLD);
+        const int base = s.unit_base(u);
+        for (int k = 0; k < part.n_macros(); ++k, ++m) {
+            const int at = OwnerFfn::a8_row(m, unit_rows, s.n_units());
+            CHECK(at == base + part.own_base(k), "T=%d u=%d m=%d", T, u, m);
+            CHECK(whole.row_base(m) == base + part.row_base(k) && whole.own_base(m) == base / 2 + part.own_base(k) && whole.q_rows(m) == part.q_rows(k), "T=%d m=%d", T, m);
+            for (int rank = 0; rank < 2; ++rank)    // never past the unit, except for padding, which no kernel writes
+                CHECK(at + std::min(part.q_rows(k), part.n_valid(rank) - part.own_base(k)) <= base + s.unit_rows(u), "T=%d m=%d", T, m);
+        }
+        CHECK(base / 2 + part.n_owned <= SEQ_MAX_BATCH / 2, "T=%d u=%d", T, u);
+    }
+    CHECK(m == whole.n_macros(), "T=%d", T);
+}
+
+static void check_owner_slots() {
+    const size_t w = size_t(3584) * 5632, up = size_t(5632) * 768;
+    const OwnerFfn::Slots s(w, w, up);
+    CHECK(s.w1 == 0 && s.peer_w1 >= w && s.peer_w2 >= s.peer_w1 + w && s.peer_up >= s.peer_w2 + w && s.end >= s.peer_up + up, "slots");
+    CHECK(OwnerFfn::partial(32768, 0, 5632) == 0 && OwnerFfn::partial(32768, 1, 5632) == size_t(16384) * 5632, "halves");
+    // Resident cost of one block with experts in 5 bit codes, both matrices
+    CHECK(2 * (w * 5 / 8) + OwnerFfn::side_bytes(3584, 5632) + OwnerFfn::side_bytes(5632, 3584) == 25270528, "bytes");
+}
+
 static void check_agreement() {
     SeqTrunkWire a; a.enabled = 1; a.usable = 1; a.stripe_pairs = 4; a.unit_stripes = 2; a.max_batch = 16384; a.blocks = 52;
     CHECK(seq_first_difference(a, a).empty(), "equal settings");
     auto differs = [&](auto change, const char* word) { SeqTrunkWire b = a; change(b); CHECK(seq_first_difference(a, b).find(word) != std::string::npos, "%s: '%s'", word, seq_first_difference(a, b).c_str()); };
     differs([](SeqTrunkWire& b) { b.enabled = 0; }, "AF_TP2_SEQ_TRUNK");
+    differs([](SeqTrunkWire& b) { b.enabled |= 2; }, "AF_QP_SMQA");
+    differs([](SeqTrunkWire& b) { b.enabled |= 4; }, "AF_OWNER_FFN");
+    differs([](SeqTrunkWire& b) { b.enabled |= 8; }, "unknown");
+    SeqTrunkWire both = a; both.enabled = 7;
+    CHECK(seq_first_difference(both, both).empty() && both.qp_smqa() && both.owner_ffn() && sizeof(both) == 32, "all three settings");
     differs([](SeqTrunkWire& b) { b.max_batch = 32768; }, "MAX_BATCH");
     differs([](SeqTrunkWire& b) { b.stripe_pairs = 2; }, "STRIPE_PAIRS");
     differs([](SeqTrunkWire& b) { b.unit_stripes = 1; }, "UNIT_STRIPES");
@@ -73,9 +110,10 @@ static void check_agreement() {
 }
 
 int main() {
-    for (int T = 1; T <= SEQ_MAX_BATCH; ++T) { check_stripes(T, 4, 2); check_stripes(T, 1 + T % 64, 1 + T % 7); }
-    for (int T : {1, 511, 512, 513, 2048, 24576, 32767, 32768}) for (int p : {1, 2, 3, 5, 64}) for (int u : {1, 2, 3, 64}) check_stripes(T, p, u);
+    for (int T = 1; T <= SEQ_MAX_BATCH; ++T) { check_stripes(T, 4, 2); check_stripes(T, 1 + T % 64, 1 + T % 7); check_owner(T, 4, 2); check_owner(T, 1 + T % 64, 1 + T % 7); }
+    for (int T : {1, 511, 512, 513, 2048, 24576, 32767, 32768}) for (int p : {1, 2, 3, 5, 64}) for (int u : {1, 2, 3, 64}) { check_stripes(T, p, u); check_owner(T, p, u); }
     check_slots();
+    check_owner_slots();
     check_agreement();
     std::printf("test_af_seq_plan: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

@@ -8828,6 +8828,11 @@ void launch_fitq_ffn_pair_a8_prefill(
 {
     const FitqA8In a8{aq, asc, asum};
     fitq_ffn_pair_impl(nullptr, &a8, W1, W2, Y, M, clamp_scale, stream, optc_scratch, optc_scratch_bytes);
+}
+
+// [AF:AF_OWNER_FFN]
+void launch_fitq_a8_rows(const __nv_bfloat16* X, const LinearWeight& W, uint32_t* aq, float* asc, float* asum, int M, cudaStream_t stream) {
+    if (M > 0) fitq_rot_quant_a8_decode_kernel<<<M, 512, 0, stream>>>(X, W.fitq_sign_in, aq, asc, asum, W.K, nullptr);
 }   // [/AF]
 
 void launch_fitq_wide_write_read_rmsnorm_ffn_pair(

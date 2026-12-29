@@ -18,6 +18,9 @@ int main() {
     const auto& draft = af_info(AfKnob::AF_MTP_MXFP4);
     CHECK(draft.klass == AfClass::BOOT && draft.numerics == AfNum::DECODE_NUM);
     CHECK(draft.def == 0 && draft.off == 0 && draft.lo == 0 && draft.hi == 1);
+    const auto& owner = af_info(AfKnob::AF_OWNER_FFN);
+    CHECK(owner.klass == AfClass::BOOT && owner.numerics == AfNum::SAME_BITS);
+    CHECK(owner.def == 0 && owner.off == 0 && owner.lo == 0 && owner.hi == 1);
     const uint64_t d0 = af_digest();
     setenv("AF_LOG_KNOBS", "0", 1);
     CHECK(af_load_env() == 0);
@@ -58,6 +61,7 @@ int main() {
         CHECK(af_set(k, af_info(k).off == af_info(k).hi ? af_info(k).lo : af_info(k).hi));
         const uint32_t bits = af_prefill_num_bits();
         if (k == AfKnob::AF_QP_SMQA) CHECK(bits == (1u << 12));
+        if (k == AfKnob::AF_OWNER_FFN) CHECK(bits == 0);
         const bool one = bits != 0 && (bits & (bits - 1)) == 0 && (bits & seen) == 0 && bits < (1u << AF_PREFILL_TAG_BITS);
         CHECK(af_info(k).numerics == AfNum::PREFILL_NUM ? one : bits == 0);
         seen |= bits;

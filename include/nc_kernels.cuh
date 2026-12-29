@@ -393,6 +393,8 @@ void launch_fitq_ffn_pair_a8_prefill(
     cudaStream_t stream,
     void* optc_scratch = nullptr,
     size_t optc_scratch_bytes = 0);
+// [AF:AF_OWNER_FFN] The A8 set of W for M normalised BF16 rows, with the bits the fused collectives write.
+void launch_fitq_a8_rows(const __nv_bfloat16* X, const LinearWeight& W, uint32_t* aq, float* asc, float* asum, int M, cudaStream_t stream);
 // [/AF]
 
 // Round 17: Expose stream workspace A8 buffers + pre-quantized FFN pair launcher for fused AR+Wide+RMSNorm->A8!
