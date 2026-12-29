@@ -521,12 +521,16 @@ static bool damage(std::vector<uint8_t>& d, bool seg, int how, std::mt19937& rng
     d[at] ^= static_cast<uint8_t>(1u << (rng() % 8));
     return true;
 }
+static std::vector<std::string> files_of(const MemFs& fs, const std::string& kind) {
+    std::vector<std::string> v;
+    for (const auto& f : fs.files()) if (f.find(kind) != std::string::npos) v.push_back(f);
+    return v;
+}
 // Rank 0 has settled when it has told rank 1 what to delete, and rank 1 does that on a thread of its own. So a file that was listed can be
 // gone a moment later. Then it is another one's turn.
 static bool damage(MemFs& fs, const std::string& kind, int how, std::mt19937& rng) {
     for (;;) {
-        std::vector<std::string> v;
-        for (const auto& f : fs.files()) if (f.find(kind) != std::string::npos) v.push_back(f);
+        const std::vector<std::string> v = files_of(fs, kind);
         if (v.empty()) return false;
         const std::string f = v[rng() % v.size()];
         bool done = true;
@@ -908,9 +912,14 @@ static void strangers() {
 // Holds the files of one kind back at their last step, or keeps files from being deleted, without the lock of the file system
 struct GateFs : MemFs {
     std::atomic<bool> hold{false}, waits{false}, keep{false};
+    std::atomic<int> tries{0}, unlinked{0};  // deletions of these files that have passed the gate, and that are done
     int unlink(const std::string& path) override {
-        while (keep && (path.find("/seg/") != std::string::npos || path.find("/ckpt/") != std::string::npos)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return MemFs::unlink(path);
+        if (path.find("/seg/") == std::string::npos && path.find("/ckpt/") == std::string::npos) return MemFs::unlink(path);
+        while (keep) { waits = true; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        ++tries;
+        const int e = MemFs::unlink(path);
+        ++unlinked;
+        return e;
     }
     int rename(const std::string& a, const std::string& b) override {
         while (hold && b.find("/ckpt/") != std::string::npos) { waits = true; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
@@ -1002,11 +1011,11 @@ static void forgotten() {
     }
 }
 
-// What the soak does to the files, in the two orders that a run by the clock seldom meets
+// What the soak does to the files, in the orders that a run by the clock seldom meets. While `keep` is set nothing may return: the end of a
+// Pair waits for the thread that is held.
 static void damaging() {
-    // Rank 1 deletes the file after damage() has listed it and before it changes it
-    std::mt19937 rng(7);
-    int gone = 0;
+    std::mt19937 rng;
+    // Rank 1 deletes the file after damage() has listed and picked it, and before it changes it
     for (const char* kind : {"/seg/", "/ckpt/"}) {
         for (int how = 0; how < 4; ++how) {
             for (int others = 0; others < 2; ++others) {
@@ -1017,19 +1026,30 @@ static void damaging() {
                 p.start();
                 CHECK(p.d->wait_ready());
                 const auto a = prompt(1, 100), b = prompt(2, 100);
-                CHECK(p.d->persist(p.d->compute(a)) && p.d->settle());
+                CHECK(p.d->persist(p.d->compute(a)) && p.d->settle() && p.tidy(2));
+                const std::vector<std::string> doomed = files_of(*gate, kind);
+                NEED(doomed.size() == 1);
                 if (others) CHECK(p.d->persist(p.d->compute(b)) && p.d->settle());
                 CHECK(p.tidy(2 + 2 * others));
+                // The names are random, so look for a seed that picks this one first
+                const std::vector<std::string> all = files_of(*gate, kind);
+                NEED(static_cast<int>(all.size()) == 1 + others);
+                unsigned seed = 0;
+                while (seed < 1000 && all[std::mt19937(seed)() % all.size()] != doomed[0]) ++seed;
+                rng.seed(seed);
+                std::vector<std::string> tried;
                 gate->keep = true;
                 CHECK(p.d->me->tier.forget(a, {}).size() == 1);
                 CHECK(p.d->settle() && p.files(0) == 2 * others && p.files(1) == 2 + 2 * others);  // rank 0 is through, rank 1 is not
                 gate->before_edit = [&](const std::string& f) {
+                    tried.push_back(f);
                     gate->keep = false;
                     CHECK(p.d->wait([&] { return p.files(1) == 2 * others; }));
-                    gone += gate->size(f) < 0;
                 };
                 CHECK(damage(*gate, kind, how, rng) == (others > 0));
+                gate->keep = false;  // also if damage() did not ask
                 gate->before_edit = nullptr;
+                CHECK(static_cast<int>(tried.size()) == 1 + others && tried[0] == doomed[0], "%zu tried", tried.size());  // the one that is gone, then the other one
                 for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
                 CHECK(p.d->restore(a) == -1);
                 if (others) CHECK(p.d->restore(b) >= 0 && p.d->settle() && p.d->n_failed == 1 && p.d->n_restored == 0);  // it did hit the other one
@@ -1038,7 +1058,33 @@ static void damaging() {
             }
         }
     }
-    CHECK(gone >= 8, "%d", gone);
+    // Rank 1 wants to delete the file while it is being changed: that has to wait for the end of the change
+    for (const char* kind : {"/seg/", "/ckpt/"}) {
+        Pair p;
+        auto* gate = new GateFs;
+        gate->mkdir("/s");
+        p.fs[1].reset(gate);
+        p.start();
+        CHECK(p.d->wait_ready());
+        const auto a = prompt(1, 100);
+        CHECK(p.d->persist(p.d->compute(a)) && p.d->settle() && p.tidy(2));
+        const std::vector<std::string> v = files_of(*gate, kind);
+        NEED(v.size() == 1);
+        gate->keep = true;
+        CHECK(p.d->me->tier.forget(a, {}).size() == 1);
+        CHECK(p.d->wait([&] { return gate->waits.load(); }) && gate->tries == 0);
+        CHECK(gate->edit(v[0], [&](std::vector<uint8_t>& d) {
+            gate->keep = false;
+            for (int ms = 0; ms < 20000 && gate->tries == 0; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(gate->tries == 1);
+            for (int ms = 0; ms < 100 && gate->unlinked == 0; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(gate->unlinked == 0, "a file was deleted during a change");
+            d.resize(d.size() / 2);
+        }));
+        gate->keep = false;
+        CHECK(p.tidy(0));
+        p.verify();
+    }
     // A file that is cut again and again, and one whose damaged header says where to damage it next
     for (int rank = 0; rank < 2; ++rank) {
         Pair p;
@@ -1048,9 +1094,9 @@ static void damaging() {
         p.stop();
         MemFs& fs = *p.fs[rank];
         for (const std::string kind : {"/seg/", "/ckpt/"}) {
-            std::string name;
-            for (const auto& f : fs.files()) if (f.find(kind) != std::string::npos) name = f;
-            NEED(!name.empty());
+            const std::vector<std::string> v = files_of(fs, kind);
+            NEED(v.size() == 1);
+            const std::string name = v[0];
             const std::vector<uint8_t> whole = *fs.contents(name);
             for (unsigned seed = 0; seed < 1500; ++seed) {
                 rng.seed(seed);

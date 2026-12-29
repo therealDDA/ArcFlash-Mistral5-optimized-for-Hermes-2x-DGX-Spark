@@ -73,6 +73,7 @@ public:
     }
     std::function<void(const std::string& path)> before_edit;  // without the lock, for a test that lets something else come first
     std::vector<uint8_t>* contents(const std::string& path) {  // for use while nothing runs
+        if (before_edit) before_edit(path);  // so a test that edits through this pointer meets the same order
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = names_.find(path);
         return it == names_.end() ? nullptr : &it->second->data;
