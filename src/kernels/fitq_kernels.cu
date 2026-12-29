@@ -1606,7 +1606,7 @@ __global__ void fitq_a8_imma_splitk_kernel(
 //   grid = dim3(N >> 7, split_k). When split_k == 1: zero global partial, zero atomic!
 //   When split_k > 1: last arriving CTA reduces L2-hot partials via ld.global.cg, resets arrive=0,
 //   runs fused WHT-128 + sign_out + ACCUM_Y (ZERO extra kernel launch, 100% CUDA-graph safe!).
-template <int CODE, int NM, bool ACCUM_Y, bool PDL = false> // [AF:AF_DENSE_PDL] [/AF]
+template <int CODE, int NM, bool ACCUM_Y, bool PDL = false, bool GDP_WO = false> // [AF:AF_GDP_WO_PDL] [/AF]
 __global__ void fitq_a8_imma_decode_n128_kernel(
     const uint32_t* __restrict__ A_q,       // [M, K/4]
     const float* __restrict__ A_scale,      // [M, K/128]
@@ -1627,7 +1627,11 @@ __global__ void fitq_a8_imma_decode_n128_kernel(
 
     const int blk     = blockIdx.x; // 0 .. N/128 - 1
     const int sk      = blockIdx.y; // 0 .. split_k - 1
-    const int split_k = gridDim.y;
+    // [AF:AF_GDP_WO_PDL] Guarded by the ordinary split policy and both
+    // dimensions. Keep the weight address math independent of a division.
+    if constexpr (GDP_WO) { K = AF_GDP_WO_K; N = AF_GDP_WO_N; }
+    const int split_k = GDP_WO ? af_gdp_wo_splits<NM> : int(gridDim.y);
+    // [/AF]
     if ((blk << 7) >= N) return;
 
     const int warp_id = threadIdx.x >> 5; // 0..7 (N16 stripe inside N128)
@@ -1666,11 +1670,27 @@ __global__ void fitq_a8_imma_decode_n128_kernel(
         cp_async_commit();
     };
 
-    // [AF:AF_DENSE_PDL] Launch only the first immutable weight group
-    // early. Even an empty K partition must wait before the epilogue.
+    // [AF:AF_DENSE_PDL] Even an empty partition waits before the epilogue.
+    static_assert(!GDP_WO || (PDL && !ACCUM_Y));
     if constexpr (PDL) {
-        static_assert(NM == 1);
+        static_assert(NM == 1 || GDP_WO);
         if (n_loc > 0) issue_k128(tile_row + static_cast<int64_t>(kb_beg << 3) * W_WORDS, 0);
+        // AF_GDP_WO_PDL. The recurrent grid can still be writing A,
+        // sk_partial and sk_arrive. Only immutable WO bytes are safe here.
+        // Fill both existing stages and hint the remaining lines of this warp's
+        // K partition to L2. Each 128-byte line belongs to exactly one warp.
+        if constexpr (GDP_WO) {
+            constexpr int lines = K128_WORDS / 32;
+            static_assert(K128_WORDS % 32 == 0 && STAGES == 2);
+            const uint32_t* base = tile_row + static_cast<int64_t>(kb_beg) * K128_WORDS;
+            if (n_loc > 1) issue_k128(base + K128_WORDS, 1);
+            constexpr int groups = (AF_GDP_WO_K / 128) / af_gdp_wo_splits<NM>;
+            #pragma unroll
+            for (int i = 2 * lines; i < groups * lines; i += 32) {
+                if (i + lane < groups * lines)
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(base + (i + lane) * 32) : "memory");
+            }
+        }
         cudaGridDependencySynchronize();
         asm volatile("" ::: "memory");
     }
@@ -1684,7 +1704,9 @@ __global__ void fitq_a8_imma_decode_n128_kernel(
             const int pf = lk + 1;
             const int kb = kb_beg + lk;
             if (pf < n_loc) {
-                issue_k128(base_src + static_cast<int64_t>(pf << 3) * W_WORDS, pf & 1);
+                // [AF:AF_GDP_WO_PDL] Stage 1 was committed before the wait.
+                if (!GDP_WO || pf != 1) issue_k128(base_src + static_cast<int64_t>(pf << 3) * W_WORDS, pf & 1);
+                // [/AF]
                 cp_async_wait<1>();
             } else {
                 cp_async_wait<0>();
@@ -8100,7 +8122,7 @@ int choose_decode_n128_split_k(int N, int K, int M) {
 }
 // [/AF]
 
-template <int CODE, bool ACCUM_Y>
+template <int CODE, bool ACCUM_Y, bool GDP_WO = false> // [AF:AF_GDP_WO_PDL] [/AF]
 void dispatch_a8_imma_decode_n128(
     const uint32_t* A_q, const float* A_scale, const float* A_sum,
     const LinearWeight& W, __nv_bfloat16* Y_out,
@@ -8111,9 +8133,9 @@ void dispatch_a8_imma_decode_n128(
     const int n_blk   = W.N >> 7;
     const int split_k = choose_decode_n128_split_k(W.N, W.K, M);
     dim3 grid(n_blk, split_k);
-    // [AF:AF_DENSE_PDL] The producer stays ordinary and triggers implicitly.
+    // [AF:AF_DENSE_PDL] Only AF_GDP_WO_PDL has an explicit producer trigger.
     // Its output, both split buffers and any old Y are first read after wait.
-    if (af_dense_pdl(af(AF_DENSE_PDL), M, W.N, W.K)) {
+    if (GDP_WO || af_dense_pdl(af(AF_DENSE_PDL), M, W.N, W.K)) {
         cudaLaunchAttribute opt{};
         opt.id = cudaLaunchAttributeProgrammaticStreamSerialization;
         opt.val.programmaticStreamSerializationAllowed = 1;
@@ -8123,9 +8145,18 @@ void dispatch_a8_imma_decode_n128(
         cfg.stream = stream;
         cfg.attrs = &opt;
         cfg.numAttrs = 1;
-        NC_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fitq_a8_imma_decode_n128_kernel<CODE, 1, ACCUM_Y, true>,
-            A_q, A_scale, A_sum, st, W.fitq_s_row, W.fitq_sign_out, Y_out,
-            sk_partial, sk_arrive, M, W.N, W.K));
+        auto launch = [&](auto tile) {
+            constexpr int nm = decltype(tile)::value;
+            NC_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fitq_a8_imma_decode_n128_kernel<CODE, nm, ACCUM_Y, true, GDP_WO>,
+                A_q, A_scale, A_sum, st, W.fitq_s_row, W.fitq_sign_out, Y_out,
+                sk_partial, sk_arrive, M, W.N, W.K));
+        };
+        if constexpr (GDP_WO) {
+            if      (M <= 8)  launch(std::integral_constant<int, 1>{});
+            else if (M <= 16) launch(std::integral_constant<int, 2>{});
+            else if (M <= 24) launch(std::integral_constant<int, 3>{});
+            else              launch(std::integral_constant<int, 4>{});
+        } else launch(std::integral_constant<int, 1>{});
         return;
     }
     // [/AF]
@@ -9238,7 +9269,7 @@ void launch_fitq_gdp_gated_rmsnorm_linear(
 }
 
 // [AF:AF_GDP_DECODE_FUSE] The rows go to the same int8 buffers as in launch_fitq_gdp_gated_rmsnorm_linear, and the output projection stays
-// as it is. The counters and the partial buffer of its split are idle until it runs behind this launch on the same stream.
+// arithmetically unchanged. Both grids reuse the same split scratch, so early WO must wait before using that storage.
 bool launch_fitq_gdp_decode_fused(
     const __nv_bfloat16* qkvg, int stride, const __nv_bfloat16* conv_w, const __nv_bfloat16* beta,
     const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_w, float eps,
@@ -9254,8 +9285,20 @@ bool launch_fitq_gdp_decode_fused(
     a.aq = ws.a8_q; a.asc = ws.a8_scale; a.asum = wo.fitq_code == FitqCode::FQ5 ? ws.a8_sum : nullptr;
     a.part = reinterpret_cast<float*>(ws.ztmp_bf16) + 16384; a.arrive = ws.d_sk_arrive;
     a.stride = stride; a.heads = heads; a.layer = layer; a.eps = eps;
-    af_gdp_fuse_launch(a, lanes, stream);
-    dispatch_fitq_prequant_decode_bf16(ws.a8_q, ws.a8_scale, ws.a8_sum, wo, out, ws, rows, false, stream);
+    // AF_GDP_WO_PDL pairs only adjacent same-stream grids in the TP2
+    // decode graph. Keep the ordinary split count, row tiles and reduction.
+    const bool eager = af_gdp_wo_pdl(af(AF_GDP_WO_PDL), rows, wo.N, wo.K, wo.fitq_rot_out,
+                                      wo.fitq_code == FitqCode::FQ5 || wo.fitq_code == FitqCode::FQ3P5) &&
+                       af_gdp_wo_split_matches(rows, choose_decode_n128_split_k(wo.N, wo.K, rows));
+    af_gdp_fuse_launch(a, lanes, stream, eager);
+    if (eager) {
+        if (wo.fitq_code == FitqCode::FQ5)
+            dispatch_a8_imma_decode_n128<2, false, true>(a.aq, a.asc, a.asum, wo, out, a.part, a.arrive, rows, stream);
+        else
+            dispatch_a8_imma_decode_n128<1, false, true>(a.aq, a.asc, a.asum, wo, out, a.part, a.arrive, rows, stream);
+    } else {
+        dispatch_fitq_prequant_decode_bf16(ws.a8_q, ws.a8_scale, ws.a8_sum, wo, out, ws, rows, false, stream);
+    }
     return true;
 }
 // [/AF]

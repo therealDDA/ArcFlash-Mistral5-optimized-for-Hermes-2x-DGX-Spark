@@ -2,6 +2,9 @@
 // records of speculative rows. The int8 rows are compared through the output projection.
 //   tools/gpuemu/run.sh -t tests/af/gdp_decode_fuse.cu -- [--quick] [--part=0/4]
 //   --wrong-row, --wrong-ring: controls that change one input or history value on one side only. Both must fail.
+//   --wo-pdl: compare serial fused GDP to AF_GDP_WO_PDL at the Flash WO shape, replaying both graphs.
+//   --dense-pdl also keeps AF_DENSE_PDL active on both sides of that comparison.
+#include "af_decode_dispatch.h"
 #include "af_gdp_fuse.cuh"
 #include "af_knobs.h"
 #include "seq_test_util.h"
@@ -11,7 +14,9 @@ using namespace seqtest;
 extern "C" __attribute__((weak)) unsigned long long gpuemu_schedule();
 
 namespace {
-constexpr int H = 20, CONV = H * 704, OUT = H * 64, GATE = CONV + OUT, LAYERS = 3, DB = H * 4, N = 256;
+constexpr int H = 20, CONV = H * 704, OUT = H * 64, GATE = CONV + OUT, LAYERS = 3, DB = H * 4;
+bool wo_pdl = false, dense_pdl = false;
+int output_width() { return wo_pdl ? 5632 : 256; }
 constexpr float EPS = 1e-5f;
 cudaStream_t s;
 bool wrong_row = false, wrong_ring = false;
@@ -25,7 +30,7 @@ struct Side {       // everything a step changes
     Buf<float> anchor, replay;
     Buf<GdpRingLaneBatch> batch;
     Side(const std::vector<bf16>& r, const std::vector<float>& a, const std::vector<float>& p, size_t rows)
-        : ring(r), attn(rows * OUT), out(rows * N), conv(rows * CONV), anchor(a), replay(p), batch(1) {}
+        : ring(r), attn(rows * OUT), out(rows * output_width()), conv(rows * CONV), anchor(a), replay(p), batch(1) {}
     size_t guards() const { return ring.guard() + attn.guard() + out.guard() + conv.guard() + anchor.guard() + replay.guard() + batch.guard(); }
 };
 template <class T> size_t differ(const Buf<T>& a, const Buf<T>& b) {
@@ -39,7 +44,28 @@ std::vector<float> rndf(size_t n, uint32_t seed, float sd) {
     std::vector<float> v(n); for (auto& x : v) x = d(g); return v;
 }
 
+// The native graph needs one edge from the recurrent update to WO. The
+// emulator deliberately represents a programmatic edge by an ordinary one.
+bool wo_edge(cudaGraph_t graph, bool programmatic) {
+    cudaGraphNode_t nodes[2]{};
+    size_t n = 2, edges = 0;
+    CK(cudaGraphGetNodes(graph, nodes, &n));
+    if (n != 2) return false;
+    for (auto node : nodes) {
+        cudaGraphNode_t from{};
+        cudaGraphEdgeData edge{};
+        size_t count = 1;
+        CK(cudaGraphNodeGetDependencies(node, &from, &edge, &count));
+        if (count == 0) continue;
+        const auto type = programmatic && !gpuemu_schedule ? cudaGraphDependencyTypeProgrammatic : cudaGraphDependencyTypeDefault;
+        if (!from || count != 1 || edge.type != type) return false;
+        ++edges;
+    }
+    return edges == 1;
+}
+
 void run(const Shape& sh, FitqCode code, bool signs, float sd, float bound) {
+    const int N = output_width();
     if (next_case++ % parts != part) return;
     SequenceState st; st.n_gdp_layers = LAYERS; st.n_gdp_heads = H; st.conv_dim = CONV;
     const int active = static_cast<int>(sh.lanes.size()), captured = active + sh.spare;
@@ -70,12 +96,17 @@ void run(const Shape& sh, FitqCode code, bool signs, float sd, float bound) {
     cudaGraphExec_t ex[2][2];
     bool fused_ok = true;
     for (int f = 0; f < 2; ++f) {
-        af_set(AfKnob::AF_GDP_DECODE_FUSE, f);
+        const bool use_fuse = wo_pdl || f;
+        AfDecodeDispatch decode(wo_pdl);
+        fused_ok &= af_set(AfKnob::AF_GDP_DECODE_FUSE, use_fuse);
+        fused_ok &= af_set(AfKnob::AF_GDP_WO_PDL, wo_pdl && f);
+        fused_ok &= af_set(AfKnob::AF_DENSE_PDL, dense_pdl);
         for (int layer = 1; layer <= 2; ++layer) {
             cudaGraph_t g; bool fused = false;
             CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal)); fused = step(side[f], layer); CK(cudaStreamEndCapture(s, &g));
             size_t nodes = 0; CK(cudaGraphGetNodes(g, nullptr, &nodes));
-            fused_ok = fused_ok && fused == (f == 1) && nodes == (f ? 2u : 4u);
+            fused_ok = fused_ok && fused == use_fuse && nodes == (use_fuse ? 2u : 4u);
+            if (wo_pdl) fused_ok &= wo_edge(g, (f && code != FitqCode::FQ6) || (dense_pdl && rows <= 8));
             CK(cudaGraphInstantiate(&ex[f][layer - 1], g, 0)); CK(cudaGraphDestroy(g));
         }
     }
@@ -115,11 +146,12 @@ void run(const Shape& sh, FitqCode code, bool signs, float sd, float bound) {
     bad += equal_inputs + (hash_of(side[0].ring.get()) == hash_of(ring0)) + (hash_of(side[0].anchor.get()) == hash_of(anchor0));   // both really changed
     bad += side[0].guards() + side[1].guards() + x.guard() + beta.guard() + conv_w.guard() + norm.guard() + A.guard() + dt.guard();
     for (auto& e : ex) for (auto& g : e) CK(cudaGraphExecDestroy(g));
-    check(0, std::string("T=") + std::to_string(rows) + " " + sh.name + (code == FitqCode::FQ5 ? " FQ5" : " FQ6") + (signs ? "" : " no signs"), bad);
+    const char* format = code == FitqCode::FQ5 ? " FQ5" : code == FitqCode::FQ3P5 ? " FQ3P5" : " FQ6";
+    check(0, std::string("T=") + std::to_string(rows) + " " + sh.name + format + (signs ? "" : " no signs") + (wo_pdl ? " WO PDL" : ""), bad);
 }
 
 void refusals() {
-    LinearWeight w{}; w.mode = WeightQuantMode::FITQ2; w.K = OUT; w.N = N; w.fitq_rot_out = 128;
+    LinearWeight w{}; w.mode = WeightQuantMode::FITQ2; w.K = OUT; w.N = output_width(); w.fitq_rot_out = 128;
     auto call = [&](int lanes, int rows, int heads, int conv, const LinearWeight& m) {
         return launch_fitq_gdp_decode_fused(nullptr, GATE, nullptr, nullptr, nullptr, nullptr, nullptr, EPS, nullptr, lanes, 0, heads, conv, nullptr, m, nullptr, rows, s);
     };
@@ -143,6 +175,8 @@ int main(int argc, char** argv) {
         if (a == "--wrong-row") wrong_row = quick = true;
         else if (a == "--wrong-ring") wrong_ring = quick = true;
         else if (a == "--quick") quick = true;
+        else if (a == "--wo-pdl") wo_pdl = true;
+        else if (a == "--dense-pdl") wo_pdl = dense_pdl = true;
         else if (std::sscanf(a.c_str(), "--part=%d/%d", &part, &parts) == 2 && parts > 0 && part >= 0 && part < parts) continue;
         else return 2;
     }
@@ -158,6 +192,22 @@ int main(int argc, char** argv) {
     const Shape sixteen{"four lanes", {{4, 1, 1, 0, 0}, {4, 1, 2, 1, 1}, {4, 1, 3, 0, 2}, {4, 1, 0, 1, 3}}, 4, false}, nine{"prompt lane beside a reply", {{13, 0, 0, 0, 6}, {3, 1, 2, 0, 0}}, 0, false};
     const Shape full{"eight lanes", std::vector<Lane>(8, {4, 1, 2, 0, 5}), 0, false}, prompt{"prompt lane", {{32, 0, 0, 0, 0}}, 0, false};
     const Shape many{"32 lanes", std::vector<Lane>(32, {1, 0, 0, 0, 0}), 0, false};
+    if (wo_pdl) {
+        const Shape seventeen{"four lanes plus one", {{5, 1, 2, 0, 3}, {4, 1, 0, 0, 2}, {4, 1, 0, 1, 3}, {4, 1, 3, 0, 5}}, 4, true};
+        for (FitqCode code : {FitqCode::FQ5, FitqCode::FQ3P5}) {
+            run(four, code, true, 0.6f, -20.0f);
+            run(odd, code, true, 0.6f, -20.0f);
+            if (quick) continue;
+            run(one, code, false, 0.6f, -1e9f);
+            run(eight, code, true, 1e-3f, -20.0f);
+            run(sixteen, code, true, 0.6f, -20.0f);
+            run(seventeen, code, true, 0.6f, -20.0f);
+            run(full, code, true, 0.6f, -20.0f);
+        }
+        if (!quick) run(two, FitqCode::FQ6, true, 0.6f, -20.0f); // unsupported format stays on the ordinary path
+        CK(cudaStreamDestroy(s));
+        return finish();
+    }
     run(one, FitqCode::FQ5, true, 0.6f, -1e9f);
     run(four, FitqCode::FQ5, true, 0.6f, -20.0f);
     if (!quick) {

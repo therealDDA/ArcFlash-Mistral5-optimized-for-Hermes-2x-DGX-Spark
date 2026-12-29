@@ -136,7 +136,12 @@ __device__ __forceinline__ bool last_block(int32_t* counter, int blocks, int& s_
     return s_last != 0;
 }
 
+template <bool EARLY_WO>
 __global__ void __launch_bounds__(256) af_gdp_decode_fuse_kernel(AfGdpFuse a) {
+    // AF_GDP_WO_PDL. Every CTA participates, including inactive graph lanes.
+    // The WO grid can fetch weights only. It waits for this entire grid before
+    // reading activations or reusing the arrival counters and partial sums.
+    if constexpr (EARLY_WO) cudaTriggerProgrammaticLaunchCompletion();
     const GdpRingLaneBatch& batch = *a.batch;
     const int head = blockIdx.x, v_tile = blockIdx.y, l = blockIdx.z;
     if (l >= batch.num_lanes) return;                        // canonical graphs hold more lanes than a step uses
@@ -406,8 +411,10 @@ __global__ void __launch_bounds__(256) af_gdp_decode_fuse_kernel(AfGdpFuse a) {
 
 } // namespace
 
-void af_gdp_fuse_launch(const AfGdpFuse& a, int lanes, cudaStream_t stream) {
-    af_gdp_decode_fuse_kernel<<<dim3(a.heads, TILES, lanes), 256, 0, stream>>>(a);
+void af_gdp_fuse_launch(const AfGdpFuse& a, int lanes, cudaStream_t stream, bool early_wo) {
+    const dim3 grid(a.heads, TILES, lanes);
+    if (early_wo) af_gdp_decode_fuse_kernel<true><<<grid, 256, 0, stream>>>(a);
+    else af_gdp_decode_fuse_kernel<false><<<grid, 256, 0, stream>>>(a);
 }
 
 } // namespace nc

@@ -32,7 +32,7 @@ inline bool af_gdp_fuse_fits(int lanes, int rows, int max_rows, int heads, int c
            heads % 2 == 0 && conv_dim == heads * 704 && lanes * (heads / 2 + 1) <= AF_GDP_FUSE_COUNTERS;
 }
 
-void af_gdp_fuse_launch(const AfGdpFuse& a, int lanes, cudaStream_t stream);
+void af_gdp_fuse_launch(const AfGdpFuse& a, int lanes, cudaStream_t stream, bool early_wo);
 
 // Everything between the two input projections and mixer_out: the fused launch and the output projection. False if the knob is off or the
 // shape is not covered. Then nothing was launched.

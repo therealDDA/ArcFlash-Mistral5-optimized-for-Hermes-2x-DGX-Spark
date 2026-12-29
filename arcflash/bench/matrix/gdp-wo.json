@@ -1,0 +1,37 @@
+{
+ "name": "gdp-wo",
+ "about": "Isolate early GDP output weight loads with a fused recurrent update on both sides. Compare the native and lower-bit stacks separately.",
+ "profile": "max",
+ "env": {
+  "AF_KV_ATTIC": 1,
+  "AF_SHADOW_SYMMETRIC": 1,
+  "AF_SHADOW_RECHECK": 1,
+  "AF_GDP_DECODE_FUSE": 1
+ },
+ "groups": {
+  "native": {"base": {"AF_DECODE_FQ3P5_SHADOW": 0}},
+  "shadow": {
+   "base": {
+    "AF_ARENA_QB_SLIM": 1,
+    "AF_MULTI_COPY6": 1,
+    "AF_FITQ_SK2": 1,
+    "AF_DECODE_FQ3P5_SHADOW": 1
+   }
+  }
+ },
+ "suites": ["decode c1x2 c4x3 c4+programx2 c8x1", "score 16384@3", "agree 1@4096", "exact 100 2049 16385 turns"],
+ "arms": {
+  "fq5": {
+   "group": "native",
+   "env": {"AF_GDP_WO_PDL": 1},
+   "touches": ["decode/*"],
+   "about": "Read the first two groups of native weights before the output projection needs the activations."
+  },
+  "shadow": {
+   "group": "shadow",
+   "env": {"AF_GDP_WO_PDL": 1},
+   "touches": ["decode/*"],
+   "about": "Use the same early reads with both sides requesting the FQ3P5 copies. Check the admission count."
+  }
+ }
+}

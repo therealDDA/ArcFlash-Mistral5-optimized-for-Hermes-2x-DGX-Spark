@@ -27,6 +27,7 @@
   "AF_DENSE_PDL": "Let small groups start reading weights while the previous calculation finishes.",
   "AF_DENSE_PF_TURBO": "Reading: specializes complete 256-row 5-bit dense projection tiles without inner warp barriers.",
   "AF_GDP_DECODE_FUSE": "Writing: three small steps of the recurrent layers run as one, without waiting in between.",
+  "AF_GDP_WO_PDL": "While a recurrent layer finishes, start loading the fixed weights for its output.",
   "AF_FITQ_SK2": "Generation: split some matrix products into two pieces instead of three for groups above eight rows.",
   "AF_FITQ_INIT_SYNC": "Finish clearing the counters for each new workspace before the model starts using them.",
   "AF_FITQ_WS_LAZY": "Allocates only the work memory that is used, about 0.2 GiB less.",

@@ -26,4 +26,21 @@ inline bool af_dense_pdl(bool enabled, int m, int n, int k) {
            128 <= n && n <= 65536 && n % 128 == 0 && k >= 128 && k % 128 == 0;
 }
 
+// Flash output weights have 10 K128 groups. The pre-wait loads use a
+// compile-time extent, so a changed split policy must fall back.
+constexpr int AF_GDP_WO_K = 1280;
+constexpr int AF_GDP_WO_N = 5632;
+template<int NM> inline constexpr int af_gdp_wo_splits = NM == 1 ? 1 : 2;
+
+// Only the two fixed Flash WO layouts. The caller has already validated
+// the fused GDP geometry and must launch these two grids consecutively.
+inline bool af_gdp_wo_pdl(bool enabled, int m, int n, int k, int rot, bool supported_code) {
+    return enabled && AfDecodeDispatch::active() && 1 <= m && m <= 32 &&
+           n == AF_GDP_WO_N && k == AF_GDP_WO_K && rot == 128 && supported_code;
+}
+
+inline bool af_gdp_wo_split_matches(int m, int splits) {
+    return splits == (m <= 8 ? af_gdp_wo_splits<1> : af_gdp_wo_splits<2>);
+}
+
 } // namespace nc

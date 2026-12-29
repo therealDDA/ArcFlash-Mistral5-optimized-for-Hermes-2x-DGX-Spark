@@ -1146,7 +1146,7 @@ class Entry:
     def op_griddepcontrol(self, opc, m, o):
         # The emulator serializes the producer and consumer grids in stream
         # order. This executes the arithmetic, without modeling any overlap.
-        if m == ['wait'] and not o:
+        if m in (['wait'], ['launch_dependents']) and not o:
             return ';'
         raise Unsupported(opc)
 

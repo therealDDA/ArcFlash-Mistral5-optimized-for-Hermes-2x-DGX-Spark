@@ -61,6 +61,7 @@
   "pca8": {"env": {"AF_PCA_B8_ONEPASS": 1}, "group": "start-b", "touches": ["crosstalk/8*"], "about": "draft shortlist of 5 to 8 lanes in one pass"},
   "prio32": {"env": {"AF_NODE_PRIO_TP2": 2}, "group": "start-b", "touches": ["crosstalk/8*"], "about": "node priorities up to 32 rows"},
   "gdp-fuse": {"env": {"AF_GDP_DECODE_FUSE": 1}, "group": "start-b", "about": "convolution, reflections and norm of the recurrent layers in one launch while writing"},
+  "gdp-wo": {"env": {"AF_GDP_DECODE_FUSE": 1, "AF_GDP_WO_PDL": 1}, "group": "start-b", "about": "load output weights while the recurrent mixer finishes"},
   "min-t": {"env": {"AF_MOE_M128": 2, "AF_MOE_M128_MIN_T": 17}, "group": "start-b", "about": "large tiles from 17 rows on"},
   "arena": {"env": {"AF_SCRATCH_ARENA": 1}, "group": "start-b", "about": "shared scratch"},
   "vision": {"env": {"AF_VISION_COMPACT": 1, "AF_SCRATCH_ARENA": 1, "AF_VISION_ARENA_ALIAS": 1}, "group": "start-b", "touches": ["crosstalk/alone+image"], "about": "vision buffers"},
