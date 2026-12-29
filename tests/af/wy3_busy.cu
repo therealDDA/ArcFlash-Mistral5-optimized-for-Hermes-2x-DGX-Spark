@@ -28,7 +28,7 @@ using namespace nc;
 using bf16 = __nv_bfloat16;
 namespace {
 constexpr int H = 20, CONV = H * 704, QKVG = CONV + H * 64, OUT = H * 64, DB = H * 4;
-constexpr int OWN_SM = 200 * 1024, HALF_SM = 100 * 1024;
+int OWN_SM = 0, HALF_SM = 0;   // shared memory of a block that has its SM alone, and of one that shares it with one more: the device's limit for one block (NVIDIA's guide: 99 KB at compute capability 12.0)
 
 __device__ __forceinline__ uint64_t now_ns() { uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 __global__ void hold_kernel(uint64_t ns) { const uint64_t t0 = now_ns(); while (now_ns() - t0 < ns) asm volatile("nanosleep.u32 100;"); }
@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
     int least = 0, greatest = 0; NC_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     cudaStream_t s, n; NC_CUDA_CHECK(cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, greatest)); NC_CUDA_CHECK(cudaStreamCreateWithPriority(&n, cudaStreamNonBlocking, greatest));
     cudaEvent_t go, gdp, nb, held; for (cudaEvent_t* e : {&go, &gdp, &nb, &held}) NC_CUDA_CHECK(cudaEventCreate(e));
+    int dev = 0; NC_CUDA_CHECK(cudaGetDevice(&dev)); NC_CUDA_CHECK(cudaDeviceGetAttribute(&OWN_SM, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)); HALF_SM = OWN_SM / 2;
     NC_CUDA_CHECK(cudaFuncSetAttribute(hold_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, OWN_SM));
     NC_CUDA_CHECK(cudaFuncSetAttribute(gang_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, HALF_SM));
 
