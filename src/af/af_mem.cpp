@@ -108,6 +108,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     s.prefill_yield = af_opt("AF_PREFILL_YIELD", 0) != 0;
     s.pf_cursor     = af_opt("AF_PF_CURSOR_TP2", 0) != 0;
     s.ws_lazy       = af(AF_FITQ_WS_LAZY) != 0;
+    s.win3_pipe     = af(AF_WIN3_PIPE) != 0;
     s.vision_rank   = nc_env_on("NC_FITQ2_TP2_VISION_RANK1", true) ? 1 : 0;
     s.vis_compact   = af(AF_VISION_COMPACT) != 0;
     s.vis_alias     = s.arena != 0 && af(AF_VISION_ARENA_ALIAS) != 0;
@@ -173,7 +174,7 @@ AfMemItems af_mem_early(const AfMemSetup& s, std::string& err) {
 
 AfMemItems af_mem_late(const AfMemSetup& s) {
     AfMemItems it;
-    it.emplace_back("cublas", 96 * MiB);
+    it.emplace_back("cublas", (96 + (s.win3_pipe ? 64 : 0)) * MiB);  // 32 MiB per stream, two helper streams in src/af/win3_pipe.cu
     if (s.kv_split != 0) it.emplace_back("kv_split_exchange", 7 * MiB);
     if (s.rank == 0) it.emplace_back("http", static_cast<uint64_t>((2 * 280 + 81.4) * 1048576.0));      // two HTTP workers and the image ring
     if (s.vision_here()) {

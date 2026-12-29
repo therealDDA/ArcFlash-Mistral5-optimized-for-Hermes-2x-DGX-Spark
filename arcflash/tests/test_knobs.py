@@ -144,7 +144,8 @@ class Refusals(unittest.TestCase):
         self.assertTrue(self.reg.rules)
         for conds, msg in self.reg.rules:
             with self.subTest(msg):
-                p = self.plan({"AF_PROFILE": "turbo", **{n: "1" if differs else v for n, differs, v in conds}})
+                free = lambda n: next(str(i) for i in range(1, 99) if (n, True, str(i)) not in conds)      # the first number that the rule does not leave out
+                p = self.plan({"AF_PROFILE": "turbo", **{n: free(n) if differs else v for n, differs, v in conds}})
                 self.assertIn(msg, p["errors"])
                 p["errors"].clear()
                 self.assertIn(self.engine(p), [m for c, m in self.reg.rules if C.rule_applies(c, lambda n: C.knob(p, n))])

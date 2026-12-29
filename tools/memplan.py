@@ -48,7 +48,7 @@ DEFAULTS = {
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
-    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1,
+    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1, "AF_WIN3_PIPE": 0,
     "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0, "AF_SESSION_DISK": 0, "AF_SESSION_STAGING_MIB": 128,
     "NC_PREFILL_BF16_SHADOW": 2, "NC_FITQ2_PCA_U8_SHADOW": 1, "NC_FITQ2_OPTC_SHADOW": 1, "NC_FITQ2_TP2_VISION_RANK1": 1,
     # not settings of the engine, only of the plan
@@ -709,7 +709,7 @@ def early_items(T, cfg, rank, table):
 
 def late_items(cfg, rank):
     """Allocated after that decision: upstream's reserve does not know about them, AF_MEM_DEBT=1 charges them first."""
-    it = {"cublas": 96 * MiB}
+    it = {"cublas": (96 + (64 if cfg["AF_WIN3_PIPE"] else 0)) * MiB}     # 32 MiB per stream, two helper streams in src/af/win3_pipe.cu
     if cfg["AF_KV_SPLIT"] == 2:
         it["kv_split_exchange"] = 7 * MiB
     if rank == 0 and cfg["AF_HTTP_WORKERS"] > 0:

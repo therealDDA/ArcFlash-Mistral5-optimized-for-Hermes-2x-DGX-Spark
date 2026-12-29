@@ -234,7 +234,7 @@ engine without `AF_STRICT_SUMS` is told apart before anything starts.
 
 Knobs that need a start share one, and it is taken apart only if it gives other bits. Before that, the control runs once more in a start of its own. Finding one
 knob costs up to 45 minutes at full speed. Requests that run together may differ from run to run even here, so the bursts prove nothing in either direction. They are in
-the run for one thing: a wrong code word is `DIFFERENT`. That is why the knobs that act only there (`canon`, `prewarm`, `order`, `bypass`, `admit-out`, `prio`, `bound`,
+the run for one thing: a wrong code word is `DIFFERENT`. That is why the knobs that act only there (`prewarm`, `order`, `bypass`, `admit-out`, `prio`, `bound`,
 `lmhead`, `shared8`) end as `NOT COMPARED` with the number of equal replies. While the engine writes, only its tokens are compared, so a last digit that changes no
 token is not seen there.
 
@@ -254,7 +254,7 @@ over the limit, go on with `--set max:AF_PF_CURSOR_TP2=0`.
 ### 9. One part off at a time
 
 ```bash
-RUNTIME=no-m128,no-train,no-wy3,no-index,no-smqa,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-order
+RUNTIME=no-m128,no-train,no-wy3,no-index,no-smqa,no-tile,no-ag-pack,no-ag-stream,no-balanced,no-draft-cal,no-alloc-cal,no-nobcast,no-conf-cap,no-k0,no-mixed,no-canon,no-prewarm,no-order
 $AB run ablation --arms $RUNTIME --budget 180
 ```
 

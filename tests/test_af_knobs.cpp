@@ -76,8 +76,9 @@ int main() {
             const size_t eq = w.find('=');
             const bool   differs = w[eq - 1] == '!';
             set.push_back(w.substr(0, eq - (differs ? 1 : 0)));
-            setenv(set.back().c_str(), differs ? "1" : w.substr(eq + 1).c_str(), 1);   // every "differs from" is a "differs from 0"
-            CHECK(!differs || w.substr(eq + 1) == "0");
+            int other = 1;                                                             // the first number that the rule does not leave out
+            while (differs && (" " + std::string(rules[i].when) + " ").find(" " + set.back() + "!=" + std::to_string(other) + " ") != std::string::npos) ++other;
+            setenv(set.back().c_str(), differs ? std::to_string(other).c_str() : w.substr(eq + 1).c_str(), 1);
         }
         CHECK(af_load_env() == 0 && af_rule_applies(rules[i].when) && !af_rule_refusal().empty());
         for (const std::string& n : set) unsetenv(n.c_str());
@@ -85,6 +86,12 @@ int main() {
     CHECK(af_load_env() == 0 && af_rule_refusal().empty());
     std::string unknown;
     CHECK(!af_rule_applies("AF_LOG_KNOBS=1 AF_NOPE=1", &unknown) && unknown == "AF_NOPE");
+    for (int v = 0, kernels = 0; v < 64; ++v) {      // AF_OPTC_TILE: the switch in src/af/optc_tiles.cu has ten cases, each with 4 or 8 row tiles per group
+        const bool known = [](int f) { for (int k : {1, 2, 3, 4, 8, 11, 15, 18, 26, 30}) if (f == k) return true; return false; }(v & 31);
+        kernels += known;
+        CHECK(af_rule_refusal([v](AfKnob k) { return k == AfKnob::AF_OPTC_TILE ? v : af_get(k); }).empty() == (v == 0 || known));
+        CHECK(v < 63 || kernels == 20);
+    }
     CHECK(af_rule_applies("AF_KV_SPLIT=2", nullptr, [](AfKnob k) { return k == AfKnob::AF_KV_SPLIT ? 2 : af_get(k); }));
     CHECK(af_rule_applies("AF_LOG_KNOBS=1") && !af_rule_applies("AF_LOG_KNOBS!=1") && !af_rule_applies("AF_LOG_KNOBS=1 AF_KV_SPLIT!=0"));
     std::printf(fails ? "af knobs: %d failures\n" : "af knobs: ok\n", fails);
