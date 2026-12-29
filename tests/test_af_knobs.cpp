@@ -18,6 +18,9 @@ int main() {
     const auto& draft = af_info(AfKnob::AF_MTP_MXFP4);
     CHECK(draft.klass == AfClass::BOOT && draft.numerics == AfNum::DECODE_NUM);
     CHECK(draft.def == 0 && draft.off == 0 && draft.lo == 0 && draft.hi == 1);
+    const auto& shadow = af_info(AfKnob::AF_DECODE_FQ3P5_SHADOW);
+    CHECK(shadow.klass == AfClass::BOOT && shadow.numerics == AfNum::DECODE_NUM);
+    CHECK(shadow.def == 0 && shadow.off == 0 && shadow.lo == 0 && shadow.hi == 2);
     const uint64_t d0 = af_digest();
     setenv("AF_LOG_KNOBS", "0", 1);
     CHECK(af_load_env() == 0);

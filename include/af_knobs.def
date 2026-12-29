@@ -246,6 +246,8 @@ AF_KNOB(AF_TURN_EXACT, BOOT, PREFILL_NUM, 0, 0, 0, 1, "AF_TURN_CKPT: retain the 
 
 AF_KNOB(AF_MTP_MXFP4, BOOT, DECODE_NUM, 0, 0, 0, 1, "Flash TP2: MXFP4 copies of five MTP projections for draft batches up to 16 rows, +61.36 MiB/rank. May change proposals and acceptance")
 
+AF_KNOB(AF_DECODE_FQ3P5_SHADOW, BOOT, DECODE_NUM, 0, 0, 0, 2, "Flash TP2 decode graphs up to 32 rows: 1 admits GDP, shared and dense pairs within the shared budget, 2 requires all pairs including SMQA and latent. Lossy, keeps FQ5 for prompts")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

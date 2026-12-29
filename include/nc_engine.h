@@ -317,6 +317,7 @@ private:
     bool        af_mem_admit(const RuntimeConfig& rt, const ModelConfig& cfg, const std::vector<AfTensorSize>& tensors, bool attic_held);
     bool        af_mem_exchange(int64_t mine, int64_t& peer);
     int         af_shadow_step(int i);
+    void        af_prepare_fq3p5();
     size_t      af_shadow_avail(size_t avail) const;        // memory the optional shadows may use, from MemAvailable
     void        af_mem_note(const char* id, uint64_t bytes);  // memory that only its owner knows, for the report
     void        af_mem_report(const char* when);
@@ -931,6 +932,8 @@ private:
     int      af_shadow_kinds_[3] = {0, 1, 2};
     uint64_t af_shadow_cut_ = 0, af_shadow_mark_ = 0;
     AfOptcBudget af_optc_budget_; // [AF:AF_SHADOW_RECHECK] [/AF]
+    std::vector<DecoderBlockWeights> af_decode_blocks_; // shallow views, allocations owned by weights_
+    uint64_t af_fq3p5_pairs_ = 0; // admitted pair counts by family, for session identity
     int      af_mem_requests_ = 0;
     std::string af_vision_error_;               // why encode_vision_image() returned false [/AF]
 };

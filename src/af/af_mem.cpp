@@ -67,6 +67,11 @@ uint64_t af_fitq_workspace_bytes(int max_batch) {
            2 * 8192 * 16 + r * 40960 * 32 * 4;
 }
 
+uint64_t af_fq3p5_bytes(int n, int k) {
+    if (n <= 0 || k <= 0 || n % 128 || k % 128) return 0;
+    return uint64_t(n) * k / 256 * fitq_tile_words(FitqCode::FQ3P5) * sizeof(uint32_t) + uint64_t(n) * sizeof(float);
+}
+
 uint64_t af_mem_available() {
     std::ifstream mi("/proc/meminfo");
     std::string key, unit;

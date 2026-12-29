@@ -111,7 +111,8 @@ int NemoChonkEngine::af_shadow_step(int i) {
             for (int k = 0; k < 3; ++k) af_shadow_kinds_[k] = k;
         }
         const bool pair = tp_.active() && tp_.world() == 2;
-        if (af(AF_MEM_DEBT) != 0) {
+        const bool decode_copies = pair && weights_.cfg.is_flash() && af(AF_DECODE_FQ3P5_SHADOW);
+        if (af(AF_MEM_DEBT) != 0 || decode_copies) {
             AfMemSetup s = af_mem_setup(weights_.rt, weights_.cfg);
             s.vision = has_vision_;
             // What this engine does, which is less than the settings ask for when the arena or the streaming was refused
@@ -122,7 +123,7 @@ int NemoChonkEngine::af_shadow_step(int i) {
             std::printf("[af-mem] rank %d: %.2f GiB kept free for later allocations (%s)\n", tp_.rank(), static_cast<double>(af_shadow_cut_) / GiB, af_mem_text(late).c_str());
         }
         af_optc_budget_ = {af_shadow_cut_, -1};  // save debt before the initial peer adjustment
-        if (af(AF_SHADOW_SYMMETRIC) != 0 && pair) {
+        if ((af(AF_SHADOW_SYMMETRIC) != 0 || decode_copies) && pair) {
             NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
             const int64_t mine = static_cast<int64_t>(af_mem_available()) - static_cast<int64_t>(af_shadow_cut_);
             int64_t peer = 0;
