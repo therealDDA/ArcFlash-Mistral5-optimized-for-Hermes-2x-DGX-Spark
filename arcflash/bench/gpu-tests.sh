@@ -144,6 +144,8 @@ if part af; then
   add score          "$limit" af/score
   add session_pages  "$limit" af/session_pages
   add strict_sums    "$limit" af/strict_sums
+  add smqa_attn      "$limit" af/smqa_prefill attn                  # AF_SMQA_V3 and AF_SMQA_SEG bit by bit
+  add smqa_index     "$limit" af/smqa_prefill dsa                   # AF_DSA_PIPE against the scores of all positions
   add trunk_gdp      "$limit" af/trunk gdp
   add vision_mem     "$limit" af/vision_mem
   add moe            "$limit" af/moe

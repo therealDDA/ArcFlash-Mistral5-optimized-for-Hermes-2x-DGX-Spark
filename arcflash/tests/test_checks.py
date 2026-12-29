@@ -55,6 +55,7 @@ class Crosstalk(test_ab.Bench):
         return next(r for r in rec["runs"] if r["case"] == case)
 
     def test_a_healthy_engine_passes(self):
+        self.swap(suites, "SHM", self.dir)                              # other tests run at the same time and have pictures in the common directory
         res = self.go("--suites", self.ALL)
         self.assertEqual(res.decision("nothing"), ("PASSED", "only checks were asked for"), self.text)
         got = {r["case"]: (r["asked"], r["right"], r.get("left", 0), len(r.get("wrong", []))) for r, _ in res.talks("nothing")}

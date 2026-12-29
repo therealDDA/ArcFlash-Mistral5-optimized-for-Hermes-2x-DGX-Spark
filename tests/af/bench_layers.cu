@@ -3,7 +3,8 @@
 //
 //   build/af/bench_layers [--only PART[,PART]] [--rows LIST] [--repeat N] [--max-gib N] [--keep-gib N] [--quick] [--json FILE] [--budget SEC] [--list]
 //
-//   --only     bandwidth, experts, ffn, trunk, gdp, smqa, dsa, lmhead (default: all)
+//   --only     bandwidth, experts, ffn, trunk, optc, gdp, smqa, dsa, lmhead (default: all). optc: the parts of the projections with 5 bit weights
+//              one by one, all variants of AF_OPTC_TILE and probes that leave work out
 //   --rows     1 to 32 are decode batches, larger ones prefill chunks (default 1,2,4,8,16,32,1024,2048,4096,8192,16384)
 //   --repeat   samples of each arm, at least 5 (default 10)     --max-gib  limit for GPU memory of this process (default 40)
 //   --keep-gib memory of the machine that always stays free where CPU and GPU share it (default 8)
@@ -27,10 +28,13 @@
 #include "af_gdp_wy3.cuh"
 #include "af_knobs.h"
 #include "af_moe.cuh"
+#include "af_strict_sums.cuh"
 #include "af_trunk_plan.h"
+#include "af_win3.cuh"
 #include "nc_kernels.cuh"
 #include "nc_rdma.h"
 #include "nc_weights.h"
+#include "../../src/af/optc_tiles.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -352,6 +356,19 @@ struct Case {
 struct Record { std::string name, variant; int rows; double x, ms, control, noise; };       // control: median of the samples paired with ms, noise: spread in ms
 std::vector<Record> g_records;
 
+// Variants of AF_OPTC_TILE, and the same with the pipeline of the wide pass (AF_WIN3_PIPE or AF_FFN_PIPE) where the case has one
+Variant tile(int mask, int pipe = 0, int rows = 2048, AfKnob knob = AfKnob::AF_WIN3_PIPE) {
+    char name[64];
+    if (pipe) std::snprintf(name, sizeof name, "%sPIPE %d/%d", mask ? ("TILE " + std::to_string(mask) + " ").c_str() : "", pipe, rows);
+    else std::snprintf(name, sizeof name, "TILE %d", mask);
+    Variant v;
+    v.name = name;
+    v.set = {{AfKnob::AF_OPTC_TILE, mask}};
+    if (pipe) { v.set.push_back({knob, pipe}); v.set.push_back({AfKnob::AF_WIN3_ROWS, g_opt.tiny ? 512 : rows}); }
+    return v;
+}
+std::vector<Variant> tiles(std::initializer_list<int> masks) { std::vector<Variant> v; for (int m : masks) v.push_back(tile(m)); return v; }
+
 AfNum numerics(const Variant& v) {
     AfNum n = v.num;
     for (const auto& s : v.set) if (af_info(s.knob).numerics != AfNum::SAME_BITS) n = af_info(s.knob).numerics;
@@ -417,7 +434,13 @@ void measure(const std::string& part, const Case& c) {
     std::vector<Arm> arms;
     for (const auto& v : c.vars) { arms.push_back({&v}); open(arms.back()); }
 
-    // Outputs: control twice, then every variant once
+    // Outputs: control twice, then every variant once. The scorer fills a list in the order of its atomics, and equal scores compete for the last
+    // place in that order too, so upstream does not repeat its lists. AF_STRICT_SUMS puts every list into one order behind the same kernels and
+    // counts those that are no top-k. A captured graph keeps the kernels of its capture, there only the sets are compared.
+    const bool strict = !c.graph && std::any_of(c.outs.begin(), c.outs.end(), [](const Output& o) { return o.set_row != 0; });
+    const bool values = std::any_of(c.outs.begin(), c.outs.end(), [](const Output& o) { return o.set_row == 0; });
+    const int64_t strict_before = af(AF_STRICT_SUMS);
+    if (strict) af_set(AfKnob::AF_STRICT_SUMS, 1);
     auto produce = [&](const Arm& a) {
         for (const auto& o : c.outs) if (!o.keep) NC_CUDA_CHECK(cudaMemsetAsync(o.p, 0x5A, o.bytes, g_s));     // nothing stale can look right
         if (c.prep) c.prep();
@@ -425,8 +448,8 @@ void measure(const std::string& part, const Case& c) {
         if (c.post) c.post();
         NC_CUDA_CHECK(cudaStreamSynchronize(g_s));
     };
-    struct Seen { uint64_t words = 0, order = 0; uint32_t rows = 0; double err = 0.0; };
-    auto differs = [](const Seen& s) { return s.words != 0 || s.rows != 0; };
+    struct Seen { uint64_t words = 0, order = 0; uint32_t rows = 0, wrong = 0; double err = 0.0; std::string where; };       // where: outputs that differ
+    auto differs = [strict](const Seen& s) { return s.words != 0 || s.rows != 0 || s.wrong != 0 || (strict && s.order != 0); };
     std::vector<Seen> seen(arms.size() + 1);
     {
         Pool m;
@@ -434,8 +457,10 @@ void measure(const std::string& part, const Case& c) {
         for (const auto& o : c.outs) ref.push_back(m.get<uint8_t>(o.bytes));
         Diff* d = m.get<Diff>(1);
         auto look = [&](const Arm& a, Seen& most) {
+            const uint32_t wrong = strict ? af_strict_stats().wrong : 0;
             produce(a);
             Seen s;
+            if (strict) s.wrong = af_strict_stats().wrong - wrong;
             for (size_t i = 0; i < c.outs.size(); ++i) {
                 const auto& o = c.outs[i];
                 NC_CUDA_CHECK(cudaMemsetAsync(d, 0, sizeof(Diff), g_s));
@@ -445,8 +470,10 @@ void measure(const std::string& part, const Case& c) {
                 float e, r; std::memcpy(&e, &h.err, 4); std::memcpy(&r, &h.ref, 4);
                 (o.set_row ? s.order : s.words) += h.words; s.rows += h.rows;
                 if (r > 0.0f) s.err = std::max(s.err, static_cast<double>(e) / r);
+                if ((h.words != 0 || h.rows != 0) && c.outs.size() > 1) s.where += (s.where.empty() ? " in " : ", ") + std::string(o.name);
             }
-            most.words = std::max(most.words, s.words); most.order = std::max(most.order, s.order); most.rows = std::max(most.rows, s.rows); most.err = std::max(most.err, s.err);
+            if (!s.where.empty()) most.where = s.where;
+            most.words = std::max(most.words, s.words); most.order = std::max(most.order, s.order); most.rows = std::max(most.rows, s.rows); most.wrong = std::max(most.wrong, s.wrong); most.err = std::max(most.err, s.err);
         };
         if (!c.outs.empty()) {
             produce(ctl);
@@ -460,15 +487,18 @@ void measure(const std::string& part, const Case& c) {
             for (int i = 0; suspect && i < 8 && !differs(seen[0]); ++i) look(ctl, seen[0]);
         }
     }
+    if (strict) af_set(AfKnob::AF_STRICT_SUMS, strict_before);
     const bool repeats = !differs(seen[0]);
     auto bits = [&](const Seen& s, const Variant* v) -> std::string {
-        char t[200];
+        char t[300];
         if (c.outs.empty()) return "";
-        if (!differs(s)) return s.order == 0 ? "same bits" : "same sets, other order";
-        const int n = s.rows ? std::snprintf(t, sizeof t, "%llu words, %u top-k sets differ, max err %.1e", static_cast<unsigned long long>(s.words), s.rows, s.err)
-                             : std::snprintf(t, sizeof t, "%llu words differ, max err %.1e", static_cast<unsigned long long>(s.words), s.err);
+        if (!differs(s)) return strict ? "same bits with AF_STRICT_SUMS" : s.order == 0 ? "same bits" : "same sets, other order";
+        int n = 0;
+        if (values) n += std::snprintf(t, sizeof t, "%llu words differ%s, max err %.1e", static_cast<unsigned long long>(s.words), s.where.c_str(), s.err);
+        if (s.rows || !values) n += std::snprintf(t + n, sizeof t - n, "%s%u top-k sets differ%s", n ? ", " : "", s.rows, values ? "" : s.where.c_str());
+        if (strict) n += std::snprintf(t + n, sizeof t - n, ", %u lists are no top-k", s.wrong);
         if (!v) std::snprintf(t + n, sizeof t - n, " between two control runs");
-        else if (!repeats) std::snprintf(t + n, sizeof t - n, s.err > 10.0 * seen[0].err || s.rows > seen[0].rows ? ", control varies far LESS" : ", control varies too");
+        else if (!repeats) std::snprintf(t + n, sizeof t - n, s.err > 10.0 * seen[0].err || s.rows > seen[0].rows || s.wrong > seen[0].wrong ? ", control varies far LESS" : ", control varies too");
         else std::snprintf(t + n, sizeof t - n, " (%s)%s", class_name(numerics(*v)), numerics(*v) == AfNum::SAME_BITS ? " WRONG" : "");
         if (v && numerics(*v) == AfNum::SAME_BITS) ++(repeats ? g_wrong : g_unjudged);
         return t;
@@ -724,7 +754,15 @@ void part_ffn() {
         c.run = [=] { launch_fitq_wide_write_read_rmsnorm_ffn_pair(wide, mixed, att.write, att.keep, FORGET, ffn.read, norm, STREAMS, EPS, sw1, sw2, out, T, CLAMP, g_s,
                                                                     wdq, g_dim.w_dequant, false); };
         c.outs = {{"out", out, static_cast<size_t>(T) * D * 2, 'h'}};
+        const auto variants = [] {
+            auto v = tiles({8, 11, 26, 43});
+            for (int g : {16, 24}) v.push_back(tile(0, g, 2048, AfKnob::AF_FFN_PIPE));        // 4 and 8 blocks are too few on a GX10
+            v.push_back(tile(11, 16, 2048, AfKnob::AF_FFN_PIPE));
+            return v;
+        }();
+        c.vars = variants;
         measure("ffn", c);
+        c.vars.clear();
 
         auto dense = [=](int r0, int r1) {
             const size_t o = static_cast<size_t>(r0) * D;
@@ -737,6 +775,7 @@ void part_ffn() {
         c.run = [=] { dense(0, split); dense(split, T); };
         const AfTrainPlan plan = af_train_plan_rows(T, 4 * PAIR_ROWS, PAIR_ROWS);
         if (plan.n >= 2) c.vars = {{"AR_TRAIN=4 stripes", {}, [=] { for (int s = 0; s < plan.n; ++s) dense(plan.row_begin(s), plan.row_end[s]); }}};
+        c.vars.insert(c.vars.end(), variants.begin(), variants.end());
         measure("ffn", c);
     }
     for (int T : decode_rows()) {
@@ -769,15 +808,23 @@ struct Window3 {                                                                
     bf16 *y_main, *y_aux, *o2, *tile;
     bool keep_rows;
 };
-void window3(const Window3& w, int gr0, int rows, int max_tile) {
+enum { WIDE_PASS = 1, PROJECTION = 2 };
+void window3(const Window3& w, int gr0, int rows, int max_tile, int parts = WIDE_PASS | PROJECTION, int cut = 0) {      // cut: rows per pass, 0 as upstream
     const int D = g_dim.D;
+    if (parts == (WIDE_PASS | PROJECTION) && cut == 0) {
+        const size_t g0 = static_cast<size_t>(gr0), d0 = g0 * D;
+        if (af_win3_pipe(AfWin3{w.wide + d0 * STREAMS, w.u1 ? w.u1 + d0 : nullptr, w.r1.write, w.r1.keep, w.u2 + d0, w.ext ? w.ext + d0 : nullptr, w.r2.write, w.r2.keep, FORGET,
+                                w.rd1.read, w.n1, w.rd2.read, w.n2, w.o2 + d0, &w.main, w.optc, w.y_main + g0 * w.main.N, &w.aux, w.y_aux + g0 * w.aux.N,
+                                w.keep_rows ? w.tile + d0 : w.tile, w.keep_rows, STREAMS, EPS}, rows, max_tile, g_lt, g_s)) return;
+    }
     uint32_t* aq = nullptr; float *asc = nullptr, *asum = nullptr;
     int m_big = 0;
     launch_fitq_get_pf_a8_ptrs(g_s, w.main.K, rows, aq, asc, asum, m_big);
+    if (cut > 0) m_big = std::min(m_big, cut);
     const int tile_k = std::min(max_tile, m_big);
     for (int m0 = 0; m0 < rows; m0 += m_big) {
         const int mb = std::min(m_big, rows - m0);
-        for (int k0 = 0; k0 < mb; k0 += tile_k) {
+        for (int k0 = 0; k0 < mb && (parts & WIDE_PASS); k0 += tile_k) {
             const int kb = std::min(tile_k, mb - k0), gr = gr0 + m0 + k0;
             const size_t gd = static_cast<size_t>(gr) * D;
             bf16* out1 = w.keep_rows ? w.tile + gd : w.tile;
@@ -786,7 +833,7 @@ void window3(const Window3& w, int gr0, int rows, int max_tile) {
                 asum + k0, out1, w.rd2.read, w.n2, w.o2 + gd, kb, D, STREAMS, EPS, g_s);
             launch_linear(g_lt, out1, w.aux, w.y_aux + static_cast<size_t>(gr) * w.aux.N, nullptr, 0, kb, false, g_s);
         }
-        launch_fitq_linear_prequant(aq, asc, asum, w.main, w.optc, w.y_main + static_cast<size_t>(gr0 + m0) * w.main.N, mb, false, g_s);
+        if (parts & PROJECTION) launch_fitq_linear_prequant(aq, asc, asum, w.main, w.optc, w.y_main + static_cast<size_t>(gr0 + m0) * w.main.N, mb, false, g_s);
     }
 }
 int win3_split(int T) {
@@ -814,6 +861,7 @@ void part_trunk() {
             c.name = "routed_up"; c.rows = T; c.bytes = up.data_bytes() + 2.0 * T * (D + L);
             c.run = [=] { launch_fitq_rmsnorm_linear(lat, rnorm, EPS, up, na, T, g_s, wdq, g_dim.w_dequant); };
             c.outs = {{"out", na, bytes, 'h'}};
+            c.vars = tiles({8, 11, 26});
             measure("trunk", c);
 
             for (int smqa = 0; smqa < 2; ++smqa) {
@@ -833,8 +881,29 @@ void part_trunk() {
                 uint32_t* aq; float *asc, *asum; int big0 = 0, big1 = 0;
                 launch_fitq_get_pf_a8_ptrs(g_s, D, split, aq, asc, asum, big0);
                 launch_fitq_get_pf_a8_ptrs(g_s, D, T - split, aq, asc, asum, big1);
-                const AfTrainPlan plan = af_train_plan_tiles(T, split, big0, tile0, big1, 1024, 4 * PAIR_ROWS, PAIR_ROWS);
-                if (plan.n >= 2) k.vars = {{"AR_TRAIN=4 stripes", {}, [=] { pass(); for (int s = 0; s < plan.n; ++s) window3(w, plan.row_begin(s), plan.row_end[s] - plan.row_begin(s), 1024); }}};
+                // Stripes as in the engine. AF_WIN3_PIPE looks at one stripe at a time and leaves those alone that are not longer than AF_WIN3_ROWS
+                for (int pairs : {4, 8}) {
+                    const AfTrainPlan plan = af_train_plan_tiles(T, split, big0, tile0, big1, 1024, pairs * PAIR_ROWS, PAIR_ROWS);
+                    if (plan.n < 2) continue;
+                    const auto train = [=] { pass(); for (int s = 0; s < plan.n; ++s) window3(w, plan.row_begin(s), plan.row_end[s] - plan.row_begin(s), 1024); };
+                    if (pairs == 4) k.vars.push_back({"AR_TRAIN=4 stripes", {}, train});
+                    for (int mask : {0, 26}) {
+                        Variant v = tile(mask, 12, 1024);
+                        v.name = "TRAIN=" + std::to_string(pairs) + " " + v.name; v.run = train;
+                        k.vars.push_back(v);
+                    }
+                }
+                // Upstream's loop without a pipeline, only its passes have 2,048 rows, so that the BF16 GEMM behind the wide pass gets other groups of
+                // rows. It has to change the 180 (GDP) and 302 (SMQA) words of aux that the pipeline changed when it still had cuts of its own
+                k.vars.push_back({"other cuts, no PIPE", {}, [=] { pass(); window3(w, 0, split, tile0, WIDE_PASS | PROJECTION, 2048);
+                                                                   window3(w, split, T - split, 1024, WIDE_PASS | PROJECTION, 2048); }, AfNum::PREFILL_NUM});
+                // GX10, 16,384 rows: 4 to 8 blocks are too few (the pass becomes the longer part), 24 too many. One tile knob serves all
+                // projections, so the pipeline has to win beside the tile that the FFN pairs want, too
+                for (int mask : {8, 11, 26, 35}) k.vars.push_back(tile(mask));
+                for (int g : {10, 12, 14, 16}) k.vars.push_back(tile(0, g, 1024));
+                for (int mask : {8, 11, 26}) k.vars.push_back(tile(mask, 12, 1024));
+                k.vars.push_back(tile(26, 16, 1024));
+                for (int mask : {0, 26}) k.vars.push_back(tile(mask, 12, 2048));
                 measure("trunk", k);
             }
         }
@@ -853,6 +922,116 @@ void part_trunk() {
         c.run = [=] { launch_wide_write_dual_read_rmsnorm(wide, upd, ext, r1.write, r1.keep, FORGET, n1.read, w1, na, n2.read, w2, nb, T, D, STREAMS, EPS, g_s); };
         c.outs = {{"wide", wide, static_cast<size_t>(T) * D * STREAMS * 2, 'h'}, {"a", na, static_cast<size_t>(T) * D * 2, 'h'}, {"b", nb, static_cast<size_t>(T) * D * 2, 'h'}};
         measure("trunk", c);
+    }
+}
+
+// ---- (c2) the projections with 5 bit weights, part by part ------------------------------------------------------------
+void part_optc() {
+    const auto pre = prefill_rows();
+    if (pre.empty()) return;
+    Pool m;
+    const int D = g_dim.D, L = g_dim.L, T_max = max_rows();
+    const size_t n = static_cast<size_t>(T_max) * D;
+    const LinearWeight qkvg = fitq(m, QKVG, D, FitqCode::FQ5, 1.0, true, true), db = dense_bf16(m, DB, D), qkv = fitq(m, SMQA_QKV, D, FitqCode::FQ5, 1.0, true, true), kw = dense_bf16(m, KW, D);
+    const Residual r1 = residual(m), r2 = residual(m), n1 = residual(m), n2 = residual(m);
+    const bf16 *w1 = uniform(m, D, 0.9f, 1.1f), *w2 = uniform(m, D, 0.9f, 1.1f), *rnorm = uniform(m, L, 0.9f, 1.1f);
+    bf16 *upd = normal(m, n, 0.5f), *upd2 = normal(m, n, 0.5f), *ext = normal(m, n, 0.5f), *wide0 = normal(m, n * STREAMS), *wide = m.get<bf16>(n * STREAMS);
+    bf16 *na = m.get<bf16>(n), *nb = m.get<bf16>(n), *y = m.get<bf16>(static_cast<size_t>(T_max) * QKVG), *y_aux = m.get<bf16>(static_cast<size_t>(T_max) * std::max(DB, KW));
+    uint4* s8 = reinterpret_cast<uint4*>(m.get<uint8_t>(static_cast<size_t>(QKVG) * D));
+
+    for (int T : pre) {
+        const int split = win3_split(T), tile0 = std::min(1024, split);
+        Case c;
+        c.rows = T; c.name = "expansion of the GDP matrix"; c.bytes = static_cast<double>(QKVG) * D + qkvg.data_bytes();
+        c.run = [=] { launch_fitq_expand_optc_s8(qkvg, s8, g_s); };
+        measure("optc", c);
+
+        for (int smqa = 0; smqa < 2; ++smqa) {
+            const Window3 w{wide, smqa ? nullptr : upd, upd2, smqa ? nullptr : ext, r1, r2, n1, n2, w1, w2, smqa ? qkv : qkvg, smqa ? kw : db, nullptr, y, y_aux, nb, na, smqa != 0};
+            Case k;
+            k.name = smqa ? "SMQA window, wide pass alone" : "GDP window, wide pass alone"; k.rows = T;
+            k.bytes = 2.0 * T * (2.0 * STREAMS * D + (smqa ? 4 : 5) * D + D / 2.0);
+            k.prep = [=] { NC_CUDA_CHECK(cudaMemcpyAsync(wide, wide0, static_cast<size_t>(T) * D * STREAMS * 2, cudaMemcpyDeviceToDevice, g_s)); };
+            k.run  = [=] { window3(w, 0, split, tile0, WIDE_PASS); window3(w, split, T - split, 1024, WIDE_PASS); };
+            measure("optc", k);
+
+            // The int8 rows of the last pass stay where they are, every projection below reads them again
+            k.name = smqa ? "SMQA window, projection alone" : "GDP window, projection alone"; k.prep = nullptr;
+            k.bytes = static_cast<double>(w.main.N) * w.main.K + 2.0 * T * (D / 2.0 + w.main.N);
+            k.run  = [=] { window3(w, 0, split, tile0, PROJECTION); window3(w, split, T - split, 1024, PROJECTION); };
+            k.outs = {{"main", y, static_cast<size_t>(T) * w.main.N * 2, 'h'}};
+            k.vars = smqa ? tiles({3, 11, 15, 26, 43}) : tiles({1, 2, 3, 4, 8, 11, 15, 18, 26, 30, 35, 43, 58});
+            measure("optc", k);
+        }
+
+        // One size, several depths: the slope is the time per K128 block, the rest is prologue, epilogue and tail. The rows are the same ones.
+        const int M = std::min(T, 4096);
+        uint32_t* aq; float *asc, *asum; int cap = 0;
+        launch_fitq_get_pf_a8_ptrs(g_s, D, M, aq, asc, asum, cap);
+        auto rows = [&](int depth) { LinearWeight v = qkvg; v.K = depth; return v; };
+        for (int depth : {D / 4, D / 2, D}) {
+            const LinearWeight v = rows(depth & ~127);
+            char name[64]; std::snprintf(name, sizeof name, "one GEMM, N %d, K %d", v.N, v.K);
+            Case k;
+            k.name = name; k.rows = M; k.bytes = static_cast<double>(v.N) * v.K + 2.0 * M * (v.K / 2.0 + v.N);
+            k.run  = [=] { launch_fitq_linear_prequant(aq, asc, asum, v, qkvg.fitq_optc_shadow, y, M, false, g_s); };
+            k.outs = {{"out", y, static_cast<size_t>(M) * v.N * 2, 'h'}};
+            k.vars = tiles({8, 11, 26});
+            measure("optc", k);
+        }
+        // What a tile costs without a part of its work. No output is compared, the numbers are bounds. `upstream` is the complete kernel.
+        {
+            using namespace afo;
+            Case k;
+            k.name = "probes, N 15360, K 5632"; k.rows = M;
+            k.run = [=] { launch_fitq_linear_prequant(aq, asc, asum, qkvg, qkvg.fitq_optc_shadow, y, M, false, g_s); };
+            const auto probe = [&](const char* name, auto kernel) {
+                NC_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Smem))));
+                Variant v;
+                v.name = name; v.num = AfNum::PREFILL_NUM;
+                v.run = [=] { kernel<<<((M + 255) >> 8) * (qkvg.N >> 7), 256, sizeof(Smem), g_s>>>(aq, asc, asum, qkvg.fitq_optc_shadow, qkvg.fitq_s_row, qkvg.fitq_sign_out, y, M, qkvg.N, qkvg.K, 4, false); };
+                k.vars.push_back(v);
+            };
+            probe("only copies", af_optc_bf16_kernel<PROBE_LOAD>);
+            probe("no copies", af_optc_bf16_kernel<PROBE_MMA>);
+            probe("no copies, STAGGER", af_optc_bf16_kernel<PROBE_MMA | STAGGER>);
+            probe("no copies, PIPE", af_optc_bf16_kernel<PROBE_MMA | PIPE | SPREAD>);
+            probe("no copies, no products", af_optc_bf16_kernel<PROBE_MMA | PROBE_SMEM>);
+            measure("optc", k);
+        }
+        // routed_up as the engine runs it: rank 0 multiplies its half of the columns and adds to the shared expert's output
+        {
+            const LinearWeight up = fitq(m, D, L, FitqCode::FQ5, 1.0);
+            uint4* half = reinterpret_cast<uint4*>(m.get<uint8_t>(static_cast<size_t>(D) * L / 2));
+            launch_fitq_expand_optc_s8_kslice(up, half, 0, L / 2, g_s);
+            Case k;
+            k.name = "routed_up, half of the columns"; k.rows = T; k.bytes = static_cast<double>(D) * L / 2 + 2.0 * T * (L / 2 + 2.0 * D);
+            k.prep = [=] { NC_CUDA_CHECK(cudaMemcpyAsync(na, upd, static_cast<size_t>(T) * D * 2, cudaMemcpyDeviceToDevice, g_s)); };
+            k.run  = [=] { launch_fitq_rmsnorm_linear_kslice_accum(ext, rnorm, EPS, up, half, na, T, 0, L / 2, g_s, true); };
+            k.outs = {{"out", na, static_cast<size_t>(T) * D * 2, 'h'}};
+            k.vars = tiles({1, 8, 11, 26});
+            measure("optc", k);
+        }
+    }
+    // The FFN pairs without the wide pass in front of them, both matrices resident as int8
+    const double g2 = 1.0 / std::sqrt(1.5);
+    for (int dense = 0; dense < 2; ++dense) {
+        const int H = dense ? g_dim.DH : g_dim.SH;
+        const LinearWeight f1 = fitq(m, H, D, FitqCode::FQ5, 1.0, true, true), f2 = fitq(m, D, H, FitqCode::FQ5, g2, true, true);
+        for (int T : pre) {
+            const int M = std::min(T, 4096);
+            uint32_t* aq; float *asc, *asum; int cap = 0;
+            launch_fitq_get_pf_a8_ptrs(g_s, D, M, aq, asc, asum, cap);
+            Pool own;                                                            // the pair uses the workspace behind the pointers above for itself
+            uint32_t* q = own.get<uint32_t>(static_cast<size_t>(M) * D / 4); float *sc = own.get<float>(static_cast<size_t>(M) * (D >> 7)), *sum = own.get<float>(M);
+            fill(q, static_cast<size_t>(M) * D, WORDS); fill(sc, static_cast<size_t>(M) * (D >> 7) * 4, F32_UNIFORM, 0.02f, 0.03f); fill(sum, M * 4ULL, F32_UNIFORM, -1.0f, 1.0f);
+            Case k;
+            k.name = dense ? "dense pair, both GEMMs alone" : "shared pair, both GEMMs alone"; k.rows = M; k.bytes = 2.0 * H * D + 2.0 * M * (D / 2.0 + H + D);
+            k.run  = [=] { launch_fitq_ffn_pair_a8_prefill(q, sc, sum, f1, f2, na, M, CLAMP, g_s); };
+            k.outs = {{"out", na, static_cast<size_t>(M) * D * 2, 'h'}};
+            k.vars = tiles({1, 2, 3, 4, 8, 11, 15, 18, 26, 30, 43});
+            measure("optc", k);
+        }
     }
 }
 
@@ -975,6 +1154,17 @@ struct Attention {
     int pages = 0;                      // physical pages of the pool
     uint8_t *kv, *idx;
 };
+void random_keys(const Attention& a) {                                          // the whole index cache
+    Pool t;
+    const int rows = a.pages * 256, step = std::min(rows, 4096);
+    bf16* k = t.get<bf16>(static_cast<size_t>(step) * 128);
+    for (int p = 0; p < rows; p += step) {
+        const int n = std::min(step, rows - p);
+        fill(k, static_cast<size_t>(n) * 256, BF16_NORMAL, 1.0f, 0.0f);
+        launch_dsa_indexer_cache_k_only(k, a.idx, n, p, g_s, nullptr);
+    }
+    NC_CUDA_CHECK(cudaStreamSynchronize(g_s));
+}
 Attention attention(Pool& m, int pages, bool decode) {
     const int D = g_dim.D;
     Attention a{};
@@ -984,14 +1174,13 @@ Attention attention(Pool& m, int pages, bool decode) {
     a.pages = pages;
     a.kv = m.get<uint8_t>(static_cast<size_t>(pages) * KV_PAGE_BYTES); a.idx = m.get<uint8_t>(static_cast<size_t>(pages) * INDEXER_PAGE_BYTES);
     // The engine's own writers fill the caches, page by page in physical order
+    random_keys(a);
     Pool t;
     const int step = std::min(pages * 256, 4096);
-    bf16 *k = normal(t, static_cast<size_t>(step) * 128), *q = normal(t, static_cast<size_t>(step) * SMQA_QKV);
+    bf16* q = normal(t, static_cast<size_t>(step) * SMQA_QKV);
     for (int p = 0; p < pages * 256; p += step) {
         const int n = std::min(step, pages * 256 - p);
-        fill(k, static_cast<size_t>(n) * 256, BF16_NORMAL, 1.0f, 0.0f);
         fill(q, static_cast<size_t>(n) * SMQA_QKV * 2, BF16_NORMAL, 1.0f, 0.0f);
-        launch_dsa_indexer_cache_k_only(k, a.idx, n, p, g_s, nullptr);
         launch_sparse_mqa_write_fp8_kv_strided(q, SMQA_QKV, ATT_Q, a.kv, n, p, g_s, nullptr);
     }
     return a;
@@ -1042,14 +1231,14 @@ void part_smqa() {
     NC_CUDA_CHECK(cudaMemsetAsync(topk, 0xff, n * TOPK * 4, g_s));
 
     // Index part of run_sparse_mqa_layer() for the rows of one rank. Short chunks are not split, there both ranks score every row.
-    auto index = [=](int T, int start, int rank, bool rounds512) {
+    auto index = [=](int T, int start, int rank) {
         const int t_short = std::max(0, std::min(T, TOPK - start)), T_long = T - t_short;
         launch_layernorm(kw, a.kn_w, a.kn_b, kn, T, 128, DSA_EPS, g_s, KW);
         const bf16* x_long = x + static_cast<size_t>(t_short) * D;
         if (T_long >= g_dim.sp_min) {
             launch_dsa_indexer_cache_k_only(kn, a.idx, T, start, g_s, pt);
             std::vector<int> off, len; std::vector<DsaSpRound> rd;
-            build_dsa_sp_plan_tp2(T_long, rank, start + T <= 65535 || rounds512, off, len, rd);
+            build_dsa_sp_plan_tp2(T_long, rank, start + T <= 65535, off, len, rd);
             int own = 0;
             for (size_t i = 0; i < off.size(); ++i) {
                 launch_layernorm(x_long + static_cast<size_t>(off[i]) * D, a.qn_w, a.qn_b, qn + static_cast<size_t>(own) * D, len[i], D, DSA_EPS, g_s);
@@ -1088,25 +1277,21 @@ void part_smqa() {
     for (int T : rows) for (int h = 0; h < 3; ++h) {
         if (h == 2 && T != rows[0]) continue;                                    // no history: only the point that the projection needs
         const int start = h < 2 ? g_dim.hist[h] : 0;
+        random_keys(a);                                                          // the case before left its chunk of keys: twins with equal scores for this one
         Case c;
         c.rows = T; c.x = start;
         c.name = "DSA index, history " + std::to_string(start / 1024) + "K";
         const double own = T >= g_dim.sp_min ? 0.5 * T : T;
         c.bytes = a.wq.data_bytes() + 2.0 * own * D + own / 256.0 * (start + T / 2.0) * 132 + own * TOPK * 4;
-        auto packed = std::make_shared<bool>(false);
-        c.run  = [=] { *packed = false; index(T, start, 0, false); };
-        c.post = [=] { index(T, start, 1, *packed); };                           // the rows of the peer, by the same plan
-        // Compared by sets: the scorer writes a row in the order of its atomics
+        c.run  = [=] { index(T, start, 0); };
+        c.post = [=] { index(T, start, 1); };                                    // the rows of the peer, by the same plan
         c.outs = {{"topk", topk, static_cast<size_t>(T) * TOPK * 4, 'w', TOPK}};
         // The control has AF_DSA_KHOIST=1, the new baseline. Past 12288 positions only AF_DSA_PIPE acts, so there is nothing to see without a history
         af_set(AfKnob::AF_DSA_KHOIST, 1);
         const auto pipe = [](int v) { return Setting{AfKnob::AF_DSA_PIPE, v}; };
         c.vars = {{"DSA_PIPE=1 scorer", {pipe(1)}}, {"DSA_PIPE=2 selection", {pipe(2)}}, {"DSA_PIPE=3", {pipe(3)}}};
-        if (T >= g_dim.sp_min && start + T > 65535 && af_dsa_high_bits(static_cast<int64_t>(start) + T) >= 0) {
-            c.vars.push_back({"DSA_PIPE=3 AG_PACK rounds", {pipe(3)}, [=] { *packed = true; index(T, start, 0, true); }});
-        }
         measure("smqa", c);
-        index(T, start, 0, false); index(T, start, 1, false);                    // the second call supplies the rows that RDMA would bring
+        index(T, start, 0); index(T, start, 1);                                  // the second call supplies the rows that RDMA would bring
         c.vars.clear(); c.post = nullptr;
         c.name = "sparse attention, history " + std::to_string(start / 1024) + "K";
         c.bytes = 0.0;                                                           // depends on how the selected rows overlap
@@ -1344,7 +1529,7 @@ void projection() {
 }
 
 // ---- main -----------------------------------------------------------------------------------------------------------
-const std::vector<std::pair<std::string, void (*)()>> kParts = {{"bandwidth", part_bandwidth}, {"experts", part_experts}, {"gdp", part_gdp}, {"trunk", part_trunk}, {"ffn", part_ffn},
+const std::vector<std::pair<std::string, void (*)()>> kParts = {{"bandwidth", part_bandwidth}, {"experts", part_experts}, {"gdp", part_gdp}, {"trunk", part_trunk}, {"optc", part_optc}, {"ffn", part_ffn},
                                                                 {"smqa", part_smqa}, {"dsa", part_dsa}, {"lmhead", part_lmhead}};
 std::vector<std::string> split(const std::string& s) {
     std::vector<std::string> v;

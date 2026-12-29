@@ -20,6 +20,7 @@
   "AF_DSA_WIDE8": "Writing with long prompts: searches the context once per client instead of once per guessed word.",
   "AF_ENGINE": "Another build of the engine.",
   "AF_EVICT_POLICY": "Correction: outdated intermediate copies are forgotten before useful ones.",
+  "AF_FFN_PIPE": "Reading: the feed forward layers prepare the next rows while the current ones are computed.",
   "AF_FITQ_WS_LAZY": "Allocates only the work memory that is used, about 0.2 GiB less.",
   "AF_GDP_PIPE2": "Reading: prepares the next block while the current one is still running.",
   "AF_GDP_SCAN_BF16": "Reading: uses 16-bit recurrent slab matrices and tensor cores while keeping 32-bit state.",
@@ -62,6 +63,7 @@
   "AF_MULTI_K0": "Writing for several clients: a client may skip guessing when it would not pay off.",
   "AF_MULTI_MIXED": "Writing for several clients: keeps the fast program when short and long conversations are mixed.",
   "AF_NODE_PRIO_TP2": "Writing for several clients: lets the exchange between the machines go first.",
+  "AF_OPTC_TILE": "Reading: another program for products with the 3.5-bit weights, with the same results.",
   "AF_ORDERED_UPLOAD": "Correction: requests that arrive together can no longer get each other's text.",
   "AF_PCA_B8_ONEPASS": "Writing for 5 to 8 clients: scores the draft shortlist in one pass instead of two.",
   "AF_PF_BURST_HOLD_MS": "Short questions that arrive together while nothing runs are all read first, then all replies are written.",
@@ -99,5 +101,7 @@
   "AF_VISION_ARENA_ALIAS": "Pictures: uses the shared work memory instead of its own.",
   "AF_VISION_COMPACT": "Pictures: work memory that is never used together is shared, about 0.35 GiB less.",
   "AF_VISION_IDLE_S": "Pictures: how long the picture layers stay in memory without a picture.",
-  "AF_VISION_RESIDENCY": "Pictures: reads the picture layers from disk when they are needed, up to 3 GiB less."
+  "AF_VISION_RESIDENCY": "Pictures: reads the picture layers from disk when they are needed, up to 3 GiB less.",
+  "AF_WIN3_PIPE": "Reading: the recurrent layers prepare the next rows while the current ones are computed.",
+  "AF_WIN3_ROWS": "How many rows one step of that side by side work handles."
 }

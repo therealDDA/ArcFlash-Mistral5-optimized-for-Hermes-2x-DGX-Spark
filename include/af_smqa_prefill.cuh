@@ -9,8 +9,13 @@
 
 namespace nc {
 
+// Pages that a page table of AF_SMQA_V3 can tell apart: the kernel keeps page * 256 + row in 32 bits, and the highest value means "no row"
+constexpr uint32_t AF_SMQA_MAX_PAGES = UINT32_MAX >> 8;
+
 // Scratch that AF_SMQA_SEG needs for `rows` rows per group
 size_t af_smqa_seg_bytes(int rows);
+// AF_SMQA_SEG=-1 for T rows behind start_pos: tiles of 32 selected keys per segment, 64 = whole rows
+int af_smqa_auto_tiles(int start_pos, int T);
 
 // Same arguments, tiles, operand order and sums as sparse_mqa_fp8_attn_tc_v2_kernel<16, true>. `scratch` holds the partial sums between
 // the segments of a row and may be any buffer that no other stream touches meanwhile. False: this call is not covered, nothing was launched.

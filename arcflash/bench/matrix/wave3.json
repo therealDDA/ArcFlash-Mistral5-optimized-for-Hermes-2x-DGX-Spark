@@ -9,6 +9,6 @@
   "smqa": {"env": {"AF_SMQA_V3": 2}, "touches": ["prefill/*"], "about": "attention with 8 warps and the list read up front"},
   "seg": {"env": {"AF_SMQA_V3": 2, "AF_SMQA_SEG": -1}, "touches": ["prefill/*"], "about": "the same with segments, their number chosen by the engine"},
   "seg16": {"env": {"AF_SMQA_V3": 2, "AF_SMQA_SEG": 16}, "touches": ["prefill/*"], "about": "always 16 tiles of 32 keys per segment"},
-  "all": {"env": {"AF_DSA_PIPE": 3, "AF_SMQA_V3": 2, "AF_SMQA_SEG": -1}, "touches": ["prefill/*"], "about": "index and attention, as in max"}
+  "all": {"env": {"AF_DSA_PIPE": 3, "AF_SMQA_V3": 2, "AF_SMQA_SEG": 16}, "touches": ["prefill/*"], "about": "index and attention, as in max"}
  }
 }

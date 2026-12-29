@@ -1,0 +1,13 @@
+{
+ "name": "proj",
+ "about": "the projections of the recurrent layers and the feed forward layers while reading, against preset max without them. All arms compute the bits of upstream's kernels, matrix strict proves it, so only the time to read a prompt counts",
+ "profile": "max",
+ "env": {"NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0, "NC_FITQ2_PCA_U8_SHADOW": 0, "AF_OPTC_TILE": 0, "AF_WIN3_PIPE": 0, "AF_FFN_PIPE": 0},
+ "suites": ["prefill 32768x2 131072x2"],
+ "arms": {
+  "both": {"env": {"AF_OPTC_TILE": 8, "AF_WIN3_PIPE": 12}, "touches": ["prefill/*"], "proven_by": "strict", "about": "fastest in the kernel bench on both nodes"},
+  "pipe": {"env": {"AF_WIN3_PIPE": 12}, "touches": ["prefill/*"], "proven_by": "strict", "about": "the next rows are prepared beside the projections of the current ones"},
+  "pipe16": {"env": {"AF_OPTC_TILE": 8, "AF_WIN3_PIPE": 16}, "touches": ["prefill/*"], "proven_by": "strict", "about": "both, with more blocks for the preparation"},
+  "tile": {"env": {"AF_OPTC_TILE": 8}, "touches": ["prefill/*"], "proven_by": "strict", "about": "only the epilogue with two rows at once"}
+ }
+}

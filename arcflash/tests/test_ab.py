@@ -741,8 +741,9 @@ class Runs(Bench):
             return case.run(suites.Context("", {"sampled/1/0/0": [1, 2, 3]}, list), 0)[0]
         self.swap(ec, "drive", drive)
         self.swap(ec, "health", lambda sock: {"af_score_gap": 1})
-        # Three tokens of prompt: the first two rows belong to them, however far from the first choice they are
-        r = run([80, 100, suites.FLOOR, above(suites.FLOOR), cut, above(cut), 0])
+        # Three tokens of prompt: the first two rows belong to them, however far from the first choice they are. The first and the last token of the
+        # reply are ones that count, so that leaving out either changes a number
+        r = run([80, 100, above(cut), suites.FLOOR, cut, 0, above(suites.FLOOR)])
         self.assertEqual((r["rows"], r["reply_nll"], r["unlikely"], r["looked"], r["impossible"]), (5, [6], 3, 3, 1))
         self.assertAlmostEqual(r["furthest"], suites.LOOSE)
         for bad in (None, [], [0] * 6, [0] * 8, [0] * 6 + [-1], [0] * 6 + [math.nan], [0] * 6 + [math.inf], [0] * 6 + [None], [0] * 6 + [True]):

@@ -86,6 +86,7 @@ differs per row, page and expert, a page table that is not the identity, and cou
 | `EMU_WARPS` | `run`, `fair` | `run`: a warp keeps going until it blocks, the most hostile order for code that forgot a `__syncthreads()`. `fair`: warps take turns at every warp level operation, closer to hardware |
 | `EMU_FADD` | `round` | every `atomicAdd` of a float rounds, so the last bit of a sum depends on the order of the blocks, as on hardware |
 | | `exact` | the cell holds the exact sum so far, rounded once. The result is the same in every order. See "Comparing two runs bit by bit" |
+| `EMU_GEMM` | | `shape`: the order in which a cuBLAS GEMM adds up depends on its numbers of rows and columns. See "Comparing two runs bit by bit" |
 | `EMU_ORDER` | 0 | 1: report work on different streams that touches the same memory without an order in between, 2: also explain every event wait. See "Stream order" below |
 | `EMU_ORDER_TRACE` | | file that receives one JSON line per operation: stream, kernel, waits, ranges read and written (needs `EMU_ORDER`) |
 | `EMU_HANG_SEC` | 120 | report a hang, with the position of each waiting thread, after this time without progress |
@@ -107,9 +108,13 @@ Two runs of upstream itself differ in the last bits, on hardware most likely too
 | Source | Kernels | Option |
 |---|---|---|
 | float sums with `atomicAdd` across blocks, rounded in the order of arrival. They correct the zero point in front of a 5-bit W2 | `*relu2_a8*`, `fitq_moe_w2_a8_imma_kernel` | `EMU_FADD=exact` |
-| lists filled through an atomic write cursor: the order of the entries, and which of several equal scores gets in | `dsa_prefill*` | `EMU_ONE_BY_ONE=dsa_prefill` |
+| lists filled through an atomic write cursor: the order of the entries, and which of several equal scores gets in | `dsa_prefill*`, `af_dsa_*` | `EMU_ONE_BY_ONE=dsa_prefill,af_dsa_`. Two different kernels, such as `AF_DSA_PIPE` and the one it replaces, still give two orders: compare them with `AF_STRICT_SUMS=1` |
 
 Always repeat the run without any change as a control in the same job. A difference says something about the change only if the control is identical.
+
+The opposite trap is a GEMM that a change cuts into other groups of rows. cuBLAS repeats its bits for the same call, but it may choose another
+algorithm for another shape, and on a GX10 a few words per million then differ. Here every row gives the same bits however the rows are cut, so
+such a test passes. Set `EMU_GEMM=shape` for every claim that new cuts keep the bits (`tests/af/optc_tiles.cu` does it itself).
 
 ## Stream order
 
@@ -278,7 +283,8 @@ reported by `EMU_RACE` in `flash_r5_hybrid_block_verify`, which passes by defaul
   bit here and on hardware. A kernel that swaps one of these functions for another formula, or a comparison with stored GPU output, needs a tolerance.
 - FP `mma` sums the products of one instruction exactly and rounds once into the f32 accumulator. The order and intermediate precision inside
   the tensor core are not documented, so the last bit may differ from hardware when terms cancel. Integer `mma` is exact.
-- cuBLAS results are those of a plain f32 GEMM, not bit identical to NVIDIA's kernels.
+- cuBLAS results are those of a plain f32 GEMM, not bit identical to NVIDIA's kernels. They do not depend on the number of rows unless
+  `EMU_GEMM=shape` is set, NVIDIA's can.
 - Memory is sequentially consistent apart from what the host CPU reorders. A missing fence, release or acquire never changes the output here.
   `EMU_RACE` finds the usual cases, see "Races". Review the rest by hand.
 - The order of warps within a block is legal but not the hardware's. Run `EMU_RACE=2` to find races instead of hoping for a bad order.
