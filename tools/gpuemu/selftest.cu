@@ -427,7 +427,13 @@ static std::vector<Case> cases() {
         {"two blocks store different values in one word", "EMU_RACE=2", "global memory race: write", [=] { bug_grace_write<<<8, 32>>>(buf()); return 97; }},
         {"two warps of a block without a barrier, global", "EMU_RACE=2", "in the same barrier interval", [=] { bug_grace_cta<<<1, 64>>>(buf()); return 97; }},
         {"counter without an atomic", "EMU_RACE=2", "global memory race", [=] { bug_count<<<4, 32>>>(buf()); return 97; }},
-        {"no global race: neighbouring bytes, equal values", "EMU_RACE=2", "clean", [=] { ok_bytes<<<4, 33>>>((uint8_t*)buf()); ok_same<<<4, 64>>>(buf()); CK(cudaDeviceSynchronize()); std::printf("clean\n"); std::fflush(stdout); return 97; }},
+        {"no global race: neighbouring bytes, equal values", "EMU_RACE=2", "clean", [=] {
+            ok_bytes<<<4, 33>>>((uint8_t*)buf());
+            // A silent store writes the value already in memory. Starting at
+            // zero lets two workers both observe a transition from 0 to 5.
+            ok_same<<<4, 64>>>(up(std::vector<uint32_t>(256, 5)));
+            CK(cudaDeviceSynchronize()); std::printf("clean\n"); std::fflush(stdout); return 97;
+        }},
         {"flag raised without a fence", "EMU_RACE=2", "no fence or .release covers", [=] { flag_kernel<<<2, 32>>>(buf(), 0, 1); return 97; }},
         {"flag polled without an acquire", "EMU_RACE=2", "polled without .acquire", [=] { flag_kernel<<<2, 32>>>(buf(), 1, 0); return 97; }},
         {"flag with fence and acquire", "EMU_RACE=2", "clean", [=] { flag_kernel<<<2, 32>>>(buf(), 1, 1); CK(cudaDeviceSynchronize()); std::printf("clean\n"); std::fflush(stdout); return 97; }},
