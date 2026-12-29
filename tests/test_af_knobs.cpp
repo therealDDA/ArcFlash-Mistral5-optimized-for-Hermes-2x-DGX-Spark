@@ -30,6 +30,9 @@ int main() {
     const auto& wy = af_info(AfKnob::AF_WY3_PF_TURBO);
     CHECK(wy.klass == AfClass::RUNTIME && wy.numerics == AfNum::SAME_BITS);
     CHECK(wy.def == 0 && wy.off == 0 && wy.lo == 0 && wy.hi == 1);
+    const auto& qpt = af_info(AfKnob::AF_QP_SMQA_TURBO);
+    CHECK(qpt.klass == AfClass::RUNTIME && qpt.numerics == AfNum::SAME_BITS);
+    CHECK(qpt.def == 0 && qpt.off == 0 && qpt.lo == 0 && qpt.hi == 3);
     const uint64_t d0 = af_digest();
     setenv("AF_LOG_KNOBS", "0", 1);
     CHECK(af_load_env() == 0);

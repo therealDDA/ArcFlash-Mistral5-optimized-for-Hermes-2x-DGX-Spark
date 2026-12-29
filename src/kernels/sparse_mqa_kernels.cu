@@ -6941,6 +6941,17 @@ void launch_qp_smqa_h32(const __nv_bfloat16* inputs, const uint8_t* kv_cache, co
                         __nv_bfloat16* output, int T, int start, int topk, int rank, cudaStream_t stream,
                         const uint32_t* kv_pages) {
     if (T <= 0) return;
+    // [AF:AF_QP_SMQA_TURBO]
+    if (af(AF_QP_SMQA_TURBO) != 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev == 0) ensure_dsa_prefill_arena();
+        void* seg_scratch = (dev == 0) ? g_dsa_pf.cand_buf : nullptr;
+        const size_t seg_cap = seg_scratch ? static_cast<size_t>(DSA_MACRO_ROWS) * DSA_CAND_CAP * sizeof(DsaCand) : 0;
+        if (launch_af_qp_smqa_turbo(inputs, kv_cache, topk_indices, output, T, start, topk, rank, kv_pages,
+                                    seg_scratch, seg_cap, stream)) return;
+    }
+    // [/AF]
     const SeqPart sp(T, SEQ_TRUNK_WORLD);
     sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel<true><<<sp.n_owned, 256, 0, stream>>>(
         inputs, kv_cache, topk_indices, output, sp.n_owned, T, start, topk, rank, sp.n_full, sp.q_tail, kv_pages);
