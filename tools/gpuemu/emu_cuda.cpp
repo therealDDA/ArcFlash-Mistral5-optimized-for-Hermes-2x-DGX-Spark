@@ -125,6 +125,14 @@ void idle_main() {
     }
 }
 void host_calls_locked(Rt& r) { r.calls++; r.idle = false; static bool once = [] { if (opt.streams == 3) std::thread(idle_main).detach(); return true; }(); (void)once; }
+// A randomly chosen operation can belong to another device. Running it
+// synchronously here could pin rank B's host thread in a wait for work that
+// only rank B can still submit. Keep the random choice but use the device
+// workers for foreign operations, just as the idle scheduler does.
+void run_ready_locked(std::unique_lock<std::mutex>& l, const std::shared_ptr<Op>& x) {
+    if (opt.streams == 3 && x->dev != tl_dev) { start_async_locked(x); return; }
+    x->state = Op::RUNNING; l.unlock(); exec_sync(x); l.lock();
+}
 void wait_op(std::shared_ptr<Op> op) {
     if (!op) return;
     auto& r = rt(); std::unique_lock<std::mutex> l(r.mu); host_calls_locked(r);
@@ -132,7 +140,7 @@ void wait_op(std::shared_ptr<Op> op) {
         if (opt.streams < 2) { r.cv.wait(l); continue; }
         std::set<Op*> seen; std::shared_ptr<Op> x = opt.streams == 3 ? random_ready() : ready_in_closure(op, seen, false);
         if (!x) { r.cv.wait(l); continue; }
-        x->state = Op::RUNNING; l.unlock(); exec_sync(x); l.lock();
+        run_ready_locked(l, x);
     }
     if (op->ord) order_host_wait(op->ord);
 }
@@ -174,7 +182,8 @@ std::shared_ptr<Op> submit(CUstream_st* s, std::shared_ptr<Op> op, const std::ve
             op->state = Op::RUNNING; l.unlock(); exec_sync(op); return op;
         }
         if (opt.streams == 3) while (rnd(r.rng) % 3 == 0) {
-            auto x = random_ready(); if (!x) break; x->state = Op::RUNNING; l.unlock(); exec_sync(x); l.lock();
+            auto x = random_ready(); if (!x) break;
+            run_ready_locked(l, x);
         }
     }
     return op;
