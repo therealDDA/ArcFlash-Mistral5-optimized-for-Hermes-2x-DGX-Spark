@@ -26,10 +26,15 @@
    "touches": ["prefill/*"],
    "about": "SAME_BITS AF_MOE_PF_TURBO=15 alone (K-loop + dual-row epi + pipelined reduce + SMEM/LPT setup)"
   },
+  "shared16": {
+   "env": {"AF_SHARED16_COMBINE": 1},
+   "touches": ["prefill/*"],
+   "about": "SAME_BITS AF_SHARED16_COMBINE=1 alone (DS 4.1 0260 on-chip shared W2 + routed-up join)"
+  },
   "pf4k": {
-   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15},
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_SHARED16_COMBINE": 1},
    "touches": ["prefill/*", "needle", "score/*", "agree/*"],
-   "about": "Full 4K prefill stack: 32K chunk + 47/47 shadows + AF_KV_ATTIC + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15"
+   "about": "Full 4K prefill stack: 32K chunk + 47/47 shadows + AF_KV_ATTIC + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15 + AF_SHARED16_COMBINE=1"
   }
  }
 }

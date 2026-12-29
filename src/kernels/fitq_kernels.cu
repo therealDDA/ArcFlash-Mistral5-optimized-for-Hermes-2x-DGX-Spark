@@ -6,6 +6,7 @@
 #include "af_decode_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
 #include "af_decode_split.h" // [AF:AF_FITQ_SK2] [/AF]
 #include "af_optc.cuh" // [AF:AF_OPTC_TILE] [/AF]
+#include "af_shared16.cuh" // [AF:AF_SHARED16_COMBINE] [/AF]
 #include "af_win3.cuh" // [AF:AF_FFN_PIPE] [/AF]
 #include "af_strict_sums.cuh"
 
@@ -8644,7 +8645,8 @@ static void fitq_ffn_pair_impl(
     float clamp_scale,
     cudaStream_t stream,
     void* optc_scratch,
-    size_t optc_scratch_bytes)
+    size_t optc_scratch_bytes,
+    const AfShared16* joined = nullptr) // [AF:AF_SHARED16_COMBINE] [/AF]
 {   // [/AF]
     if (M <= 0 || W1.N <= 0 || W1.K <= 0 || W2.N <= 0) return;
     FitqStreamWorkspace& ws = get_fitq_ws(stream);
@@ -8832,6 +8834,24 @@ static void fitq_ffn_pair_impl(
         }
 
         if (c2 == 2 && af_strict()) af_strict_row_sums(pf_aq2, pf_asc2, pf_asum2, mb, W1.N, stream); // [AF:AF_STRICT_SUMS] [/AF]
+        // [AF:AF_SHARED16_COMBINE] The FFN used the caller's A8 inputs.
+        // Its own first-operand scratch is free and fits the K slice.
+        if (joined) {
+            const auto& j = *joined;
+            if (m0 == 0 && j.ready) NC_CUDA_CHECK(cudaStreamWaitEvent(stream, j.ready, 0));
+            uint32_t* q = reinterpret_cast<uint32_t*>(ws.xrot_bf16);
+            float* sc = reinterpret_cast<float*>(ws.a8_q);
+            float* sum = j.up.fitq_code == FitqCode::FQ5 ? pf_asum2 - m_chunk : nullptr;
+            fitq_rmsnorm_a8_kslice_kernel<<<mb, 512, 0, stream>>>(
+                j.latent + size_t(m0) * j.up.K, j.norm, j.up.fitq_sign_in, q, sc, sum,
+                j.up.K, j.offset >> 7, (j.offset + j.slice) >> 7, j.eps);
+            af_shared16_launch({pf_aq2, pf_asc2, c2 == 2 ? pf_asum2 : nullptr, w2_optc,
+                                W2.fitq_s_row, W2.fitq_sign_out, W2.K},
+                               {q, sc, sum, j.expanded, j.up.fitq_s_row, j.up.fitq_sign_out, j.slice},
+                               ym, mb, W2.N, stream);
+            continue;
+        }
+        // [/AF]
         dispatch_fitq_prequant_prefill_bf16(pf_aq2, pf_asc2, pf_asum2, W2, ym, mb, false, stream, w2_optc);
     }
 }
@@ -8867,6 +8887,26 @@ void launch_fitq_ffn_pair_a8_prefill(
     const FitqA8In a8{aq, asc, asum};
     fitq_ffn_pair_impl(nullptr, &a8, W1, W2, Y, M, clamp_scale, stream, optc_scratch, optc_scratch_bytes);
 }   // [/AF]
+
+// [AF:AF_SHARED16_COMBINE]
+bool af_shared16_prefill(const uint32_t* aq, const float* asc, const float* asum,
+                         const LinearWeight& w1, const LinearWeight& w2, __nv_bfloat16* out,
+                         int rows, float clamp, cudaStream_t stream, const AfShared16& j) {
+    const auto supported = [](const LinearWeight& w) {
+        return w.mode == WeightQuantMode::FITQ2 && w.fitq_rot_out > 1 && w.fitq_s_row &&
+            (w.fitq_code == FitqCode::FQ5 || w.fitq_code == FitqCode::FQ6) &&
+            w.K > 0 && w.K <= FITQ_MAX_DIM && w.N > 0 && w.N <= FITQ_MAX_DIM && ((w.K | w.N) & 127) == 0;
+    };
+    if (!af(AF_SHARED16_COMBINE) || rows < 128 || !aq || !asc || !asum || !out ||
+        !supported(w1) || !supported(w2) || !supported(j.up) || !w2.fitq_optc_shadow ||
+        w1.K != w2.N || w1.N != w2.K || w2.N != j.up.N || !j.expanded || !j.latent || !j.norm ||
+        j.slice != j.up.K / 2 || (j.slice & 127) || j.slice > w1.K ||
+        (j.offset != 0 && j.offset != j.slice)) return false;
+    const FitqA8In a8{aq, asc, asum};
+    fitq_ffn_pair_impl(nullptr, &a8, w1, w2, out, rows, clamp, stream, nullptr, 0, &j);
+    return true;
+}
+// [/AF]
 
 void launch_fitq_wide_write_read_rmsnorm_ffn_pair(
     __nv_bfloat16* wide_streams,
