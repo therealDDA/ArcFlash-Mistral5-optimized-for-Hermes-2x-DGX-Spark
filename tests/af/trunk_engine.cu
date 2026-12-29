@@ -3,11 +3,13 @@
 // Started by tests/af/trunk_engine.sh, which makes the checkpoint and sets the emulator options that make two runs of upstream itself comparable.
 // A set of zeros in --matrix repeats the run without knobs. That control has to pass before a difference says anything about a knob.
 // With results from --ref, a knob that changes no operation is only noticed when such a control ran in front of it.
-//   trunk_engine --model DIR [--chunks 2048,2300] [--history N] [--matrix off|quick|full|dsa|SETS] [--reps N] [--ref FILE] [--first N] [--blocks N]
+//   trunk_engine --model DIR [--chunks 2048,2300] [--history N] [--matrix off|quick|full|dsa|index|SETS] [--reps N] [--ref FILE] [--first N] [--blocks N]
 //     --blocks N    stop before block N. Compares the residual streams instead of the hidden states.
 //     --first N     start at block N with made-up residual streams, the same on both ranks. Two or three blocks are enough for one boundary
 //                   and leave time for longer chunks. Block of the model: 0 GDP+dense, 1 GDP, 2 SMQA+MoE, 3 GDP+MoE, 4 GDP+dense.
-//     SETS          AR_TRAIN:MOE_EARLY:DSA_AG_STREAM:DSA_AG_PACK:GDP_PIPE2, comma separated, for example 4:1:0:0:1,0:0:1:0:0
+//     SETS          AR_TRAIN:MOE_EARLY:DSA_AG_STREAM:DSA_AG_PACK:GDP_PIPE2[:DSA_PIPE[:SMQA_V3]], comma separated, for example 4:1:0:0:1,0:0:1:0:0:3
+//                   DSA_PIPE comes with AF_DSA_KHOIST and orders its lists in its own way, so it needs AF_STRICT_SUMS=1, which --matrix index sets.
+//                   SMQA_V3 comes with AF_SMQA_SEG=16.
 //     --ref FILE    keeps the results of the run with all knobs off in FILE.0 and FILE.1 and reads them back in the next start.
 //                   The options and the kernels must be the same.
 //     --history N   positions before the first chunk. They are made up from computed pages, to get past 64K positions quickly.
@@ -37,6 +39,7 @@
 #undef private
 #include "af_knobs.h"
 #include "af_peer.h"
+#include "af_strict_sums.cuh"
 #include "nc_tp.h"
 
 using namespace nc;
@@ -46,24 +49,26 @@ extern "C" __attribute__((weak)) void gpuemu_name_stream(cudaStream_t, const cha
 extern "C" __attribute__((weak)) void gpuemu_mark(const char*);
 extern "C" __attribute__((weak)) unsigned long long gpuemu_schedule();
 
-struct Knobs { int train, early, stream, pack, pipe; };
+struct Knobs { int train, early, stream, pack, pipe, index = 0, attn = 0; };
 static std::string text(const Knobs& k) {
-    char b[160]; std::snprintf(b, sizeof b, "AR_TRAIN=%d MOE_EARLY=%d DSA_STREAM=%d DSA_PACK=%d GDP_PIPE2=%d", k.train, k.early, k.stream, k.pack, k.pipe); return b;
+    char b[160]; std::snprintf(b, sizeof b, "AR_TRAIN=%d MOE_EARLY=%d DSA_STREAM=%d DSA_PACK=%d GDP_PIPE2=%d DSA_PIPE=%d SMQA_V3=%d", k.train, k.early, k.stream, k.pack, k.pipe, k.index, k.attn); return b;
 }
 static void set(const Knobs& k) {
     af_set(AfKnob::AF_AR_TRAIN, k.train); af_set(AfKnob::AF_MOE_EARLY, k.early); af_set(AfKnob::AF_DSA_AG_STREAM, k.stream);
     af_set(AfKnob::AF_DSA_AG_PACK, k.pack); af_set(AfKnob::AF_GDP_PIPE2, k.pipe);
+    af_set(AfKnob::AF_DSA_KHOIST, k.index != 0); af_set(AfKnob::AF_DSA_PIPE, k.index); af_set(AfKnob::AF_SMQA_V3, k.attn); af_set(AfKnob::AF_SMQA_SEG, k.attn ? 16 : 0);
 }
 static std::vector<Knobs> matrix(const std::string& m) {
     std::vector<Knobs> v = {{0, 0, 0, 0, 0}};
     std::stringstream s(m); std::string x;
     if (m.find(':') != std::string::npos) while (std::getline(s, x, ',')) {
-        Knobs k{}; if (std::sscanf(x.c_str(), "%d:%d:%d:%d:%d", &k.train, &k.early, &k.stream, &k.pack, &k.pipe) != 5) { std::printf("bad knob set %s\n", x.c_str()); std::exit(2); }
+        Knobs k{}; if (std::sscanf(x.c_str(), "%d:%d:%d:%d:%d:%d:%d", &k.train, &k.early, &k.stream, &k.pack, &k.pipe, &k.index, &k.attn) < 5) { std::printf("bad knob set %s\n", x.c_str()); std::exit(2); }
         v.push_back(k);
     }
     if (m == "quick") for (Knobs k : {Knobs{4, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 0, 0, 1}, {1, 1, 0, 1, 1}, {4, 1, 1, 1, 1}}) v.push_back(k);
     if (m == "full") for (int t : {0, 1, 2, 4}) for (int e : {0, 1}) for (int p : {0, 1}) if (t || e || p) v.push_back({t, e, 1, 1, p});
     if (m == "dsa") for (Knobs k : {Knobs{0, 0, 1, 0, 0}, {0, 0, 0, 1, 0}, {0, 0, 1, 1, 0}, {4, 1, 1, 0, 1}, {4, 1, 0, 1, 1}}) v.push_back(k);
+    if (m == "index") for (Knobs k : {Knobs{0, 0, 0, 0, 0, 3, 0}, {0, 0, 0, 1, 0, 3, 2}}) v.push_back(k);
     if (v.size() == 1 && m != "off") { std::printf("unknown matrix %s\n", m.c_str()); std::exit(2); }
     return v;
 }
@@ -159,7 +164,7 @@ struct Rank {
     enum : uint32_t { KNOBS = 70, STATE = 71, SAVE = 72, RESTORE = 73, INVENT = 74, HIDDEN = 75, NEXT = 76, HAVE = 77, SYNC = 78, FILL = 79 };
     void apply(uint32_t op, int x, const std::vector<uint8_t>& p) {
         int v[8] = {}; memcpy(v, p.data(), std::min(p.size(), sizeof v)); CK(cudaDeviceSynchronize());
-        if (op == KNOBS) { const Knobs k{v[0], v[1], v[2], v[3], v[4]}; set(k); cur = 0; knobs_on = v[0] || v[1] || v[2] || v[3] || v[4]; if (gpuemu_schedule) gpuemu_schedule(); if (gpuemu_mark) gpuemu_mark(text(k).c_str()); }
+        if (op == KNOBS) { const Knobs k{v[0], v[1], v[2], v[3], v[4], v[5], v[6]}; set(k); cur = 0; knobs_on = std::any_of(v, v + 7, [](int x) { return x != 0; }); if (gpuemu_schedule) gpuemu_schedule(); if (gpuemu_mark) gpuemu_mark(text(k).c_str()); }
         else if (op == SYNC) first = false;
         else if (op == FILL) {                                                // residual streams in front of block --first
             const size_t n = size_t(v[1]) * e.weights_.cfg.dim * e.weights_.cfg.num_residual_streams; std::vector<__nv_bfloat16> h(n);
@@ -194,13 +199,17 @@ struct Rank {
         int n = 0; auto ks = matrix(a.matrix); if (have) { std::printf("  results without the knobs from %s\n", a.ref.c_str()); ks.erase(ks.begin()); }
         for (int rep = 0; rep < a.reps; rep++) for (auto& k : ks) {
             const auto t0 = std::chrono::steady_clock::now(); const int before = sh->bad;
-            both(KNOBS, 0, {k.train, k.early, k.stream, k.pack, k.pipe}); both(RESTORE, a.history);
+            both(KNOBS, 0, {k.train, k.early, k.stream, k.pack, k.pipe, k.index, k.attn}); both(RESTORE, a.history);
             int pos = a.history; for (size_t i = 0; i < a.chunks.size(); i++) { chunk(pos, a.chunks[i]); pos += a.chunks[i]; both(HIDDEN, 0, {int(i), a.chunks[i]}); }
             both(STATE, 1); if (!n && !have) both(NEXT, 0);
             cmd(uint32_t(TpOp::RESET_SLOT), 0); usleep(1000);
             std::printf("  [%s] %s, %.0f s of emulation\n", sh->bad == before ? n || have ? "PASS" : "REF " : "FAIL", text(k).c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); std::fflush(stdout); n++;
         }
         PeerWatch::get().expect_close(); cmd(uint32_t(TpOp::SHUTDOWN), 0); CK(cudaDeviceSynchronize());
+        if (af_strict()) {
+            const AfStrictStats st = af_strict_stats(); const bool ok = st.lists > 0 && st.wrong == 0; if (!ok) sh->bad++;
+            std::printf("  [%s] AF_STRICT_SUMS=1 on rank 0: %u DSA lists put in order, %u of them are no top-k\n", ok ? "PASS" : "FAIL", st.lists, st.wrong);
+        }
     }
     void follow() {                                                           // the cases of run_tp_worker_loop that a prefill needs
         for (;;) {
@@ -225,6 +234,7 @@ int main(int argc, char** argv) {
         else if (k == "--chunks") { a.chunks.clear(); std::stringstream s(v); std::string x; while (std::getline(s, x, ',')) a.chunks.push_back(std::stoi(x)); }
         else { std::printf("unknown option %s\n", k.c_str()); return 2; }
     }
+    if (a.matrix == "index") setenv("AF_STRICT_SUMS", "1", 0);
     setenv("AF_TINY_MODEL", "1", 1); setenv("NC_RDMA_PROXY_CPU", "-1", 0); setenv("NC_SPARK_MEM_RESERVE_GIB", "5", 0); setenv("EMU_HANG_SEC", "900", 0);
     if (a.history) setenv("NC_FLASH_V7_DSA_SP_MIN_LONG", "256", 0);            // upstream divides the DSA scoring only from 2048 rows on
     auto* sh = new (mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0)) Shared();

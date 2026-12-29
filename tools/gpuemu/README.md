@@ -107,7 +107,7 @@ Two runs of upstream itself differ in the last bits, on hardware most likely too
 | Source | Kernels | Option |
 |---|---|---|
 | float sums with `atomicAdd` across blocks, rounded in the order of arrival. They correct the zero point in front of a 5-bit W2 | `*relu2_a8*`, `fitq_moe_w2_a8_imma_kernel` | `EMU_FADD=exact` |
-| lists filled through an atomic write cursor: the order of the entries, and which of several equal scores gets in | `dsa_prefill*` | `EMU_ONE_BY_ONE=dsa_prefill` |
+| lists filled through an atomic write cursor: the order of the entries, and which of several equal scores gets in | `dsa_prefill*`, `af_dsa_*` | `EMU_ONE_BY_ONE=dsa_prefill,af_dsa_`. Two different kernels, such as `AF_DSA_PIPE` and the one it replaces, still give two orders: compare them with `AF_STRICT_SUMS=1` |
 
 Always repeat the run without any change as a control in the same job. A difference says something about the change only if the control is identical.
 

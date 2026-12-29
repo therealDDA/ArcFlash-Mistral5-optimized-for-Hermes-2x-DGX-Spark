@@ -3,7 +3,8 @@
 # knobs against the run with all of them off. The checkpoint is the synthetic one of tools/tinymodel.
 #   tests/af/trunk_engine.sh [-b DIR] [-B] [-T SEC] [-- trunk_engine options]     EMU_*, NC_* and AF_* variables are passed on
 #   tests/af/trunk_engine.sh -- --matrix full --chunks 2048,2300
-#   tests/af/trunk_engine.sh -- --matrix dsa --history 65024 --chunks 1024
+#   tests/af/trunk_engine.sh -- --matrix dsa --history 65024 --chunks 1024          exchange of the DSA lists
+#   tests/af/trunk_engine.sh -- --matrix index --history 65024 --chunks 1024        AF_DSA_PIPE and AF_SMQA_V3
 #   EMU_ORDER=1 EMU_ORDER_TRACE=/src/build/emu/t tests/af/trunk_engine.sh -- --matrix quick; tools/gpuemu/order_diff.py build/emu/t     what every knob changed
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -26,7 +27,7 @@ M=/e2e/models/small-$({ cat tools/tinymodel/make_tiny.py; echo ''; } | sha256sum
 export EMU_HOME=/src/tools/gpuemu EMU_CACHE="${EMU_CACHE:-/e2e/jit}" EMU_JIT_JOBS="${EMU_JIT_JOBS:-2}" EMU_WORKERS="${EMU_WORKERS:-4}" TRUNK_LOG="${TRUNK_LOG:-/src/$B/trunk_engine}"
 # Upstream's own results change in the last bits from run to run: float sums with atomicAdd in front of a 5-bit W2, and DSA lists that are
 # filled in arrival order. Exact sums, and DSA kernels that run block by block, make two runs comparable. EMU_FADD=round shows the difference.
-export EMU_FADD="${EMU_FADD-exact}" EMU_ONE_BY_ONE="${EMU_ONE_BY_ONE-dsa_prefill}"
+export EMU_FADD="${EMU_FADD-exact}" EMU_ONE_BY_ONE="${EMU_ONE_BY_ONE-dsa_prefill,af_dsa_}"
 # Kernels of earlier runs are translated up front. EMU_TRANSLATE_ONLY=1 does only that and is build work.
 export EMU_MANIFEST="${EMU_MANIFEST:-/e2e/jit/trunk_engine.txt}"
 [[ -s $EMU_MANIFEST ]] || cat /e2e/jit/rank[01].txt 2>/dev/null | sort -u > "$EMU_MANIFEST" || true
