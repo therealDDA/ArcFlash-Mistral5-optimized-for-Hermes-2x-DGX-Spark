@@ -70,7 +70,7 @@ bool NemoChonkEngine::af_vision_worker(const TpCmdHeader& hdr, const std::vector
             d_emb = static_cast<__nv_bfloat16*>(own);
         }
         if (err.empty()) {
-            if (shared) for (cudaStream_t s : {main_stream_, moe_stream_, rdma_stream_}) NC_CUDA_CHECK(cudaStreamSynchronize(s));
+            if (shared) for (cudaStream_t s : {main_stream_, moe_stream_, rdma_stream_, proj_stream_}) if (s != nullptr) NC_CUDA_CHECK(cudaStreamSynchronize(s));
             const AfPhase at = static_cast<AfPhase>(af_dbg_phase_);
             const bool paused = at == AfPhase::YIELD, held = at == AfPhase::HOLD;
             if (!paused && !held && at != AfPhase::IDLE) af_dbg_phase_ = -1;

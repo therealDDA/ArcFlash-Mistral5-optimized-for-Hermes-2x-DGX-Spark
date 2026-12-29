@@ -92,9 +92,12 @@ bool NemoChonkEngine::seq_attach() {
     if (const std::string diff = seq_first_difference(seq_wire_, peer); !diff.empty()) return refuse(diff + " differs between the two ranks");
     if (seq_wire_.usable == 0) return refuse("AF_TP2_SEQ_TRUNK=1 does not fit this model, build or configuration, set it to 0");
 
-    seq_trunk_.init(weights_, b, seq_wire_.stripe_pairs, seq_wire_.unit_stripes);
+    // AF_SEQ_FFN_AHEAD is not part of the agreement: it reorders the MoE stream of a rank and no collective.
+    const int ahead = static_cast<int>(af(AF_SEQ_FFN_AHEAD));
+    seq_trunk_.init(weights_, b, seq_wire_.stripe_pairs, seq_wire_.unit_stripes, ahead);
     std::printf("[seq-trunk] Two-rank sequence-parallel prefill on for chunks of %d to %d rows (stripes of %d rows, units of %d stripes).\n",
                 SEQ_MIN_ROWS, b.max_batch, seq_wire_.stripe_pairs * SEQ_PAIR_ROWS, seq_wire_.unit_stripes);
+    if (ahead > 0) std::printf("[seq-trunk] AF_SEQ_FFN_AHEAD=%d: up to %d shared FFN units run before the expert latents are waited for.\n", ahead, ahead + 1);
     if (af(AF_PREFILL_YIELD) > 0) std::printf("[seq-trunk] AF_PREFILL_YIELD has no effect: this trunk runs every idle chunk whole (idle_chunk_path in include/af_sched_policy.h).\n");
     std::fflush(stdout);
     return true;
@@ -109,7 +112,7 @@ bool NemoChonkEngine::seq_takes_chunk(int T, bool whole_model, bool spec_snapsho
 void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat16* out_final_hidden, int slot_idx) {
     auto& st = slots_[slot_idx];
     seq_trunk_.run(
-        weights_, tp_.rdma_dev(), SeqTrunkStreams{main_stream_, moe_stream_, rdma_stream_}, lt_handle_, T, wide_buf, out_final_hidden,
+        weights_, tp_.rdma_dev(), SeqTrunkStreams{main_stream_, moe_stream_, rdma_stream_, proj_stream_}, lt_handle_, T, wide_buf, out_final_hidden,
         [&](int bi, const __nv_bfloat16* normed, int rows, __nv_bfloat16* out, bool precomputed) {
             const auto& blk = weights_.blocks[bi];
             // [AF:AF_KV_SPLIT_PRELAUNCH] The history of the next block, gathered on the RDMA stream while this mixer runs. A block without

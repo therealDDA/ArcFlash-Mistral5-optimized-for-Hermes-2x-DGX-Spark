@@ -1,12 +1,16 @@
 // SeqTrunk::run (src/af/seq_trunk.cu) on two emulated ranks, each in its own process with three streams, against serial
 // full-row implementations of the same model.
 //
-//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes PAIRS_PER_STRIPE,STRIPES_PER_UNIT]
+//   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes PAIRS_PER_STRIPE,STRIPES_PER_UNIT] [--variants 0:0,2:0,0:1]
 //   EMU_WORKERS=1 tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- --w2-fq5 --quick --T 2303
 //   --a8-ab: keep the vec4 trunk on both sides. Compare AF_A8_SUM16=0 and 1 byte for byte on both ranks.
 //   --quick: only A and the trunk, --sweep: more stripe and unit sizes
 //   --gather: the SMQA mixer starts with a collective on the main stream, as the history gather of AF_KV_SPLIT=2 does from the second
 //             chunk on, while the shortcut all-gather of its block may still be open on the RDMA stream. AF_RDMA_ORDER=0 shows the fault
+//   --variants LIST: pairs AF_RDMA_PRIO:AF_SEQ_FFN_AHEAD to run, 0 or 2 (1 changes no launch, only the level of a stream) and 0 to 2. Each has
+//             to give the bits of A and a schedule that none before it had: a variant that changes nothing was not tested. AF_SEQ_FFN_AHEAD=2
+//             differs from 1 only with three units or more, for example --stripes 1,2 --T 4096
+//   AF_FITQ_WS_LAZY=1 also checks that no variant needs a FITQ2 workspace for a third stream
 //
 // Model: six blocks that contain every transition of the hybrid pattern (GDP+dense, GDP without FFN, SMQA+MoE, GDP+MoE twice,
 // GDP+dense) with random FITQ2 weights, tensor-parallel shards as in the engine. The mixers are stand-ins that consume
@@ -22,6 +26,7 @@
 // add their part of the A8 row sum with a float atomicAdd in arrival order (fitq_a8_imma_prefill_*_relu2_a8_kernel), and one bit
 // in that sum moves about one row in a thousand by a BF16 step. With one emulator worker the order is fixed, see --w2-fq5.
 #include "af_knobs.h"
+#include "af_mem.h"
 #include "af_seq_trunk.h"
 #include "seq_test_util.h"
 
@@ -29,6 +34,9 @@
 
 using namespace nc;
 using namespace seqtest;
+
+extern "C" __attribute__((weak)) unsigned long long gpuemu_schedule();
+extern "C" __attribute__((weak)) void gpuemu_mark(const char* text);
 
 static int g_rank = 0, g_ctl = -1;
 static bool g_a8_ab = false;
@@ -252,9 +260,22 @@ static void show(const std::string& what, const Diff& d) {
     std::fflush(stdout);
 }
 
+struct Variant {
+    int prio = 0, ahead = 0;
+    std::string text() const { return (prio ? ", AF_RDMA_PRIO=" + std::to_string(prio) : "") + (ahead ? ", AF_SEQ_FFN_AHEAD=" + std::to_string(ahead) : ""); }
+};
+static std::vector<Variant> variants() {
+    std::vector<Variant> v; const char* e = std::getenv("SEQ_TEST_VARIANTS"); std::string list = e ? e : "0:0";
+    for (char* t = std::strtok(list.data(), ","); t; t = std::strtok(nullptr, ",")) {
+        Variant x; if (std::sscanf(t, "%d:%d", &x.prio, &x.ahead) != 2 || (x.prio != 0 && x.prio != 2) || x.ahead < 0 || x.ahead > 2) { std::printf("--variants takes pairs like 2:1\n"); std::exit(2); }
+        v.push_back(x);
+    }
+    return v;
+}
+
 static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, bool sweep) {
     set_fitq_moe_m64(true); set_fitq_moe_og10(true); set_fitq_ws_max_rows(B); set_rdma_wide_vec4_opt(false); set_wide_residual_vec4_opt(false);
-    cudaStream_t st[3]; for (auto& s : st) CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    cudaStream_t st[4]; for (auto& s : st) CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     cublasLtHandle_t lt; cublasLtCreate(&lt);
     {
         Model m(D, g_rank, st[0]); Scratch sc(m.w, B); Tap tap(m.w, B);
@@ -265,16 +286,20 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
             const std::string tag = "T=" + std::to_string(T) + " D=" + std::to_string(D);
             const auto h0 = rnd16(size_t(T) * 3 * D, 77u + T, 1.0f);
             auto fresh = [&] { CK(cudaMemset(tap.wide, 0x7f, tap.wide.n * 2)); tap.wide.put(h0); };
-            auto trunk = [&](int stripe, int unit) {
-                SeqTrunk tr; tr.init(m.w, sc.bufs(), stripe, unit); fresh();
+            unsigned long long schedule = 0;   // of the last trunk run: streams and kernels in the order of their launches
+            auto trunk = [&](int stripe, int unit, const Variant& var) {
+                SeqTrunk tr; tr.init(m.w, sc.bufs(), stripe, unit, var.ahead); fresh();
                 launch_wide_read_rmsnorm(tap.wide, m.w.blocks[0].attn_res.read_logit, m.w.blocks[0].attn_norm, sc.normed_a, T, D, 3, m.w.cfg.norm_eps, st[0]);
                 size_t mb = 0;   // the latent reduction runs once per MoE block, on the stream that also delivered its routing
-                tr.run(m.w, mesh.dev(), SeqTrunkStreams{st[0], st[1], st[2]}, lt, T, tap.wide, sc.final_hidden(),
+                if (gpuemu_mark) gpuemu_mark((tag + " stripes " + std::to_string(stripe) + "," + std::to_string(unit) + var.text()).c_str());
+                if (gpuemu_schedule) gpuemu_schedule();
+                tr.run(m.w, mesh.dev(), SeqTrunkStreams{st[0], st[1], st[2], var.prio == 2 ? st[3] : nullptr}, lt, T, tap.wide, sc.final_hidden(),
                        [&](int bi, const bf16* n, int t, bf16* o, bool pre) { rig.mixer(bi, n, t, o, pre); },
                        [&](bf16* b, size_t n, cudaStream_t s) {
                            while (m.w.blocks[mb].spec.ffn != FfnType::MOE) ++mb;
                            CK(cudaMemcpyAsync(tap.ids[mb++], sc.ids, size_t(T) * 40, cudaMemcpyDeviceToDevice, s)); rig.allreduce(b, n, s);
                        });
+                if (gpuemu_schedule) schedule = gpuemu_schedule();
                 CK(cudaMemcpyAsync(tap.fin, sc.final_hidden(), size_t(T) * D * 2, cudaMemcpyDeviceToDevice, st[0]));
                 CK(cudaStreamSynchronize(st[0]));                                   // must be enough: the trunk joins its streams
                 return shoot(tap, T, D, m.w);
@@ -287,7 +312,7 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                     if (!af_set(AfKnob::AF_A8_SUM16, on) || af(AF_A8_SUM16) != on) std::exit(2);
                     same_as_peer(tag + " A8 mode", af_digest());
                     const auto arm = tag + " vec4 AF_A8_SUM16=" + std::to_string(on);
-                    Shot x = trunk(pairs, unit);
+                    Shot x = trunk(pairs, unit, Variant{});
                     same_as_peer(arm + " final hidden", hash_of(x.fin));
                     check(g_rank, arm + " guard zones", sc.guards() + tap.wide.guard() + tap.fin.guard());
                     if (g_gather) check(g_rank, arm + " mixer gather", tap.gather_bad());
@@ -323,13 +348,21 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                 check(g_rank, tag + " " + what + ": expert sets", d.route); check(g_rank, tag + " " + what + ": guard zones", sc.guards() + tap.wide.guard());
                 same_as_peer(tag + " " + what + ": final hidden", hash_of(s.fin));
                 if (g_gather) check(g_rank, tag + " " + what + ": the collective of the SMQA mixer", tap.gather_bad());
+                if (af(AF_FITQ_WS_LAZY)) check(g_rank, tag + " " + what + ": FITQ2 workspaces for main and moe only", fitq_workspace_sets() != 2);
             };
-            const Shot X = trunk(pairs, unit); exact(X, "stripes of " + std::to_string(512 * pairs) + ", units of " + std::to_string(unit));
-            if (sweep) for (auto p : {std::pair<int, int>{1, 1}, {1, 3}, {2, 1}, {3, 2}, {64, 1}}) exact(trunk(p.first, p.second), "stripes of " + std::to_string(512 * p.first) + ", units of " + std::to_string(p.second));
+            const auto name = [](int p, int u, const Variant& v) { return "stripes of " + std::to_string(512 * p) + ", units of " + std::to_string(u) + v.text(); };
+            const std::vector<Variant> vars = variants(); const Shot X = trunk(pairs, unit, vars[0]); exact(X, name(pairs, unit, vars[0]));
+            std::vector<unsigned long long> seen = {schedule};
+            for (size_t i = 1; i < vars.size(); ++i) {
+                exact(trunk(pairs, unit, vars[i]), name(pairs, unit, vars[i]));
+                if (gpuemu_schedule) check(g_rank, tag + " " + name(pairs, unit, vars[i]) + ": a schedule of its own", std::count(seen.begin(), seen.end(), schedule));
+                seen.push_back(schedule);
+            }
+            if (sweep) for (auto p : {std::pair<int, int>{1, 1}, {1, 3}, {2, 1}, {3, 2}, {64, 1}}) for (const Variant& v : vars) exact(trunk(p.first, p.second, v), name(p.first, p.second, v));
             if (g_quick) continue;
             show(tag + " trunk against upstream arithmetic (B)", compare(Bs, X, T, D, m.w));
             set_rdma_wide_vec4_opt(true);
-            const Shot V = trunk(4, 2); same_as_peer(tag + " vec4: final hidden", hash_of(V.fin));
+            const Shot V = trunk(4, 2, vars[0]); same_as_peer(tag + " vec4: final hidden", hash_of(V.fin));
             const Diff dv = compare(Bs, V, T, D, m.w); show(tag + " trunk with vec4 kernels against upstream arithmetic (B)", dv);
             set_wide_residual_vec4_opt(true); fresh(); serial(rig, T, tap.wide, tap.fin, false); const Shot Bv = shoot(tap, T, D, m.w);
             show(tag + " for scale: upstream arithmetic with and without its own vec4 kernels", compare(Bs, Bv, T, D, m.w));
@@ -355,8 +388,9 @@ int main(int argc, char** argv) {
     std::string joined; for (int t : Ts) joined += (joined.empty() ? "" : ",") + std::to_string(t);
     setenv("NC_RDMA_PROXY_CPU", "-1", 0);
     for (int i = 1; i + 1 < argc; ++i) if (!std::strcmp(argv[i], "--stripes")) setenv("SEQ_TEST_STRIPES", argv[i + 1], 1);   // for both processes
+    for (int i = 1; i + 1 < argc; ++i) if (!std::strcmp(argv[i], "--variants")) setenv("SEQ_TEST_VARIANTS", argv[i + 1], 1);
 
-    // Rank 1 is a second process: the FITQ2 workspaces are per process and there are four of them, the trunk uses three.
+    // Rank 1 is a second process: the FITQ2 workspaces are per process and there are four of them, the trunk uses three at most.
     const char* child = std::getenv("SEQ_TEST_CHILD"); int mesh_fd = -1; pid_t pid = 0;
     if (child) { std::sscanf(child, "%d,%d", &mesh_fd, &g_ctl); g_rank = 1; }
     else {
@@ -364,6 +398,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout); pid = fork();
         if (pid == 0) {
             setenv("SEQ_TEST_CHILD", (std::to_string(a[1]) + "," + std::to_string(b[1])).c_str(), 1); unsetenv("EMU_MANIFEST"); close(a[0]); close(b[0]);
+            if (const char* t = std::getenv("EMU_ORDER_TRACE")) setenv("EMU_ORDER_TRACE", (std::string(t) + ".1").c_str(), 1);   // a trace per rank
             std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick"); if (g_gather) v.push_back("--gather");
             if (g_a8_ab) v.push_back("--a8-ab");
             std::vector<char*> p; for (auto& s : v) p.push_back(s.data()); p.push_back(nullptr);

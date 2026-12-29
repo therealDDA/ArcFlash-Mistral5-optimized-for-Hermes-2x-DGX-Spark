@@ -3,6 +3,7 @@
 #include "af_cycle_trace.cuh" // [AF:AF_CYCLE_TRACE] [/AF]
 #include "af_knobs.h"
 #include "af_sha256.h"
+#include "af_stream_prio.h" // [AF:AF_RDMA_PRIO] [/AF]
 #include "af_trunk.h" // [AF]
 #include "af_img_window.h" // [AF]
 #include "nc_kernels.cuh"
@@ -425,6 +426,7 @@ NemoChonkEngine::~NemoChonkEngine() {
     for (auto& e : af_train_ev_) if (e) cudaEventDestroy(e);
     if (af_moe_in_ev_) cudaEventDestroy(af_moe_in_ev_);
     // [/AF]
+    if (proj_stream_) cudaStreamDestroy(proj_stream_); // [AF:AF_RDMA_PRIO] [/AF]
     if (rdma_stream_) cudaStreamDestroy(rdma_stream_);
     if (moe_stream_) cudaStreamDestroy(moe_stream_);
     if (main_stream_) cudaStreamDestroy(main_stream_);
@@ -893,12 +895,25 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     int least_prio = 0, greatest_prio = 0;
     if (stream_prio && cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess &&
         greatest_prio < least_prio) {
-        NC_CUDA_CHECK(cudaStreamCreateWithPriority(&main_stream_, cudaStreamNonBlocking, greatest_prio));
-        NC_CUDA_CHECK(cudaStreamCreateWithPriority(&moe_stream_, cudaStreamNonBlocking, least_prio));
-        NC_CUDA_CHECK(cudaStreamCreateWithPriority(&rdma_stream_, cudaStreamNonBlocking, greatest_prio));
-        std::printf("[engine] Stream priorities enabled: main=%d (high), moe=%d (low), rdma=%d (high)\n",
-                    greatest_prio, least_prio, greatest_prio);
+        // [AF:AF_RDMA_PRIO] all levels as upstream while the knob is 0. The log shows what the driver has set, not what was asked for
+        const StreamPrio pr = plan_stream_prio(static_cast<int>(af(AF_RDMA_PRIO)), least_prio, greatest_prio, rt.tp_world, af(AF_TP2_SEQ_TRUNK) != 0);
+        NC_CUDA_CHECK(cudaStreamCreateWithPriority(&main_stream_, cudaStreamNonBlocking, pr.main));
+        NC_CUDA_CHECK(cudaStreamCreateWithPriority(&moe_stream_, cudaStreamNonBlocking, pr.moe));
+        NC_CUDA_CHECK(cudaStreamCreateWithPriority(&rdma_stream_, cudaStreamNonBlocking, pr.rdma));
+        if (pr.mode == 2) NC_CUDA_CHECK(cudaStreamCreateWithPriority(&proj_stream_, cudaStreamNonBlocking, pr.proj));
+        const auto level = [](cudaStream_t s) { int p = 0; NC_CUDA_CHECK(cudaStreamGetPriority(s, &p)); return p; };
+        std::printf("[engine] Stream priorities enabled (lower runs first, device has %d to %d): main=%d, moe=%d, rdma=%d, GDP preparation as main",
+                    greatest_prio, least_prio, level(main_stream_), level(moe_stream_), level(rdma_stream_));
+        if (proj_stream_) std::printf(", projections=%d (GDP) and as moe (SMQA)", level(proj_stream_));
+        std::printf("\n");
+        if (!pr.why.empty()) std::printf("[engine] AF_RDMA_PRIO=%d is NOT in force, the streams run as with 0: %s.\n", static_cast<int>(af(AF_RDMA_PRIO)), pr.why.c_str());
+        // [/AF]
     } else {
+        // [AF:AF_RDMA_PRIO]
+        if (const StreamPrio pr = plan_stream_prio(static_cast<int>(af(AF_RDMA_PRIO)), 0, 0, rt.tp_world, af(AF_TP2_SEQ_TRUNK) != 0); !pr.why.empty()) {
+            std::printf("[engine] AF_RDMA_PRIO=%d is NOT in force, the streams run as with 0: %s.\n", static_cast<int>(af(AF_RDMA_PRIO)), pr.why.c_str());
+        }
+        // [/AF]
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&main_stream_, cudaStreamNonBlocking));
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&moe_stream_, cudaStreamNonBlocking));
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&rdma_stream_, cudaStreamNonBlocking));

@@ -181,7 +181,7 @@ void NemoChonkEngine::af_phase_enter(AfPhase ph, int rows) {
     if (ph == AfPhase::SAP && after(AfPhase::NSH, AfPhase::NSH)) ph = AfPhase::SAH;
     const char* name = af_arena_phase(static_cast<int>(ph)).name;
     if (af_sa_.stage_of(ph) < 0) arena_fatal(std::string("phase ") + name + " was entered but its feature is off");
-    for (cudaStream_t s : {main_stream_, moe_stream_, rdma_stream_}) if (s != nullptr) NC_CUDA_CHECK(cudaStreamSynchronize(s));
+    for (cudaStream_t s : {main_stream_, moe_stream_, rdma_stream_, proj_stream_}) if (s != nullptr) NC_CUDA_CHECK(cudaStreamSynchronize(s));
 
     if (prev >= 0) {
         const char* from = af_arena_phase(prev).name;
