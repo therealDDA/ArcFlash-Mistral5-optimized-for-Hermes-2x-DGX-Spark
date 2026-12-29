@@ -1,7 +1,7 @@
 // Host tests of include/af_depth_alloc.h, the draft depths that rank 0 picks outside the fused graphs, and of AF_ALLOC_RETRY.
 //   1. Parity: with the knob at 0 the decisions are those of the allocator as it stood in engine.cu before it moved.
 //   2. The trap: eight greedy lanes with 12 hits in 24 first drafts never draft again.
-//   3. The way out with the knob, what consistently hard text pays, and where the retry stays away.
+//   3. The way out with the knob, what consistently hard text pays, which row counts it needs, and where the retry stays away.
 // The text is synthetic: every first draft hits with a fixed probability. Milliseconds are the allocator's own prices. Neither says how
 // fast the machine is.
 #include "af_depth_alloc.h"
@@ -232,6 +232,49 @@ static void test_back_off() {
     std::printf("back-off, nothing hits, AF_ALLOC_RETRY=7: tries at steps 8 16 32 64 128 256 384 ..., %zu in 1000 steps\n", at.size());
 }
 
+// Each number of rows is a graph of its own, captured inside the first step that needs it. From 9 lanes on the allocator therefore has few of them.
+static void test_row_counts() {
+    for (int B : {8, 9, 10, 12, 16, 28}) {
+        bool seen[2][33] = {};
+        double share[2] = {};
+        int longest = 0;                                        // steps of one lane without a draft, with the retry
+        for (int n : {0, 7}) {
+            long drafts = 0;
+            for (int r = 0; r < 50; ++r) {
+                std::mt19937 g(2000 + r);
+                std::vector<Lane> lanes(static_cast<size_t>(B));
+                for (int t = 0; t < 256; ++t) {
+                    const int d = sum(step(lanes, n, [&](int) { return g() < 0.64 * 4294967296.0; }));
+                    drafts += d;
+                    seen[n > 0][B + d] = true;
+                    if (B >= 9) CHECK(d % 4 == 0 || d == B, "%d lanes, AF_ALLOC_RETRY=%d: %d drafts", B, n, d);
+                    if (n) for (const Lane& l : lanes) longest = std::max(longest, l.zero);
+                }
+            }
+            share[n > 0] = static_cast<double>(drafts) / (50.0 * 256 * B);
+        }
+        int count[2] = {};
+        for (int n : {0, 1}) for (bool x : seen[n]) count[n] += x;
+        if (B >= 9) CHECK(count[1] <= (32 - B) / 4 + 2, "%d lanes: %d row counts", B, count[1]);
+        CHECK(share[1] > share[0], "%d lanes: %.3f and %.3f", B, share[0], share[1]);
+        CHECK(longest <= 2 * 127, "%d lanes: a lane had no draft for %d steps", B, longest);
+        std::printf("%d lanes, hit rate 0.64, 0 and 7: %d and %d row counts, %.2f and %.2f drafts per lane and step, at most %d steps without one\n",
+                    B, count[0], count[1], share[0], share[1], longest);
+    }
+    // One lane of nine that stands still beside eight that draft does not have to wait for three others: a draft for every lane is a choice, too
+    int alone = 0;
+    for (int w = 5; w < 60; ++w) {
+        std::vector<LaneDepthInput> in(9);
+        for (size_t b = 0; b < 9; ++b) for (int d = 0; d < 4; ++d) in[b].sw_ema[d] = (b == 4 ? 0.01f * static_cast<float>(w) : 0.62f) / static_cast<float>(1 << d);
+        if (sum(choose(in)) != 8) continue;
+        ++alone;
+        in[4].af_retry = true;
+        const std::vector<int> k = choose(in);
+        CHECK(k[4] == 1 && sum(k) == 9, "%d drafts", sum(k));
+    }
+    CHECK(alone > 10, "%d", alone);
+}
+
 static void test_stays_away() {
     // The retry only turns a zero into a one, and not where the allocator could not have done so
     std::mt19937 g(4);
@@ -249,15 +292,19 @@ static void test_stays_away() {
         const std::vector<int> a = choose(in);
         for (auto& x : in) x.af_retry = I(0, 1) != 0;
         const std::vector<int> b = choose(in);
-        int rows = static_cast<int>(in.size()) + sum(b), left = 0;
+        const bool groups = in.size() >= 9;
+        int rows = static_cast<int>(in.size()) + sum(b), left = 0, each = 0;
         for (size_t i = 0; i < in.size(); ++i) {
             const bool may = in[i].af_retry && in[i].copy_k == 0 && in[i].mtp_synced && in[i].kv_headroom >= 1;
             CHECK(b[i] == a[i] || (a[i] == 0 && b[i] == 1 && may), "%d lanes, lane %zu: %d and %d", static_cast<int>(in.size()), i, a[i], b[i]);
             given += b[i] != a[i];
             left  += may && b[i] == 0;
+            each  += in[i].kv_headroom >= 1 && (in[i].copy_k > 0 || in[i].mtp_synced);
         }
         CHECK(rows <= 32, "%d rows", rows);
-        CHECK(left == 0 || rows == 32 || in.size() > 28, "%d lanes, %d rows, %d due lanes got nothing", static_cast<int>(in.size()), rows, left);
+        CHECK(left == 0 || rows == 32 || (groups && left < 4) || in.size() > 28 || (groups && rows + 4 > 32), "%d lanes, %d rows, %d due lanes got nothing",
+              static_cast<int>(in.size()), rows, left);
+        CHECK(!groups || a == b || sum(b) % 4 == 0 || sum(b) == each, "%d lanes: %d drafts with the retry, %d without", static_cast<int>(in.size()), sum(b), sum(a));
         if (in.size() > 28) CHECK(sum(b) == 0, "%d lanes run without drafts by rule", static_cast<int>(in.size()));
     }
     CHECK(given > 1500, "%ld", given);
@@ -281,6 +328,7 @@ int main() {
     test_way_out();
     test_text();
     test_back_off();
+    test_row_counts();
     test_stays_away();
     std::printf(fails ? "af depth alloc: %d failures\n" : "af depth alloc: ok\n", fails);
     return fails ? 1 : 0;

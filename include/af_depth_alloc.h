@@ -367,13 +367,17 @@ inline void allocate_multi_stream_depths_v3(
     }
     for (int b = 0; b < B; ++b) out_k[b] = best_ks[b];
     // [AF:AF_ALLOC_RETRY] One token is enough: whether a lane drafts at all hangs on its first average, and the deeper ones follow that one.
-    int af_rows = B;
-    for (int b = 0; b < B; ++b) af_rows += out_k[b];
-    for (int b = 0; b < B && af_rows < max_packed_rows; ++b) {
-        if (in[b].af_retry && out_k[b] == 0 && in[b].copy_k == 0 && cap[b] >= 1) {
-            out_k[b] = 1;
-            ++af_rows;
-        }
+    // Every number of rows needs graphs of its own. From 9 lanes on the choices above have a multiple of 4 draft tokens or the same number for each
+    // lane, and the tries keep to that: lanes that are due wait until there are enough of them, or until every lane has a token.
+    auto af_try = [&](int b) { return in[b].af_retry && out_k[b] == 0 && in[b].copy_k == 0 && cap[b] >= 1; };
+    int af_have = 0, af_each = 0, af_give = 0;
+    for (int b = 0; b < B; ++b) { af_have += out_k[b]; af_each += cap[b] >= 1; af_give += af_try(b); }
+    af_give = std::min(af_give, max_packed_rows - B - af_have);
+    if (B >= 9 && env_partial_buckets) {
+        while (af_give > 0 && (af_have + af_give) % 4 != 0 && af_have + af_give != af_each) --af_give;
+    }
+    for (int b = 0; b < B && af_give > 0; ++b) {
+        if (af_try(b)) { out_k[b] = 1; --af_give; }
     }
     // [/AF]
 }
