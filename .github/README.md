@@ -23,11 +23,18 @@ Preset `max` against upstream's settings (preset `upstream`). Both ran on our bu
 | Write for four clients at once, total | 102.4 tok/s | 107.3 tok/s | +5.1% |
 | Four clients: the last one gets its first word after | 9.0 s | 1.6 s | |
 | Eight clients, all tokens from the first request to the last token, upstream's settings raised from 4 to 8 sessions | 93.4 tok/s | 135.6 tok/s | +45.1% |
-| Lowest free memory on the first / second Spark, runs with one and four clients | 7.39 / 5.33 GiB | 4.08 / 5.00 GiB | |
+| Lowest free memory on the first / second Spark, speed tests with one and four clients | 7.39 / 5.33 GiB | 4.08 / 5.00 GiB | |
 
-tok/s means tokens per second, and a token is a short word or a piece of one. The final build has run once without a comparison and was in
-the same range: 3,789 and 3,661 tok/s for the two prompts. The default preset `turbo` has the large pool without the speed switches: it reads
-and writes about as fast as upstream's settings. Its lowest free memory was below the 3 GiB that we want to keep free, see
+tok/s means tokens per second, and a token is a short word or a piece of one. The row with eight clients comes from a second run.
+
+**The benchmark marks both runs as `OPEN`: it gives no final verdict.** The engine keeps optional copies of some weights in memory, and their number was not
+the same in every start. [RESULTS.md](../arcflash/guide/RESULTS.md#preset-max-against-upstreams-settings) has the details.
+
+The final build has run once without a comparison and was in the same range: 3,789 and 3,661 tok/s for the two prompts. The large pool starts and serves,
+but no test has filled it yet.
+
+The default preset `turbo` has the large pool without the speed switches. In a run with an earlier build and an earlier `turbo` it read and wrote about as
+fast as upstream's settings. Its lowest free memory was below the 3 GiB that we want to keep free, on both machines, see
 [RESULTS.md](../arcflash/guide/RESULTS.md#memory).
 
 ## What is different

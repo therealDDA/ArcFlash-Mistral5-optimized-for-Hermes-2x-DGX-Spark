@@ -191,7 +191,7 @@ when several sampled replies run together. That is its issue 49 and no fault of 
 1. `arcflash` is `SAME`, and `exact` says that all judged cases have the control's tokens.
 2. The control reads `prefill/131072` at 2,790 tok/s or more (upstream published 2,877) and `decode/c1` at 47.7 tok/s or more (50.2).
 
-On December 28 single runs of upstream's engine gave 3,002 to 3,066 tok/s for `prefill/131072` on two Sparks, and 40.3 to 49.5 tok/s for `decode/c1`. So the second
+On December 28 single runs of upstream's engine gave 3,002 to 3,066 tok/s for `prefill/131072` on two Sparks, and 40.1 to 49.5 tok/s for `decode/c1`. So the second
 number varies too much for a hard gate: repeat it before you look for a fault. The matrix itself has not been run yet.
 
 **No-go** on 1: a hook changes something with its knob off. On 2, look for the reason first: a clock cap, heat, one rail, a missing sidecar. With a known
@@ -217,6 +217,10 @@ $AB run kv --arms split,split-4m
 line `lowest free memory` stays at 3.0 GiB or more on both ranks.
 **If not**: go on with `sprint` in place of `turbo` and leave out steps 8 and 9. Run single matrices instead (`moe`, `trunk`, `decode`).
 
+**Known shortage:** the preset `turbo` did not reach 3.0 GiB on December 28, on either rank, see [RESULTS.md](RESULTS.md#memory). If memory is the only thing
+that misses the gate, go on with the day, steps 8 and 9 included, but do not serve with `turbo`. Serve with `sprint`, or with `max` if step 8 passes and `max`
+stays at 3.0 GiB or more on both ranks.
+
 ### 7. Bit by bit
 
 ```bash
@@ -225,7 +229,7 @@ $AB run strict
 
 Most knobs are of class `SAME_BITS`: they promise the same numbers, only sooner. Normally that cannot be checked bit by bit, because sums over parallel
 blocks change their last digit from run to run. `AF_STRICT_SUMS=1` puts them into a fixed order. The control and every arm run with it, so every token id and every
-likelihood has to be the same number. It is slow, and no speed is measured. `$AB plan strict` prints the time at full and at half speed.
+likelihood has to be the same number. No speed is measured. `$AB plan strict` prints the time at full and at half speed.
 
 First the control runs twice. **If these two differ, the run says so and stops**, after about 15 minutes, because then a difference says nothing about a knob. An
 engine without `AF_STRICT_SUMS` is told apart before anything starts.
