@@ -21,6 +21,12 @@ AF_PROFILE=turbo
 #AF_WORKER_MODEL_DIR=/data/NemoChonk-Flash-422B-FITQ2
 #AF_WORKER_WEIGHTS=auto
 
+# Use the Derisked FITQ2 checkpoint ($HOME/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw) and model name.
+#AF_DERISK=1
+
+# Optional weight overlay (.safetensors file or folder containing overlay.safetensors), mounted read-only at /overlay on both ranks.
+#AF_WEIGHT_OVERLAY=$HOME/models/overlays/overlay.safetensors
+
 # Adapters are found by comparing the subnets of both nodes. Force the address of rank 0, or accept a single cable.
 #AF_MASTER_ADDR=192.0.2.1
 #AF_RAILS=1

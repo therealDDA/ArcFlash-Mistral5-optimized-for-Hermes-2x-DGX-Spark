@@ -5,12 +5,15 @@
 #   boot.sh stop [options]
 #
 # Start options:
-#   --dry-run         print settings, checks and the exact commands of both ranks, change nothing
-#   --offline         like --dry-run without network or Docker, adapters come from AF_LINKS_FILE
-#   --check           run every check on both nodes, change nothing
-#   --neutral         every ArcFlash engine knob at its off value (same as AF_NEUTRAL=1)
-#   --verify-weights  also hash every weight file on both nodes (reads about 170 GiB per node)
-#   --no-smoke        skip the requests after the start
+#   --dry-run             print settings, checks and the exact commands of both ranks, change nothing
+#   --offline             like --dry-run without network or Docker, adapters come from AF_LINKS_FILE
+#   --check               run every check on both nodes, change nothing
+#   --derisk              use the Derisked FITQ2 checkpoint and model name (same as AF_DERISK=1)
+#   --download            download weights and build nc_pca256.bin via arcflash/download.sh before boot
+#   --weight-overlay PATH mount an optional safetensors overlay file or folder at /overlay (AF_WEIGHT_OVERLAY)
+#   --neutral             every ArcFlash engine knob at its off value (same as AF_NEUTRAL=1)
+#   --verify-weights      also hash every weight file on both nodes (reads about 170 GiB per node)
+#   --no-smoke            skip the requests after the start
 # Stop options:
 #   --now             do not wait for active requests
 #   --all             also remove the NFS sidecar, its pin container and its volume
@@ -41,6 +44,7 @@ af_sidecars=nc_pca256_cov.bin,nc_pca256.bin   # draft head files upstream's laun
 af_live=0                                 # 1 once containers of this start exist
 af_interrupted=0                          # 1 after Ctrl-C during a stop
 af_mode=start                             # start | dry | check
+af_download=0                             # 1 when --download was passed
 
 declare -A n0=() n1=()                    # probe results of the nodes
 declare -a foreign0=() foreign1=() ports0=()
@@ -200,15 +204,27 @@ af_check_weights() {
   fi
   while IFS='=' read -r key val; do [[ -z "$key" ]] || w0["$key"]="$val"; done \
     < <(python3 -I "$af_dir/lib/af_weights.py" fingerprint "$AF_MODEL_DIR" "$side" 2>/dev/null)
-  if [[ "${w0[complete]:-0}" != 1 ]]; then
-    af_check FAIL weights "rank 0: $AF_MODEL_DIR is not a complete checkpoint (${w0[missing]:-?} of ${w0[shards]:-0} shards missing)"
+  if [[ ! -d "$AF_MODEL_DIR" ]]; then
+    if [[ "$AF_DERISK" == 1 ]]; then
+      af_check FAIL weights "rank 0: $AF_MODEL_DIR does not exist. Run ./arcflash/download.sh --derisk (or ./start-arcflash.sh --derisk --download)"
+    else
+      af_check FAIL weights "rank 0: $AF_MODEL_DIR is not a complete checkpoint (${w0[missing]:-?} of ${w0[shards]:-0} shards missing)"
+    fi
+  elif [[ "${w0[complete]:-0}" != 1 ]]; then
+    if [[ "$AF_DERISK" == 1 ]]; then
+      af_check FAIL weights "rank 0: $AF_MODEL_DIR is not a complete checkpoint (${w0[missing]:-?} of ${w0[shards]:-0} shards missing). Run ./arcflash/download.sh --derisk (or ./start-arcflash.sh --derisk --download)"
+    else
+      af_check FAIL weights "rank 0: $AF_MODEL_DIR is not a complete checkpoint (${w0[missing]:-?} of ${w0[shards]:-0} shards missing)"
+    fi
   else
     af_check PASS weights "rank 0: ${w0[shards]} shards, $(( ${w0[bytes]} / 1073741824 )) GiB"
   fi
   if [[ -n "$side" && "${w0[sidecar]:-none}" != none ]]; then
     af_pca="${w0[sidecar]}"
   elif [[ -n "$side" && "$AF_MTP" != 0 ]]; then
-    if [[ "$AF_PCA_SIDECAR" == auto ]]; then
+    if [[ "$AF_DERISK" == 1 && "$AF_PCA_SIDECAR" == auto ]]; then
+      [[ ! -d "$AF_MODEL_DIR" ]] || af_check FAIL weights "nc_pca256.bin is missing in $AF_MODEL_DIR (Derisked omits it). Run ./arcflash/download.sh --derisk (or ./start-arcflash.sh --derisk --download), or set AF_PCA_SIDECAR=none"
+    elif [[ "$AF_PCA_SIDECAR" == auto ]]; then
       af_check WARN weights "no draft head file (${side//,/ or }) in AF_MODEL_DIR. Drafts then use a larger head, see guide/INSTALL.md"
     else
       af_check FAIL weights "AF_PCA_SIDECAR=$side is not in AF_MODEL_DIR"
@@ -377,6 +393,40 @@ af_check_memory() {
   fi
 }
 
+af_check_overlay() {
+  [[ -n "$AF_WEIGHT_OVERLAY" ]] || return 0
+  if [[ "$af_offline" == 1 ]]; then
+    af_check SKIP overlay "offline"
+    return 0
+  fi
+  local p0 p1 ov1
+  p0="$(af_call 0 af_overlay_probe "$AF_WEIGHT_OVERLAY")"
+  case "$p0" in
+    file) af_check PASS overlay "rank 0: file $AF_WEIGHT_OVERLAY" ;;
+    dir\ *) af_check PASS overlay "rank 0: folder $AF_WEIGHT_OVERLAY (${p0#dir } safetensors file(s))" ;;
+    missing) af_check FAIL overlay "rank 0: $AF_WEIGHT_OVERLAY does not exist" ;;
+    unreadable) af_check FAIL overlay "rank 0: $AF_WEIGHT_OVERLAY is not readable" ;;
+    empty_file) af_check FAIL overlay "rank 0: $AF_WEIGHT_OVERLAY is an empty file" ;;
+    empty_dir) af_check FAIL overlay "rank 0: $AF_WEIGHT_OVERLAY has no readable .safetensors files" ;;
+    *) af_check FAIL overlay "rank 0: $AF_WEIGHT_OVERLAY is not a regular file or folder" ;;
+  esac
+  [[ -n "$af_worker_home" ]] || return 0
+  ov1="$(af_worker_path "$AF_WEIGHT_OVERLAY")"
+  p1="$(af_call 1 af_overlay_probe "$ov1" 2>/dev/null || true)"
+  case "$p1" in
+    file) af_check PASS overlay "rank 1: file $ov1" ;;
+    dir\ *) af_check PASS overlay "rank 1: folder $ov1 (${p1#dir } safetensors file(s))" ;;
+    missing) af_check FAIL overlay "rank 1: $ov1 does not exist" ;;
+    unreadable) af_check FAIL overlay "rank 1: $ov1 is not readable" ;;
+    empty_file) af_check FAIL overlay "rank 1: $ov1 is an empty file" ;;
+    empty_dir) af_check FAIL overlay "rank 1: $ov1 has no readable .safetensors files" ;;
+    *) af_check FAIL overlay "rank 1: cannot check $ov1" ;;
+  esac
+  if [[ ( "$p0" == file && "$p1" == dir\ * ) || ( "$p0" == dir\ * && "$p1" == file ) ]]; then
+    af_check FAIL overlay "rank 0 ($p0) and rank 1 ($p1) overlay types differ"
+  fi
+}
+
 af_preflight() {
   af_sock="$AF_RUN_DIR/engine.sock"
   if [[ "$af_offline" != 1 ]] && ! af_worker_note="$(af_gate)"; then
@@ -386,6 +436,7 @@ af_preflight() {
   af_check_nodes
   af_check_links
   af_check_weights
+  af_check_overlay
   af_check_builds
   af_check_occupied
   af_check_python
@@ -731,14 +782,38 @@ af_start_watchdog() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------
+af_run_download() {
+  local -a dl_cmd=("$af_dir/download.sh")
+  [[ "$AF_DERISK" != 1 ]] || dl_cmd+=(--derisk)
+  [[ -z "$AF_MODEL_DIR" ]] || dl_cmd+=(--dir "$AF_MODEL_DIR")
+  if [[ -n "$AF_WORKER" && "$AF_WORKER_WEIGHTS" == local ]]; then
+    dl_cmd+=(--sync-worker --worker "$AF_WORKER")
+  else
+    dl_cmd+=(--no-sync-worker)
+  fi
+  if [[ "$af_mode" != start ]]; then
+    dl_cmd+=(--dry-run)
+  fi
+  "${dl_cmd[@]}" || die "download failed, nothing was started"
+}
+
 af_cmd_start() {
   local a
   local -a set=()
-  for a in "$@"; do
+  while (( $# )); do
+    a="$1"
     case "$a" in
       --dry-run) af_mode=dry ;;
       --offline) af_mode=dry; af_offline=1 ;;
       --check) af_mode=check ;;
+      --derisk) set+=(AF_DERISK=1) ;;
+      --download) af_download=1 ;;
+      --weight-overlay)
+        (( $# >= 2 )) || die "--weight-overlay needs a path"
+        shift
+        set+=("AF_WEIGHT_OVERLAY=$1")
+        ;;
+      --weight-overlay=*) set+=("AF_WEIGHT_OVERLAY=${a#*=}") ;;
       --neutral) set+=(AF_NEUTRAL=1) ;;
       --verify-weights) af_verify_weights=1 ;;
       --no-smoke) set+=(AF_SMOKE=off) ;;
@@ -747,6 +822,7 @@ af_cmd_start() {
       *=*) set+=("$a") ;;
       *) set+=("AF_PROFILE=$a") ;;
     esac
+    shift
   done
   if [[ "$af_offline" == 1 ]]; then af_load_config --no-pair "${set[@]}"; else af_load_config "${set[@]}"; fi
   [[ "$AF_DRY_RUN" != 1 || "$af_mode" != start ]] || af_mode=dry
@@ -760,6 +836,9 @@ af_cmd_start() {
   af_config_report
   if (( af_config_rc != 0 )); then
     die "fix the settings first, nothing was touched"
+  fi
+  if [[ "$af_download" == 1 ]]; then
+    af_run_download
   fi
   af_preflight
   if [[ "$af_mode" == dry ]]; then

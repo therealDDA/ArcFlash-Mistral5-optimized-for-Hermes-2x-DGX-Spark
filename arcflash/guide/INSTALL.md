@@ -18,6 +18,18 @@ Nothing has to be installed on rank 1 except Docker.
 
 About 170 GiB per node. Rank 1 can read them from rank 0 over NFS, but its own copy makes a start faster and less dependent.
 
+`arcflash/download.sh` handles downloading with `HF_HUB_DISABLE_XET=1`, verifying `fitq_manifest.json.sha256` when present, building
+`nc_pca256.bin` via `tools/af_pca.py` when missing, capping memory (`MemoryMax=1500M`) if `arcflash-m5` is currently serving, and
+optionally mirroring to rank 1 (`--sync-worker`, or automatically when `AF_WORKER_WEIGHTS=local` in `arcflash/local.sh`):
+
+```bash
+arcflash/download.sh --dry-run                       # Preview FITQ2 (default)
+arcflash/download.sh --derisk --dry-run              # Derisked FITQ2
+arcflash/download.sh --derisk --sync-worker          # download Derisked, build nc_pca256.bin, rsync to rank 1
+```
+
+Or manually with `hf` and `rsync`:
+
 ```bash
 hf download Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw \
   --revision 382e7a98a2a53b4e49c1c2e84782aa638bafaaef --local-dir ~/models/NemoChonk-Flash-422B-FITQ2
@@ -29,9 +41,10 @@ A download can fill the memory of a Spark with page cache. Do it before the engi
 
 ### Draft head sidecar
 
-The engine can use a small file, `nc_pca256.bin` (66.5 MiB), that speeds up drafting. It is not in the checkpoint and has to be
-built from the original model. Without it each rank needs about 339 MiB more and drafting uses a slower path. Only one shard of the original
-model (17 GiB) is needed, and it can be deleted afterwards.
+The engine can use a small file, `nc_pca256.bin` (66.5 MiB), that speeds up drafting. The Derisked FITQ2 checkpoint omits it, so
+`arcflash/download.sh` builds it automatically from the FITQ2 checkpoint with `tools/af_pca.py` (pass `--skip-pca` to opt out).
+Without it each rank needs about 339 MiB more and drafting uses a slower path. You can also build it from one shard of the original
+model (17 GiB), which can be deleted afterwards:
 
 ```bash
 hf download mistralai/NemoChonk-Flash-422B-A24B-Preview consolidated-00013-of-00013.safetensors --local-dir ~/models/head
@@ -40,6 +53,25 @@ hf download mistralai/NemoChonk-Flash-422B-A24B-Preview consolidated-00013-of-00
 ```
 
 Copy the result to rank 1 as well if it has its own copy of the weights.
+
+### Derisked checkpoint and weight overlays
+
+Pass `--derisk` (or set `AF_DERISK=1` in `arcflash/local.sh`) to serve `Mia-AiLab/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw`
+from `$HOME/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw` under model name `NemoChonk-Flash-422B-Derisked-FITQ2-3.5bpw`.
+`--derisk` overrides a Preview `AF_MODEL_DIR` in `arcflash/local.sh` cleanly unless you also pass `AF_MODEL_DIR=...` on the command line.
+
+```bash
+./start-arcflash.sh --derisk --download max          # download, build nc_pca256.bin, and boot max preset
+./start-arcflash.sh --derisk max                     # boot an already-downloaded Derisked checkpoint
+```
+
+To apply a weight overlay (`.safetensors` file or folder containing `overlay.safetensors`), pass `--weight-overlay` or set
+`AF_WEIGHT_OVERLAY` in `arcflash/local.sh`. The launcher mounts it read-only at `/overlay` on both ranks, verifies readability on both
+nodes during preflight, and passes `--weight-overlay /overlay` to `nemochonk_engine`:
+
+```bash
+./start-arcflash.sh --weight-overlay /data/overlay.safetensors --dry-run
+```
 
 ## 3. Python for the HTTP server
 

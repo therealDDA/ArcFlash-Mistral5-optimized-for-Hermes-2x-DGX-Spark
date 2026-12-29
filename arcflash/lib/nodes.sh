@@ -197,6 +197,31 @@ af_rail_ping() {
   if ping -M "do" -s "$2" -c 3 -i 0.2 -W 2 -q "$1" >/dev/null 2>&1; then echo ok; else echo "ping with $2 bytes to $1 failed"; fi
 }
 
+# af_overlay_probe PATH   checks an optional weight overlay file or directory on a node
+af_overlay_probe() {
+  local p="$1" f count=0
+  if [ ! -e "$p" ]; then
+    echo "missing"
+    return 0
+  fi
+  if [ ! -r "$p" ]; then
+    echo "unreadable"
+    return 0
+  fi
+  if [ -f "$p" ]; then
+    if [ -s "$p" ]; then echo "file"; else echo "empty_file"; fi
+    return 0
+  fi
+  if [ -d "$p" ]; then
+    for f in "$p"/*.safetensors; do
+      [ -f "$f" ] && [ -r "$f" ] && count=$((count + 1))
+    done
+    if [ "$count" -gt 0 ]; then echo "dir $count"; else echo "empty_dir"; fi
+    return 0
+  fi
+  echo "invalid"
+}
+
 # af_recv_engine ID   reads a tar stream and installs it as an engine folder after checking every hash (writes)
 af_recv_engine() {
   local base="$HOME/.cache/arcflash-m5/engines" tmp f

@@ -31,6 +31,10 @@ SLOT_BYTES = 75_404_800          # GDP ring, anchor and replay banks of one slot
 PREFIX_ENTRY_BYTES = 29_604_864  # conv state, SSM state and last hidden row of one RAM prefix entry
 MAX_REPLICATED_PAGES = 8192      # 2,097,152 tokens, 16.76 GiB per rank
 GIB = 1 << 30
+PREVIEW_REPO_ID = "Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw"
+DERISK_REPO_ID = "Mia-AiLab/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw"
+DERISK_MODEL_REL = "models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw"
+DERISK_MODEL_NAME = "NemoChonk-Flash-422B-Derisked-FITQ2-3.5bpw"
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -77,6 +81,8 @@ LAUNCH: dict[str, Setting] = dict([
     # model
     _s("AF_MODEL_DIR", "str", "", "checkpoint folder on rank 0"),
     _s("AF_MODEL_NAME", "str", "NemoChonk-Flash-422B-FITQ2-3.5bpw", "model name in the API"),
+    _s("AF_DERISK", "bool", 0, "use the Derisked FITQ2 checkpoint and model name"),
+    _s("AF_WEIGHT_OVERLAY", "str", "", "optional weight overlay safetensors file or folder mounted at /overlay"),
     _s("AF_WORKER_WEIGHTS", "enum", "auto", "where rank 1 reads the weights", choices=("auto", "local", "nfs")),
     _s("AF_WORKER_MODEL_DIR", "str", "", "checkpoint folder on rank 1, default: same path"),
     _s("AF_PCA_SIDECAR", "str", "auto", "PCA draft head file inside AF_MODEL_DIR, auto, or none"),
@@ -381,6 +387,11 @@ def load_preset(folder: str, name: str, _seen: tuple = ()) -> Preset:
 SOURCES = ("cli", "env", "local", "preset", "launcher", "default")
 
 
+def _is_preview_model_dir(path: str) -> bool:
+    base = os.path.basename(path.rstrip("/"))
+    return base in ("NemoChonk-Flash-422B-FITQ2", "NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw") or "Preview" in base
+
+
 def read_nul(path: str | None) -> dict[str, str]:
     """NAME=value records separated by NUL, as `env -0` writes them."""
     if not path:
@@ -537,6 +548,27 @@ def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], preset
             errors.append(f"{msg} ({r['source']})")
             if lenient:
                 r["value"] = s.default
+    derisk = settings["AF_DERISK"]
+    if derisk["value"] == "1":
+        derisk_dir = os.path.join(home, DERISK_MODEL_REL)
+        src_rank = {s: i for i, s in enumerate(SOURCES)}
+        d_rank = src_rank[derisk["source"]]
+        md = settings["AF_MODEL_DIR"]
+        md_rank = src_rank[md["source"]]
+        if md["value"] == "" or d_rank < md_rank or (d_rank == md_rank and _is_preview_model_dir(md["value"])):
+            if md["value"] and md["value"] != derisk_dir:
+                md["lost"].insert(0, [md["source"], md["value"]])
+            md["value"] = derisk_dir
+            md["source"] = "derived"
+            wmd = settings["AF_WORKER_MODEL_DIR"]
+            if wmd["value"] and (d_rank < src_rank[wmd["source"]] or (d_rank == src_rank[wmd["source"]] and _is_preview_model_dir(wmd["value"]))):
+                wmd["lost"].insert(0, [wmd["source"], wmd["value"]])
+                wmd["value"] = ""
+                wmd["source"] = "default"
+        mn = settings["AF_MODEL_NAME"]
+        if mn["source"] == "default":
+            mn["value"] = DERISK_MODEL_NAME
+            mn["source"] = "derived"
     for n, k in registry.items():
         r = settle(n, k.off if neutral == "1" else k.default)
         r.update(klass=k.klass, numerics=k.numerics or "STRING", off=k.off, default=k.default)
@@ -632,7 +664,7 @@ def _derive(plan, home, root):
     fill("AF_WORKER_MODEL_DIR", st["AF_MODEL_DIR"]["value"])
     fill("AF_RUN_DIR", os.path.join(root, "arcflash/state/run") if root else "arcflash/state/run")
     fill("AF_SESSION_HOST_DIR", os.path.join(home, ".cache/arcflash-m5/sessions"))
-    for n in ("AF_MODEL_DIR", "AF_WORKER_MODEL_DIR", "AF_RUN_DIR", "AF_SESSION_HOST_DIR", "AF_LINKS_FILE", "AF_PCA_SIDECAR"):
+    for n in ("AF_MODEL_DIR", "AF_WORKER_MODEL_DIR", "AF_WEIGHT_OVERLAY", "AF_RUN_DIR", "AF_SESSION_HOST_DIR", "AF_LINKS_FILE", "AF_PCA_SIDECAR"):
         v = st[n]["value"]
         if v == "~" or v.startswith("~/"):
             st[n]["value"] = home + v[1:]
@@ -706,6 +738,9 @@ def _validate(plan, preset, registry, need_pair):
             err("AF_MODEL_DIR is not set")
         elif not d.startswith("/"):
             err(f"AF_MODEL_DIR={d!r} must be an absolute path")
+    ov = val(plan, "AF_WEIGHT_OVERLAY")
+    if ov and not ov.startswith("/"):
+        err(f"AF_WEIGHT_OVERLAY={ov!r} must be an absolute path")
     if knob_on(plan, "AF_SCRATCH_ARENA") and knob_on(plan, "AF_TP2_SEQ_TRUNK"):
         warn("AF_SCRATCH_ARENA with AF_TP2_SEQ_TRUNK: both reuse the wide prefill buffers and the pair has never run on hardware. "
              "Boot once with AF_SCRATCH_CANARY=1 AF_RDMA_ORDER=2 before trusting it")
@@ -732,6 +767,8 @@ def engine_args(plan, pca: str = "", master: str = "") -> list[str]:
          "--mtp", val(plan, "AF_MTP"), "--max-batch", val(plan, "AF_CHUNK")]
     if pca and val(plan, "AF_MTP") != "0":
         a += ["--pca-sidecar", "/model/" + os.path.basename(pca)]
+    if val(plan, "AF_WEIGHT_OVERLAY"):
+        a += ["--weight-overlay", "/overlay"]
     return a
 
 

@@ -8,7 +8,7 @@ af_digest=""
 
 # Inputs: the resolved settings, af_plan, af_links (JSON), af_engine_dir/_id/_sha, af_worker_home, af_weights (local|nfs), af_pca
 af_build_cmds() {
-  local -a env0=() env1=() args=() r0_env=() r1_env=() x0=() x1=() w0=() w1=() common=() r0_user=(--user "$(id -u):$(id -g)") r1_user=() sess0=() sess1=() attic=()
+  local -a env0=() env1=() args=() r0_env=() r1_env=() x0=() x1=() w0=() w1=() common=() r0_user=(--user "$(id -u):$(id -g)") r1_user=() sess0=() sess1=() attic=() overlay0=() overlay1=()
   local kv sha="${af_engine_sha:-<ENGINE_SHA256>}" id="${af_engine_id:-<ENGINE>}" home1="${af_worker_home:-<WORKER_HOME>}"
   af_read_array env0 af_py "$af_dir/lib/af_config.py" env --plan "$af_plan" --rank 0 --links "$af_links" --engine-sha "$sha"
   af_read_array env1 af_py "$af_dir/lib/af_config.py" env --plan "$af_plan" --rank 1 --links "$af_links" --engine-sha "$sha"
@@ -36,13 +36,21 @@ af_build_cmds() {
     r0_user=(-e "NC_IPC_OWNER=$(id -u):$(id -g)")
     r1_user=(-e "NC_IPC_OWNER=$(id -u):$(id -g)")
   fi
+  if [[ -n "$AF_WEIGHT_OVERLAY" ]]; then
+    local ov_target="/overlay"
+    if [[ -f "$AF_WEIGHT_OVERLAY" || ( ! -d "$AF_WEIGHT_OVERLAY" && "$AF_WEIGHT_OVERLAY" == *.safetensors ) ]]; then
+      ov_target="/overlay/overlay.safetensors"
+    fi
+    overlay0=(-v "$AF_WEIGHT_OVERLAY:$ov_target:ro")
+    overlay1=(-v "$(af_worker_path "$AF_WEIGHT_OVERLAY"):$ov_target:ro")
+  fi
   local model1="$AF_WORKER_MODEL_DIR"
   [[ "${af_weights:-local}" != nfs ]] || model1="arcflash-m5-model"
   R1_CMD=(docker run -d --name "$AF_CONTAINER" --init --restart=no "${r1_user[@]}" "${common[@]}" "${r1_env[@]}"
-          -v "$model1:/model:ro" -v "$home1/$af_cache_rel/engines/$id:/opt/nemochonk/bin:ro" "${sess1[@]}" "${attic[@]}" "${x1[@]}"
+          -v "$model1:/model:ro" -v "$home1/$af_cache_rel/engines/$id:/opt/nemochonk/bin:ro" "${sess1[@]}" "${attic[@]}" "${overlay1[@]}" "${x1[@]}"
           "$AF_IMAGE" "${w1[@]}" /opt/nemochonk/bin/nemochonk_engine --rank 1 "${args[@]}")
   R0_CMD=(docker run -d --name "$AF_CONTAINER" --init --restart=no --pid=host "${r0_user[@]}" "${common[@]}" "${r0_env[@]}"
-          -v "$AF_MODEL_DIR:/model:ro" -v "${af_engine_dir:-<ENGINE_DIR>}:/opt/nemochonk/bin:ro" -v "$AF_RUN_DIR:$AF_RUN_DIR" "${sess0[@]}" "${attic[@]}"
+          -v "$AF_MODEL_DIR:/model:ro" -v "${af_engine_dir:-<ENGINE_DIR>}:/opt/nemochonk/bin:ro" -v "$AF_RUN_DIR:$AF_RUN_DIR" "${sess0[@]}" "${attic[@]}" "${overlay0[@]}"
           "${x0[@]}" "$AF_IMAGE" "${w0[@]}" /opt/nemochonk/bin/nemochonk_engine --rank 0 "${args[@]}" --serve-socket "$af_sock")
   HTTP_CMD=("$af_python" "$af_state/app/server/http_server.py" --socket "$af_sock" --model-dir "$AF_MODEL_DIR"
             --model-name "$AF_MODEL_NAME" --host "$AF_HOST" --port "$AF_PORT" --workers "$AF_HTTP_WORKERS")

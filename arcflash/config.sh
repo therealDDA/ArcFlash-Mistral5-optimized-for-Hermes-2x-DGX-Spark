@@ -98,6 +98,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   for a in "$@"; do
     case "$a" in
       -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+      --derisk) args+=(AF_DERISK=1) ;;
       *=*) args+=("$a") ;;
       *) args+=("AF_PROFILE=$a") ;;
     esac
