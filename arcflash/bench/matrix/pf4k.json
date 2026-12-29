@@ -1,8 +1,9 @@
 {
  "name": "pf4k",
- "about": "4,000 tok/s cold prefill push at AF_CHUNK=32768 with AF_KV_ATTIC=1 (+2.0 GiB/rank) + 47/47 Option-C shadows: isolates AF_QP_SMQA=1 + AF_QP_DSA_BATCH=1 + AF_MOE_PF_TURBO (bitmask 15 and ablations)",
+ "about": "4,000 tok/s cold prefill push at AF_CHUNK=32768 with AF_KV_ATTIC=1 (+1.67 GiB net/rank) and symmetric Option-C shadows: isolates AF_DENSE_PF_TURBO=1, AF_MOE_PF_TURBO=15, AF_QP_SMQA=1, and AF_QP_DSA_BATCH=1 (shared16 pruned after -2.0% loss)",
  "profile": "max",
  "allow_memory_change": true,
+ "any_copies": true,
  "env": {
   "AF_KV_ATTIC": 1,
   "AF_SHADOW_SYMMETRIC": 1,
@@ -16,35 +17,25 @@
  },
  "suites": ["prefill 32768x2 131072x2", "needle 32768 131072", "score 65536", "agree 8@4096"],
  "arms": {
+  "dense": {
+   "env": {"AF_DENSE_PF_TURBO": 1},
+   "touches": ["prefill/*"],
+   "about": "SAME_BITS AF_DENSE_PF_TURBO=1 alone (FQ5 dense prefill tile specialization, 0 warpsync)"
+  },
+  "moe-dense": {
+   "env": {"AF_MOE_PF_TURBO": 15, "AF_DENSE_PF_TURBO": 1},
+   "touches": ["prefill/*"],
+   "about": "SAME_BITS AF_MOE_PF_TURBO=15 + AF_DENSE_PF_TURBO=1 stacked (zero restart)"
+  },
   "qp-dsa": {
    "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1},
    "touches": ["prefill/*", "needle", "score/*", "agree/*"],
-   "about": "32K chunk + 47/47 shadows + AF_KV_ATTIC + AF_QP_SMQA=1 + AF_QP_DSA_BATCH=1 (4.00x fewer QP DSA passes)"
-  },
-  "moe15": {
-   "env": {"AF_MOE_PF_TURBO": 15},
-   "touches": ["prefill/*"],
-   "about": "SAME_BITS AF_MOE_PF_TURBO=15 alone (K-loop + dual-row epi + pipelined reduce + SMEM/LPT setup)"
-  },
-  "shared16": {
-   "env": {"AF_SHARED16_COMBINE": 1},
-   "touches": ["prefill/*"],
-   "about": "SAME_BITS AF_SHARED16_COMBINE=1 alone (DS 4.1 0260 on-chip shared W2 + routed-up join)"
-  },
-  "owner": {
-   "env": {"AF_OWNER_FFN": 1},
-   "touches": ["prefill/*"],
-   "about": "SAME_BITS AF_OWNER_FFN=1 alone (+867.6 MiB/rank peer shared weights, cuts 36 FFN RS + 24 AG)"
+   "about": "32K chunk + AF_KV_ATTIC + AF_QP_SMQA=1 + AF_QP_DSA_BATCH=1 (4.00x fewer QP DSA passes)"
   },
   "pf4k": {
-   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_SHARED16_COMBINE": 1},
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_DENSE_PF_TURBO": 1},
    "touches": ["prefill/*", "needle", "score/*", "agree/*"],
-   "about": "Full 4K prefill stack: 32K chunk + 47/47 shadows + AF_KV_ATTIC + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15 + AF_SHARED16_COMBINE=1"
-  },
-  "pf4k-owner": {
-   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_OWNER_FFN": 1},
-   "touches": ["prefill/*", "needle", "score/*", "agree/*"],
-   "about": "Full 4K prefill stack with AF_OWNER_FFN=1: 32K chunk + AF_KV_ATTIC + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15 + AF_OWNER_FFN=1"
+   "about": "Full clean 32K prefill stack: AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15 + AF_DENSE_PF_TURBO=1 (no shared16)"
   }
  }
 }
