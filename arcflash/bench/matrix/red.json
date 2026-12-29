@@ -1,0 +1,12 @@
+{
+ "name": "red",
+ "about": "how many blocks the reduction of the expert outputs may use while a long prompt is read. The trace of December 28 shows every expert block waiting for it",
+ "profile": "max",
+ "env": {"NC_PREFILL_BF16_SHADOW": 0, "NC_FITQ2_OPTC_SHADOW": 0, "NC_FITQ2_PCA_U8_SHADOW": 0},
+ "suites": ["prefill 32768x2 131072x1", "exact 2049 16385"],
+ "arms": {
+  "red16": {"env": {"NC_FITQ2_OVERLAP_RED_SH": 16}, "touches": ["prefill/*"], "about": "16 blocks instead of 8"},
+  "red24": {"env": {"NC_FITQ2_OVERLAP_RED_SH": 24}, "touches": ["prefill/*"], "about": "24 blocks instead of 8"},
+  "red48": {"env": {"NC_FITQ2_OVERLAP_RED_SH": 48}, "touches": ["prefill/*"], "about": "all 48 blocks"}
+ }
+}
