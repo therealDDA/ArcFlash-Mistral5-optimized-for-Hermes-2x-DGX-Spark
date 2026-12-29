@@ -1,0 +1,53 @@
+{
+ "name": "h2h",
+ "about": "Clean paired head-to-head ABBA receipt: Mia upstream baseline (1.64M pool, 8 slots) vs ArcFlash Wave 2 (4.19M pool, >=3 GiB free RAM, vision streaming, burst packing, Wave 1+2 kernels) with full quality checks.",
+ "profile": "upstream",
+ "env": {"AF_SLOTS": 8},
+ "allow_memory_change": true,
+ "suites": ["prefill 32768x2 131072x2", "decode c1x2 c4x2 c8x2 c8+system", "score 65536 16384@3", "needle", "crosstalk 4 image"],
+ "arms": {
+  "arcflash-same": {
+   "about": "4.19M pool, >=3.5 GiB free, 100% SAME_BITS Wave 1+2 kernels + AF_PF_PACK=4096 + AF_VISION_RESIDENCY=stream",
+   "env": {
+    "AF_PROFILE": "max",
+    "AF_GDP_PIPE2": 0,
+    "AF_MOE_EARLY": 0,
+    "NC_FITQ2_OVERLAP_RED_SH": 32,
+    "AF_VISION_RESIDENCY": "stream",
+    "AF_MEM_DEBT": 1,
+    "AF_RESERVE_GIB": 5,
+    "AF_SHADOW_ORDER": "u8,bf16,optc",
+    "AF_PF_PACK": 4096,
+    "AF_A8_SUM16": 1,
+    "AF_GDP_SCAN_V32": 1,
+    "AF_DSA_LDSM": 1,
+    "AF_NODE_PRIO_TP2": 2,
+    "AF_PCA_B8_ONEPASS": 1
+   },
+   "touches": ["*", "memory"]
+  },
+  "arcflash-bf16": {
+   "about": "4.19M pool, 32K chunk, AF_GDP_SCAN_BF16 (PREFILL_NUM) + Wave 1+2 kernels + AF_PF_PACK=4096 + AF_VISION_RESIDENCY=stream",
+   "env": {
+    "AF_PROFILE": "max",
+    "AF_GDP_PIPE2": 0,
+    "AF_MOE_EARLY": 0,
+    "NC_FITQ2_OVERLAP_RED_SH": 32,
+    "AF_CHUNK": 32768,
+    "AF_ALLOW_BIG_CHUNK": 1,
+    "AF_VISION_RESIDENCY": "stream",
+    "AF_MEM_DEBT": 1,
+    "AF_RESERVE_GIB": 5,
+    "AF_SHADOW_ORDER": "u8,bf16,optc",
+    "AF_PREFIX_ENTRIES": 8,
+    "AF_PF_PACK": 4096,
+    "AF_A8_SUM16": 1,
+    "AF_GDP_SCAN_BF16": 1,
+    "AF_DSA_LDSM": 1,
+    "AF_NODE_PRIO_TP2": 2,
+    "AF_PCA_B8_ONEPASS": 1
+   },
+   "touches": ["*", "memory"]
+  }
+ }
+}
