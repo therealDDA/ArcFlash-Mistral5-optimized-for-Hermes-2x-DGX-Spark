@@ -914,6 +914,7 @@ void part_gdp() {
             static cudaEvent_t go = nullptr, over = nullptr;
             if (!s2) { NC_CUDA_CHECK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking)); NC_CUDA_CHECK(cudaEventCreate(&go)); NC_CUDA_CHECK(cudaEventCreate(&over)); }
             c.name = "GDP conv, scan beside 2 wo"; c.bytes = 0.0;
+            c.outs = outs;                              // the bits too: here a launch can be resident in part and has to wait for the rest
             c.run = [=] {
                 NC_CUDA_CHECK(cudaEventRecord(go, g_s)); NC_CUDA_CHECK(cudaStreamWaitEvent(s2, go, 0));
                 for (int i = 0; i < 2; ++i) launch_fitq_gdp_gated_rmsnorm_linear(gate, gate + CONV, QKVG, onorm, GDP_H, 64, EPS, wo, out, T, s2, wdq, g_dim.w_dequant);
@@ -923,10 +924,10 @@ void part_gdp() {
             };
             const Setting m2{K::AF_GDP_WY3, 2}, m3{K::AF_GDP_WY3, 3};
             c.vars = {{"GDP_SCAN_V32", {{K::AF_GDP_SCAN_V32, 1}}}, {"WY3=1", {{K::AF_GDP_WY3, 1}}}, {"WY3=2", {m2}}, {"WY3=3", {m3}},
+                      {"WY3=3 RING=4", {m3, {K::AF_GDP_WY3_RING, 4}}}, {"WY3=3 RING=4 FREE=8", {m3, {K::AF_GDP_WY3_RING, 4}, {K::AF_GDP_WY3_FREE, 8}}},
                       {"WY3=3 SEG=1024", {m3, {K::AF_GDP_WY3_SEG, 1024}}}, {"WY3=3 FREE=16", {m3, {K::AF_GDP_WY3_FREE, 16}}}};
             measure("gdp", c);
             c.vars.clear();
-            c.outs = outs;
         }
         c.prep = nullptr; c.vars.clear();
         c.name = "GDP gate, norm and wo"; c.bytes = wo.data_bytes() + 2.0 * T * (2 * GDP_OUT + D);
