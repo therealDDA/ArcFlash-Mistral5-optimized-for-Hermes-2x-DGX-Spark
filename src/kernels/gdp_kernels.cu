@@ -3562,9 +3562,9 @@ void launch_gdp_fused_conv_wy(
 {
     if (T <= 0) return;
     g_wy_v4.ensure();
-    // [AF:AF_GDP_WY3]
-    if (af(AF_GDP_WY3) != 0 && af_gdp_wy3(qkv_in, in_row_stride, conv_w, conv_state, decay_beta, A_log, dt_bias, ssm_state, out, T, stream,
-                                          n_heads, decay_lower_bound, g_wy_v4.slab, g_wy_v4.slab_bytes)) {
+    // [AF:AF_GDP_WY3] AF_GDP_SCAN_BF16 changes bits and belongs to the numerics tag, so it wins, as it does over AF_GDP_SCAN_V32
+    if (af(AF_GDP_WY3) != 0 && af(AF_GDP_SCAN_BF16) == 0 && af_gdp_wy3(qkv_in, in_row_stride, conv_w, conv_state, decay_beta, A_log, dt_bias, ssm_state,
+                                                                         out, T, stream, n_heads, decay_lower_bound, g_wy_v4.slab, g_wy_v4.slab_bytes)) {
         const int dims = n_heads * (128 + 3 * 128 + 3 * 64);
         gdp_update_conv_state_epilogue_kernel<<<(dims + 255) / 256, 256, 0, stream>>>(qkv_in, in_row_stride, conv_state, T, dims);
         return;
@@ -3592,8 +3592,8 @@ void launch_gdp_fused_conv_wy(
     const bool use_persist_l2 = (persist_l2_override >= 0) ? (persist_l2_override != 0)
                                 : ((env_persist_l2 >= 0) ? (env_persist_l2 != 0) : g_gdp_wy_persist_default);
     const int max_macro_for_heads = GdpWyWorkspaceV4::MAX_TOTAL_CHUNKS / n_heads;
-    // [AF:AF_GDP_SCAN_BF16] Not for a chunk that AF_GDP_WY3 should have taken: the numeric mode tag says that its bits are upstream's
-    const bool af_scan_bf16 = af(AF_GDP_SCAN_BF16) != 0 && (n_heads == 10 || n_heads == 20 || n_heads == 24) && !af_gdp_wy3_takes(n_heads, T);
+    // [AF:AF_GDP_SCAN_BF16]
+    const bool af_scan_bf16 = af(AF_GDP_SCAN_BF16) != 0 && (n_heads == 10 || n_heads == 20 || n_heads == 24);
     // [/AF]
     int macro_chunks = (macro_chunks_override > 0) ? macro_chunks_override : env_macro_chunks;
     if (macro_chunks <= 0) {
