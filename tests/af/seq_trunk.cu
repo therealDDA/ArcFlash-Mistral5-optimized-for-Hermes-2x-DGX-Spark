@@ -3,6 +3,7 @@
 //
 //   tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- [--T 2048,2049,...] [--D 512] [--B 4096] [--sweep] [--quick] [--stripes PAIRS_PER_STRIPE,STRIPES_PER_UNIT]
 //   EMU_WORKERS=1 tools/gpuemu/run.sh -t tests/af/seq_trunk.cu -- --w2-fq5 --quick --T 2303
+//   --a8-ab: keep the vec4 trunk on both sides. Compare AF_A8_SUM16=0 and 1 byte for byte on both ranks.
 //   --quick: only A and the trunk, --sweep: more stripe and unit sizes
 //   --gather: the SMQA mixer starts with a collective on the main stream, as the history gather of AF_KV_SPLIT=2 does from the second
 //             chunk on, while the shortcut all-gather of its block may still be open on the RDMA stream. AF_RDMA_ORDER=0 shows the fault
@@ -20,6 +21,7 @@
 // The second projection of an FFN is FQ6 here, because upstream is not reproducible with FQ5 there: the hidden blocks of a row
 // add their part of the A8 row sum with a float atomicAdd in arrival order (fitq_a8_imma_prefill_*_relu2_a8_kernel), and one bit
 // in that sum moves about one row in a thousand by a BF16 step. With one emulator worker the order is fixed, see --w2-fq5.
+#include "af_knobs.h"
 #include "af_seq_trunk.h"
 #include "seq_test_util.h"
 
@@ -29,6 +31,7 @@ using namespace nc;
 using namespace seqtest;
 
 static int g_rank = 0, g_ctl = -1;
+static bool g_a8_ab = false;
 static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false, g_gather = false;
 
 static std::string swap_str(uint64_t mine, uint64_t& peer) {   // both sides write, then read: 8 bytes always fit
@@ -262,10 +265,6 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
             const std::string tag = "T=" + std::to_string(T) + " D=" + std::to_string(D);
             const auto h0 = rnd16(size_t(T) * 3 * D, 77u + T, 1.0f);
             auto fresh = [&] { CK(cudaMemset(tap.wide, 0x7f, tap.wide.n * 2)); tap.wide.put(h0); };
-            fresh(); serial(rig, T, tap.wide, tap.fin, true);  const Shot A = shoot(tap, T, D, m.w);
-            Shot Bs; if (!g_quick) { fresh(); serial(rig, T, tap.wide, tap.fin, false); Bs = shoot(tap, T, D, m.w); }
-            same_as_peer(tag + " serial A: final hidden", hash_of(A.fin)); if (!g_quick) same_as_peer(tag + " serial B: final hidden", hash_of(Bs.fin));
-
             auto trunk = [&](int stripe, int unit) {
                 SeqTrunk tr; tr.init(m.w, sc.bufs(), stripe, unit); fresh();
                 launch_wide_read_rmsnorm(tap.wide, m.w.blocks[0].attn_res.read_logit, m.w.blocks[0].attn_norm, sc.normed_a, T, D, 3, m.w.cfg.norm_eps, st[0]);
@@ -280,6 +279,42 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                 CK(cudaStreamSynchronize(st[0]));                                   // must be enough: the trunk joins its streams
                 return shoot(tap, T, D, m.w);
             };
+            int pairs = 4, unit = 2; if (const char* s = std::getenv("SEQ_TEST_STRIPES")) if (std::sscanf(s, "%d,%d", &pairs, &unit) != 2) { std::printf("--stripes takes two numbers\n"); std::exit(2); }
+            if (g_a8_ab) {
+                set_rdma_wide_vec4_opt(true);
+                auto run = [&](int on) {
+                    // Both processes start a fresh trunk with the same inputs and no cached graphs.
+                    if (!af_set(AfKnob::AF_A8_SUM16, on) || af(AF_A8_SUM16) != on) std::exit(2);
+                    same_as_peer(tag + " A8 mode", af_digest());
+                    const auto arm = tag + " vec4 AF_A8_SUM16=" + std::to_string(on);
+                    Shot x = trunk(pairs, unit);
+                    same_as_peer(arm + " final hidden", hash_of(x.fin));
+                    check(g_rank, arm + " guard zones", sc.guards() + tap.wide.guard() + tap.fin.guard());
+                    if (g_gather) check(g_rank, arm + " mixer gather", tap.gather_bad());
+                    return x;
+                };
+                const Shot ref = run(0), opt = run(1);
+                auto differs = [](const auto& x, const auto& y) {
+                    return x.size() != y.size() || std::memcmp(x.data(), y.data(), x.size() * sizeof(x[0])) != 0;
+                };
+                size_t qkv = 0, aux = 0, ids = 0;
+                for (size_t i = 0; i < m.w.blocks.size(); ++i) {
+                    qkv += differs(ref.qkv[i], opt.qkv[i]);
+                    aux += differs(ref.aux[i], opt.aux[i]);
+                    if (m.w.blocks[i].spec.ffn == FfnType::MOE) ids += differs(ref.ids[i], opt.ids[i]);
+                }
+                check(g_rank, tag + " vec4 A8 wide bytes, including other rank's rows", differs(ref.wide, opt.wide));
+                check(g_rank, tag + " vec4 A8 final hidden bytes", differs(ref.fin, opt.fin));
+                check(g_rank, tag + " vec4 A8 mixer projection bytes", qkv);
+                check(g_rank, tag + " vec4 A8 decay, beta and index bytes", aux);
+                check(g_rank, tag + " vec4 A8 ordered expert IDs", ids);
+                std::printf("  rank %d %s vec4 A8 off/on complete, failed checks so far %d\n", g_rank, tag.c_str(), int(g_fail));
+                std::fflush(stdout);
+                continue;
+            }
+            fresh(); serial(rig, T, tap.wide, tap.fin, true);  const Shot A = shoot(tap, T, D, m.w);
+            Shot Bs; if (!g_quick) { fresh(); serial(rig, T, tap.wide, tap.fin, false); Bs = shoot(tap, T, D, m.w); }
+            same_as_peer(tag + " serial A: final hidden", hash_of(A.fin)); if (!g_quick) same_as_peer(tag + " serial B: final hidden", hash_of(Bs.fin));
             auto exact = [&](const Shot& s, const std::string& what) {
                 const Diff d = compare(A, s, T, D, m.w);
                 if (d.qkv.diff + d.aux.diff + d.fin.diff) where(A, s, T, D);
@@ -289,7 +324,6 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                 same_as_peer(tag + " " + what + ": final hidden", hash_of(s.fin));
                 if (g_gather) check(g_rank, tag + " " + what + ": the collective of the SMQA mixer", tap.gather_bad());
             };
-            int pairs = 4, unit = 2; if (const char* s = std::getenv("SEQ_TEST_STRIPES")) if (std::sscanf(s, "%d,%d", &pairs, &unit) != 2) { std::printf("--stripes takes two numbers\n"); std::exit(2); }
             const Shot X = trunk(pairs, unit); exact(X, "stripes of " + std::to_string(512 * pairs) + ", units of " + std::to_string(unit));
             if (sweep) for (auto p : {std::pair<int, int>{1, 1}, {1, 3}, {2, 1}, {3, 2}, {64, 1}}) exact(trunk(p.first, p.second), "stripes of " + std::to_string(512 * p.first) + ", units of " + std::to_string(p.second));
             if (g_quick) continue;
@@ -313,6 +347,7 @@ int main(int argc, char** argv) {
     std::vector<int> Ts; int D = 512, B = 4096; bool sweep = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
+        if (a == "--a8-ab") g_a8_ab = true;
         if (a == "--T") { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) Ts.push_back(std::atoi(t)); }
         else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5; else if (a == "--quick") g_quick = true; else if (a == "--gather") g_gather = true;
     }
@@ -330,6 +365,7 @@ int main(int argc, char** argv) {
         if (pid == 0) {
             setenv("SEQ_TEST_CHILD", (std::to_string(a[1]) + "," + std::to_string(b[1])).c_str(), 1); unsetenv("EMU_MANIFEST"); close(a[0]); close(b[0]);
             std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick"); if (g_gather) v.push_back("--gather");
+            if (g_a8_ab) v.push_back("--a8-ab");
             std::vector<char*> p; for (auto& s : v) p.push_back(s.data()); p.push_back(nullptr);
             execv("/proc/self/exe", p.data()); std::perror("execv"); _exit(1);
         }
