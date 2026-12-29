@@ -57,7 +57,7 @@ bool NemoChonkEngine::af_prewarm_step() {
     const int  max_b = std::min(static_cast<int>(slots_.size()), (fl & afm::F_B8) ? 8 : 4);
     const bool canon = (fl & afm::F_CANON) != 0;
     int idx = 0, want_b = 0, want_rows = 0;
-    bool want_long = false;
+    bool want_long = false, want_even2 = false;
     for (int lc = 0; lc < 2 && want_b == 0; ++lc) {
         for (int B = 2; B <= max_b && want_b == 0; ++B) {
             // rows = 0 captures the draft part. Shared trunk graphs are requested once, by the smallest B that reaches them.
@@ -69,6 +69,11 @@ bool NemoChonkEngine::af_prewarm_step() {
                     want_long = (lc == 1);
                     break;
                 }
+            }
+            // AF_MULTI_EVEN2 has one more short draft graph. Keep the regular one for ineligible batches.
+            if (!want_b && !lc && B == 4 && af(AF_MULTI_EVEN2) && idx++ == af_prewarm_next_) {
+                want_b = B;
+                want_even2 = true;
             }
         }
     }
@@ -84,6 +89,7 @@ bool NemoChonkEngine::af_prewarm_step() {
     c.r_cap           = 4 * want_b;
     c.is_master       = 1;
     c.af_flags        = fl | afm::F_PREWARM;
+    if (want_even2) c.af_flags |= afm::F_ACTIVE | afm::F_EVEN2;
     c.af_lanes        = std::min(static_cast<int>(slots_.size()), afm::MAX_LANES);
     c.af_prewarm_rows = want_rows;
     int32_t sids[8] = {}, pos[8] = {}, toks[8] = {};

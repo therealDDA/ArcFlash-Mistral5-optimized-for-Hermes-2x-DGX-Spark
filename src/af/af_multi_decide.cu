@@ -1,9 +1,9 @@
 // Decide kernels of the multi lane fused graph with copy, greedy and draftless lanes (AF_MULTI_*). The policy lives in
 // include/af_multi_decide.h, this file writes its result into the descriptors that the next graph nodes read. Every kernel
-// is one thread, runs on both ranks with identical inputs and therefore picks identical depths.
+// is one thread. AF_MULTI_EVEN2 sends rank 0's choices to both descriptor writers.
 
 #include "af_multi_decide.cuh"
-#include "af_multi_decide.h"
+#include "af_even2.h"
 #include "nc_kernels.cuh"
 
 #include <cuda_runtime.h>
@@ -11,6 +11,13 @@
 namespace nc {
 
 namespace {
+
+template <int Depth>
+__global__ void even2_plan_kernel(const DraftRowStats* stats, const FusedMultiSpecCfg* cfg,
+                                 FusedMultiSpecState* state, int32_t* chosen_k) {
+    if constexpr (Depth == 0) afm::plan_even2_d1(*cfg, stats, *state, chosen_k);
+    else                      afm::plan_even2_d2(*cfg, stats, *state, chosen_k);
+}
 
 __device__ void write_wave(
     const FusedMultiSpecCfg& cfg, int depth, int m, const int32_t* active,
@@ -137,7 +144,7 @@ __global__ void af_multi_decide_d1_kernel(
     ParallelVerifyRowDesc* __restrict__ d_pv_rows,
     ParallelVerifyLaneDesc* __restrict__ d_pv_lanes)
 {
-    const int m1 = afm::decide_d1(*d_cfg, d_stats, *d_state, d_chosen_k);
+    const int m1 = afm::graph_d1(*d_cfg, d_stats, *d_state, d_chosen_k);
     write_wave(*d_cfg, 1, m1, d_state->active_d1, d_idx_map_d1, d_descs_d1, d_smqa_d1);
     cudaGraphSetConditional(h_sw_d1, static_cast<unsigned int>(m1));
     if (m1 == 0) {
@@ -162,7 +169,7 @@ __global__ void af_multi_decide_d2_kernel(
     ParallelVerifyRowDesc* __restrict__ d_pv_rows,
     ParallelVerifyLaneDesc* __restrict__ d_pv_lanes)
 {
-    const int m2 = afm::decide_d2(*d_cfg, d_stats, *d_state, d_chosen_k);
+    const int m2 = afm::graph_d2(*d_cfg, d_stats, *d_state, d_chosen_k);
     write_wave(*d_cfg, 2, m2, d_state->active_d2, d_idx_map_d2, d_descs_d2, d_smqa_d2);
     cudaGraphSetConditional(h_sw_d2, static_cast<unsigned int>(m2));
     write_trunk(*d_cfg, d_chosen_k, h_sw_trunk, d_pack_map, d_gdp_batch, d_smqa_trunk, d_pv_rows, d_pv_lanes);
@@ -195,6 +202,15 @@ __global__ void af_multi_decide_d3_kernel(
 }
 
 } // namespace
+
+// The descriptor host test includes this file as C++ and calls the kernel bodies directly.
+#ifdef __CUDACC__
+void launch_af_even2_plan(int depth, const DraftRowStats* stats, const FusedMultiSpecCfg* cfg,
+                          FusedMultiSpecState* state, int32_t* chosen_k, cudaStream_t stream) {
+    if (depth == 0) even2_plan_kernel<0><<<1, 1, 0, stream>>>(stats, cfg, state, chosen_k);
+    else            even2_plan_kernel<1><<<1, 1, 0, stream>>>(stats, cfg, state, chosen_k);
+}
+#endif
 
 void* af_multi_decide_d1_func() { return reinterpret_cast<void*>(af_multi_decide_d1_kernel); }
 void* af_multi_decide_d2_func() { return reinterpret_cast<void*>(af_multi_decide_d2_kernel); }

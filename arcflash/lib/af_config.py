@@ -640,7 +640,7 @@ def _derive(plan, home, root):
 
 # Knobs that act on captured decode graphs only
 GRAPH_KNOBS = ("AF_MULTI_B8_TP2", "AF_MULTI_CONF_CAP", "AF_MULTI_K0", "AF_MULTI_MIXED", "AF_GRAPH_CANON", "AF_GRAPH_PREWARM", "AF_NODE_PRIO_TP2",
-               "AF_DSA_WIDE8", "AF_DSA_SHARED8")
+               "AF_DSA_WIDE8", "AF_DSA_SHARED8", "AF_MULTI_EVEN2")
 
 WORKER_RE = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
 

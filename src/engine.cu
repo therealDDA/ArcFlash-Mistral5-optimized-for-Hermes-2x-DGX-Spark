@@ -12,6 +12,7 @@
 #include "af_multi_decide.cuh"
 #include "af_strict_sums.cuh"
 #include "af_multi_decide.h"
+#include "af_even2.h" // [AF:AF_MULTI_EVEN2] [/AF]
 #include "af_burst.h"
 #include "af_depth_alloc.h"
 #include "af_pf_quantum.h"
@@ -9116,6 +9117,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const bool is_fitq2_tp4 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
     // [AF:AF_MULTI] The flags travel with the command, so both ranks take the same decisions below.
     const int32_t af_fl = multi_cfg.af_flags;
+    const bool af_even2 = (af_fl & afm::F_EVEN2) != 0; // [AF:AF_MULTI_EVEN2] chosen on rank 0 before sending multi_cfg [/AF]
     const bool af_b8 = (af_fl & afm::F_B8) != 0 && (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2);
     const int max_b_allowed = (is_fitq2_tp4 || af_b8) ? 8 : 4;
     // [/AF]
@@ -9411,6 +9413,10 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     if ((af_fl & afm::F_K0) != 0)     fkey |= 64ULL;
     const uint64_t af_tkey = af_canon ? ((6ULL << 60) | (long_ctx ? 1ULL : 0ULL)) : fkey;
     // [/AF]
+    // [AF:AF_MULTI_EVEN2] Only the draft graph changes. The trunk still uses the original row layout.
+    if (af_even2) fkey |= 128ULL;
+    const bool capture_k4 = allow_multi_k4 && !af_even2;
+    // [/AF]
     auto it = fused_spec_graphs_.find(fkey);
     if (it == fused_spec_graphs_.end()) {
         const int dim = cfg.dim;
@@ -9457,6 +9463,17 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                 scatter_bf16_rows_kernel<<<m_act, 256, 0, main_stream_>>>(
                     scratch_.mtp_hidden, scratch_.mtp_prev_h, sc_idx, m_act, dim);
             }
+            // [AF:AF_MULTI_EVEN2] This stream has finished reading the preceding wave's active indices.
+            // Send the depths before the SWITCH node, including when the next wave will be empty.
+            if (af_even2 && d_abs < 2) {
+                static_assert(SmqaLaneBatch::MAX_LANES >= afm::EVEN2_WORDS, "chosen_k needs one extra mask word");
+                if (tp_.is_master()) {
+                    launch_af_even2_plan(d_abs, scratch_.d_draft_stats, scratch_.d_multi_cfg, scratch_.d_multi_state,
+                                         scratch_.d_chosen_k, main_stream_);
+                }
+                launch_rdma_broadcast_bytes(tp_.rdma_dev(), scratch_.d_chosen_k, afm::EVEN2_WORDS * sizeof(int32_t), main_stream_);
+            }
+            // [/AF]
             NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &cap));
             return cap;
         };
@@ -9467,7 +9484,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         cudaGraphConditionalHandle h_sw_d1 = 0, h_sw_d2 = 0, h_if_d3 = 0, h_sw_trunk = 0;
         NC_CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_sw_d1,    root, 0, cudaGraphCondAssignDefault));
         NC_CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_sw_d2,    root, 0, cudaGraphCondAssignDefault));
-        if (allow_multi_k4) {
+        if (capture_k4) { // [AF:AF_MULTI_EVEN2] [/AF]
             NC_CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_if_d3, root, 0, cudaGraphCondAssignDefault));
         }
         if (!split_trunk) {
@@ -9548,7 +9565,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         cudaGraphNode_t n_sw2 = nullptr;
         NC_CUDA_CHECK(cudaGraphAddNode(&n_sw2, root, &n_sw1, nullptr, 1, &np_sw2));
         for (int m2 = 1; m2 <= B; ++m2) {
-            const bool can_d3_here = allow_multi_k4 && (m2 < B);
+            const bool can_d3_here = capture_k4 && (m2 < B); // [AF:AF_MULTI_EVEN2] [/AF]
             cudaGraph_t g_d2 = capture_mtp_wave(2, m2, can_d3_here);
             cudaGraphNode_t n_c2 = nullptr;
             NC_CUDA_CHECK(cudaGraphAddChildGraphNode(&n_c2, np_sw2.conditional.phGraph_out[m2], nullptr, 0, g_d2));
@@ -9569,7 +9586,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         }
 
         cudaGraphNode_t n_pre_swt = n_sw2;
-        if (allow_multi_k4) {
+        if (capture_k4) { // [AF:AF_MULTI_EVEN2] [/AF]
             // Node 4b (Round 13 R3): Flat IF(h_if_d3) -> MTP(d=3, m3=1) within existing r_cap=4*B!
             cudaGraphNodeParams np_if3{};
             np_if3.type               = cudaGraphNodeTypeConditional;
@@ -9592,7 +9609,9 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         if (split_trunk) {
             // [AF:AF_MULTI] index = R - af_r0, or R itself for the shared graphs. Those and the K0 set are captured on demand.
             std::vector<cudaGraphExec_t> texecs(static_cast<size_t>(af_canon ? 33 : (4 * B - af_r0 + 1)), nullptr);
-            if (B <= 4 && !af_canon && (af_fl & (afm::F_K0 | afm::F_PREWARM)) == 0) {
+            // [AF:AF_MULTI_EVEN2] Two draft graphs can now use the same noncanonical trunk set.
+            if (B <= 4 && !af_canon && (af_fl & (afm::F_K0 | afm::F_PREWARM)) == 0 &&
+                fused_spec_trunk_graphs_.find(af_tkey) == fused_spec_trunk_graphs_.end()) { // [/AF]
                 for (int br = 0; br <= 2 * B; ++br) {
                     cudaGraph_t g_tv = capture_trunk_verify_multi(2 * B + br);
                     instantiate_fitq2_tp4_trunk_graph(g_tv, 2 * B + br, &texecs[br]);
@@ -9623,7 +9642,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         if (tp_.is_master()) {
             std::printf("[graph] Captured 4-rank Flash MULTI-LANE FUSED CONDITIONAL SPEC Graph (B=%d, %s R=%d..%d, k4=%d, long=%d, kloc=%d)\n",
                         B, split_trunk ? (B <= 4 ? "SPLIT-STATIC-TRUNK" : "LAZY-SPLIT-TRUNK") : "SWITCH",
-                        af_r0, 4 * B, allow_multi_k4 ? 1 : 0, long_ctx ? 1 : 0, max_local_k);
+                        af_r0, 4 * B, capture_k4 ? 1 : 0, long_ctx ? 1 : 0, max_local_k); // [AF:AF_MULTI_EVEN2] [/AF]
             std::fflush(stdout);
         }
     }
@@ -15344,6 +15363,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     mcfg.rng_key[b]      = params.seed;
                     mcfg.rng_step[b]     = lane_rng_step[b];
                 }
+                // [AF:AF_MULTI_EVEN2] The worker receives the flag in the existing graph request.
+                afm::enable_even2(mcfg, af(AF_MULTI_EVEN2) != 0, is_fitq2_tp2_dec, any_long, env_multi_fixed_k);
+                // [/AF]
                 ran_fused_multi = run_fused_multi_spec_flash_graph(
                     B, m_sids, m_pos, m_itoks, any_long, has_mxfp4_draft, pca_loc_k, mcfg);
                 if (ran_fused_multi) {
@@ -16171,8 +16193,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
                                           sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
         } else if (ran_fused_multi) {
+            const int words = (af_ran_flags & afm::F_EVEN2) ? afm::EVEN2_WORDS : B; // [AF:AF_MULTI_EVEN2] [/AF]
             NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_chosen_k, scratch_.d_chosen_k,
-                                          static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
+                                          static_cast<size_t>(words) * sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
         }
         if (env_pv_telemetry) {
             NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_pv_oracle, scratch_.d_pv_oracle,
@@ -16244,6 +16267,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 // [AF:AF_MULTI] The depth 0 wave wrote one MTP cache row for every lane, whatever the lane verified.
                 if ((af_ran_kind[b] & afm::KIND_MASK) != afm::KIND_MTP || ck == 0) gpu_drafted_k[b] = 1;
                 if (af_ran_kind[b] != afm::KIND_MTP) lane_k_sparse[b] = 0;
+                // [/AF]
+                // [AF:AF_MULTI_EVEN2] A discarded proposal still wrote a valid cache row for its input.
+                if (af_ran_flags & afm::F_EVEN2) gpu_drafted_k[b] = afm::even2_cache_rows(b, scratch_.h_pin_chosen_k);
                 // [/AF]
                 verify_lanes[b].row0 = cur_r0;
                 verify_lanes[b].rows = ck + 1;
