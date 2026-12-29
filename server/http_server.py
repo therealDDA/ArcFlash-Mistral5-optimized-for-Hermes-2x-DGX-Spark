@@ -873,10 +873,15 @@ def make_handler(
                     },
                 )
             else:
+                self._discard_body()  # [AF:REFUSED_BODY] [/AF]
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            # [AF:REFUSED_BODY] a body that stays unread would be the next request on this connection, so the connection closes
+            if "Transfer-Encoding" in self.headers or "Content-Length" not in self.headers:
+                self.close_connection = True
+            # [/AF]
             if path.startswith("/v1/") and not self._check_auth():
                 return
             if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
@@ -890,12 +895,15 @@ def make_handler(
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
+                self.close_connection = True  # [AF:REFUSED_BODY] [/AF]
                 self._send_json(400, {"error": "invalid Content-Length"})
                 return
             if length < 0:
+                self.close_connection = True  # [AF:REFUSED_BODY] [/AF]
                 self._send_json(400, {"error": "negative Content-Length"})
                 return
             if length > max_body:
+                self.close_connection = True  # [AF:REFUSED_BODY] [/AF]
                 self._send_json(413, {"error": f"request body too large (max {max_body} bytes)"})
                 return
             try:
