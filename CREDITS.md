@@ -10,7 +10,7 @@ ArcFlash is a set of changes on top of another project's engine. Most of what ru
 | [MiaAI-Lab](https://github.com/MiaAI-Lab) | [NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine), Apache-2.0: the whole engine, its kernels, the RDMA collectives, the HTTP server and the launchers. All 14 commits up to the base revision `8300e53` are theirs. Also the FITQ2 checkpoint that this project serves |
 | Ash Hart and the [TensorFold](https://github.com/ashhart/TensorFold) contributors | The roofline idea of the multi-stream draft-depth allocator, credited by upstream. `AF_ALLOC_TP2_CAL`, `AF_MULTI_B8_TP2` and `AF_MULTI_K0` tune and extend that allocator |
 | [Mistral AI](https://mistral.ai/) | The model and `mistral_common` |
-| [Morrowmake](https://github.com/Morrowmake/fitq) | FITQ, the 3.5 bit weight format. `AF_MOE_M128`, `AF_MOE_EPI_FAST`, `AF_MOE_CHASE` and `AF_LMHEAD_M32` are new kernels for that format |
+| [Morrowmake](https://github.com/Morrowmake/fitq) | FITQ, the 3.5 bit weight format. `AF_MOE_M128`, `AF_MOE_EPI_FAST`, `AF_MOE_CHASE`, `AF_LMHEAD_M32`, `AF_MOE_PF_TURBO`, `AF_FITQ_SK2`, and `AF_DECODE_FQ3P5_SHADOW` are new kernels and shadow layouts for that format |
 
 ## Ideas from other two-Spark projects
 
@@ -33,6 +33,12 @@ Not merged upstream when they were taken over (December 28, 2026).
 | [#56](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/56) | csillag | taken over: the body of a request with a wrong key is read away, so that the prompt is not taken for the next request and logged. Other refused requests close the connection here |
 | [#57](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/57) | csillag | taken over: only PNG, JPEG, WEBP and GIF pictures are opened |
 | [#60](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/60) | rolliejg | only its reach: the pull request scores up to 8 rows of a lane in one pass, so `AF_DSA_WIDE8` now takes 7 and not 6. Its kernel is not used, because ours also scores the half of the keys that a rank holds with `AF_KV_SPLIT` |
+| [#61](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/61) | KaguyaGames | per-tensor page populate/evict during weight loading, gated behind `AF_TENSOR_PAGES=1` |
+| [#62](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/62) | rolliejg | exact turn checkpointing (`cache_before_suffix` / `turn_checkpoint_pos`), gated behind `AF_TURN_EXACT=1` |
+| [#63](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/63) | hackenschere | offline FITQ 2.0 FQ6 PCA sidecar builder (`tools/af_pca.py`) and `decode_n128` split-K `sk=2` projections (`AF_FITQ_SK2=1`, promoted in `max`) |
+| [#64](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/64) | hackenschere | copy-aware fused multi-lane verify and `K<=6` draft layout on TP=2 (`AF_MULTI_COPY6=1`, promoted in `max`) |
+| [#67](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/67) | hackenschere | exact 16-warp FQ5 A8 sum reduction order (`AF_AR_A8_EXACT=1`) |
+| [#68](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/68) | hackenschere | opt-in no-atomic decode MoE W2 slot partials and deterministic ordered reduction (`AF_MOE_W2_NOATOMIC=1`; ordered reduction also reused by `AF_MOE_THIN`) |
 
 `AF_MULTI_K4_ROWFIX`, `AF_STOP_CATCHUP` and `AF_ORDERED_UPLOAD` were written here before we saw the pull requests that correct the same faults: #46, #47 and #43.
 
@@ -43,7 +49,7 @@ Not merged upstream when they were taken over (December 28, 2026).
 | [NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) | `scripts/tp4_cluster.sh` is called for the NFS weight volume. Every engine setting of `start-flash-fitq-tp2.sh` is kept, and a test compares both launchers |
 | [DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) by MiaAI-Lab, with a fix by krunkosaurus | memory guard and free memory count |
 | [pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4), hang capture by @njs-io | `arcflash/hang-capture.sh` |
-| [ArcFlash-DSV41-1214-4M-2x-Spark](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark) | presets, preset switch, systemd supervisor, fleet doctor table |
+| [ArcFlash-DSV41-1214-4M-2x-Spark](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark) | presets, preset switch, systemd supervisor, fleet doctor table, `spark-attic` VMM memory-loan integration (`AF_KV_ATTIC=1`), and sibling Blackwell algorithmic transfers (PDL, thin-group MoE, compact split-KV ordinal lists) |
 
 ## Negative results that saved work
 
