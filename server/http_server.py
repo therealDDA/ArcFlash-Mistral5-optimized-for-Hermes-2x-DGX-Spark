@@ -775,6 +775,10 @@ def make_handler(
             self._cors_headers()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            # [AF:REFUSED_BODY] without it an HTTP/1.1 client keeps the connection and loses its next request
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            # [/AF]
             self.end_headers()
             self.wfile.write(body)
 

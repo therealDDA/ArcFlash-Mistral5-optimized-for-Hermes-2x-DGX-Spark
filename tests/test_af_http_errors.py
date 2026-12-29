@@ -207,7 +207,10 @@ class RefusedBody(unittest.TestCase):
             handler(sock, ("127.0.0.1", 1), None)
         self.assertNotIn("private words", str(log.call_args_list))
         engine.stream_tokens.assert_not_called()
-        return [int(x) for x in re.findall(rb"HTTP/1\.1 (\d{3}) ", reply.getvalue())]
+        replies = re.findall(rb"HTTP/1\.1 (\d{3}) (.*?)\r\n\r\n", reply.getvalue(), re.DOTALL)
+        # the second request is answered only on a connection that stays open, and a client can only know from the header
+        self.assertEqual([b"\r\nConnection: close" in head for _, head in replies], [False] * 2 if len(replies) == 2 else [True])
+        return [int(status) for status, _ in replies]
 
     def test_a_body_of_unusable_length_ends_the_connection(self):
         chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(self.BODY), self.BODY)
@@ -225,6 +228,12 @@ class RefusedBody(unittest.TestCase):
         for key, status in ((b"right", 400), (b"wrong", 401)):
             with self.subTest(key=key):
                 self.assertEqual(self.statuses(b"POST /v1/chat/completions HTTP/1.1\nHost: localhost\nAuthorization: Bearer %s\n" % key), [status])
+
+    def test_an_unknown_path_ends_the_connection(self):
+        for path in (b"/internal/persist", b"/v1/embeddings"):
+            with self.subTest(path=path):
+                head = b"POST %s HTTP/1.1\nHost: localhost\nAuthorization: Bearer right\nContent-Length: %d\n" % (path, len(self.BODY))
+                self.assertEqual(self.statuses(head), [404])
 
     def test_the_body_of_a_refused_get_is_read_away(self):
         for path, key, status in ((b"/v1/models", b"wrong", 401), (b"/v1/chat/completions", b"right", 404)):
