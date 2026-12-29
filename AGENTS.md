@@ -73,7 +73,7 @@ curl -sf http://127.0.0.1:8888/health
 ```
 
 - Confirm both ranks run the same engine ID, zero containers errored, and lowest free RAM stays `>= 3.0 GiB` on both Sparks.
-- For hardware qualification of a new build or knob, follow [`arcflash/guide/FIRST_DAY.md`](arcflash/guide/FIRST_DAY.md) and [`arcflash/guide/CLUSTER_DAY.md`](arcflash/guide/CLUSTER_DAY.md) using `arcflash/bench/ab.py` (always run `ab.py plan` before launching a live matrix).
+- For hardware qualification of a new build or knob, follow [`arcflash/guide/FIRST_DAY.md`](arcflash/guide/FIRST_DAY.md) and [`arcflash/guide/CLUSTER_DAY.md`](arcflash/guide/CLUSTER_DAY.md) using `arcflash/bench/ab.py` (always run `ab.py plan` before launching a live matrix). Keep NVMe / disk-backed KV caching disabled (`AF_SESSION_DISK=0`) during speed, quality, and leaderboard benchmarks so disk I/O and cross-restart cache hits never contaminate results (enable it only for dedicated disk-tier session tests).
 - **If startup fails**, inspect `arcflash/status.sh`, the archive directory printed by the launcher, or run `arcflash/hang-capture.sh` before restarting. Never run unbounded streaming logs (`docker logs -f`, `tail -f`).
 - **Safe stop:** `./stop-arcflash.sh` cleanly stops both ranks and confirms 0 `arcflash-m5` containers remain on either Spark.
 
