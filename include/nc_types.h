@@ -243,6 +243,17 @@ struct PcaDraftHead {
     int tile_rows        = 1024;    // 512 on Flash TP=4 (128 tiles/rank), 1024 on Nano TP=1 (256 tiles)
 };
 
+// [AF:MTP_ADAPTER] include/af_mtp_adapter.h, off unless AF_MTP_ADAPTER names a file
+struct MtpAdapterWeights {
+    bool enabled = false;
+    int dim = 0, rank = 0, depths = 0;
+    const __nv_bfloat16 *A = nullptr, *C = nullptr;                             // [rank, dim]
+    const __nv_bfloat16 *B = nullptr;                                           // [dim, rank]
+    const float *b = nullptr;                                                   // [depths, rank]
+    const __nv_bfloat16 *alpha = nullptr, *beta = nullptr, *g = nullptr;        // [depths, dim]
+};
+// [/AF]
+
 // Top-level Model Weights container
 struct VisionWeights;
 
@@ -257,6 +268,7 @@ struct ModelWeights {
     LinearWeight lm_head;                          // [262144, 3072] BF16 or MXFP8 (exact target)
     LinearWeight lm_head_draft;                    // [262144, 3072] MXFP4 (428 MB full-vocab fast MTP drafter!)
     PcaDraftHead pca_draft_head;
+    MtpAdapterWeights mtp_adapter; // [AF:MTP_ADAPTER] [/AF]
 
     std::vector<DecoderBlockWeights> blocks;       // 40 blocks
     MtpWeights mtp;

@@ -8,8 +8,13 @@
 // Trains with EXACT full-vocabulary KL(p_T(W h_trunk / T) || q(W h_hat / T_d)) via cuBLAS BF16/FP32 TC
 // and evaluates exact held-out 1 - TV(p_T, q_hat) (matching deployed draft_temp_scale & min_p)!
 //
+// [AF:MTP_ADAPTER] --model-dir may be the FITQ2 checkpoint: its FQ6 output head is decoded to BF16 on the host (include/af_fq6_head.h). A raw
+// BF16 "output.weight" is used when there is none. --train and --val are parts of a file that the engine wrote with AF_MTP_TRACE_OUT. [/AF]
+//
 // Build:
-//   nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a scripts/train_mtp_adapter.cu -lcublas -o build/train_mtp_adapter
+//   nvcc -O3 -std=c++17 -Iinclude -gencode arch=compute_121a,code=sm_121a scripts/train_mtp_adapter.cu -lcublas -lpthread -o build/train_mtp_adapter
+
+// Modified for ArcFlash (2026), see NOTICE.
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -20,11 +25,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <fstream>
 #include <random>
 #include <string>
 #include <vector>
+
+#include "af_fq6_head.h"    // [AF:MTP_ADAPTER]
+#include "af_mtp_adapter.h" // [/AF]
 
 #define CHECK_CUDA(x) do { \
     cudaError_t e = (x); \
@@ -54,50 +61,12 @@ struct TraceRec {
     __nv_bfloat16 h_trk[D_DIM];
 };
 static_assert(sizeof(TraceRec) == 8 + 3 * D_DIM * 2, "TraceRec layout mismatch");
-
-// Minimal safetensors lookup for output.weight [V, D] BF16
-static bool load_output_weight_bf16(const std::string& model_dir, std::vector<__nv_bfloat16>& out, int& V, int& D) {
-    DIR* dir = opendir(model_dir.c_str());
-    if (!dir) return false;
-    std::vector<std::string> files;
-    while (auto* ent = readdir(dir)) {
-        std::string name(ent->d_name);
-        if (name.size() > 12 && name.substr(name.size() - 12) == ".safetensors") {
-            files.push_back(model_dir + "/" + name);
-        }
-    }
-    closedir(dir);
-    std::sort(files.begin(), files.end());
-
-    for (const auto& path : files) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) continue;
-        uint64_t hlen = 0;
-        f.read(reinterpret_cast<char*>(&hlen), 8);
-        std::string hdr(hlen, '\0');
-        f.read(&hdr[0], hlen);
-        size_t pos = hdr.find("\"output.weight\"");
-        if (pos == std::string::npos) continue;
-        // Parse shape & data_offsets
-        size_t sp = hdr.find("\"shape\"", pos);
-        size_t sb = hdr.find('[', sp);
-        size_t se = hdr.find(']', sb);
-        int v = 0, d = 0;
-        sscanf(hdr.c_str() + sb + 1, "%d , %d", &v, &d);
-        size_t op = hdr.find("\"data_offsets\"", pos);
-        size_t ob = hdr.find('[', op);
-        uint64_t off0 = 0, off1 = 0;
-        sscanf(hdr.c_str() + ob + 1, "%llu , %llu", (unsigned long long*)&off0, (unsigned long long*)&off1);
-        printf("[load] Found output.weight [%d, %d] in %s (%.2f GiB)\n",
-               v, d, path.c_str(), (off1 - off0) / (1024.0 * 1024.0 * 1024.0));
-        V = v; D = d;
-        out.resize(static_cast<size_t>(V) * D);
-        f.seekg(static_cast<std::streamoff>(8 + hlen + off0));
-        f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(off1 - off0));
-        return static_cast<bool>(f);
-    }
-    return false;
-}
+// [AF:MTP_ADAPTER] what the engine writes
+static_assert(sizeof(TraceRec) == sizeof(nc::AfMtpTraceRec) && offsetof(TraceRec, accepted) == offsetof(nc::AfMtpTraceRec, accepted) &&
+              offsetof(TraceRec, temp) == offsetof(nc::AfMtpTraceRec, temp) && offsetof(TraceRec, h_anc) == offsetof(nc::AfMtpTraceRec, h_anc) &&
+              offsetof(TraceRec, h_mtp) == offsetof(nc::AfMtpTraceRec, h_mtp) && offsetof(TraceRec, h_trk) == offsetof(nc::AfMtpTraceRec, h_trk),
+              "TraceRec differs from include/af_mtp_adapter.h");
+// [/AF]
 
 // ---------- CUDA Kernels ----------
 
@@ -419,6 +388,12 @@ static std::vector<TraceRec> load_traces(const std::string& path, size_t max_n) 
     if (!f) { fprintf(stderr, "Cannot open %s\n", path.c_str()); exit(1); }
     size_t sz = static_cast<size_t>(f.tellg());
     size_t n = sz / sizeof(TraceRec);
+    // [AF:MTP_ADAPTER] a file that was cut in the wrong place would train on shifted records
+    if (n == 0 || sz % sizeof(TraceRec) != 0) {
+        fprintf(stderr, "%s holds %zu bytes, not one or more whole records of %zu bytes\n", path.c_str(), sz, sizeof(TraceRec));
+        exit(1);
+    }
+    // [/AF]
     if (max_n > 0 && n > max_n) n = max_n;
     f.seekg(0);
     std::vector<TraceRec> out(n);
@@ -459,12 +434,25 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    int V = 0, D = 0;
-    std::vector<__nv_bfloat16> h_W;
-    if (!load_output_weight_bf16(model_dir, h_W, V, D) || D != D_DIM) {
-        fprintf(stderr, "Failed to load output.weight (D=%d expected %d)\n", D, D_DIM);
+    // [AF:MTP_ADAPTER]
+    if (!nc::af_mtp_shape_ok(D_DIM, rank, MAX_D) || batch_size < 1 || epochs < 0) {
+        fprintf(stderr, "--rank must be a multiple of 8 up to %d (the engine takes no other), --batch at least 1\n", nc::AF_MTP_MAX_RANK);
         return 1;
     }
+    int V = 0, D = 0;
+    std::vector<__nv_bfloat16> h_W;
+    std::string from;
+    if (const std::string why = nc::af_load_output_head(model_dir, h_W, V, D, from); !why.empty()) {
+        fprintf(stderr, "Failed to load the output head: %s\n", why.c_str());
+        return 1;
+    }
+    printf("[load] Output head [%d, %d] from %s (%.2f GiB as BF16)\n", V, D, from.c_str(), (double)V * D * 2 / (1024.0 * 1024.0 * 1024.0));
+    fflush(stdout);
+    if (D != D_DIM) {
+        fprintf(stderr, "The output head has D=%d, expected %d\n", D, D_DIM);
+        return 1;
+    }
+    // [/AF]
     __nv_bfloat16* d_W = nullptr;
     CHECK_CUDA(cudaMalloc(&d_W, static_cast<size_t>(V) * D * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemcpy(d_W, h_W.data(), static_cast<size_t>(V) * D * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
@@ -644,35 +632,33 @@ int main(int argc, char** argv) {
 
     auto save_sidecar = [&](const std::string& path) {
         if (path.empty()) return;
-        auto dump_bf16 = [](FILE* f, const ParamTensor& p) {
+        // [AF:MTP_ADAPTER] the layout and the writer that the engine's reader is tested against
+        nc::AfMtpAdapter a = nc::af_mtp_identity(D_DIM, rank, MAX_D);
+        const nc::AfMtpAdapterLayout l = a.at();
+        auto fetch = [](const ParamTensor& p) {
             std::vector<float> hf(p.n);
             CHECK_CUDA(cudaMemcpy(hf.data(), p.w, p.n * sizeof(float), cudaMemcpyDeviceToHost));
-            std::vector<__nv_bfloat16> hb(p.n);
-            for (size_t i = 0; i < p.n; ++i) hb[i] = __float2bfloat16(hf[i]);
-            fwrite(hb.data(), sizeof(__nv_bfloat16), p.n, f);
+            return hf;
         };
-        auto dump_f32 = [](FILE* f, const ParamTensor& p) {
-            std::vector<float> hf(p.n);
-            CHECK_CUDA(cudaMemcpy(hf.data(), p.w, p.n * sizeof(float), cudaMemcpyDeviceToHost));
-            fwrite(hf.data(), sizeof(float), p.n, f);
+        auto put_bf16 = [&](size_t off, const ParamTensor& p) {
+            const std::vector<float> hf = fetch(p);
+            for (size_t i = 0; i < p.n; ++i) a.u16(off)[i] = nc::af_f32_to_bf16(hf[i]);
         };
-        FILE* f = fopen(path.c_str(), "wb");
-        if (!f) { fprintf(stderr, "Failed writing %s\n", path.c_str()); return; }
-        fwrite("NCMTPA01", 1, 8, f);
-        int32_t hdr[4] = {D_DIM, rank, MAX_D, 0};
-        fwrite(hdr, sizeof(int32_t), 4, f);
-        dump_bf16(f, p_A);
-        dump_bf16(f, p_C);
-        dump_bf16(f, p_B);
-        dump_f32(f,  p_b);
-        dump_bf16(f, p_alpha);
-        dump_bf16(f, p_beta);
-        dump_bf16(f, p_g);
-        fclose(f);
+        put_bf16(l.A, p_A);
+        put_bf16(l.C, p_C);
+        put_bf16(l.B, p_B);
+        const std::vector<float> hb = fetch(p_b);
+        memcpy(a.f32(l.b), hb.data(), hb.size() * sizeof(float));
+        put_bf16(l.alpha, p_alpha);
+        put_bf16(l.beta, p_beta);
+        put_bf16(l.g, p_g);
+        if (const std::string why = nc::af_mtp_adapter_write(path, a); !why.empty()) { fprintf(stderr, "[save] %s\n", why.c_str()); exit(1); }
+        // [/AF]
         printf("[save] Wrote best BF16 adapter -> %s (rank=%d)\n", path.c_str(), rank);
         fflush(stdout);
     };
 
+    bool saved = false; // [AF:MTP_ADAPTER] [/AF]
     for (int ep = 1; ep <= epochs; ++ep) {
         std::shuffle(perm.begin(), perm.end(), rng);
         double tr_kl = 0.0, tr_tv = 0.0;
@@ -705,7 +691,14 @@ int main(int argc, char** argv) {
         if (cur_e > best_e) {
             best_e = cur_e;
             save_sidecar(out_path);
+            saved = true; // [AF:MTP_ADAPTER] [/AF]
         }
     }
+    // [AF:MTP_ADAPTER]
+    if (!saved) {
+        fprintf(stderr, "[save] No epoch beat the drafter without adapter on --val, so NO file was written.\n");
+        return 3;
+    }
+    // [/AF]
     return 0;
 }

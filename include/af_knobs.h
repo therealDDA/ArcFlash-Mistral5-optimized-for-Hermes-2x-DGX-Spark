@@ -55,7 +55,7 @@ bool af_set(AfKnob k, int64_t value);
 int af_load_env(std::string* report = nullptr);
 
 // Canonical "NAME=value" lines for every knob, in registry order, plus the FNV-1a 64 digest of that text. Equal settings
-// give both ranks the same digest, so it leaves AF_E2E_TAP out, a file of rank 0.
+// give both ranks the same digest, so it leaves AF_E2E_TAP and AF_MTP_TRACE_OUT out, files of rank 0.
 std::string af_dump(bool only_changed = false);
 uint64_t    af_digest();
 

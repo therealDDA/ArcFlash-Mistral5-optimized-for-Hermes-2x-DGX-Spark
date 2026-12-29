@@ -146,7 +146,7 @@ def check_env(env: dict, registry: dict, where: str) -> list:
 
 def classify(arm: Arm, registry: dict):
     arm.runtime = all(n in registry and registry[n].klass == "RUNTIME" and registry[n].is_int for n in arm.env)
-    arm.same_bits = all((registry[n].numerics == "SAME_BITS" or not registry[n].is_int) if n in registry else
+    arm.same_bits = all(af_config.numerics_of(registry[n]) in ("SAME_BITS", "") if n in registry else
                         n in af_config.LAUNCH and n not in NUMERIC_SETTINGS for n in arm.env)
     arm.start = {n: v for n, v in arm.base_env.items() if not (n in registry and registry[n].klass == "RUNTIME" and registry[n].is_int)}
     own = dict(arm.env)
@@ -247,7 +247,7 @@ def not_proven(arm: Arm, registry: dict) -> list:
 def unproven(m: Matrix, registry: dict) -> tuple[list, list]:
     """For a strict matrix: (SAME_BITS knobs without an arm and without a reason, reasons that fit no knob or one that has an arm)"""
     have = {n for a in m.arms for n in a.env}
-    same = {n for n, k in registry.items() if k.numerics == "SAME_BITS" or not k.is_int}
+    same = {n for n, k in registry.items() if af_config.numerics_of(k) in ("SAME_BITS", "")}
     out = {p: [n for n in same if fnmatch.fnmatchcase(n, p)] for reason in m.leaves_out for p in reason.split()}
     return sorted(same - have - {n for v in out.values() for n in v}), sorted(p for p, v in out.items() if not v or set(v) & have)
 

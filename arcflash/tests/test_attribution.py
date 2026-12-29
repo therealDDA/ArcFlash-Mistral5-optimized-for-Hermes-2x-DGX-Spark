@@ -15,7 +15,7 @@ TAKEN = ("925c24e", "ebc654c", "59cbf15")      # pull requests 42, 56 and 57 of 
 MARK = "Modified for ArcFlash"
 CODE = (".cu", ".cuh", ".cpp", ".c", ".h", ".py", ".sh", ".def")
 NEVER = re.compile(r"^(LICENSE|start.*\.sh|stop.*\.sh|start\.bat|scripts/.*|docker/.*|assets/.*|tests/.*\.py)$")
-OURS = {"start-arcflash.sh", "stop-arcflash.sh"}
+OURS = {"start-arcflash.sh", "stop-arcflash.sh", "scripts/train_mtp_adapter.cu"}     # the trainer reads what our engine writes, and nothing launches it
 
 
 def git(*a):

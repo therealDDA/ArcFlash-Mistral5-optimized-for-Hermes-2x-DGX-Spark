@@ -25,7 +25,7 @@ constexpr int      kTimeoutMs = 30000;
 
 // The first six are PER_RANK in arcflash/lib/af_config.py and its upstream counterparts, the rest describe one machine or one test.
 const char* const kPerRank[] = {"NC_TP_RANK", "NCCL_IB_HCA", "NCCL_SOCKET_IFNAME", "NCCL_IB_GID_INDEX", "NC_RDMA_HCAS", "NC_RDMA_PROXY_CPU",
-                                "CUDA_VISIBLE_DEVICES", "AF_E2E_TAP"};
+                                "CUDA_VISIBLE_DEVICES", "AF_E2E_TAP", "AF_MTP_TRACE_OUT"};
 
 std::string g_text;
 
@@ -42,8 +42,8 @@ std::string hex(uint64_t v) {
     return b;
 }
 
-std::string engine_hash() {
-    std::FILE* f = std::fopen("/proc/self/exe", "rb");
+std::string file_hash(const char* path) {
+    std::FILE* f = std::fopen(path, "rb");
     if (f == nullptr) return "unknown";
     std::vector<unsigned char> buf(1 << 20);
     uint64_t h = kSeed;
@@ -110,7 +110,8 @@ std::string af_pair_text(const RuntimeConfig& rt) {
     std::vector<std::string> lines;
     auto add = [&](const std::string& name, const std::string& value) { lines.push_back(name + "=" + value); };
     auto num = [&](const char* name, long long v) { add(name, std::to_string(v)); };
-    add("engine file", engine_hash());
+    add("engine file", file_hash("/proc/self/exe"));
+    if (!af_str(AF_MTP_ADAPTER).empty()) add("AF_MTP_ADAPTER file", file_hash(af_str(AF_MTP_ADAPTER).c_str()));
     num("--gdp-quant", static_cast<int>(rt.gdp_quant));
     num("--lm-head-quant", static_cast<int>(rt.lm_head_quant));
     num("--trunk-quant", static_cast<int>(rt.trunk_quant));

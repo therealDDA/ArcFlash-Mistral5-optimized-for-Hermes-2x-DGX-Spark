@@ -256,6 +256,11 @@ AF_KNOB(AF_MOE_PF_TURBO, RUNTIME, SAME_BITS, 0, 0, 0, 15, "prefill MoE (T>=256):
 
 AF_KNOB(AF_DECODE_FQ3P5_SHADOW, BOOT, DECODE_NUM, 0, 0, 0, 2, "Flash TP2 decode graphs up to 32 rows: 1 admits GDP, shared and dense pairs within the shared budget, 2 requires all pairs including SMQA and latent. Lossy, keeps FQ5 for prompts")
 
+// --- MTP hidden adapter (include/af_mtp_adapter.h) and the records that train it (scripts/train_mtp_adapter.cu) ---
+AF_SKNOB(AF_MTP_ADAPTER, BOOT, "", "TP2, numerics DECODE_NUM: NCMTPA01 file, the same on both ranks, that corrects the drafter's hidden state in front of the draft LM head. Changes what is drafted, the verifier keeps the distribution of the replies. Empty = off")
+AF_SKNOB(AF_MTP_TRACE_OUT, BOOT, "", "TP2, rank 0, numerics SAME_BITS: file that receives a training record for every draft position the verifier reached (anchor, drafter and trunk hidden state, 33800 bytes). Continues a file of whole records. The hidden states come from users' text. Empty = off")
+AF_KNOB(AF_MTP_TRACE_MAX, BOOT, SAME_BITS, 100000, 100000, 1, 1000000, "with AF_MTP_TRACE_OUT: records in the file at which collecting ends. 100000 are 3.15 GiB")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

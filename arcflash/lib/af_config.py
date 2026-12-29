@@ -436,9 +436,18 @@ def hint(name: str, known) -> str:
     return f", did you mean {near[0]}?" if near else ""
 
 
+# Text knobs that can change a token. The registry has a numerics class for numbers only.
+NUMERIC_TEXT = {"AF_MTP_ADAPTER": "DECODE_NUM"}
+
+
+def numerics_of(k: Knob) -> str:
+    """The numerics class of a knob, "" for a text that changes no token."""
+    return NUMERIC_TEXT.get(k.name, k.numerics)
+
+
 def can_change(values: dict, registry: dict) -> list[str]:
     """["AF_X=1 (DECODE_NUM)"] for every knob in `values` that is on and can change a token."""
-    return [f"{n}={v} ({registry[n].numerics})" for n, v in sorted(values.items()) if n in registry and registry[n].numerics in NUMERIC and v != registry[n].off]
+    return [f"{n}={v} ({numerics_of(registry[n])})" for n, v in sorted(values.items()) if n in registry and numerics_of(registry[n]) in NUMERIC and v != registry[n].off]
 
 
 def resolve(cli: dict, env: dict, local: dict, registry: dict[str, Knob], presets: str, *, home: str = "~",

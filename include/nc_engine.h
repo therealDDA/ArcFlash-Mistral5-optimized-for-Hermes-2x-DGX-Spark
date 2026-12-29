@@ -18,6 +18,7 @@
 #include "af_sched_policy.h"
 #include "af_upload_ring.h"
 #include "af_kv_split.cuh"
+#include "af_mtp_trace.h" // [AF:MTP_ADAPTER] [/AF]
 #include "af_trunk_plan.h" // [AF]
 #include "af_seq_trunk.h"   // [AF:SEQ_TRUNK] [/AF]
 #include "af_mem.h"           // [AF:MEM]
@@ -600,6 +601,16 @@ private:
     void af_end_queue(const char* why, std::vector<ConcurrentRequest>& ended);  // caller holds queue_mu_
     static AdmitLimits af_admit_limits(const KvPagePool& pool, int max_seq_len);
     // [/AF]
+    // [AF:MTP_ADAPTER] src/af/mtp_adapter.cu. Nothing is launched and nothing copied unless AF_MTP_ADAPTER or AF_MTP_TRACE_OUT is set.
+    static constexpr int AF_MTP_TRACE_DEPTHS = 5;
+    bool af_mtp_setup();                                                    // after the scratch buffers, false: refuse to start
+    void af_mtp_anchor(int rows, const DraftLaneDesc* desc);                // in front of depth 0, while mtp_hidden holds the trunk states
+    const __nv_bfloat16* af_mtp_head_in(int rows, const DraftLaneDesc* desc);   // what the PCA draft head reads in place of mtp_hidden
+    void af_mtp_trace_row(int lane, int depth, bool accepted, float temp, const __nv_bfloat16* anchor, const __nv_bfloat16* trunk);
+    void af_mtp_trace_flush();                                              // once per decode step
+    AfMtpTraceWriter af_mtp_out_;
+    int af_mtp_rows_ = 0;                                                   // records of this step
+    // [/AF]
     // [AF:NAN_GUARD] src/af/af_row_guard.cu: sets bad[row] for rows of `hidden` that no token can be read from. Rank 1 does nothing.
     void af_row_guard(const __nv_bfloat16* hidden, int rows, int32_t* bad);
     // [/AF]
@@ -824,6 +835,13 @@ private:
         __nv_bfloat16* mtp_hidden    = nullptr; // [max_batch, 3072]
         __nv_bfloat16* mtp_prev_h    = nullptr; // [max_logits_rows, 3072] (batched multi-stream MTP input)
         __nv_bfloat16* prev_chunk_h  = nullptr; // [3072] (cross-chunk MTP boundary hidden)
+        // [AF:MTP_ADAPTER] all null while the knobs are empty
+        __nv_bfloat16* mtp_h_hat     = nullptr; // [16, dim] corrected rows for the draft head
+        __nv_bfloat16* mtp_h_anc     = nullptr; // [slots, dim] anchor by logical lane
+        float*         mtp_ad_z      = nullptr; // [16, 256]
+        __nv_bfloat16* mtp_trace_h   = nullptr; // [AF_MTP_TRACE_DEPTHS, slots, dim] rank 0
+        AfMtpTraceRec* h_pin_mtp_trace = nullptr; // pinned [AF_MTP_TRACE_DEPTHS * slots]
+        // [/AF]
         float* logits_f32            = nullptr; // [max(16, max_slots*4), 262144]
         float* logits_local_f32      = nullptr; // [max(16, max_slots*4), 262144 / tp] for sharded LM head
         float* mtp_draft_probs       = nullptr; // [max_slots*3, 262144] (exact multi-stream stochastic verify!)

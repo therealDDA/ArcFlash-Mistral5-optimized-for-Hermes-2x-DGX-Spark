@@ -91,6 +91,15 @@ class Registry(unittest.TestCase):
         on = [n for n, k in self.reg.items() if k.is_int and k.numerics != "FIX" and k.default != k.off and n != "AF_LOG_KNOBS"]
         self.assertEqual(on, [])
 
+    def test_texts_that_change_tokens(self):
+        """The registry has no numerics class for a text knob, so the launcher and the benchmark take it from NUMERIC_TEXT."""
+        for n, c in C.NUMERIC_TEXT.items():
+            self.assertFalse(self.reg[n].is_int)
+            self.assertIn(c, C.NUMERIC)
+            self.assertIn(c, self.reg[n].help)
+            self.assertEqual((C.can_change({n: "/x"}, self.reg), C.can_change({n: ""}, self.reg)), ([f"{n}=/x ({c})"], []))
+        self.assertEqual(C.can_change({"AF_MTP_TRACE_OUT": "/x"}, self.reg), [])
+
     def test_names_do_not_collide(self):
         self.assertEqual(set(self.reg) & set(C.LAUNCH), set(), "a launcher setting and an engine knob share a name")
 
