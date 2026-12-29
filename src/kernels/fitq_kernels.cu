@@ -2,6 +2,8 @@
 #include "nc_kernels.cuh"
 #include "af_knobs.h"
 #include "af_moe.cuh"
+#include "af_optc.cuh" // [AF:AF_OPTC_TILE] [/AF]
+#include "af_win3.cuh" // [AF:AF_FFN_PIPE] [/AF]
 #include "af_strict_sums.cuh"
 
 #include <algorithm>
@@ -8117,6 +8119,7 @@ void dispatch_fitq_prequant_prefill_bf16(
     const uint4* w_optc = (override_optc != nullptr) ? override_optc : W.fitq_optc_shadow;
     if (w_optc != nullptr && (code_i == 2 || code_i == 3) && ((W.N & 127) == 0) && ((W.K & 127) == 0)) {
         if (rot_out && should_use_optc_256x128(mb, W.N)) {
+            if (af_optc_bf16(pf_aq, pf_asc, pf_asum, W, w_optc, ym, mb, accumulate_y, stream)) return; // [AF:AF_OPTC_TILE] [/AF]
             const int g256 = ((mb + 255) >> 8) * (W.N >> 7);
             constexpr size_t smem_256 = sizeof(Optc256x128K128Smem);
             const bool t_opt = use_optc_256x128_tail();
@@ -8690,6 +8693,9 @@ static void fitq_ffn_pair_impl(
 
         const int g1 = ((mb + 127) >> 7) * (W1.N >> 7);
         if (w1_optc != nullptr && (c1 == 2 || c1 == 3) && ((W1.N & 127) == 0) && ((W1.K & 127) == 0)) {
+            if (should_use_optc_256x128(mb, W1.N) && af_optc_relu2(pf_aq1, pf_asc1, pf_asum1, W1, w1_optc, W2.fitq_sign_in, pf_aq2, pf_asc2, // [AF:AF_OPTC_TILE]
+                                                                  (c2 == 2) ? pf_asum2 : nullptr, mb, clamp_scale, stream)) {
+            } else // [/AF]
             if (should_use_optc_256x128(mb, W1.N)) {
                 const int g256 = ((mb + 255) >> 8) * (W1.N >> 7);
                 constexpr size_t smem_256 = sizeof(Optc256x128K128Smem);
@@ -8809,6 +8815,9 @@ void launch_fitq_wide_write_read_rmsnorm_ffn_pair(
     bool write_streams)
 {
     if (M <= 0 || W1.N <= 0 || W1.K <= 0 || W2.N <= 0) return;
+    if (af(AF_FFN_PIPE) != 0 && // [AF:AF_FFN_PIPE]
+        af_ffn_pipe(AfFfn{wide_streams, update, write_logit, retention_logit, max_forget, read1_logit, norm1_weight, num_streams, eps, &W1, &W2, Y, clamp_scale, write_streams},
+                    M, stream, optc_scratch, optc_scratch_bytes)) return; // [/AF]
     FitqStreamWorkspace& ws = get_fitq_ws(stream);
     const int c1 = static_cast<int>(W1.fitq_code);
     const int c2 = static_cast<int>(W2.fitq_code);
@@ -8876,6 +8885,9 @@ void launch_fitq_wide_write_read_rmsnorm_ffn_pair(
 
         const int g1 = ((mb + 127) >> 7) * (W1.N >> 7);
         if (w1_optc != nullptr && (c1 == 2 || c1 == 3) && ((W1.N & 127) == 0) && ((W1.K & 127) == 0)) {
+            if (should_use_optc_256x128(mb, W1.N) && af_optc_relu2(pf_aq1, pf_asc1, pf_asum1, W1, w1_optc, W2.fitq_sign_in, pf_aq2, pf_asc2, // [AF:AF_OPTC_TILE]
+                                                                  (c2 == 2) ? pf_asum2 : nullptr, mb, clamp_scale, stream)) {
+            } else // [/AF]
             if (should_use_optc_256x128(mb, W1.N)) {
                 const int g256 = ((mb + 255) >> 8) * (W1.N >> 7);
                 constexpr size_t smem_256 = sizeof(Optc256x128K128Smem);

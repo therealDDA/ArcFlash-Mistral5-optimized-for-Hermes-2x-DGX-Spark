@@ -196,6 +196,10 @@ AF_KNOB(AF_PF_PACK, BOOT, PREFILL_NUM, 0, 0, 0, 8192, "TP=2 FITQ2: under AF_PF_B
 // --- prefill kernels (GB10-proven SAME_BITS) ---
 AF_KNOB(AF_DSA_KHOIST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill DSA 8-head FP8 indexer: hoist shared MQA key tile s_K out of head loop (8x fewer s_K SMEM loads)")
 AF_KNOB(AF_GDP_SCAN_V32, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill GDP WY scan: 32-column V tile per CTA (40 CTAs, 59.9 KiB SMEM, 1.91x fewer FP32 slab reads)")
+AF_KNOB(AF_OPTC_TILE, RUNTIME, SAME_BITS, 0, 0, 0, 63, "prefill projections with 5 bit weights, 256x128 tile. Sum of: 1 half of the warps converts after the barrier, 2 spread copies, 4 scales in groups of four blocks, 8 epilogue with two rows at once, 16 convert between the products of the next batch (instead of 1, with 2), 32 groups of eight row tiles. Kernels exist for 1 2 3 4 8 11 15 18 26 30")
+AF_KNOB(AF_WIN3_PIPE, RUNTIME, SAME_BITS, 0, 0, 0, 96, "prefill, TP=2: a helper stream computes wide residual, norm and int8 rows of the next rows beside the projections of the current ones. Value: blocks (512 threads each) of that pass before a GDP layer, 8 is a start, 0 = one after the other. SMQA layers get 3.3 times as many")
+AF_KNOB(AF_FFN_PIPE, RUNTIME, SAME_BITS, 0, 0, 0, 96, "the same for the shared expert and the dense FFN: blocks of the pass that prepares the next rows beside the two matrices, 0 = one after the other")
+AF_KNOB(AF_WIN3_ROWS, RUNTIME, SAME_BITS, 2048, 2048, 512, 2048, "AF_WIN3_PIPE and AF_FFN_PIPE: rows per step, a multiple of 256. The buffer for the int8 rows holds 4096, so 2048 gives two slots and 1024 four")
 
 #undef AF_KNOB
 #undef AF_SKNOB
