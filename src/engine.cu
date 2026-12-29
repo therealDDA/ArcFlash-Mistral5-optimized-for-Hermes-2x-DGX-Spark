@@ -15,6 +15,7 @@
 #include "af_burst.h"
 #include "af_depth_alloc.h"
 #include "af_pf_quantum.h"
+#include "af_node_prio.h"
 #include "af_row_guard.h"
 #include "af_tap.h"
 
@@ -9692,9 +9693,9 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     const bool use_node_prio = env_node_prio &&
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4) &&
         (total_rows >= env_prio_min_t) && (total_rows <= env_prio_max_t);
-    // [AF:AF_NODE_PRIO_TP2] Mode 1 caps at 16 rows; mode 2 extends to 32 rows (C8 M64/M128 decode graphs).
+    // [AF:AF_NODE_PRIO_TP2] up to 16 rows, with 2 up to 32 rows, where other expert kernels run
     const int af_prio_mode = static_cast<int>(af(AF_NODE_PRIO_TP2));
-    const int af_prio_cap  = (af_prio_mode >= 2) ? 32 : std::min(env_prio_max_t, 16);
+    const int af_prio_cap  = af_node_prio_max_rows(af_prio_mode, std::getenv("NC_FITQ2_GRAPH_PRIO_MAX_T"));
     const bool af_prio_tp2 = !use_node_prio && (af_prio_mode > 0) && env_node_prio &&
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2) &&
         (total_rows >= env_prio_min_t) && (total_rows <= af_prio_cap);
@@ -9725,14 +9726,7 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         NC_CUDA_CHECK(cudaGraphKernelNodeGetParams(nd, &p));
         const char* nm = nullptr;
         NC_CUDA_CHECK(cudaFuncGetName(&nm, p.func));
-        const bool is_moe_w12 = (nm != nullptr) &&
-            (std::strstr(nm, "fitq_moe_w1_a8_imma_kernel") != nullptr ||
-             std::strstr(nm, "fitq_moe_w2_a8_imma_kernel") != nullptr ||
-             (af_prio_mode >= 2 && total_rows > 16 &&
-              (std::strstr(nm, "fitq_moe_w1_a8_imma_prefill_m64") != nullptr ||
-               std::strstr(nm, "fitq_moe_w2_a8_imma_prefill_m64") != nullptr ||
-               std::strstr(nm, "af_moe_w1_kernel") != nullptr ||
-               std::strstr(nm, "af_moe_w2_og10_kernel") != nullptr)));
+        const bool is_moe_w12 = af_node_prio_expert(nm, af_prio_tp2 ? af_prio_mode : 0, total_rows);
         cudaKernelNodeAttrValue a{};
         a.priority = is_moe_w12 ? least_prio : greatest_prio;
         NC_CUDA_CHECK(cudaGraphKernelNodeSetAttribute(nd, cudaKernelNodeAttributePriority, &a));
