@@ -1,4 +1,5 @@
 // Modified for ArcFlash (2026), see NOTICE.
+#include "af_knobs.h"  // [AF:AF_A8_SUM16] [/AF]
 #include "af_rdma_order.h"
 #include "af_seq_part.h"
 #include "nc_rdma.h"
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -2550,7 +2552,7 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_kernel(
 
 // Round 26 Prefill Bet 2 (FITQ2 TP=4): uint4 fused RS-reduce + WideResidual + Dual-RMSNorm + A8 rot-quant!
 // Cuts SMEM in half (24.6 -> 12.4 KiB: drops s_mix2 completely) and fuses RS + wide + norm in uint4 registers.
-template <bool DO_READ2>
+template <bool DO_READ2, bool SUM16>  // [AF:AF_A8_SUM16] [/AF]
 __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -2631,10 +2633,25 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_vec4_ker
             if (v < d_vec) {
                 float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                 const size_t byte_off = rs_row_b + static_cast<size_t>(v) * 16;
+                // [AF:AF_A8_SUM16] Only on TP=2 with three streams. Keep the peer's cache-volatile load
+                // and the original rank order of the adds. A second read needs the register space itself.
+                constexpr bool LOAD5 = SUM16 && !DO_READ2;
+                uint4 early_own, early_peer, early_wide[3];
+                if constexpr (LOAD5) {
+                    early_peer = rdma_ld_cv16(s_rs_ptr[1 - ch.rank] + byte_off);
+                    early_own  = own_in_v[v];
+                    #pragma unroll
+                    for (int s = 0; s < 3; ++s) early_wide[s] = ws_base[s * d_vec + v];
+                }
+                // [/AF]
                 #pragma unroll
                 for (int k = 0; k < RDMA_MAX_RANKS; ++k) {
                     if (k < ch.world) {
-                        uint4 rv = (k == ch.rank) ? own_in_v[v] : rdma_ld_cv16(s_rs_ptr[k] + byte_off);
+                        // [AF:AF_A8_SUM16]
+                        uint4 rv;
+                        if constexpr (LOAD5) rv = (k == ch.rank) ? early_own : early_peer;
+                        else rv = (k == ch.rank) ? own_in_v[v] : rdma_ld_cv16(s_rs_ptr[k] + byte_off);
+                        // [/AF]
                         float rf[8];
                         rdma_unpack_u4_bf16(rv, rf);
                         #pragma unroll
@@ -2652,7 +2669,10 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_vec4_ker
                     if (s < num_streams) {
                         uint4* sp = ws_base + static_cast<int64_t>(s) * d_vec + v;
                         float xv[8];
-                        rdma_unpack_u4_bf16(*sp, xv);
+                        // [AF:AF_A8_SUM16]
+                        if constexpr (LOAD5) rdma_unpack_u4_bf16(early_wide[s], xv);
+                        else rdma_unpack_u4_bf16(*sp, xv);
+                        // [/AF]
                         const float sw = s_write[s], sr = s_ret[s];
                         #pragma unroll
                         for (int j = 0; j < 8; ++j) xv[j] = fmaf(upd[j], sw, xv[j] * sr);
@@ -2774,16 +2794,33 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_vec4_ker
             }
         }
         __syncthreads();
+        // [AF:AF_A8_SUM16] Lane w is the only consumer of scales w, w+16, ... .
+        // After its last FMA it can reuse slot w. Publish the partials to lane 0 in this warp.
+        if constexpr (SUM16) {
+            if (warp == 0) {
+                if (lane < 16) {
+                    float ws = 0.0f;
+                    for (int b = lane; b < n_blks; b += 16)
+                        ws = fmaf(s_blk_sc[b], static_cast<float>(s_blk_bsum[b]), ws);
+                    s_blk_sc[lane] = ws;
+                }
+                __syncwarp();
+            }
+        }
         if (tid == 0) {
             float tot = 0.0f;
             #pragma unroll
             for (int w = 0; w < 16; ++w) {
                 float ws = 0.0f;
-                for (int b = w; b < n_blks; b += 16) {
-                    ws = fmaf(s_blk_sc[b], static_cast<float>(s_blk_bsum[b]), ws);
+                if constexpr (SUM16) ws = s_blk_sc[w];
+                else {
+                    for (int b = w; b < n_blks; b += 16) {
+                        ws = fmaf(s_blk_sc[b], static_cast<float>(s_blk_bsum[b]), ws);
+                    }
                 }
                 tot += ws;
             }
+            // [/AF]
             out1_asum[global_t] = tot;
             uint4* ag_tail = reinterpret_cast<uint4*>(ag_row + static_cast<size_t>(D) + static_cast<size_t>(n_blks) * sizeof(float));
             *ag_tail = make_uint4(__float_as_uint(tot), 0u, 0u, 0u);
@@ -5673,24 +5710,28 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     const size_t a8_row_b   = static_cast<size_t>(D) + static_cast<size_t>(D >> 7) * sizeof(float) + 16ULL;
 
     const bool vec4_wide = use_rdma_wide_vec4(D);
+    const bool sum16 = vec4_wide && ch.world == 2 && num_streams == 3 && af(AF_A8_SUM16); // [AF:AF_A8_SUM16] [/AF]
     auto launch_reduce_wide_a8 = [&](int row_base, int owned_base, int q_rows,
                                      uint32_t rs_off, uint32_t ag_off, int post_ag_now) {
         if (vec4_wide) {
+            // [AF:AF_A8_SUM16] One dispatch for paired macros, an odd macro and the final partial macro.
+            auto launch = [&](auto read_tag, auto sum_tag) {
+                constexpr bool two = decltype(read_tag)::value, fast = decltype(sum_tag)::value;
+                rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel<two, fast><<<q_rows, 256, 0, stream>>>(
+                    ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
+                    read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum, out1_bf16_owned,
+                    two ? read2_logit : nullptr, two ? norm2_weight : nullptr, two ? out2_owned : nullptr,
+                    row_base, owned_base, q_rows, T, D, num_streams, eps,
+                    rs_off, ag_off, post_ag_now);
+            };
             if (do_read2) {
-                rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel<true><<<q_rows, 256, 0, stream>>>(
-                    ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                    read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum, out1_bf16_owned,
-                    read2_logit, norm2_weight, out2_owned,
-                    row_base, owned_base, q_rows, T, D, num_streams, eps,
-                    rs_off, ag_off, post_ag_now);
+                if (sum16) launch(std::true_type{}, std::true_type{});
+                else       launch(std::true_type{}, std::false_type{});
             } else {
-                rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel<false><<<q_rows, 256, 0, stream>>>(
-                    ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                    read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum, out1_bf16_owned,
-                    nullptr, nullptr, nullptr,
-                    row_base, owned_base, q_rows, T, D, num_streams, eps,
-                    rs_off, ag_off, post_ag_now);
+                if (sum16) launch(std::false_type{}, std::true_type{});
+                else       launch(std::false_type{}, std::false_type{});
             }
+            // [/AF]
             return;
         }
         if (do_read2) {

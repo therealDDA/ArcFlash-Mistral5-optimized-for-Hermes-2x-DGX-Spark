@@ -2,6 +2,8 @@
 //
 //   tools/gpuemu/run.sh -t tests/af/seq_collectives.cu -- [--world 2,4] [--seed N] [--fuzz N] [--wide] [--only T,T,...]
 //   --only: the owned-row collectives for these chunk lengths, nothing else
+//   --a8-ab [--wide] [--only 1,257,513]: vec4 A8 with AF_A8_SUM16 off and on, all three output modes.
+//   Compares all bytes on both ranks, including sums and compact tail rows. --wide selects D=5632 instead of 512.
 //
 // Reference: every rank reduces all rows (launch_rdma_allreduce_bf16_rs_ag), then runs the single-GPU wide write, RMSNorm
 // and A8 quantiser on all rows, which is what the two-rank trunk does today. Checked for every chunk length:
@@ -10,7 +12,9 @@
 //   A8 row sums (float sum over 44 blocks, the two launchers add in a different order)       1e-5 relative
 //   every output that both ranks hold for all rows                                           identical on the ranks
 //   rows of other ranks in the wide stream, rows >= T and guard zones around every buffer    untouched
+#include "af_knobs.h"
 #include "seq_test_util.h"
+#include <pthread.h>
 
 using namespace nc;
 using namespace seqtest;
@@ -18,11 +22,38 @@ using namespace seqtest;
 static int  g_fuzz = 24;
 static int  g_seed = 1;
 static bool g_wide = false;
+static bool g_a8_ab = false;
+static pthread_barrier_t g_a8_barrier;
 static std::vector<int> g_only;
 static Err  g_vec4;
 static size_t g_rows = 0, g_a8rows = 0;
 
 struct Geo { int T, D; };
+
+// The emulator runs the ranks as threads in one process. Change the BOOT value only between
+// complete, synchronized launches. One rank writes it and both observe it before enqueueing.
+static void a8_mode(int rank, int on) {
+    pthread_barrier_wait(&g_a8_barrier);
+    if (rank == 0 && !af_set(AfKnob::AF_A8_SUM16, on)) std::exit(2);
+    pthread_barrier_wait(&g_a8_barrier);
+    if (af(AF_A8_SUM16) != on) std::exit(2);
+}
+
+struct A8Output {
+    Buf<bf16> wide, own1, own2;
+    Buf<uint32_t> codes;
+    Buf<float> scales, sums;
+    A8Output(const std::vector<bf16>& input, int T, int D, int owned, int poison)
+        : wide(input), own1(size_t(owned)*D, poison), own2(size_t(owned)*D, poison),
+          codes(size_t(T)*(D/4), poison), scales(size_t(T)*(D/128), poison), sums(T, poison) {}
+    size_t guards() const { return wide.guard() + own1.guard() + own2.guard() + codes.guard() + scales.guard() + sums.guard(); }
+};
+
+template <typename T>
+static size_t different(const Buf<T>& a, const Buf<T>& b) {
+    const auto x = a.get(), y = b.get();
+    return x.size() != y.size() || std::memcmp(x.data(), y.data(), x.size() * sizeof(T)) != 0;
+}
 
 static void one_case(int rank, int world, RdmaMesh& mesh, cudaStream_t s, int T, int D, int variant) {
     const RdmaDevChannel& ch = mesh.dev();
@@ -32,7 +63,7 @@ static void one_case(int rank, int world, RdmaMesh& mesh, cudaStream_t s, int T,
     const std::string tag = "W=" + std::to_string(world) + " T=" + std::to_string(T) + " D=" + std::to_string(D) + (variant ? " vec4" : "");
     // The reference is always the scalar kernel. The vec4 kernels and the full-row A8 kernel add the squares of the RMSNorm in
     // another order, which can move a normalised value by one BF16 step. Those are counted and bounded, everything else is exact.
-    set_rdma_wide_vec4_opt(false);
+    if (!g_a8_ab) set_rdma_wide_vec4_opt(false);
 
     const uint32_t base = 7919u * T + 31u * D + g_seed;
     auto h_wide = rnd16(size_t(T) * S * D, base + 1);
@@ -41,6 +72,32 @@ static void one_case(int rank, int world, RdmaMesh& mesh, cudaStream_t s, int T,
     Buf<bf16> r1({__float2bfloat16(0.3f), __float2bfloat16(0.6f), __float2bfloat16(-0.9f)}), r2({__float2bfloat16(0.15f), __float2bfloat16(-0.2f), __float2bfloat16(0.45f)});
     Buf<bf16> n1(rnd16(D, base + 2, 0.2f, 0.7f)), n2(rnd16(D, base + 3, 0.2f, 0.7f));
     Buf<uint32_t> sign(rnd32(D >> 5, base + 4));
+
+    if (g_a8_ab) {
+        for (int mode = 0; mode < 3; ++mode) {
+            const bool own = mode != 0, two = mode == 2;
+            const auto label = tag + " A8 read2=" + std::to_string(two) + " owned1=" + std::to_string(own);
+            A8Output ref(h_wide, T, D, sp.n_owned, 0x35), opt(h_wide, T, D, sp.n_owned, 0x59);
+            for (int on : {0, 1}) {
+                auto& y = on ? opt : ref;
+                a8_mode(rank, on);
+                launch_rdma_allreduce_bf16_rs_ag_wide_a8(ch, y.wide, part, wl, rl, mf, r1, n1, sign,
+                    y.codes, y.scales, y.sums, own ? y.own1.p : nullptr, two ? r2.p : nullptr,
+                    two ? n2.p : nullptr, two ? y.own2.p : nullptr, T, D, S, eps, s);
+                CK(cudaStreamSynchronize(s));
+                const auto arm = label + (on ? " on" : " off");
+                same_on_ranks(arm + " codes", hash_of(y.codes.get()));
+                same_on_ranks(arm + " scales", hash_of(y.scales.get()));
+                same_on_ranks(arm + " sums", hash_of(y.sums.get()));
+            }
+            check(rank, label + " wide and owned BF16 bytes",
+                  different(ref.wide, opt.wide) + (own && different(ref.own1, opt.own1)) + (two && different(ref.own2, opt.own2)));
+            check(rank, label + " codes, scales and sum bytes",
+                  different(ref.codes, opt.codes) + different(ref.scales, opt.scales) + different(ref.sums, opt.sums));
+            check(rank, label + " guard zones", ref.guards() + opt.guards());
+        }
+        return;
+    }
 
     // Reference on all rows.
     Buf<bf16> upd(size_t(T) * D), w_ref(h_wide), o1_ref(size_t(T) * D), o2_ref(size_t(T) * D);
@@ -214,6 +271,10 @@ static void kv_case(int rank, int world, RdmaMesh& mesh, cudaStream_t s, int T, 
 }
 
 static void rank_main(int rank, int world, RdmaMesh& mesh, cudaStream_t s) {
+    if (g_a8_ab) {
+        for (int t : g_only) one_case(rank, world, mesh, s, t, g_wide ? 5632 : 512, 1);
+        return;
+    }
     if (!g_only.empty()) { for (int T : g_only) one_case(rank, world, mesh, s, T, 512, T & 1); set_rdma_wide_vec4_opt(false); return; }
     const int M = 128 * world;
     std::vector<Geo> cs;
@@ -240,8 +301,20 @@ int main(int argc, char** argv) {
         else if (a == "--seed" && i + 1 < argc) g_seed = std::atoi(argv[++i]);
         else if (a == "--fuzz" && i + 1 < argc) g_fuzz = std::atoi(argv[++i]);
         else if (a == "--wide") g_wide = true;
+        else if (a == "--a8-ab") g_a8_ab = true;
         else if (a == "--only" && i + 1 < argc) { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) g_only.push_back(std::atoi(t)); }
         else { std::printf("unknown option %s\n", a.c_str()); return 2; }
+    }
+    if (g_a8_ab) {
+        if (worlds != std::vector<int>{2}) return 2;
+        if (g_only.empty()) g_only = {1, 257, 512, 513};
+        if (std::any_of(g_only.begin(), g_only.end(), [](int t) { return t < 1; })) return 2;
+        if (pthread_barrier_init(&g_a8_barrier, nullptr, 2)) return 2;
+        set_rdma_wide_vec4_opt(true);
+        std::printf("2 ranks, vec4 A8 off vs on, D=%d, seed=%d\n", g_wide ? 5632 : 512, g_seed);
+        run_ranks(2, rank_main);
+        pthread_barrier_destroy(&g_a8_barrier);
+        return finish();
     }
     for (int w : worlds) { std::printf("%d ranks\n", w); std::fflush(stdout); run_ranks(w, rank_main); }
     std::printf("  vec4 kernels: %zu of %zu normalised BF16 values are one step away from the scalar kernel\n", g_vec4.diff, g_vec4.n);
