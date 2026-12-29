@@ -128,7 +128,7 @@ def quality(res, arm: str) -> list:
     why = res.state["failed"].get(arm) or res.check_failure(arm)
     if why and not any(k == "bad" for k, _ in out):
         out.insert(0, ("bad", why))
-    out += [("open", f"NOT TESTED: {TESTS.get(s, s)}") for s in d.get("untested", []) if res.blocks_of([arm])]
+    out += [("open", f"NOT TESTED: {TESTS.get(s.partition(' ')[0], s)}" + (f" with {clients(n)}" if (n := s.partition(' ')[2]) else "")) for s in d.get("untested", []) if res.blocks_of([arm])]
     return sorted(out, key=lambda x: ("bad", "open", "ok").index(x[0]))
 
 
@@ -141,6 +141,12 @@ def memory(res, arm: str) -> tuple[str, float | None]:
     if any(abs(b - a) >= report.MEMORY_STEP for a, b in m):
         text += " (" + ", ".join(f"{b - a:+.1f}" for a, b in m) + ")"
     return text, min(b for _, b in m)
+
+
+def copies(res, arm: str) -> str:
+    """The optional copies in memory, only where every visit has a start of its own"""
+    have = None if res.run["arms"][arm]["runtime"] else res.copies(arm)
+    return f"optional copies (BF16+INT8+u8): {have[0]}" if have and have[0] == have[1] else f"optional copies (BF16+INT8+u8): {have[1]}. Knob off: {have[0]}" if have else ""
 
 
 def answers(d: dict) -> str:
@@ -179,7 +185,8 @@ def advice(word: str, why: str, d: dict, proof, low: float | None, moved: list) 
             return "YOUR DECISION", f"{better}, and it passed its quality checks, but it can change answers"
         return "TURN ON", f"{better}, " + ("proven to give the same numbers" if proof and proof[0] == "PROVEN" else "same tokens. Not proven bit by bit" + (f": {proof[1]}" if proof else ", ab.py run strict does that"))
     if word == "OPEN":
-        return "MEASURE AGAIN", ("the machine was disturbed during the run" if why.startswith("disturbed") else f"{better}, but a quality check is missing" if d.get("untested") and moved else
+        return "MEASURE AGAIN", ("the control did not have all optional copies in memory" if "the control does not have all optional copies" in why else
+                                 "the machine was disturbed during the run" if why.startswith("disturbed") else f"{better}, but a quality check is missing" if d.get("untested") and moved else
                                  "the machine varied too much, --blocks 2 tells more" if "cannot tell" in why or "perhaps worse" in why else why)
     return {"MIXED": ("YOUR DECISION", f"{better} in some cases, {worse} in others"), "NO GAIN": ("LEAVE OFF", "no gain"), "HURTS": ("LEAVE OFF", worse),
             "PASSED": ("MEASURE AGAIN", "its checks passed, its speed was not measured"), "SAME": ("KEEP ON", "as fast as before, as it should be"), "MOVED": ("MEASURE AGAIN", why),
@@ -276,7 +283,7 @@ def rows(f: Folders, matrices: list) -> list:
             good.insert(0, bits(proof))
         others = [f"{words(x[2]['env'])} {WORDS.get(w := x[0].decision(x[1])[0], w)}" + (f" ({max(x[4], key=abs):+.1f}%)" if x[4] else "") for x in got[1:]]
         row = {"knob": ("without " + ", ".join(names) if ablation else words(d["env"])), "on": words(d["base_env"]), "others": others, "what": what(d), "answers": answers(d),
-               "speed": lines or ["not measured, a check failed first" if word == "FAILED" else "not measured yet"], "quality": good or [("open", "not tested")], "memory": mem, "advice": tips[0], "why": tips[1], "gain": max(moved, default=0.0),
+               "speed": lines or ["not measured, a check failed first" if word == "FAILED" else "not measured yet"], "quality": good or [("open", "not tested")], "memory": mem, "copies": copies(r, a), "advice": tips[0], "why": tips[1], "gain": max(moved, default=0.0),
                "whole": bool({"AF_PROFILE", "AF_ENGINE"} & set(d["env"])), "names": set(names), "ablation": ablation}
         if not ablation:
             singles.setdefault(names, row)
@@ -336,7 +343,7 @@ FAKE = "FAKE ENGINE. These numbers are made up and only show what the page looks
 def cells(r: dict) -> list:
     """The seven cells as lists of lines"""
     knob = [r["knob"]] + ([f"on top of {r['on']}"] if r["on"] else []) + [f"also tried: {x}" for x in r["others"]]
-    return [knob, [r["what"]], [r["answers"]], r["speed"], [t for _, t in r["quality"]], [r["memory"]] if r["memory"] else [], [r["advice"]] + ([r["why"]] if r["why"] else [])]
+    return [knob, [r["what"]], [r["answers"]], r["speed"], [t for _, t in r["quality"]], [x for x in (r["memory"], r.get("copies")) if x], [r["advice"]] + ([r["why"]] if r["why"] else [])]
 
 
 def head(f: Folders, rs: list) -> list:

@@ -322,11 +322,11 @@ run. The codes are in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#exit-codes-of-the-
 ### 13. Decide
 
 The owner decides what serves tonight, and decides on **every knob on its own**. Steps 8 and 9 look at the whole set, so they do not replace that. One knob at
-a time against `sprint` takes about 20 hours in all, which is two or three nights:
+a time against `sprint` takes about 21 hours in all, which is two or three nights:
 
 | Matrix | `kv` | `moe` | `trunk` | `seq` | `decode` | `sessions` | `mem` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Hours | 3.2 | 2.3 | 2.0 | 2.4 | 6.0 | 2.1 | 2.4 |
+| Hours | 3.2 | 2.3 | 2.0 | 2.4 | 6.5 | 2.1 | 2.4 |
 
 ```bash
 $AB run moe                                                       # and so on, ended after N minutes with --budget N, continued with --resume FOLDER
@@ -441,7 +441,8 @@ In the tables:
 - `agree`: how many tokens of greedy replies are also the first choice of the prefill path, for the arm and in brackets for the control. It finds a decode path
   that drifts away from the model. The limit is one point or three standard deviations, whichever is larger.
 - `sampled`: replies written at temperature 0.6, as the speed cases do, and read again by the prefill path. Greedy requests of several clients do not use the
-  fused graphs of the engine unless `AF_MULTI_MIXED` has bit 4, so `agree` does not judge those. Counted are tokens that sampling with this `min_p` can never give
+  fused graphs of the engine unless `AF_MULTI_MIXED` has bit 4, so `agree` does not judge those. Knobs that act only there (`AF_MULTI_EVEN2`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`,
+  `AF_MULTI_B8_*`, `AF_MULTI_MIXED` without bit 4) need `sampled` with a number of clients that uses them, or the arm stays `OPEN`. Counted are tokens that sampling with this `min_p` can never give
   (more than one nat below the cut) and the likelihood of the replies. The replies are other ones in every run, so the second number is coarse.
   With `af_score_gap=1` in health, `score` gives the difference in nats from the first choice on the same row for every token. Older engines
   need a separate read per first choice, limited to the 80 least likely candidates. Both checks allow one nat for differences between decode and prefill.
@@ -451,7 +452,12 @@ In the tables:
 - `visit N was lost`: the engine ended. The line has the exit codes of both ranks. The one with 75 only followed the other one.
 - `lowest free memory` per rank. Below 3 GiB a preset is not fit to serve.
 - `NOTE, disturbed in every attempt`: heat, another process, another client, or a different number of optional shadows. The arm is `OPEN` then.
-  When the switch itself takes the memory of a shadow, `"allow_memory_change": true` in the matrix accepts that.
+  When the switch itself takes the memory of a shadow, `"allow_memory_change": true` in the matrix accepts that the arm has other ones than the control. Both
+  visits of the arm still need the same ones, and the control needs all that its settings leave on, on both ranks. If a start does not have them, the engine is started
+  again before anything is measured, twice at most, and then it is measured all the same and the arm is `OPEN`. A matrix whose control has no room for them says
+  so in `"any_copies"`.
+- `optional copies in memory`: BF16 matrices, INT8 matrices with their GiB, and the u8 table of the LM head, for the control and the arm. With room for all of
+  them a rank has 2+47+1 (1.17 GiB).
 - `settings of all KEEP arms` is a candidate, not a result, until it ran as one arm.
 
 Only a result with its folder goes into [RESULTS.md](RESULTS.md), and only its measured numbers are ever quoted.

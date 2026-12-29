@@ -1,6 +1,6 @@
 {
  "name": "wave2",
- "about": "Wave 2 GB10-proven kernels: AF_DSA_LDSM (SAME_BITS), AF_PCA_B8_ONEPASS (SAME_BITS), and AF_GDP_SCAN_BF16 (PREFILL_NUM) with full likelihood, needle, agreement and sampled quality checks.",
+ "about": "the second round of kernels against preset max without them. same: five knobs that must not change a bit, bf16: AF_GDP_SCAN_BF16 (PREFILL_NUM) in place of AF_GDP_SCAN_V32. Speed, needle, likelihood and agreement are measured here. The bits of the knobs in same are compared by matrix strict: without AF_STRICT_SUMS two starts with equal settings can write other tokens, so exact and score/65536 would blame that arm for nothing",
  "profile": "max",
  "env": {
   "AF_GDP_PIPE2": 0,
@@ -14,7 +14,8 @@
  },
  "suites": ["prefill 32768x2 131072x2", "decode c1x2 c4x2 c8x2", "exact 100 2049", "needle 131072", "score 65536 16384@3", "agree 8@4096"],
  "arms": {
-  "same": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_V32": 1, "AF_DSA_LDSM": 1, "AF_NODE_PRIO_TP2": 2, "AF_PCA_B8_ONEPASS": 1}, "touches": ["prefill/*", "decode/c8"]},
+  "same": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_V32": 1, "AF_DSA_LDSM": 1, "AF_NODE_PRIO_TP2": 2, "AF_PCA_B8_ONEPASS": 1}, "touches": ["prefill/*", "decode/c8"], "proven_by": "strict",
+           "suites": ["prefill 32768x2 131072x2", "decode c1x2 c4x2 c8x2", "needle 131072", "score 16384@3", "agree 8@4096"]},
   "bf16": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_BF16": 1, "AF_DSA_LDSM": 1, "AF_NODE_PRIO_TP2": 2, "AF_PCA_B8_ONEPASS": 1}, "touches": ["prefill/*", "decode/c8"]},
   "bf16-only": {"env": {"AF_GDP_SCAN_BF16": 1}, "touches": ["prefill/*"]}
  }

@@ -1,0 +1,11 @@
+{
+ "name": "h2h8",
+ "about": "8 clients, preset max against upstream's settings with 8 slots on both sides. This is NOT the author's default, which is 4 slots: 8 take more memory from the control. The author's default is in matrix h2h. Both sides run on the ArcFlash build, the control with every engine knob of ours off except the correction of upstream's issue 49. Covered: only the speed of writing for 8 clients. No quality check runs here: needle and crosstalk are in h2h, score, agree, sampled and paused need a separate run with the same engine and settings: matrix checks, arm max",
+ "profile": "upstream",
+ "env": {"AF_SLOTS": 8},
+ "allow_memory_change": true,
+ "suites": ["decode c8x2 c8+system"],
+ "arms": {
+  "arcflash": {"env": {"AF_PROFILE": "max"}, "touches": ["*", "memory"], "about": "preset max with its own pool. It has knobs that can change tokens, so its replies do not have to be those of the control."}
+ }
+}

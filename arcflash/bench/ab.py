@@ -218,6 +218,8 @@ class Runner:
         self.m, self.arms, self.out, self.pair, self.opts, self.say = m, arms, out, pair, opts, say
         self.state_file = os.path.join(out, "state.json")
         self.st = read_json(self.state_file) if os.path.exists(self.state_file) else {"blocks": [], "failed": {}, "crashes": {}, "checked": {}, "next": 1}
+        self.st.setdefault("copies", {})        # {group/arm: the optional copies of its first visit}, see odd_copies
+        self.st.setdefault("short", [])         # group/arm whose repeats did not get the copies right
         self.sampler = None
         self.live = None            # the running engine: {"boot", "arm", "fresh", "checked", "health", "knobs"}
         self.last_control = None    # (record, group) of the latest usable control visit
@@ -314,12 +316,14 @@ class Runner:
     # ---- one visit ----
     def visit(self, group, arm, kind: str, cases: list, compare=None) -> dict:
         """Runs the cases once and stores the record. Repeats it when the machine was disturbed. Raises Down when the engine is lost.
-        kind: speed, check, solo, or settle, which is a speed visit that is not counted. strict is a check in which heat does not matter."""
+        kind: speed, check, solo, or settle, which is a speed visit that is not counted. strict is a check in which heat does not matter.
+        A record of the kind start is a speed visit that was given up before anything was measured, see odd_copies."""
         name, env = (BASE, {}) if arm is None else (arm.name, arm.env)
-        once = kind in ("solo", "settle")
+        once, who = kind in ("solo", "settle"), f"{self.key(group)}/{name}"
         for attempt in range(1 if once else RETRIES + 1):
             rec = {"schema": 1, "id": self.st["next"], "matrix": self.m.name, "arm": name, "group": self.key(group), "kind": kind, "started": now_iso(), "problems": [],
                    "disturbed": [], "runs": []}
+            odd = []
             self.st["next"] += 1
             self.save()
             path = os.path.join(self.out, f"visit-{rec['id']:03d}.json")
@@ -336,6 +340,13 @@ class Runner:
                            knobs={**{k: v["value"] for k, v in boot["plan"]["knobs"].items() if v["value"] != v["off"]},
                                   **{k: v for k, v in group.base_env.items() if k in self.opts["registry"]}, **({} if arm is None else arm.env)},
                            boot={r: {k: v for k, v in (facts.get(r) or {}).items() if k != "af_knobs"} for r in ("rank0", "rank1")}, smoke_failed=boot.get("smoke_failed"))
+                odd = self.odd_copies(rec, group, who)
+                if odd and attempt < RETRIES and who not in self.st["short"]:       # known before anything is measured
+                    rec.update(kind="start", disturbed=odd, ended=now_iso())
+                    write_json(path, rec)
+                    self.say(f"    {odd[0]}\n    starting it again")
+                    self.live = None
+                    continue
                 if kind != "strict":
                     self.cool()
                 self.clear()
@@ -394,6 +405,7 @@ class Runner:
             if h1 and h1.get("af_digest") != h0.get("af_digest"):
                 rec["disturbed"].append("the knobs changed during the visit")
             self.same_hardware(rec, compare)
+            rec["disturbed"] += odd
             seen = int(h1.get("prompt_tokens_total") or 0) - int(h0.get("prompt_tokens_total") or 0)
             if h1 and not rec["problems"]:
                 sent = warm + sum(r["prompt_tokens"] for r in rec["runs"])
@@ -403,15 +415,35 @@ class Runner:
             write_json(path, rec)
             for x in rec["problems"] + rec["disturbed"]:
                 self.say(f"    {x}")
-            if not rec["problems"] and not rec["disturbed"]:
-                return rec
+            if kind == "speed":
+                self.st["short"] = [x for x in self.st["short"] if x != who] + [who] * bool(odd)
+            if not rec["problems"] and rec["disturbed"] == odd:         # good, or only the copies are wrong, and more starts did not help
+                break
             if blind and not once:
                 if attempt == RETRIES:
                     raise Give(f"{', '.join(blind)}, so clocks, memory and other programs there are unknown")
                 self.watch()
             if attempt < RETRIES and not once:
                 self.say("    repeating the visit")
+        if kind == "speed" and None not in (have := report.copies(rec)):
+            self.st["copies"].setdefault(who, {"visit": rec["id"], "have": have})
+            self.save()
         return rec
+
+    def odd_copies(self, rec, group, who) -> list:
+        """What is wrong with the optional copies of this start in a matrix whose arms may have other ones than the control. A control that lacks some of
+        them flatters every arm, and an arm that has other ones in its second start was not measured twice. Copies that the settings switch off are not
+        missing. Only another start can change it, so arms that are switched inside one start are left out: they share the copies of their control."""
+        if not self.m.allow_memory_change or rec["kind"] != "speed" or group.runtime:
+            return []
+        have = report.copies(rec)
+        if rec["arm"] == BASE and not self.m.any_copies:
+            full = [report.all_copies(self.live["boot"]["plan"])] * 2
+            return [] if have == full else [f"the control does not have all optional copies: {report.copies_text(have)}. All are {report.copies_text(full)}"]
+        first = self.st["copies"].get(who)
+        if first is None or None in have or have == first["have"]:
+            return []
+        return [f"other optional copies than in visit {first['visit']} with the same settings: {report.copies_text(have)}, there {report.copies_text(first['have'])}"]
 
     def same_hardware(self, rec, compare):
         a, b = rec.get("boot") or {}, (compare or {}).get("boot") or {}
@@ -421,7 +453,7 @@ class Runner:
                 if x and y and x.get(k) != y.get(k):
                     rec["disturbed"].append(f"{r}: {k} is {x.get(k)}, in the control {y.get(k)}")
             if not self.m.allow_memory_change:
-                for k in ("bet1a_n", "optc_n", "pca_u8"):
+                for k in report.COPIES:
                     if x and y and x.get(k) != y.get(k):
                         rec["disturbed"].append(f"{r}: {k} is {x.get(k)}, in the control {y.get(k)}. The engine found a different amount of free memory")
 
@@ -826,7 +858,10 @@ def cmd_check(knobs: str, say=print) -> int:
         missing = sorted({n for a in m.arms for n in m.missing + a.missing})
         say(f"ok    {name}: {len(m.arms)} arms, about {estimate(m, m.arms)['minutes'] / 60:.1f} h (estimate)" + (f", not in this engine: {', '.join(missing)}" if missing else ""))
         for x in m.arms:
-            if not m.covers and m.profile != "upstream" and (left := x.untested()):
+            if x.proven_by and (left := mx.not_proven(x, reg)):
+                say(f"FAIL  {name}: {x.name} has {', '.join(left)}, which matrix {x.proven_by} does not compare bit by bit")
+                bad += 1
+            if not m.covers and m.profile != "upstream" and (left := [s for s in x.untested() if s != "exact" or not x.proven_by]):
                 say(f"FAIL  {name}: {x.name} {'must not' if x.same_bits else 'can'} change tokens and does not run {', '.join(left)}")
                 bad += 1
         if m.strict:
@@ -1035,7 +1070,7 @@ def plan_or_run(a, ap, pair_class) -> int:
                    "args": {k: getattr(a, k) for k in keep}, "names": suites.NAMES, "blocks": m.blocks,
                    "arms": {x.name: {"env": x.env, "base_env": x.base_env, "touches": x.touches, "about": x.about, "same_bits": x.same_bits, "runtime": x.runtime,
                                     "changes": x.changes, "classes": x.classes, "untested": [] if m.covers else x.untested(), "group": group_key(x),
-                                    "missing": x.missing} for x in (m.arms if m.strict else arms)},
+                                    "proven_by": x.proven_by, "missing": x.missing} for x in (m.arms if m.strict else arms)},
                    "strict": m.strict, "leaves_out": m.leaves_out,
                    "control_changes": af_config.can_change(resolved["knobs"], registry)})
     r = Runner(m, arms, out, pair, {"settings": resolved["settings"], "registry": registry, "budget": a.budget, "cool_c": float(c), "cool_s": float(s or 60)})

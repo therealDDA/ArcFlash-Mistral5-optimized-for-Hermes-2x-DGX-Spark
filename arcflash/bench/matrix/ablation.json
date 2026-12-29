@@ -3,6 +3,7 @@
  "about": "the full stack with one part turned off at a time. The result speaks about the part: NEEDED, NO EFFECT or DROP",
  "profile": "max",
  "allow_memory_change": true,
+ "any_copies": "max does not have to have room for all of them, and its parts are what is measured here",
  "covers": "max",
  "companions": ["AF_KV_SPLIT", "AF_MULTI_B8_CLIFF_US"],
  "arms": {
