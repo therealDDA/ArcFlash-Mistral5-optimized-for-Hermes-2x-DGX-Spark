@@ -12,9 +12,8 @@ names its folder or its engine.
 - **Writing for four clients:** no gain in the writing rate is shown either. It came out 4.6% higher, and only a change above 12.8% counts. The gain is the
   wait. The last of four clients gets its first word after 1.6 s instead of 9.0 s. So four clients together get 26.2% more tokens per second from the
   first request to the last token.
-- **Conversation memory:** the pool of 4,194,304 tokens starts and serves. That is 2.56 times upstream's 1,638,400. No test has filled it. The most
-  that was in use at once was 2,408,448 tokens. That is 57% of our pool, and more than upstream's whole pool, see
-  [More than half of the pool in use](#more-than-half-of-the-pool-in-use).
+- **Conversation memory:** the pool of 4,194,304 tokens starts and serves. That is 2.56 times upstream's 1,638,400. No test has filled it.
+  In a single run at least 57% of it was in use, see [More than half of the pool in use](#more-than-half-of-the-pool-in-use).
 - **One very long prompt:** in 600,125 tokens `max` found all four hidden codes. This was tried once.
 - **Price:** less free memory, and replies that can differ from upstream's in rounding. The quality checks of the final package passed. During these checks the
   first Spark had only 3.01 GiB of free memory left at the lowest moment, and 3 GiB is the limit of this project, see [Memory](#memory).
@@ -376,15 +375,21 @@ and without a control. Command: `arcflash/bench/ab.py solo max --suites "long 60
 | One prompt of 600,125 tokens with four hidden codes | the reply had 4 of 4 codes |
 | Then eight clients at the same moment, each with its own prompt of 300,000 tokens | all eight replies came with all of their 64 tokens |
 | Pool in use right after these eight replies, as the engine reports it | 2,408,448 tokens. The engine counts whole pages of 512 tokens |
-| Lowest free memory, rank 0 / rank 1 | 3.59 / 4.64 GiB |
+| Lowest free memory of the whole run, rank 0 / rank 1 | 3.59 / 4.64 GiB, in the first quarter of its time |
+| Lowest free memory in the last quarter, rank 0 / rank 1 | 3.85 / 4.77 GiB |
 
-**What it shows.** The pool held 2,408,448 tokens at once. That is 57% of its 4,194,304 tokens, and 1.47 times upstream's whole pool of 1,638,400. The
-benchmark noted no problem. Free memory did not shrink while more of the pool came into use: in the first quarter of the run its lowest value was 3.59 GiB
-on rank 0 and 4.64 GiB on rank 1, in the last quarter 3.85 and 4.77 GiB.
+**What it shows.** At least 57% of the pool of 4,194,304 tokens was in use at once. That is 1.47 times upstream's whole pool of 1,638,400. The benchmark noted
+no problem. Free memory did not shrink while the pool filled. Its lowest value came early, when the engine can have read only about 20% of what the pool holds
+(estimate from its reading speed).
+
+**Why "at least".** The benchmark asked for the use of the pool only twice: after the first prompt (601,600 tokens) and after the eight replies. While the eight
+prompts were read, the first prompt was probably still stored as well. So for a while up to about 3.0 million tokens may have been in use, 72% of the pool. This
+is an estimate from the engine's rules for dropping old prompts. It was not measured.
 
 **What it does not show.**
 
-- **A full pool.** 43% of it stayed empty. This run says nothing about what happens when the pool runs out of room.
+- **A full pool.** All prompts of this run together have 3,000,125 tokens, fewer than the pool holds. So this run says nothing about what happens when the pool
+  runs out of room.
 - **Right answers from the eight clients.** Their prompts have no hidden code, so there was nothing to check. It is only known that all tokens came.
 - **A gain in speed.** There was no control. The engine read all 3,000,125 prompt tokens in less than 881 s, so at least 3,405 tok/s on average. This is only a
   lower bound: the 881 s also hold the writing of 552 tokens and every wait, and not all copies were loaded. Do not compare it with the 32K and 128K rows,
@@ -403,7 +408,7 @@ speed tests, so the kind of test is named. All runs used chunks of 16,384 tokens
 | `max`, final package | quality checks, all copies, reserve of 4 GiB | 3.01 / 4.07 GiB | **yes, but with no room to spare** |
 | `max`, final package | main comparison, C1 and C4, all copies, reserve of 4 GiB | 4.30 / 4.97 GiB | yes |
 | `max`, final package | single run, C1, C4 and C8, all copies, reserve of 4 GiB | 3.69 / 4.33 GiB | yes |
-| `max`, final package | single run, 2,408,448 tokens of the pool in use, 43 of 47 copies on rank 0, reserve of 4 GiB | 3.59 / 4.64 GiB | yes |
+| `max`, final package | single run, [2,408,448 tokens of the pool in use](#more-than-half-of-the-pool-in-use) at its end, 43 of 47 copies on rank 0, reserve of 4 GiB | 3.59 / 4.64 GiB in the first quarter of the run, 3.85 / 4.77 GiB in the last | yes |
 | `max`, older build | older run of the comparison, C1 and C4, reserve of 5 GiB | 4.08 / 5.00 GiB | yes |
 | `max`, older build | the same run, checks with pictures, 6 of 47 copies on rank 1 | 3.41 / 5.61 GiB | yes |
 | `max`, older build | comparison for C8, all copies, reserve of 4 GiB | 4.23 / 4.92 GiB | yes |
@@ -428,8 +433,8 @@ checks send pictures, up to 24 requests at once and prompts of 131,072 tokens th
 the free memory of rank 0 when you serve with `max`. In the other three runs of the final package more stayed free, on both machines. The two earlier runs with
 the picture layers in memory broke the rule.
 
-**A well filled pool** did not need more memory than the quality checks: 3.59 / 4.64 GiB stayed free with 2,408,448 tokens in use, in a single run that lacked a
-part of the copies, [see above](#more-than-half-of-the-pool-in-use). Quality checks beside a well filled pool have not been tried, and neither has a full pool.
+**A well filled pool** did not make the free memory shrink, in a single run that lacked a part of the copies,
+[see above](#more-than-half-of-the-pool-in-use). Quality checks beside a well filled pool have not been tried, and neither has a full pool.
 
 **`turbo`** is short on both ranks, and that is not solved. On rank 1 it holds the picture layers, about 3 GiB. Reading them from disk raised the lowest free
 memory of rank 1 from 2.40 to 4.64 GiB in run K, on top of `max`. Rank 0 holds no picture layers, so that does not help there. What helped rank 0 are the
@@ -493,8 +498,8 @@ A kernel bench runs one GPU program alone, on one machine, with made-up weights.
 - Speed was measured with prompts of about 1,000 tokens for writing, and of 32,768 and 131,072 tokens for reading. The longest prompt had
   600,125 tokens. Its speed was not measured on its own. A prompt of 1,000,000 tokens has not been measured.
 - There was no hour of mixed load, no test of session files (`AF_SESSION_DISK`) and no test that kills one rank under load in these logs.
-- No test has filled the pool of 4,194,304 tokens. The most in use at once was 2,408,448 tokens, 57% of it, in a single run without a control. The replies of its
-  eight clients could not be checked. The next largest test, `paused/131072`, read 528,110 tokens.
+- No test has filled the pool of 4,194,304 tokens, see [the run that used the most of it](#more-than-half-of-the-pool-in-use). The next largest test,
+  `paused/131072`, read 528,110 tokens.
 - In the quality checks `max` came down to 3.01 GiB of free memory on rank 0. Such a load beside a well filled pool may take more, and that has not been measured.
 - The bit by bit proof ran on the preset `sprint`: small pool, no split pool. Long prompts in `max` take the path of `AF_TP2_SEQ_TRUNK=1`, and there only
   `AF_OPTC_TILE=8` is proven, with prompts of up to 16,385 tokens.
@@ -510,7 +515,7 @@ control for eight clients.
 
 | Test | Upstream, published in its README | Goal | Measured | |
 |---|---:|---:|---:|---|
-| Shared KV pool | 1,638,400 tokens | 4,194,304 tokens | 4,194,304 tokens | starts and serves, at most 57% of it was in use in a test |
+| Shared KV pool | 1,638,400 tokens | 4,194,304 tokens | 4,194,304 tokens | starts and serves, [at least 57% of it was in use in a test](#more-than-half-of-the-pool-in-use), never full |
 | Cold prefill, 131,105 tokens | 2,877.0 tok/s | 3,500 tok/s | 3,665.0 tok/s, with 131,072 tokens | reached |
 | Decode, one client, prose | 50.2 tok/s | 58 tok/s | 48.3 tok/s | **not reached** |
 | Decode, four clients, prose, total | 111.7 tok/s | 140 tok/s | 108.2 tok/s | **not reached** |

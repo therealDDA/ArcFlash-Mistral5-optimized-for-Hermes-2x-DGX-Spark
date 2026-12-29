@@ -38,10 +38,8 @@ a few optional copies of weights in one visit. [RESULTS.md](../arcflash/guide/RE
 **Memory is tight.** In the quality checks `max` had only 3.01 GiB of free memory left on the first Spark at the lowest moment. We want to keep 3 GiB free.
 In the other three runs of the final build more stayed free.
 
-**The large pool works, but it was never full.** In the largest test eight clients sent a prompt of 300,000 tokens each. Then 2,408,448 tokens were in use at
-once. That is 57% of the pool, and more than upstream's whole pool of 1,638,400 tokens. All replies came, but these prompts have no known answer, so nobody can
-say whether the replies were right. Just before, `max` had read one prompt of 600,125 tokens and found all four codes hidden in it. This test ran once and had
-nothing to compare with, so it shows no gain in speed. [RESULTS.md](../arcflash/guide/RESULTS.md#more-than-half-of-the-pool-in-use) has the details.
+**The large pool works, but it was never full.** In the largest test, a single run, at least 57% of it was in use, more than upstream's whole pool.
+[RESULTS.md](../arcflash/guide/RESULTS.md#more-than-half-of-the-pool-in-use) says what this run shows and what it does not.
 
 The default preset `turbo` has the large pool without the speed switches. In a run with an earlier build and an earlier `turbo` it read and wrote about as
 fast as upstream's settings. Its lowest free memory was below the 3 GiB that we want to keep free, on both machines, see

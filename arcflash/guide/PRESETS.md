@@ -43,9 +43,8 @@ plan that a start prints adds the weights and work buffers, and one estimated ro
 - **`max` keeps the rule, but only just, and only with `AF_VISION_RESIDENCY=stream`**, as the preset sets it. The lowest values of the final package were
   3.01 GiB on rank 0 and 4.07 GiB on rank 1, in its quality checks. In speed tests they were 3.69 and 4.33 GiB. With chunks of 32,768 rows an older build
   once fell to 2.79 GiB. An earlier `max` that held the picture layers in memory fell to 2.18 GiB on rank 1. So watch the free memory of rank 0.
-- **A well filled pool did not take more.** With 2,408,448 tokens of the pool in use, 57% of it, `max` kept 3.59 GiB free on rank 0 and 4.64 GiB on rank 1. That
-  was a single run, and its start had loaded only a part of the optional copies. With all of them about 0.25 GiB less would have stayed free (estimate).
-  A full pool has not been tried.
+- **Free memory did not shrink while the pool of `max` filled**, in a single run without all optional copies, see
+  [RESULTS.md](RESULTS.md#more-than-half-of-the-pool-in-use). A full pool has not been tried.
 - **`turbo` does not keep it, on either machine.** As it is, it fell to 2.48 GiB on rank 0 and to 2.74 GiB on rank 1. With other settings for short prompts it
   went down to 2.02 and 2.16 GiB. On rank 1 it holds the picture layers, about 3 GiB, and `AF_VISION_RESIDENCY=stream` freed 2.25 GiB there on top of `max`.
   Rank 0 holds no picture layers, so that does not help it. The memory switches of `max` raised rank 0 from 3.32 to 5.06 GiB. Nobody has tried both
@@ -153,9 +152,9 @@ another run, with engine `12e4613f1ef4`. The benchmark marks that one as `OPEN`,
   been tried and may leave less than 3 GiB free (estimate).
 
 **What is not known.** Many switches of the set were only measured together, so some of them may do nothing. Most of its faster kernels have no proof on the
-path of long prompts that their numbers are the same. Only `AF_OPTC_TILE` has one, with prompts of up to 16,385 tokens. No test has filled the pool.
-The most in use at once was 57% of it, with eight clients of 300,000 tokens each, and their replies could not be checked for right answers. An hour of mixed
-load has not been run. [RESULTS.md](RESULTS.md) has every number with its conditions, and the open points.
+path of long prompts that their numbers are the same. Only `AF_OPTC_TILE` has one, with prompts of up to 16,385 tokens. No test has filled the pool,
+see [the run that used the most of it](RESULTS.md#more-than-half-of-the-pool-in-use). An hour of mixed load has not been run. [RESULTS.md](RESULTS.md) has
+every number with its conditions, and the open points.
 
 A start of `max` warns that `AF_SCRATCH_ARENA` and `AF_TP2_SEQ_TRUNK` have never run together on hardware. That sentence is out of date. They ran together
 in every measurement of `max`, and once with the guards that the warning asks for, without an alarm (engine `1518d8a21958`).
