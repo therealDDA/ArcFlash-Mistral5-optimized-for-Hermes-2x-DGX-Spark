@@ -5,6 +5,7 @@
 #include "af_fq3p5_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
 #include "af_gdp_fuse.cuh" // [AF:AF_GDP_DECODE_FUSE] [/AF]
 #include "af_knobs.h"
+#include "af_mtp_store.h" // [AF:AF_KV_MTP_WRITES] [/AF]
 #include "af_sha256.h"
 #include "af_stream_prio.h" // [AF:AF_RDMA_PRIO] [/AF]
 #include "af_trunk.h" // [AF]
@@ -11018,8 +11019,16 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
             launch_rdma_smqa_kv_idx_allgather_contiguous(
                 tp_.rdma_dev(), scratch_.smqa_qkv, 512, 0,
                 scratch_.idx_k_norm, kv_cache, idx_cache, pt,
-                s_len, q_tail, T - s_off, mtp_start_pos + s_off, main_stream_);
-        } else if (valid_len > 0) {
+                // [AF:AF_KV_MTP_WRITES]
+                s_len, q_tail, T - s_off, mtp_start_pos + s_off, main_stream_,
+                kvs_.on && af(AF_KV_MTP_WRITES));
+        } else if (kvs_.on && af(AF_KV_MTP_WRITES)) {
+            const int pos = mtp_start_pos + s_off;
+            af_mtp_owned_pages(tp_.rank(), pos, valid_len, [&](int i, int n) {
+                launch_dsa_indexer_cache_k_only(scratch_.idx_k_norm + i * 128, idx_cache, n, pos + i, main_stream_, pt);
+                launch_sparse_mqa_write_fp8_kv_strided(scratch_.smqa_qkv + i * 512, 512, 0, kv_cache, n, pos + i, main_stream_, pt);
+            });
+        } else if (valid_len > 0) { // [/AF]
             launch_dsa_indexer_cache_k_only(scratch_.idx_k_norm, idx_cache, valid_len, mtp_start_pos + s_off, main_stream_, pt);
             launch_sparse_mqa_write_fp8_kv_strided(scratch_.smqa_qkv, 512, 0, kv_cache, valid_len, mtp_start_pos + s_off, main_stream_, pt);
         }
@@ -11119,8 +11128,11 @@ void NemoChonkEngine::emit_mtp_cache_only_dev_kernels_flash_tp(int cap, const Sm
     emit_mtp_cache_projections(scratch_.d_tokens, scratch_.mtp_prev_h, cap);
     const int layer = weights_.cfg.n_smqa_layers();
     const int lanes = std::min(cap, afcu::LANES);
-    launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, batch, lanes, cap, layer, main_stream_);
-    launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(scratch_.smqa_qkv, 512, 0, batch, lanes, cap, layer, main_stream_);
+    // [AF:AF_KV_MTP_WRITES] Read the current replay's positions from the device batch.
+    const int kv_rank = kvs_.on && af(AF_KV_MTP_WRITES) ? tp_.rank() : -1;
+    launch_dsa_indexer_cache_k_only_lanes_dev(scratch_.idx_k_norm, batch, lanes, cap, layer, main_stream_, kv_rank);
+    launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(scratch_.smqa_qkv, 512, 0, batch, lanes, cap, layer, main_stream_, kv_rank);
+    // [/AF]
 }
 
 void NemoChonkEngine::forward_mtp_cache_only_lanes(
@@ -11218,8 +11230,14 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
         batch.idx_cache[l]  = st.smqa_idx_cache + mtp_smqa_idx * idx_cache_bytes_for_rows(st.kv_layer_stride_rows);
         batch.page_table[l] = st.smqa_page_table;
     }
-    launch_dsa_indexer_cache_k_only_lanes(scratch_.idx_k_norm, batch, main_stream_);
-    launch_sparse_mqa_write_fp8_kv_strided_lanes(scratch_.smqa_qkv, 512, 0, batch, main_stream_);
+    // [AF:AF_KV_MTP_WRITES] Both eager writers take their lane batch by value.
+    auto write = [&](const SmqaLaneBatch& b) {
+        launch_dsa_indexer_cache_k_only_lanes(scratch_.idx_k_norm, b, main_stream_);
+        launch_sparse_mqa_write_fp8_kv_strided_lanes(scratch_.smqa_qkv, 512, 0, b, main_stream_);
+    };
+    if (kvs_.on && af(AF_KV_MTP_WRITES)) af_mtp_owned_lanes(tp_.rank(), batch, write);
+    else write(batch);
+    // [/AF]
 }
 
 // ============================================================================

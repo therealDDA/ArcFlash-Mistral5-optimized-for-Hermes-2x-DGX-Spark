@@ -105,6 +105,7 @@ AF_KNOB(AF_KV_ATTIC, BOOT, SAME_BITS, 0, 0, 0, 1, "require an authenticated 2044
 // --- KV initialization ---
 AF_KNOB(AF_KV_INIT_SYNC, BOOT, SAME_BITS, 0, 0, 0, 1, "wait once for paged KV tables and any split workspace to finish zeroing before nonblocking streams use them")
 // --- Split KV writes ---
+AF_KNOB(AF_KV_MTP_WRITES, BOOT, SAME_BITS, 0, 0, 0, 1, "with AF_KV_SPLIT=2, keep only local positions during MTP cache fills and leave the row-parallel exchange intact")
 AF_KNOB(AF_KV_OWNER_WRITES, GRAPH, SAME_BITS, 0, 0, 0, 1, "with AF_KV_SPLIT=2 and query parallel decode: skip K/V and index stores for positions owned by the other rank")
 // --- kv ---
 AF_KNOB(AF_KV_SPLIT, BOOT, DECODE_NUM, 0, 0, 0, 2, "2 = each of two ranks stores only its own half of the K/V rows and of the DSA index (twice the pooled tokens), 0 = replicated, 1 is refused")

@@ -299,7 +299,7 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
     const uint32_t* page_table,
     int q_slice_rows, int q_tail,
     int T_eff, int start_pos_eff,
-    cudaStream_t stream);
+    cudaStream_t stream, bool owner_only = false); // [AF:AF_KV_MTP_WRITES] [/AF]
 
 // Round 20 Bet 3: Local WideResidual write + Read1 RMSNorm on compact owner rows (ZERO RDMA after QP SMQA wo_full!)
 void launch_wide_write_read1_owned(

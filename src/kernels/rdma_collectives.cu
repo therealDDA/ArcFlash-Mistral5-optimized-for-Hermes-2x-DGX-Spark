@@ -1,5 +1,6 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "af_knobs.h"  // [AF:AF_A8_SUM16] [/AF]
+#include "af_kv_split.h" // [AF:AF_KV_MTP_WRITES] [/AF]
 #include "af_owner_ffn.h"
 #include "af_rdma_order.h"
 #include "af_seq_part.h"
@@ -3480,6 +3481,7 @@ __device__ __forceinline__ float* rdma_idx_scale_ptr(uint8_t* base, const uint32
         base + static_cast<size_t>(rdma_phys_page(pt, pos >> 8)) * INDEXER_PAGE_BYTES + INDEXER_PAGE_K_BYTES) + (pos & 255);
 }
 
+template<bool OWNER_ONLY = false> // [AF:AF_KV_MTP_WRITES] [/AF]
 __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel(
     RdmaDevChannel ch,
     const __nv_bfloat16* __restrict__ qkv_owned,
@@ -3507,6 +3509,10 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel(
 
         if (gt < T) {
             const int pos = start_pos + gt;
+            // [AF:AF_KV_MTP_WRITES] Row partition and page ownership differ.
+            // Always stage all 672 bytes for the peer and post the same message.
+            const bool store = !OWNER_ONLY || kvs_owner(pos) == ch.rank;
+            // [/AF]
             if (warp < 4) {
                 int part = warp >> 1, group = warp & 1;
                 const __nv_bfloat16* src = qkv_owned + static_cast<int64_t>(oi) * qkv_stride + kv_col_offset + part * 256 + group * 128;
@@ -3528,10 +3534,12 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel(
                 uint8_t* kv_row = rdma_kv_row_ptr(kv_cache, page_table, pos);
                 uint8_t* kd_own = kv_row + part * 256 + group * 128;
                 uint8_t* kd_st  = st_row + part * 256 + group * 128;
-                kd_own[lane] = q0; kd_own[lane + 32] = q1; kd_own[lane + 64] = q2; kd_own[lane + 96] = q3;
+                if (store) { // [AF:AF_KV_MTP_WRITES]
+                    kd_own[lane] = q0; kd_own[lane + 32] = q1; kd_own[lane + 64] = q2; kd_own[lane + 96] = q3;
+                } // [/AF]
                 kd_st[lane]  = q0; kd_st[lane + 32]  = q1; kd_st[lane + 64]  = q2; kd_st[lane + 96]  = q3;
                 if (lane == 0) {
-                    reinterpret_cast<float*>(kv_row + 512)[warp] = sc;
+                    if (store) reinterpret_cast<float*>(kv_row + 512)[warp] = sc; // [AF:AF_KV_MTP_WRITES] [/AF]
                     reinterpret_cast<float*>(st_row + 512)[warp] = sc;
                 }
             } else {
@@ -3553,10 +3561,12 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel(
 
                 uint8_t* id_own = rdma_idx_k_ptr(idx_cache, idx_page_table, pos); // [AF:AF_QP_SMQA] [/AF]
                 uint8_t* id_st  = st_row + 528;
-                id_own[lane] = q0; id_own[lane + 32] = q1; id_own[lane + 64] = q2; id_own[lane + 96] = q3;
+                if (store) { // [AF:AF_KV_MTP_WRITES]
+                    id_own[lane] = q0; id_own[lane + 32] = q1; id_own[lane + 64] = q2; id_own[lane + 96] = q3;
+                } // [/AF]
                 id_st[lane]  = q0; id_st[lane + 32]  = q1; id_st[lane + 64]  = q2; id_st[lane + 96]  = q3;
                 if (lane == 0) {
-                    *rdma_idx_scale_ptr(idx_cache, idx_page_table, pos) = k_sc; // [AF:AF_QP_SMQA] [/AF]
+                    if (store) *rdma_idx_scale_ptr(idx_cache, idx_page_table, pos) = k_sc; // [AF:AF_KV_MTP_WRITES] [/AF]
                     *reinterpret_cast<uint4*>(st_row + 656) = make_uint4(__float_as_uint(k_sc), 0u, 0u, 0u);
                 }
             }
@@ -3572,6 +3582,7 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel(
     rdma_post_grid(ch, s, nbytes, RDMA_OP_ALLREDUCE);
 }
 
+template<bool OWNER_ONLY = false> // [AF:AF_KV_MTP_WRITES] [/AF]
 __global__ void __launch_bounds__(256) rdma_smqa_kv_idx_ag_unpack_kernel(
     RdmaDevChannel ch,
     uint8_t* __restrict__ kv_cache,
@@ -3601,6 +3612,7 @@ __global__ void __launch_bounds__(256) rdma_smqa_kv_idx_ag_unpack_kernel(
             int gt    = rdma_owned_to_global_row(chunk_base + r_loc, k, rdma_seq_world(ch), n_full_macros, q_tail);
             if (gt < T) {
                 int pos = start_pos + gt;
+                if (OWNER_ONLY && kvs_owner(pos) != ch.rank) continue; // [AF:AF_KV_MTP_WRITES] [/AF]
                 uint4 v = rdma_ld_cv16(src_k + static_cast<size_t>(i) * 16);
                 if (u < 33) {
                     reinterpret_cast<uint4*>(rdma_kv_row_ptr(kv_cache, page_table, pos))[u] = v;
@@ -6491,7 +6503,7 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
     const uint32_t* page_table,
     int q_slice_rows, int q_tail,
     int T_eff, int start_pos_eff,
-    cudaStream_t stream)
+    cudaStream_t stream, bool owner_only) // [AF:AF_KV_MTP_WRITES] [/AF]
 {
     if (q_slice_rows <= 0 || T_eff <= 0) return;
     RdmaUse use(ch, "smqa_kv_idx_allgather_contiguous", stream); // [AF:RDMA_ORDER] [/AF]
@@ -6509,16 +6521,26 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
 
     auto do_pack = [&](int c) {
         int grid = std::min(ck.rows(c), 128);
-        rdma_smqa_kv_idx_ag_pack_kernel<<<grid, 160, 0, stream>>>(
-            ch, qkv_owned, qkv_stride, kv_col_offset, idx_k_norm_owned,
-            kv_cache, idx_cache, page_table, page_table, // [AF:AF_QP_SMQA] [/AF]
-            ck.base(c), ck.rows(c), T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c));
+        auto launch = [&](auto own) { // [AF:AF_KV_MTP_WRITES]
+            rdma_smqa_kv_idx_ag_pack_kernel<decltype(own)::value><<<grid, 160, 0, stream>>>(
+                ch, qkv_owned, qkv_stride, kv_col_offset, idx_k_norm_owned,
+                kv_cache, idx_cache, page_table, page_table, // [AF:AF_QP_SMQA] [/AF]
+                ck.base(c), ck.rows(c), T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c));
+        };
+        if (owner_only) launch(std::true_type{});
+        else launch(std::false_type{});
+        // [/AF]
     };
     auto do_unpack = [&](int c, int fin) {
         int grid = std::min(64, std::max(1, (ck.rows(c) + 7) / 8));
-        rdma_smqa_kv_idx_ag_unpack_kernel<<<grid, 256, 0, stream>>>(
-            ch, kv_cache, idx_cache, page_table, page_table, // [AF:AF_QP_SMQA] [/AF]
-            ck.base(c), ck.rows(c), T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
+        auto launch = [&](auto own) { // [AF:AF_KV_MTP_WRITES]
+            rdma_smqa_kv_idx_ag_unpack_kernel<decltype(own)::value><<<grid, 256, 0, stream>>>(
+                ch, kv_cache, idx_cache, page_table, page_table, // [AF:AF_QP_SMQA] [/AF]
+                ck.base(c), ck.rows(c), T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
+        };
+        if (owner_only) launch(std::true_type{});
+        else launch(std::false_type{});
+        // [/AF]
     };
 
     if (n_chunks == 1) {
