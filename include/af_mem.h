@@ -29,6 +29,24 @@ inline bool nc_env_on(const char* name, bool def) {
 // MemAvailable of /proc/meminfo in bytes, 0 when it cannot be read.
 uint64_t af_mem_available();
 
+// A peer adjustment made earlier in startup is not an allocation. Keep only
+// the local debt for the next sample. A failed memory probe (zero) leaves
+// both ranks with no room for optional matrices. -1 keeps the original path.
+struct AfOptcBudget {
+    uint64_t debt = 0;
+    int64_t  shared = -1;
+
+    template<class Exchange>
+    bool refresh(uint64_t available, Exchange exchange) {
+        const uint64_t free = available > debt ? available - debt : 0;
+        const int64_t mine = free <= INT64_MAX ? static_cast<int64_t>(free) : 0;
+        int64_t peer = 0;
+        if (!exchange(mine, peer) || peer < 0) return false;
+        shared = mine < peer ? mine : peer;
+        return true;
+    }
+};
+
 using AfMemItems = std::vector<std::pair<std::string, uint64_t>>;  // item id of memplan.py -> bytes, in memplan's order
 uint64_t af_mem_sum(const AfMemItems& items);
 

@@ -1599,20 +1599,27 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
         const char* env_optc = std::getenv("NC_FITQ2_OPTC_SHADOW");
         bool want_optc = env_optc ? (std::atoi(env_optc) != 0) : true;
         if (want_optc) {
-            size_t free_vram = 0, total_vram = 0;
-            NC_CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-            size_t avail = free_vram;
-            if (device_.is_spark) {
-                std::ifstream mi("/proc/meminfo");
-                std::string key, unit; size_t kb = 0;
-                while (mi >> key >> kb >> unit) {
-                    if (key == "MemAvailable:") {
-                        avail = kb * 1024ULL;
-                        break;
+            // [AF:AF_SHADOW_RECHECK] Do not reread local memory after agreeing on a common budget.
+            size_t avail;
+            if (af_optc_budget_.shared >= 0) {
+                avail = static_cast<size_t>(af_optc_budget_.shared);
+            } else {
+                size_t free_vram = 0, total_vram = 0;
+                NC_CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+                avail = free_vram;
+                if (device_.is_spark) {
+                    std::ifstream mi("/proc/meminfo");
+                    std::string key, unit; size_t kb = 0;
+                    while (mi >> key >> kb >> unit) {
+                        if (key == "MemAvailable:") {
+                            avail = kb * 1024ULL;
+                            break;
+                        }
                     }
                 }
+                avail = af_shadow_avail(avail);
             }
-            avail = af_shadow_avail(avail); // [AF:AF_MEM_DEBT] unchanged when off [/AF]
+            // [/AF]
             size_t spark_reserve = 13ULL * 1024 * 1024 * 1024 + 512ULL * 1024 * 1024;
             if (const char* er = std::getenv("NC_SPARK_MEM_RESERVE_GIB")) {
                 double rg = std::atof(er);

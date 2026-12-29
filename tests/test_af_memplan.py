@@ -87,6 +87,7 @@ def test_refusals():
         "AF_VISION_ARENA_ALIAS=1": "needs AF_SCRATCH_ARENA",
         "AF_VISION_RESIDENCY=disk": "resident, cached or stream",
         "AF_SHADOW_ORDER=u8,u8,optc": "once each",
+        "AF_SHADOW_RECHECK=1": "needs AF_SHADOW_SYMMETRIC=1",
         "AF_RESERVE_GIB=1": "2 to 64",
     }
     for s, text in cases.items():
@@ -125,6 +126,8 @@ def test_admission_order_and_debt():
     assert d["fits"] and d["ranks"][1]["steady"] < 4 * GiB and "AF_MEM_DEBT=1" in d["notes"][0]
     p = plan(*BIG, "AF_MEM_DEBT=1", "AF_SHADOW_SYMMETRIC=1")["ranks"]
     assert p[0]["shadows"] == p[1]["shadows"]
+    again = plan(*BIG, "AF_MEM_DEBT=1", "AF_SHADOW_SYMMETRIC=1", "AF_SHADOW_RECHECK=1")["ranks"]
+    assert again == p  # A static plan has no intervening change in free memory.
 
 
 def test_presets_as_arguments():

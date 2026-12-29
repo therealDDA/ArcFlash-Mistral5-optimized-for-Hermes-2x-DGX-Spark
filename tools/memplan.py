@@ -46,7 +46,7 @@ DEFAULTS = {
     "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
     "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_HTTP_WORKERS": 2,
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
-    "AF_SHADOW_SYMMETRIC": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
+    "AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
     "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_QP_SMQA": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1, "AF_WIN3_PIPE": 0,
     "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0, "AF_SESSION_DISK": 0, "AF_SESSION_STAGING_MIB": 128,
@@ -794,6 +794,8 @@ def plan_rank(T, cfg, rank, table, idle_gib, residual_gib, avail_cap=None):
 def plan(T, cfg, table, idle, residual):
     ranks = [plan_rank(T, cfg, r, table, idle[r], residual[r]) for r in (0, 1)]
     if cfg["AF_SHADOW_SYMMETRIC"]:
+        # With the same static free memory and candidate list, a second
+        # exchange at Option C has the same result. Live memory can move.
         low = min(p["admission_budget"] for p in ranks)
         ranks = [plan_rank(T, cfg, r, table, idle[r], residual[r], low) for r in (0, 1)]
     return ranks
@@ -829,6 +831,8 @@ def static_errors(cfg):
         e.append("AF_QP_SMQA must be 0 or 1")
     elif c["AF_QP_SMQA"] and c["AF_TP2_SEQ_TRUNK"] != 1:
         e.append("AF_QP_SMQA=1 needs AF_TP2_SEQ_TRUNK=1")
+    if c["AF_SHADOW_RECHECK"] and not c["AF_SHADOW_SYMMETRIC"]:
+        e.append("AF_SHADOW_RECHECK=1 needs AF_SHADOW_SYMMETRIC=1")
     if sorted(c["AF_SHADOW_ORDER"].split(",")) != ["bf16", "optc", "u8"]:
         e.append("AF_SHADOW_ORDER must list bf16, u8 and optc once each")
     if c["AF_VISION_RESIDENCY"] not in ("resident", "cached", "stream"):
