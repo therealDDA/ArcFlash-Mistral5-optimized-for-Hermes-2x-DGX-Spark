@@ -1,8 +1,8 @@
 // AF_GDP_WY3 beside other streams: does the launch with waiting blocks (mode 3) always end, are the bits right, and what does it cost the others?
 // `make TARGET=spark build/af/wy3_busy`, then with the engine off: build/af/wy3_busy [--rows 16384] [--reps 5] [--limit 20]
 // Neighbours, each on a stream of its own:
-//   before  40 blocks that own an SM each for 4 ms are running when GDP starts, so at most 16 of its 96 blocks fit at first (needed: 21)
-//   after   GDP has just been submitted when 8 launches of 48 such blocks (0.5 ms) follow on a stream of the same priority
+//   before  blocks that fill 40 SMs for 4 ms are running when GDP starts, so at most 16 of its 96 blocks fit at first (needed: 21)
+//   after   GDP has just been submitted when 8 launches that fill all 48 SMs (0.5 ms) follow on a stream of the same priority
 //   gang    behind 48 SM owners, a launch of 64 blocks that wait for each other (32 SMs needed) competes with GDP. They give up after 500 ms,
 //           so two half resident launches that block each other show up as a time above 500 ms and not as a dead GPU
 //   chain   16 x (64 blocks of 20 us, one warp that waits 10 us, 64 blocks of 20 us), one after the other: the shape of the shortcut all-gather.
@@ -28,7 +28,9 @@ using namespace nc;
 using bf16 = __nv_bfloat16;
 namespace {
 constexpr int H = 20, CONV = H * 704, QKVG = CONV + H * 64, OUT = H * 64, DB = H * 4;
-int OWN_SM = 0, HALF_SM = 0;   // shared memory of a block that has its SM alone, and of one that shares it with one more: the device's limit for one block (NVIDIA's guide: 99 KB at compute capability 12.0)
+// Two blocks with 48 KB each fill an SM of a GB10. Not one block with 99 KB: on a GB10 a GDP launch beside such holders ended only after them and never
+// ran into the limit of its waits, so it seems to start when they are gone and is not starved.
+constexpr int HALF_SM = 48 * 1024;
 
 __device__ __forceinline__ uint64_t now_ns() { uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 __global__ void hold_kernel(uint64_t ns) { const uint64_t t0 = now_ns(); while (now_ns() - t0 < ns) asm volatile("nanosleep.u32 100;"); }
@@ -75,8 +77,7 @@ int main(int argc, char** argv) {
     int least = 0, greatest = 0; NC_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     cudaStream_t s, n; NC_CUDA_CHECK(cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, greatest)); NC_CUDA_CHECK(cudaStreamCreateWithPriority(&n, cudaStreamNonBlocking, greatest));
     cudaEvent_t go, gdp, nb, held; for (cudaEvent_t* e : {&go, &gdp, &nb, &held}) NC_CUDA_CHECK(cudaEventCreate(e));
-    int dev = 0; NC_CUDA_CHECK(cudaGetDevice(&dev)); NC_CUDA_CHECK(cudaDeviceGetAttribute(&OWN_SM, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)); HALF_SM = OWN_SM / 2;
-    NC_CUDA_CHECK(cudaFuncSetAttribute(hold_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, OWN_SM));
+    NC_CUDA_CHECK(cudaFuncSetAttribute(hold_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, HALF_SM));
     NC_CUDA_CHECK(cudaFuncSetAttribute(gang_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, HALF_SM));
 
     std::mt19937 g(5);
@@ -96,12 +97,13 @@ int main(int argc, char** argv) {
         NC_CUDA_CHECK(cudaMemcpy(h.data(), out, out_b, cudaMemcpyDeviceToHost)); NC_CUDA_CHECK(cudaMemcpy(h.data() + out_b, ssm, ssm_n * 4, cudaMemcpyDeviceToHost));
         return h;
     };
-    auto hold = [&](int blocks, uint64_t ns) { hold_kernel<<<blocks, 256, OWN_SM, n>>>(ns); };
+    auto hold = [&](int sms, uint64_t ns) { hold_kernel<<<2 * sms, 256, HALF_SM, n>>>(ns); };
 
     if (starve) {
         af_set(AfKnob::AF_GDP_WY3, 3); af_set(AfKnob::AF_GDP_WY3_RING, 4);
         reset();
-        hold(38, 1u); NC_CUDA_CHECK(cudaStreamSynchronize(n));          // loads the kernel
+        // Once without neighbour: loading a kernel and allocating its memory can wait for everything on the GPU, so the first launch would start after the holder
+        hold(38, 1u); NC_CUDA_CHECK(cudaStreamSynchronize(n)); gdp_run(); NC_CUDA_CHECK(cudaStreamSynchronize(s)); reset();
         const auto t0 = std::chrono::steady_clock::now();
         hold(38, 15000000000ull);                                       // one launch: between two GDP would get its SMs
         usleep(20000);
