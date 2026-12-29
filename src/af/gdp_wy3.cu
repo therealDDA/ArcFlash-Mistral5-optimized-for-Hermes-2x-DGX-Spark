@@ -1,6 +1,7 @@
 // [AF:AF_GDP_WY3] GDP preparation and scan of prefill chunks, second generation. Bit for bit the results of launch_gdp_fused_conv_wy()
-// (src/kernels/gdp_kernels.cu): every value that reaches an output goes through the same float operations in the same order. What differs is
-// where values lie and who waits for whom.
+// (src/kernels/gdp_kernels.cu) for finite inputs: every value that reaches an output goes through the same float operations in the same order.
+// What differs is where values lie and who waits for whom. A NaN or an infinity reaches fewer rows here, because products with tiles that are
+// zero by construction are left out and 0 x NaN is NaN in the parent: with one in row 13 of a chunk its rows 0..7 stay finite.
 //
 //   parent                                              here
 //   256 pairs of launches per 16,384 rows, each one     mode 1: the same pairs, only the kernels differ
@@ -106,6 +107,21 @@ __device__ __forceinline__ float2 bf2(uint32_t w) { return __bfloat1622float2(*r
 __device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) { uint32_t v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ void st_release(uint32_t* p, uint32_t v) { asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 __device__ __forceinline__ void rest() { asm volatile("nanosleep.u32 100;" ::: "memory"); }
+__device__ __forceinline__ uint64_t now_ns() { uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+// CUDA does not promise that the blocks of an ordinary launch run at the same time. Mode 3 needs n_scan + 1 of them at once, which holds as long as
+// everything else on the GPU ends without it. If that is ever wrong, the launch stops after 10 s and the next CUDA call of the rank reports the
+// error, where both ranks would otherwise stand still until somebody ends them.
+constexpr uint64_t WAIT_LIMIT_NS = 10000000000ull;
+template <class Done> __device__ __forceinline__ void wait_until(Done done) {
+    uint64_t t0 = 0;
+    for (uint32_t n = 1; !done(); ++n) {
+        rest();
+        if ((n & 1023u) != 0) continue;             // so that ordinary waits never read the timer
+        const uint64_t t = now_ns();
+        if (t0 == 0) t0 = t;
+        else if (t - t0 > WAIT_LIMIT_NS) __trap();
+    }
+}
 
 // ---- inverse of I + L -------------------------------------------------------------------------------------------------------------------
 // The parent computes X[i][j] as -(((0 + L[i][j]) + L[i][j+1] X[j+1][j]) + ...) with one fused multiply-add per term. Here lane j has column j,
@@ -354,7 +370,7 @@ __device__ __forceinline__ void prep_chunk(const Args& a, PrepSmem& s, const int
     if (ticket != nullptr && tid == 0) *ticket = atomicAdd(&a.ctl->task, 1u);
 
     // 5. W = X K~ and U_bar = X V~. Each warp has 16 columns of W and 8 of U_bar with all 48 rows. X is lower triangular, so the products of
-    //    its zero tiles are left out: they add zeros.
+    //    its zero tiles are left out: they add zeros, as long as K~ and V~ are finite.
     {
         const uint32_t* kb = reinterpret_cast<const uint32_t*>(&s.K[r][warp * 16 + g]);
         float w[3][2][4] = {}, u[3][4] = {};
@@ -414,7 +430,7 @@ __device__ __forceinline__ void scan_chain(const Args& a, ScanSmem<VT>& s, int& 
     const int v_base = part * VT * 16;
     uint32_t* ready = a.ctl->ready[head];
     auto seq = [&](int c) { return a.seq_base + static_cast<uint32_t>(c - a.s0) + 1u; };
-    auto wait_for = [&](int c) { while (ld_acquire(&ready[c % a.ring]) != seq(c)) rest(); };
+    auto wait_for = [&](int c) { const uint32_t *flag = &ready[c % a.ring], want = seq(c); wait_until([=] { return ld_acquire(flag) == want; }); };
 
     // The state stays in registers as FP32: 16 of the 128 key columns per warp. Shared memory has it as TF32.
     float st[VT][2][4];
@@ -581,8 +597,11 @@ __global__ void gdp_wy3_pipe_kernel(const Args a) {
             const int k = static_cast<int>(ticket - a.task_base);
             if (k < tasks) {
                 #pragma unroll
-                for (int part = 0; part < 2; ++part)
-                    while (static_cast<int>(ld_acquire(&a.ctl->done[k % H][part]) - a.seq_base) + a.ring <= k / H) rest();
+                for (int part = 0; part < 2; ++part) {
+                    const uint32_t *flag = &a.ctl->done[k % H][part], base = a.seq_base;
+                    const int need = k / H - a.ring;
+                    wait_until([=] { return static_cast<int>(ld_acquire(flag) - base) > need; });
+                }
             }
             s.word = k;
         }
@@ -619,7 +638,10 @@ void launch(Args a, int mode, int macro, int seg_rows, int free_blocks, int max_
             if (chunks - a.s1 < seg / 2) a.s1 = chunks;
             const int tasks = (a.s1 - a.s0) * H, workers = std::min(std::max(room, 8), tasks);
             a.start_base = g_wy3.start; a.task_base = g_wy3.task; a.seq_base = g_wy3.seq;
-            gdp_wy3_pipe_kernel<H, VT><<<n_scan + workers, 256, 0, stream>>>(a);
+            // The counters below may only move when the ones on the GPU will. The result of this launch and not cudaGetLastError(), which would also
+            // find errors that somebody else has made and ignored
+            void* args[] = {&a};
+            NC_CUDA_CHECK(cudaLaunchKernel(gdp_wy3_pipe_kernel<H, VT>, dim3(n_scan + workers), dim3(256), args, 0, stream));
             g_wy3.start += static_cast<uint32_t>(n_scan + workers);
             g_wy3.task  += static_cast<uint32_t>(tasks + workers);      // every worker ends with one number past the last chunk
             g_wy3.seq   += static_cast<uint32_t>(a.s1 - a.s0);
