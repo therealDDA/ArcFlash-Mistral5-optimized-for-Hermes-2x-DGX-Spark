@@ -1,6 +1,7 @@
 // Decode side members of NemoChonkEngine that belong to the AF_ knobs of the "decode" block.
 
 #include "af_knobs.h"
+#include "af_catchup.cuh"
 #include "af_multi_decide.h"
 #include "af_rdma_order.h"
 #include "nc_engine.h"
@@ -146,6 +147,89 @@ void NemoChonkEngine::af_mtp_catchup(const SpecLane* lanes, int num_lanes, int t
     af_mtp_inputs_local_ = true;
     forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.mtp_prev_h, lanes, num_lanes, total_rows, /*allow_graph=*/false);
     af_mtp_inputs_local_ = false;
+}
+
+// [AF:AF_CATCHUP_GRAPH] The BOOT flag and model geometry are invariant for
+// the lifetime of the draft and catch-up graph caches.
+bool NemoChonkEngine::af_catchup_enabled() const {
+    // A disabled BF16 TC path can dispatch the index projection to
+    // shape-specific cuBLAS above 16 rows. Do not round up those calls.
+    static const bool dense_tc = env_int("NC_DENSE_BF16_TC", 1) != 0;
+    return af(AF_CATCHUP_GRAPH) && dense_tc && tp4_mtp_graph_enabled_ &&
+           tp_.world() == 2 && tp_.rdma_active() &&
+           weights_.cfg.is_flash() && weights_.lm_head.mode == WeightQuantMode::FITQ2 &&
+           weights_.rt.max_batch_tokens >= afcu::ROWS && weights_.cfg.dim % 16 == 0 &&
+           weights_.mtp.mtp_linear.mode == WeightQuantMode::MXFP8 &&
+           weights_.mtp.smqa.wqkv.mode == WeightQuantMode::MXFP8;
+}
+
+void NemoChonkEngine::af_catchup_commit(const afcu::Command& cmd) {
+    const bool master = tp_.is_master();
+    const int dim = weights_.cfg.dim;
+    const int slots = static_cast<int>(slots_.size());
+    if (cmd.lanes < 1 || cmd.lanes > afcu::LANES || cmd.rows < 0 || cmd.rows > afcu::ROWS ||
+        cmd.repairs < 0 || cmd.repairs > cmd.lanes) std::abort();
+
+    // The previous step's upload precedes this step's distributed verification
+    // on main_stream_ on both ranks. No pinned bytes are reused by draft setup.
+    auto* h = new (scratch_.h_pin_dsa_shared_plan + 3) afcu::Post{};
+    auto* d = reinterpret_cast<afcu::Post*>(scratch_.d_dsa_shared_plan + 3);
+    h->lanes = cmd.lanes;
+    h->rows = cmd.rows;
+    h->repairs = cmd.repairs;
+    for (int b = 0; b < cmd.lanes; ++b) {
+        const auto& c = cmd.commit[b];
+        if (c.slot < 0 || c.slot >= slots || c.last < 0 || c.last >= afcu::ROWS ||
+            c.accepted < -1 || c.accepted >= SequenceState::GDP_RING_SLOTS) std::abort();
+        h->commit[b] = {slots_[c.slot].d_mtp_hidden,
+                        master ? scratch_.slot_mtp_hidden + size_t(c.slot) * dim : nullptr,
+                        scratch_.final_hidden + size_t(c.last) * dim};
+        if (!master && c.accepted >= 0) commit_gdp_spec_snapshot(c.accepted, c.slot, false);
+    }
+    int rows = 0;
+    for (int l = 0; l < cmd.repairs; ++l) {
+        const auto& r = cmd.repair[l];
+        if (r.slot < 0 || r.slot >= slots || r.row0 != rows || r.count < 1 || r.count > cmd.rows - rows) std::abort();
+        const auto& st = slots_[r.slot];
+        h->stride = st.kv_layer_stride_rows;
+        h->repair[l] = {st.smqa_kv_cache, st.smqa_idx_cache, st.smqa_page_table, r.row0, r.count, r.pos};
+        rows += r.count;
+    }
+    if (rows != cmd.rows) std::abort();
+    for (int i = 0; i < rows; ++i) {
+        const int r = cmd.src[i];
+        if (r < -slots || r >= afcu::ROWS) std::abort();
+        h->prev[i] = r < 0 ? slots_[-1 - r].d_mtp_hidden : scratch_.final_hidden + size_t(r) * dim;
+        h->token[i] = cmd.token[i];
+    }
+    if (master) {
+        TpCmdHeader hdr{};
+        hdr.op = static_cast<uint32_t>(TpOp::AF_CATCHUP_COMMIT);
+        hdr.payload_bytes = sizeof(cmd);
+        if (!tp_.send_cmd(hdr, &cmd)) std::abort();
+    }
+    const size_t bytes = rows ? sizeof(*h) : offsetof(afcu::Post, repair);
+    NC_CUDA_CHECK(cudaMemcpyAsync(d, h, bytes, cudaMemcpyHostToDevice, main_stream_));
+    if (!rows) {
+        afcu::launch_post(d, 0, dim, nullptr, nullptr, nullptr, main_stream_);
+        return;
+    }
+    // Five shapes. MXFP8 uses scalar rows for 1/2, then separate dispatch
+    // ranges for 3/4, 5..8, 9..16 and 17..32. Preserve those boundaries,
+    // including the change of BF16 index projection reduction at row 9.
+    const int cap = afcu::bucket(rows);
+    auto& exec = mtp_cache_only_graphs_[(1ULL << 63) | cap];
+    if (!exec) {
+        auto* batch = scratch_.d_smqa_lane_batch + Scratchpad::SMQA_CATCHUP_SLOT;
+        cudaGraph_t graph = nullptr;
+        NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
+        afcu::launch_post(d, cap, dim, scratch_.d_tokens, scratch_.mtp_prev_h, batch, main_stream_);
+        emit_mtp_cache_only_dev_kernels_flash_tp(cap, batch);
+        NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &graph));
+        NC_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        NC_CUDA_CHECK(cudaGraphDestroy(graph));
+    }
+    af_launch_graph(exec);
 }
 
 } // namespace nc

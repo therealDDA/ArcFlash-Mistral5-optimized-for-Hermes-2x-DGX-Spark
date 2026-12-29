@@ -39,6 +39,7 @@ enum class TpOp : uint32_t {
     RUN_FUSED_SPEC_FLASH   = 21,
     RUN_FUSED_MULTI_SPEC_FLASH = 22,
     VISION_ENCODE          = 23,
+    AF_CATCHUP_COMMIT      = 41, // [AF:AF_CATCHUP_GRAPH] rank-local catch-up and GDP rotation
     AF_MTP_CATCHUP         = 40, // [AF:AF_MTP_CATCHUP_NOBCAST]
     // [AF:SESSION_DISK] a = entry, b = tokens, payload = TierWire (src/af/af_session_disk.cu)
     AF_TIER_PERSIST        = 64,

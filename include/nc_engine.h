@@ -102,6 +102,7 @@ struct SpecLane {
 
 using AfPack = AfPfPlan<SpecLane>; // [AF:AF_PF_PACK] [/AF]
 
+namespace afcu { struct Command; }
 struct AfParkedReply; // [AF:PARK] engine.cu [/AF]
 // [AF:SESSION_DISK] af_session_disk.h
 struct AfDiskAsk;
@@ -562,6 +563,10 @@ private:
         const FusedMultiSpecCfg& multi_cfg);
     void emit_mtp_dev_kernels(int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
                               const DsaSharedPlan* d_dsa_plan = nullptr);
+    bool af_catchup_enabled() const;
+    void af_catchup_commit(const afcu::Command& cmd);
+    void emit_mtp_cache_projections(const int* tokens, const __nv_bfloat16* prev, int rows);
+    void emit_mtp_cache_only_dev_kernels_flash_tp(int cap, const SmqaLaneBatch* batch);
     void emit_mtp_cache_only_dev_kernels(int num_lanes, int max_rows, int total_rows,
                                          const SmqaLaneBatch* d_smqa_batch);
     void instantiate_fitq2_tp4_trunk_graph(cudaGraph_t graph, int total_rows, cudaGraphExec_t* out_exec);

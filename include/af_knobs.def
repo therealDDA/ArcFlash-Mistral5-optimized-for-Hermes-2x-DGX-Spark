@@ -273,6 +273,8 @@ AF_KNOB(AF_WY3_PF_TURBO, RUNTIME, SAME_BITS, 0, 0, 0, 1, "GDP prefill: specializ
 // --- TP=2 decode split AR#1 with fused latent AR+RMSNorm+A8 ---
 AF_KNOB(AF_SPLIT_AR1_FUSED, GRAPH, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2 decode graphs (5 to 32 rows): split AR#1 with fused latent AR+RMSNorm+A8 kernel, low-prio MoE path, and 17 to 32 row dual gate+down")
 
+AF_KNOB(AF_CATCHUP_GRAPH, BOOT, SAME_BITS, 0, 0, 0, 1, "Flash TP2: stage fused drafts in one upload and graph rank-local MTP cache repair with hidden-state commit")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE
