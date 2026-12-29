@@ -13078,11 +13078,25 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         if (plen - 2 - sess->prefill_pos >= af(AF_TURN_CKPT_MIN)) sess->af_stable_stop = plen - 2;
                     }
                     const int ckpt_end = sess->stable_prompt_end > 0 ? sess->stable_prompt_end : plen;
+                    // [AF:AF_TURN_EXACT] The LCP may end inside the two
+                    // transient tokens. Only the stable prefix is reusable.
+                    const bool exact_turn = af(AF_TURN_EXACT) != 0;
+                    if (exact_turn && sess->forced_ckpt_pos >= ckpt_end) sess->forced_ckpt_pos = 0;
+                    // [/AF]
                     if (ckpt_end > sess->prefill_pos) {
                         const std::vector<int> stable(sess->req.prompt_ids.begin(), sess->req.prompt_ids.begin() + ckpt_end);
                         int tp = turn_checkpoint_pos(stable, sess->prefill_pos);
-                        // A long user turn before a direct answer: the entry goes to a page boundary near its end instead
-                        if (sess->stable_prompt_end > 0 && tp > 0 && ckpt_end - tp > weights_.rt.max_batch_tokens) tp = -1;
+                        // [AF:AF_TURN_EXACT] An edited turn can still reuse
+                        // the opening even if the stable response suffix is
+                        // several chunks away. Never cut through an image.
+                        if (!exact_turn) {
+                            if (sess->stable_prompt_end > 0 && tp > 0 && ckpt_end - tp > weights_.rt.max_batch_tokens) tp = -1;
+                        } else if (tp > 0) {
+                            for (const auto& sp : sess->image_spans) {
+                                if (sp.start_pos < tp && tp < sp.end_pos) { tp = -1; break; }
+                            }
+                        }
+                        // [/AF]
                         sess->af_turn_pos = tp;
                     }
                 }
@@ -13952,6 +13966,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int rem = prompt_len - pos;
                 if (rem <= 0 || rem > env_packed_max_lane) continue;
                 if (pos < sess.af_stable_stop || sess.af_parked) continue; // [AF:TURN_CKPT] stops there first [/AF]
+                // [AF:AF_TURN_EXACT] This packed path consumes the whole
+                // remainder. A pending turn or LCP needs a shorter chunk.
+                if (af(AF_TURN_EXACT) && af(AF_TURN_CKPT) &&
+                    (pos < sess.af_turn_pos || pos < sess.forced_ckpt_pos)) continue;
+                // [/AF]
                 if (af_hold_slot >= 0 && !(sess.af_short && af_burst.has(sess.req.af_q.id))) continue; // [AF:PF_BURST_HOLD] [/AF]
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;

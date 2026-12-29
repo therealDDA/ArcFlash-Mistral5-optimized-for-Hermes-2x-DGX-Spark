@@ -398,6 +398,54 @@ static void transient_suffix() {
     b.finish();
 }
 
+// Share the stable text of a direct answer as well as the opening of a
+// long user turn. Editing that turn must stop reuse at [INST], earlier than
+// the two transient tokens. The whole prompt spans several 512-row chunks.
+static void long_direct_turn() {
+    Bench b(2, 8192, 512);
+    const auto base = text(840, 332) + std::vector<int>{3};
+    const auto stable = base + text(841, 1230);
+    Ask first, edit, more;
+    first.prompt = stable + std::vector<int>{34, 35};
+    first.suffix = 2;
+    edit.prompt = base + text(842, 201);
+    more.prompt = stable + text(843, 60);
+    b.start();
+    auto r = b.submit(first);
+    b.wait({r});
+    auto e = b.submit(edit);
+    auto m = b.submit(more);
+    b.wait({e, m});
+    b.finish();
+    b.expect(first, *r);
+    b.expect(edit, *e);
+    b.expect(more, *m);
+    CHECK(e->st.cached_tokens == int(base.size()), "edited turn found %d, expected 333", e->st.cached_tokens);
+    CHECK(m->st.cached_tokens == int(stable.size()), "follow-up found %d, expected 1563", m->st.cached_tokens);
+}
+
+// With a larger per-lane packed limit, two short prompts would normally
+// skip a non-page-aligned [INST] stop and go straight to the last row.
+static void packed_edited_turn() {
+    Bench b(2);
+    const auto head = text(844, 304) + std::vector<int>{3};
+    Ask first, other, edit;
+    first.prompt = head + text(845, 54);
+    other.prompt = text(846, 301) + std::vector<int>{3} + text(847, 63);
+    edit.prompt = head + text(848, 39);
+    auto f = b.submit(first);
+    auto o = b.submit(other);
+    b.start();
+    b.wait({f, o});
+    auto e = b.submit(edit);
+    b.wait({e});
+    b.finish();
+    b.expect(first, *f);
+    b.expect(other, *o);
+    b.expect(edit, *e);
+    CHECK(e->st.cached_tokens == int(head.size()), "packed edit found %d, expected 305", e->st.cached_tokens);
+}
+
 // Follow-ups have to draft from the first step, whatever the last step of the reply before looked like.
 static void stopped_reply_drafts() {
     Bench b(2);
@@ -1438,6 +1486,8 @@ static std::vector<Case>& cases() {
         {"over_admission", "AF_ADMIT_PAGES=0 AF_KV_TXN=0 AF_COW_STRICT=0", "NC_KV_POOL_PAGES=64", "half prefilled prompts block each other for ever", over_admission},
         {"impossible_prompts", "AF_ADMIT_PAGES=0 AF_KV_TXN=0", "NC_KV_POOL_PAGES=30", "a prompt that can never run blocks the server", impossible_prompts},
         {"turn_checkpoint", "AF_TURN_CKPT=0", "", "nothing is stored at the last [INST]", turn_checkpoint},
+        {"turn_exact_long", "AF_TURN_EXACT=0", "AF_TURN_EXACT=1", "a long direct answer omits its earlier turn checkpoint", long_direct_turn},
+        {"turn_exact_pack", "AF_TURN_EXACT=0", "AF_TURN_EXACT=1 NC_PACKED_MAX_LANE_LEN=512", "packing skips a turn checkpoint", packed_edited_turn},
         {"transient_suffix", "AF_TURN_CKPT=0", "", "every stored prefix contains the transient tokens", transient_suffix},
         {"stopped_reply_drafts", "AF_STOP_CATCHUP=0", "", "the turn after a reply runs without the drafter", stopped_reply_drafts},
         {"image_hash", "AF_IMG_SHA=0", "", "a prompt gets the cached state of another image", image_hash},

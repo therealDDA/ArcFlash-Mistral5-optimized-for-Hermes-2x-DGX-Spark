@@ -100,6 +100,7 @@
   "AF_TP2_SEQ_UNIT_STRIPES": "Fine tuning of AF_TP2_SEQ_TRUNK: how many pieces are handled at once.",
   "AF_TURN_CKPT": "Correction: stores a conversation at a point where the next turn can go on from it.",
   "AF_TURN_CKPT_MIN": "From which length on the end of a turn is stored. Shorter questions are read together instead.",
+  "AF_TURN_EXACT": "Reading: remember where the user’s message starts even for long direct answers and larger groups of short prompts.",
   "AF_TURN_TAIL": "The last words of a question no longer wait for the questions of other clients.",
   "AF_VISION_ARENA_ALIAS": "Pictures: uses the shared work memory instead of its own.",
   "AF_VISION_COMPACT": "Pictures: work memory that is never used together is shared, about 0.35 GiB less.",

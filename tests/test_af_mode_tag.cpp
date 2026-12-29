@@ -41,7 +41,7 @@ static void tag() {
     CHECK(!own.empty() && static_cast<int>(own.size()) <= AF_PREFILL_TAG_BITS);
     // Session files keep the tag, so the bits of these stay where they are. A new knob belongs behind the last one.
     const char* names[] = {"AF_PF_CURSOR_TP2", "AF_PF_QUANTUM_FRAC", "AF_PF_BURST_HOLD_MS", "AF_PF_SHORT_SHARE", "AF_PF_SHORT_MS", "AF_BALANCED_CHUNKS",
-                           "AF_TP2_SEQ_TRUNK", "AF_TURN_CKPT_MIN", "AF_PREFILL_YIELD", "AF_STRICT_SUMS", "AF_PF_PACK", "AF_GDP_SCAN_BF16"};
+                           "AF_TP2_SEQ_TRUNK", "AF_TURN_CKPT_MIN", "AF_PREFILL_YIELD", "AF_STRICT_SUMS", "AF_PF_PACK", "AF_GDP_SCAN_BF16", "AF_QP_SMQA", "AF_TURN_EXACT"};
     int n = 0;
     for (const char* name : names) {
         const int id = af_find(name);
