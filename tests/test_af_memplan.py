@@ -75,6 +75,7 @@ def test_upstream_fits_and_has_no_arena():
 def test_refusals():
     cases = {
         "AF_KV_SPLIT=1": "1 is not supported",
+        "AF_KV_ATTIC=2": "AF_KV_ATTIC must be 0 or 1",
         "AF_POOL_TOKENS=1638401": "multiple of 256",
         "AF_POOL_TOKENS=2097408": "need AF_KV_SPLIT=2",
         "AF_POOL_TOKENS=524288": "smaller than one full context",
@@ -249,7 +250,7 @@ def test_same_plan_as_the_engine():
                  AF_SCRATCH_ARENA="arena", AF_SCRATCH_CANARY="canary", AF_MOE_EARLY="early", AF_TP2_SEQ_TRUNK="seq", AF_QP_SMQA="qp", AF_PREFILL_YIELD="yield",
                  AF_FITQ_WS_LAZY="lazy", PLAN_VISION="vision", NC_FITQ2_TP2_VISION_RANK1="vision_rank", AF_VISION_COMPACT="compact",
                  AF_VISION_ARENA_ALIAS="alias", AF_MEM_DEBT_MIB="debt", AF_PF_CURSOR_TP2="cursor", PLAN_FFN_FULL="ffn_full",
-                 AF_WIN3_PIPE="win3")
+                 AF_WIN3_PIPE="win3", AF_KV_ATTIC="attic", AF_KV_SPLIT_UNION_TOKENS="union_tokens")
     T, _ = mp.load_tensors()
     table = mp.read_arena_def()
     tensors = "".join(f"{n} {nb} {sh[0] * (16 if n.endswith('.streams') else 1)} {512 if '.experts.0.' in n else 1}\n" for n, (_, sh, nb) in T.items())
@@ -266,9 +267,13 @@ def test_same_plan_as_the_engine():
         exe = os.path.join(t, "plan")
         subprocess.run([cxx, "-std=c++17", "-O2", "-I" + os.path.join(ROOT, "include")] + [os.path.join(ROOT, "src/af", f) for f in ("af_scratch_arena.cpp", "af_mem.cpp", "af_knobs.cpp")]
                        + [os.path.join(ROOT, "tests/test_af_mem.cpp"), "-o", exe], check=True)
+        cases.extend([["AF_KV_ATTIC=1"], big + ["AF_KV_ATTIC=1"],
+                      ["AF_KV_ATTIC=1", "AF_KV_SPLIT=2", "AF_KV_SPLIT_UNION_TOKENS=262144"],
+                      ["AF_KV_ATTIC=1", "AF_KV_SPLIT=2", "AF_KV_SPLIT_SCRATCH=moe"]])
         for case in cases:
             cfg = mp.settle(mp.make_config([k.split("=") for k in case], []), [])
             args = [f"{v}={cfg[k]}" for k, v in names.items()] + [f"pages={cfg['AF_POOL_TOKENS'] // 256}", f"streamed={int(mp.streamed(cfg))}"]
+            args += [f"own={int(cfg['AF_KV_SPLIT_SCRATCH'] == 'own')}"]
             args += [f"sessions={cfg['AF_SESSION_STAGING_MIB'] if cfg['AF_SESSION_DISK'] else 0}"]
             for r in (0, 1):
                 early, _, _ = mp.early_items(T, cfg, r, table)

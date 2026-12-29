@@ -95,6 +95,8 @@ AF_KNOB(AF_MOE_CHASE, RUNTIME, SAME_BITS, 0, 0, 0, 1024, "with AF_MOE_M128: run 
 AF_KNOB(AF_MOE_CHASE_LAG, RUNTIME, SAME_BITS, 4, 4, 0, 63, "expert chunks between the first and the second matrix in AF_MOE_CHASE, limited to ring - 1")
 AF_KNOB(AF_MOE_CHASE_RING, RUNTIME, SAME_BITS, 8, 8, 1, 64, "ring slots of AF_MOE_CHASE, 473 KB each at the Flash TP=2 shape")
 AF_KNOB(AF_LMHEAD_M32, GRAPH, SAME_BITS, 0, 0, 0, 1, "read the lm_head weights once for 17 to 32 rows instead of once per 16 rows")
+// --- Optional display memory for the paged KV pool ---
+AF_KNOB(AF_KV_ATTIC, BOOT, SAME_BITS, 0, 0, 0, 1, "require an authenticated 2044 MiB spark-attic KV loan on each TP2 rank, with no RAM fallback")
 // --- kv ---
 AF_KNOB(AF_KV_SPLIT, BOOT, DECODE_NUM, 0, 0, 0, 2, "2 = each of two ranks stores only its own half of the K/V rows and of the DSA index (twice the pooled tokens), 0 = replicated, 1 is refused")
 AF_KNOB(AF_KV_SPLIT_DECODE, GRAPH, DECODE_NUM, 1, 1, 0, 1, "with AF_KV_SPLIT=2: 1 = query parallel decode in the graphs, 0 = slow fallback that gathers the history for every layer, no graphs")

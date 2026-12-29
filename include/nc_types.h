@@ -10,6 +10,7 @@
 
 #include "nc_config.h"
 #include "af_kv_split.h"
+#include "af_kv_attic.h" // [AF:AF_KV_ATTIC] [/AF]
 
 #define NC_CUDA_CHECK(call)                                                      \
     do {                                                                         \
@@ -340,7 +341,10 @@ struct KvPagePool {
     std::vector<uint32_t> free_list;
     std::vector<std::vector<uint32_t>> slot_pages;
 
-    void allocate(int capacity_pages, int num_slots, int max_seq_len, int n_smqa_layers = 9);
+    // [AF:AF_KV_ATTIC]
+    AfAtticPtr af_attic;
+    bool allocate(int capacity_pages, int num_slots, int max_seq_len, int n_smqa_layers = 9, AfAtticPtr loan = {});
+    // [/AF]
     void free_all();
 
     int free_page_count() const { return static_cast<int>(free_list.size()); }

@@ -1,6 +1,7 @@
 // Memory plan of one rank: the same arithmetic as tools/memplan.py for the engine's own checks (AF_MEM_ADMIT, AF_MEM_DEBT,
 // AF_MEM_REPORT). Everything here is host code that runs before or beside the allocations it describes.
 #include "af_mem.h"
+#include "af_kv_attic.h"
 
 #include "af_scratch_arena.h"
 #include "af_vision_plan.h"
@@ -98,6 +99,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     if (const char* e = std::getenv("NC_PREFIX_GLOBAL_LRU")) s.prefix_entries = std::max(1, std::min(64, std::atoi(e)));
     if (const char* e = std::getenv("NC_KV_POOL_PAGES")) if (std::atoi(e) > 0) s.pool_pages = std::atoi(e);
     s.kv_split      = af_opt("AF_KV_SPLIT", 0);
+    s.kv_own        = af_str(AF_KV_SPLIT_SCRATCH) == "own";
     s.union_tokens  = af_opt("AF_KV_SPLIT_UNION_TOKENS", 0);
     const bool slow = !af_slow_prefill_switch().empty();                                                 // then the engine runs without the arena
     s.ffn_full      = slow && af(AF_FFN_ROWS_FIX) != 0;
@@ -128,10 +130,19 @@ AfMemItems af_mem_early(const AfMemSetup& s, std::string& err) {
     const bool     split  = s.kv_split != 0;
     const uint64_t bundle = static_cast<uint64_t>(c.n_smqa_total_layers()) * (AF_KV_PAGE_BYTES + AF_IDX_PAGE_BYTES);
     const uint64_t pages  = static_cast<uint64_t>(s.pool_pages), ctx = static_cast<uint64_t>(s.max_seq_len);
-    it.emplace_back("kv", (split ? pages / 2 + 1 : pages) * bundle);
+    const uint64_t local = split ? pages / 2 + 1 : pages;
+    const uint64_t window = s.union_tokens > 0 ? s.union_tokens : s.max_seq_len;
+    const uint64_t extra = split && !s.arena && s.kv_own ? (window + 511) / 512 : 0;
+    const uint64_t kv = local * c.n_smqa_total_layers() * AF_KV_PAGE_BYTES;
+    const uint64_t saved = s.kv_attic ? af_attic_saved(kv + extra * AF_KV_PAGE_BYTES) : 0;
+    if (s.kv_attic && (!saved || kv <= AF_ATTIC_LOAN)) {
+        err = "AF_KV_ATTIC requires more than 2044 MiB of KV pages before scratch";
+        return {};
+    }
+    it.emplace_back("kv", local * bundle - saved);
     it.emplace_back("kv_tables", static_cast<uint64_t>(s.slots) * (split ? 2 : 1) * al(ctx, split ? 512 : 256) / 256 * 4);
     const uint64_t hist = af_hist_bytes(s.union_tokens > 0 ? s.union_tokens : s.max_seq_len);
-    if (split && s.arena == 0) it.emplace_back("kv_split_aux", hist);
+    if (split && s.arena == 0 && (!s.kv_attic || s.kv_own)) it.emplace_back("kv_split_aux", hist);
 
     const uint64_t gdp = static_cast<uint64_t>(c.n_gdp_layers()), heads = static_cast<uint64_t>(c.local_gdp_heads(TP)), D2 = static_cast<uint64_t>(c.dim) * 2;
     const uint64_t conv = gdp * static_cast<uint64_t>(c.local_gdp_conv_dim(TP)) * 3 * 2;                 // SequenceState::CONV_HIST rows
