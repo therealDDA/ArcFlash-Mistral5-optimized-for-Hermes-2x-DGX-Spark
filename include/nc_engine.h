@@ -311,8 +311,8 @@ private:
     size_t      af_vision_work_bytes() const;               // work buffers of the largest image, 0 without a tower on this rank
     // memory plan, src/af/mem_report.cu
     void        af_mem_mark(const char* when);              // AF_MEM_REPORT: remembers MemAvailable
-    void        af_mem_begin(const RuntimeConfig& rt);
-    bool        af_mem_admit(const RuntimeConfig& rt, const ModelConfig& cfg, const std::vector<AfTensorSize>& tensors);
+    void        af_mem_begin(const RuntimeConfig& rt, bool attic_held);
+    bool        af_mem_admit(const RuntimeConfig& rt, const ModelConfig& cfg, const std::vector<AfTensorSize>& tensors, bool attic_held);
     bool        af_mem_exchange(int64_t mine, int64_t& peer);
     int         af_shadow_step(int i);
     size_t      af_shadow_avail(size_t avail) const;        // memory the optional shadows may use, from MemAvailable

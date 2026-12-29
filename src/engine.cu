@@ -54,7 +54,7 @@ extern int g_tp_recv_spin;
 // KvPagePool (Round 7 Frontier 1: Dynamic Bundled 9-Layer Paged FP8 KV + IndexPage)
 // ============================================================================
 
-void KvPagePool::allocate(int capacity_pages, int num_slots, int max_seq_len, int n_smqa_layers) {
+bool KvPagePool::allocate(int capacity_pages, int num_slots, int max_seq_len, int n_smqa_layers, AfAtticPtr loan) { // [AF:AF_KV_ATTIC] [/AF]
     free_all();
     num_layers    = std::max(1, n_smqa_layers);
     page_capacity = std::max(1, capacity_pages);
@@ -75,7 +75,24 @@ void KvPagePool::allocate(int capacity_pages, int num_slots, int max_seq_len, in
     size_t table_bytes = static_cast<size_t>(n_tables) * static_cast<size_t>(table_stride) * sizeof(uint32_t);
     // [/AF]
 
-    NC_CUDA_CHECK(cudaMalloc(&kv_base, kv_bytes));
+    // [AF:AF_KV_ATTIC]
+    if (loan) {
+        if (static_cast<size_t>(num_layers) * layer_pages() * KV_PAGE_BYTES <= AF_ATTIC_LOAN) {
+            std::fprintf(stderr, "[af-attic] More than 2044 MiB of KV pages required before scratch.\n");
+            return false;
+        }
+        kv_base = loan->map(kv_bytes);
+        if (!kv_base) {
+            std::fprintf(stderr, "[af-attic] KV mapping or boundary verification failed. Refusing RAM fallback.\n");
+            return false;
+        }
+        af_attic = std::move(loan);
+        std::printf("[af-attic] 2044 MiB mapped, boundary checks passed, KV bytes=%zu, RAM saved=%llu after rounding\n",
+                    kv_bytes, static_cast<unsigned long long>(af_attic->saved()));
+    } else {
+        NC_CUDA_CHECK(cudaMalloc(&kv_base, kv_bytes));
+    }
+    // [/AF]
     NC_CUDA_CHECK(cudaMalloc(&idx_base, idx_bytes));
     NC_CUDA_CHECK(cudaMalloc(&d_page_tables, table_bytes));
     NC_CUDA_CHECK(cudaMemset(d_page_tables, 0, table_bytes));
@@ -87,10 +104,19 @@ void KvPagePool::allocate(int capacity_pages, int num_slots, int max_seq_len, in
     }
     slot_pages.assign(static_cast<size_t>(max_slots), {});
     total_bytes = kv_bytes + idx_bytes + table_bytes;
+    return true; // [AF:AF_KV_ATTIC] [/AF]
 }
 
 void KvPagePool::free_all() {
-    if (kv_base)       { cudaFree(kv_base); kv_base = nullptr; }
+    // [AF:AF_KV_ATTIC] The lease outlives both mappings.
+    if (af_attic) {
+        // VMM unmap does not carry cudaFree's stream synchronization.
+        const auto rc = cudaDeviceSynchronize();
+        if (rc != cudaSuccess) std::fprintf(stderr, "[af-attic] KV drain failed with %s\n", cudaGetErrorString(rc));
+        af_attic.reset();
+        kv_base = nullptr;
+    } else if (kv_base) { cudaFree(kv_base); kv_base = nullptr; }
+    // [/AF]
     if (idx_base)      { cudaFree(idx_base); idx_base = nullptr; }
     if (d_page_tables) { cudaFree(d_page_tables); d_page_tables = nullptr; }
     page_capacity = 0;
@@ -979,10 +1005,26 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     }
     // [/AF]
     if (!seq_configure(rt)) return false;   // [AF:SEQ_TRUNK] [/AF]
-    // [AF:AF_MEM_ADMIT]
-    af_mem_mark("connected");
-    af_mem_begin(rt_eff);
+    af_mem_mark("connected"); // [AF:AF_MEM_ADMIT] [/AF]
+    // [AF:AF_KV_ATTIC] Acquire before admission. Keep the lease local until
+    // the actual geometry is known. Early returns release it automatically.
+    AfAtticPtr loan;
+    const bool use_attic = af(AF_KV_ATTIC) != 0;
+    if (use_attic) {
+        if (!tp_.active() || tp_.world() != 2 || !nc_env_on("NC_KV_PAGED", true)) {
+            std::fprintf(stderr, "[af-attic] AF_KV_ATTIC=1 requires TP2 and paged KV.\n");
+            return false;
+        }
+        loan = af_attic_borrow();
+        constexpr int64_t ready = 0x415454494331;
+        int64_t peer = 0;
+        if (!af_mem_exchange(loan ? ready : -ready, peer) || !loan || peer != ready) {
+            std::fprintf(stderr, "[af-attic] Both ranks must import the requested loan before loading weights.\n");
+            return false;
+        }
+    }
     // [/AF]
+    af_mem_begin(rt_eff, loan != nullptr); // [AF:AF_MEM_ADMIT] [/AF]
     if (!load_nemochonk_weights(rt_eff, weights_, main_stream_)) {
         return false;
     }
@@ -1091,7 +1133,18 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             }
         }
 
-        kv_pool_.allocate(actual_pages, actual_slots, rt.max_seq_len, n_smqa_tot);
+        // [AF:AF_KV_ATTIC] Check both mappings before publishing pool addresses.
+        const bool pool_ok = kv_pool_.allocate(actual_pages, actual_slots, rt.max_seq_len, n_smqa_tot, std::move(loan));
+        if (use_attic) {
+            constexpr int64_t mapped = 0x415454494332;
+            int64_t peer = 0;
+            if (!af_mem_exchange(pool_ok ? mapped : -mapped, peer) || !pool_ok || peer != mapped) {
+                std::fprintf(stderr, "[af-attic] Both ranks must pass KV boundary checks.\n");
+                kv_pool_.free_all();
+                return false;
+            }
+        }
+        // [/AF]
         kv_pool_.af_ring = &af_ring_; // [AF:ORDERED_UPLOAD] [/AF]
         slots_.resize(actual_slots);
         for (int s = 0; s < actual_slots; ++s) {

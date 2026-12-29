@@ -47,6 +47,9 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.mtp_steps = static_cast<int>(get("mtp", 3));
     s.pool_pages = get("pages", 6400);
     s.kv_split = get("split", 0);
+    s.kv_attic = get("attic", 0) != 0;
+    s.kv_own = get("own", 1) != 0;
+    s.union_tokens = get("union_tokens", 0);
     s.pca = get("pca", 1) != 0;
     s.arena = static_cast<int>(get("arena", 0));
     s.canary = get("canary", 0) != 0;

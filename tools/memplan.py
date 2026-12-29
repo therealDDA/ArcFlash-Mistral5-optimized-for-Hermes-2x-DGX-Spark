@@ -43,7 +43,7 @@ IMAGE_RING_MIB = 81.4   # shared memory for incoming images
 SWITCHES = ("NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_WIDE_FFN NC_GDP_WY_FUSE_CONV NC_PREFILL_RDMA_OVERLAP NC_PREFILL_RDMA_WIN2 "
             "NC_PREFILL_P2B_PIPE NC_FITQ2_MOE_OG10 NC_FITQ2_MOE_M64 NC_FITQ2_MOE_K128 NC_FITQ2_MOE_OGROUPED NC_MTP_CACHE_ONLY").split()
 DEFAULTS = {
-    "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
+    "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_KV_ATTIC": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
     "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_HTTP_WORKERS": 2,
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
@@ -490,6 +490,20 @@ def scratch_upstream(B, cfg):
             "mtp_res": min(B, 2048) * D * 2}
 
 
+def attic_savings(cfg):
+    """Conditional on two imported 2044 MiB loans. Round the local KV tail to whole slices."""
+    if not cfg["AF_KV_ATTIC"]:
+        return 0
+    split = cfg["AF_KV_SPLIT"] == 2
+    pages = cfg["AF_POOL_TOKENS"] // PAGE_TOKENS
+    kv = KV_LAYERS * (pages // 2 + 1 if split else pages) * KV_PAGE
+    if kv <= 2044 * MiB:
+        return 0
+    if split and not cfg["AF_SCRATCH_ARENA"] and cfg["AF_KV_SPLIT_SCRATCH"] == "own":
+        kv += ((cfg["AF_KV_SPLIT_UNION_TOKENS"] or cfg["AF_CTX"]) + 511) // 512 * KV_PAGE
+    return 2044 * MiB - (al(kv, 2 * MiB) - kv)
+
+
 def hist_bytes(tokens):
     """Gather scratch of the split KV cache. Same as af_hist_bytes() and kvs_scratch_bytes()."""
     return ((tokens + 511) // 512 + 1) * (KV_PAGE + IDX_PAGE)
@@ -693,7 +707,7 @@ def early_items(T, cfg, rank, table):
     pages = cfg["AF_POOL_TOKENS"] // PAGE_TOKENS
     split = cfg["AF_KV_SPLIT"] == 2
     local = pages // 2 + 1 if split else pages                       # one dump page per layer
-    it["kv"] = KV_LAYERS * local * (KV_PAGE + IDX_PAGE)
+    it["kv"] = KV_LAYERS * local * (KV_PAGE + IDX_PAGE) - attic_savings(cfg)
     it["kv_tables"] = cfg["AF_SLOTS"] * (2 if split else 1) * al(cfg["AF_CTX"], 512 if split else 256) // PAGE_TOKENS * 4
     if split and not cfg["AF_SCRATCH_ARENA"] and cfg["AF_KV_SPLIT_SCRATCH"] == "own":
         it["kv_split_aux"] = hist_bytes(cfg["AF_KV_SPLIT_UNION_TOKENS"] or cfg["AF_CTX"])
@@ -827,6 +841,10 @@ def static_errors(cfg):
         e.append("AF_PREFIX_ENTRIES must not be negative")
     if c["AF_SCRATCH_ARENA"] not in (0, 1, 2):
         e.append("AF_SCRATCH_ARENA must be 0, 1 or 2")
+    if c["AF_KV_ATTIC"] not in (0, 1):
+        e.append("AF_KV_ATTIC must be 0 or 1")
+    elif c["AF_KV_ATTIC"] and not attic_savings(c):
+        e.append("AF_KV_ATTIC requires more than 2044 MiB of KV pages before scratch")
     if c["AF_QP_SMQA"] not in (0, 1):
         e.append("AF_QP_SMQA must be 0 or 1")
     elif c["AF_QP_SMQA"] and c["AF_TP2_SEQ_TRUNK"] != 1:

@@ -56,6 +56,7 @@ struct AfMemSetup {
     int      max_batch = 16384, slots = 4, max_seq_len = 1048576, prefix_entries = 16, mtp_steps = 3;
     int64_t  pool_pages = 8192;       // NC_KV_POOL_PAGES: 256 token pages of both ranks together
     int64_t  kv_split = 0, union_tokens = 0;
+    bool     kv_attic = false, kv_own = true;
     bool     pca = true;              // PCA draft head file present
     int      arena = 0;               // AF_SCRATCH_ARENA
     bool     canary = false, moe_early = false, seq_trunk = false, prefill_yield = false;

@@ -40,9 +40,11 @@ bool NemoChonkEngine::af_mem_exchange(int64_t mine, int64_t& peer) {
 }
 
 // Called by the loader when the checkpoint headers are parsed and nothing is allocated. Both ranks get the same answer.
-bool NemoChonkEngine::af_mem_admit(const RuntimeConfig& rt, const ModelConfig& cfg, const std::vector<AfTensorSize>& tensors) {
+bool NemoChonkEngine::af_mem_admit(const RuntimeConfig& rt, const ModelConfig& cfg, const std::vector<AfTensorSize>& tensors, bool attic_held) {
     int64_t missing = 0;  // bytes, above 0 = does not fit
     AfMemSetup s = af_mem_setup(rt, cfg);
+    // init enters this callback only after both imports succeeded.
+    s.kv_attic = attic_held;
     bool fitq2 = false;
     s.vision = false;
     for (const auto& t : tensors) {
@@ -88,9 +90,11 @@ bool NemoChonkEngine::af_mem_admit(const RuntimeConfig& rt, const ModelConfig& c
     return missing <= 0;
 }
 
-void NemoChonkEngine::af_mem_begin(const RuntimeConfig& rt) {
+void NemoChonkEngine::af_mem_begin(const RuntimeConfig& rt, bool attic_held) {
     if (af(AF_MEM_ADMIT) != 0)
-        g_af_admit = [this, rt](const ModelConfig& cfg, const std::vector<AfTensorSize>& t) { return af_mem_admit(rt, cfg, t); };
+        g_af_admit = [this, rt, attic_held](const ModelConfig& cfg, const std::vector<AfTensorSize>& t) {
+            return af_mem_admit(rt, cfg, t, attic_held);
+        };
 }
 
 // Which optional shadow block of prepare_prefill_dense_weights() runs as number `i`: 0 = BF16, 1 = u8, 2 = INT8, -1 = done.
@@ -158,7 +162,8 @@ void NemoChonkEngine::af_mem_report(const char* when) {
     add(it, "weights", weights_.total_gpu_bytes - vis - af_mem_sum(af_mem_shadows_));
     add(it, "vision", vis);
     const uint64_t tables = static_cast<uint64_t>(kv_pool_.max_slots) * static_cast<uint64_t>(kv_pool_.table_stride) * sizeof(uint32_t);
-    add(it, "kv", kv_pool_.total_bytes - tables);
+    const uint64_t saved = kv_pool_.af_attic ? kv_pool_.af_attic->saved() : 0;
+    add(it, "kv", kv_pool_.total_bytes - tables - saved);
     add(it, "kv_tables", tables);
     uint64_t slots = 0;
     for (const auto& st : slots_) slots += st.total_state_bytes;
