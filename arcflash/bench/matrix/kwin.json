@@ -1,8 +1,8 @@
 {
  "name": "kwin",
- "about": "GB10-proven SAME_BITS prefill kernels (AF_A8_SUM16, AF_GDP_SCAN_V32, AF_DSA_KHOIST) and C8 graph priority (AF_NODE_PRIO_TP2=2) on top of max with PIPE2=0, EARLY=0, RED_SH=32.",
+ "about": "prefill kernels that must not change a bit and graph priorities up to 32 rows, on top of max without AF_GDP_PIPE2 and AF_MOE_EARLY",
  "profile": "max",
- "base_env": {
+ "env": {
   "AF_GDP_PIPE2": 0,
   "AF_MOE_EARLY": 0,
   "NC_FITQ2_OVERLAP_RED_SH": 32,
@@ -10,12 +10,12 @@
   "NC_FITQ2_OPTC_SHADOW": 0,
   "NC_FITQ2_PCA_U8_SHADOW": 0
  },
- "suites": ["prefill 32768x2 131072x2", "decode c8x2", "exact 100 2049"],
+ "suites": ["prefill 32768x2 131072x2", "decode c8x2", "exact 100 2049 16385"],
  "arms": {
-  "a8": {"env": {"AF_A8_SUM16": 1}, "touches": ["prefill/*"]},
-  "gdpv32": {"env": {"AF_GDP_SCAN_V32": 1}, "touches": ["prefill/*"]},
-  "khoist": {"env": {"AF_DSA_KHOIST": 1}, "touches": ["prefill/*"]},
-  "prio32": {"env": {"AF_NODE_PRIO_TP2": 2}, "touches": ["decode/c8"]},
-  "all": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_V32": 1, "AF_DSA_KHOIST": 1, "AF_NODE_PRIO_TP2": 2}, "touches": ["prefill/*", "decode/c8"]}
+  "a8": {"env": {"AF_A8_SUM16": 1}, "touches": ["prefill/*"], "about": "scale sums of the exchange side by side"},
+  "gdpv32": {"env": {"AF_GDP_SCAN_V32": 1}, "touches": ["prefill/*"], "about": "GDP scan with 32 columns per block"},
+  "khoist": {"env": {"AF_DSA_KHOIST": 1}, "touches": ["prefill/*"], "about": "index keys loaded once for all heads"},
+  "prio32": {"env": {"AF_NODE_PRIO_TP2": 2}, "touches": ["decode/c8"], "about": "graphs of 17 to 32 rows as well"},
+  "all": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_V32": 1, "AF_DSA_KHOIST": 1, "AF_NODE_PRIO_TP2": 2}, "touches": ["prefill/*", "decode/c8"], "about": "all four"}
  }
 }

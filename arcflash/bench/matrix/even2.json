@@ -8,7 +8,7 @@
   "AF_RESERVE_GIB": 5,
   "AF_SHADOW_ORDER": "u8,bf16,optc"
  },
- "suites": ["decode c4x2 c4+program c1x1 c8x1", "sampled 4x2"],
+ "suites": ["decode c4x2 c4+program c1x1 c8x1", "sampled 4x2", "agree 4"],
  "arms": {
   "on": {"env": {"AF_MULTI_EVEN2": 1}, "touches": ["decode/c4", "decode/c4+program", "sampled/4"]}
  }

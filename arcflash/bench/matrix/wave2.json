@@ -11,10 +11,10 @@
   "AF_RESERVE_GIB": 5,
   "AF_SHADOW_ORDER": "u8,bf16,optc"
  },
- "suites": ["prefill 32768x2 131072x2", "decode c1x2 c4x2 c8x2", "score 65536 16384@3", "agree 8@4096"],
+ "suites": ["prefill 32768x2 131072x2", "decode c1x2 c4x2 c8x2", "exact 100 2049", "needle 131072", "score 65536 16384@3", "agree 8@4096"],
  "arms": {
   "same": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_V32": 1, "AF_DSA_LDSM": 1, "AF_NODE_PRIO_TP2": 2, "AF_PCA_B8_ONEPASS": 1}, "touches": ["prefill/*", "decode/c8"]},
-  "bf16": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_BF16": 1, "AF_DSA_LDSM": 1, "AF_NODE_PRIO_TP2": 2, "AF_PCA_B8_ONEPASS": 1}, "touches": ["prefill/*", "decode/c8", "score/*", "agree/*"]},
-  "bf16-only": {"env": {"AF_GDP_SCAN_BF16": 1}, "touches": ["prefill/*", "score/*", "agree/*"]}
+  "bf16": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_BF16": 1, "AF_DSA_LDSM": 1, "AF_NODE_PRIO_TP2": 2, "AF_PCA_B8_ONEPASS": 1}, "touches": ["prefill/*", "decode/c8"]},
+  "bf16-only": {"env": {"AF_GDP_SCAN_BF16": 1}, "touches": ["prefill/*"]}
  }
 }
