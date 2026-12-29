@@ -72,6 +72,27 @@ static void disk_restart() {
     CHECK(s.restores == 4 && s.restore_failures == 0, "%llu read, %llu failed", (unsigned long long)s.restores, (unsigned long long)s.restore_failures);
 }
 
+// The files were written with other numerics, so a new process must not even read them. Either a knob differs that has a line of its own in the
+// identity but no bit in the mode tag, or only upstream's part of the tag does, as with another format of the LM head.
+template <bool TAG> static void disk_other_settings() {
+    first_life("-disk_first_life");
+    if (TAG) setenv("TOY_TAG", std::to_string(5 << 18).c_str(), 1);
+    else     af_set(AfKnob::AF_ALLOC_EXP_US, 691);
+    auto t = four_talks();
+    for (int i = 0; i < 4; ++i) t[i].next(2100 + i, 200 + 50 * i);
+    Bench b(4);
+    CHECK((b.e->prefill_numeric_mode_tag_ != 0) == TAG && af_session_knob(AfKnob::AF_ALLOC_EXP_US) == !TAG);
+    b.start();
+    turn(b, t, true);
+    const TierStats s = disk_stats(b);
+    b.finish();
+    CHECK(s.restores == 0, "%llu read from the folder of other settings", (unsigned long long)s.restores);
+    for (auto& x : t) {
+        b.expect(x.ask(), *x.r);
+        CHECK(x.r->st.cached_tokens == 0, "%d tokens found", x.r->st.cached_tokens);
+    }
+}
+
 // Nothing comes after the last request, and its prefixes still go to disk soon.
 static void disk_idle() {
     Bench b(2);
@@ -328,7 +349,8 @@ static void disk_cancel_copy() {
 
 // An admin command runs while a prefix is being read. The bytes on disk were computed with the settings that the engine started with, so
 // after a change nobody may use them, also when the read ends just before the command, and nothing with the new settings goes beside them.
-// AF_GDP_WY3 has the bits of upstream, but it takes the place of AF_GDP_SCAN_BF16 with 20 heads, and then only the mode tag changes.
+// A command clears too when its knobs change no bits and the mode tag is another one after it. No knob does that alone, so TAG sets one
+// behind the engine's back.
 enum class Admin { CLEAR, KNOB, TAG };
 template <Admin WHAT> static void disk_admin() {
     constexpr bool KNOB = WHAT != Admin::CLEAR;
@@ -336,7 +358,6 @@ template <Admin WHAT> static void disk_admin() {
     auto t = four_talks();
     const int had = static_cast<int>(t[2].prompt.size());
     Bench b(4);
-    if (WHAT == Admin::TAG) for (auto* e : {b.e.get(), toy_rank1()}) e->weights_.cfg.gdp_n_v_heads = 2 * AF_GDP_WY3_HEADS;  // the toy layers have no heads
     const uint32_t tag = b.e->prefill_numeric_mode_tag_;
     b.start();
     std::atomic<bool> hold{false}, held{false};
@@ -362,6 +383,7 @@ template <Admin WHAT> static void disk_admin() {
     while (toy_scatters < 2) usleep(100);
     hold = true;
     while (!held) usleep(100);
+    if (WHAT == Admin::TAG) af_set(AfKnob::AF_GDP_SCAN_BF16, 1);
     const std::string said = admin(b, WHAT == Admin::TAG ? "\"knobs\",\"set\":{\"AF_GDP_WY3\":3}" :
                                       KNOB ? "\"knobs\",\"set\":{\"AF_ALLOC_EXP_US\":691}" : "\"clear_prefixes\"");
     CHECK(has(said, "\"ok\":true"), "%s", said.c_str());
@@ -378,6 +400,9 @@ template <Admin WHAT> static void disk_admin() {
     for (auto& x : t) b.expect(x.ask(), *x.r);
     const auto writes = disk_stats(b).writes;
     CHECK((writes == 0) == KNOB, "%llu prefixes written", static_cast<unsigned long long>(writes));
+    for (auto& e : b.e->global_prefixes_) {
+        CHECK(e.len == 0 || e.numeric_mode_tag == b.e->prefill_numeric_mode_tag_, "%d tokens with tag %08x keep their pages", e.len, e.numeric_mode_tag);
+    }
 }
 
 // An admin command clears a prefix while it is copied out, and other requests get its pages at once. What goes to disk under its name must

@@ -156,9 +156,12 @@ void NemoChonkEngine::af_run_admin() {
                 hdr.payload_bytes = static_cast<uint32_t>(job.set.size() * sizeof(AfKnobWire));
                 same = tp_.send_cmd(hdr, job.set.data());
             }
-            // Stored prefixes were computed with the old numerics. Dropping them is simpler and safer than telling them apart.
+            // Stored prefixes were computed with the old numerics. Dropping them is simpler and safer than telling them apart. With another
+            // mode tag no request could use them, and they would keep their pages.
+            const uint32_t tag = prefill_numeric_mode_tag_;
             clear = af_apply_set(job.set.data(), job.set.size());
             af_update_mode_tag();
+            clear |= prefill_numeric_mode_tag_ != tag;
             af_set_epoch(epoch);
             for (int r = 1; r < tp_.world() && tp_.active(); ++r) {
                 uint64_t theirs = 0;

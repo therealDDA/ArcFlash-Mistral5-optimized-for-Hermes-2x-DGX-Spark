@@ -1546,6 +1546,8 @@ static std::vector<Case>& cases() {
 #define DISK "AF_SESSION_DISK=1 AF_SESSION_DISK_FLOOR_GIB=0 AF_SESSION_DISK_GIB=1 AF_SESSION_STAGING_MIB=32 "
         {"-disk_first_life", nullptr, DISK, "", disk_first_life},
         {"disk_restart", "AF_SESSION_DISK=0", DISK, "every conversation starts from zero after a restart", disk_restart},
+        {"disk_other_knob", nullptr, DISK, "", disk_other_settings<false>},
+        {"disk_other_tag", nullptr, DISK, "", disk_other_settings<true>},
         {"disk_idle", nullptr, DISK "AF_SESSION_MIN_GAIN=1", "", disk_idle},
         {"nan_disk", "TOY_GUARD=0", DISK, "the reply starts from a damaged prefix", nan_disk},
         {"disk_shared", nullptr, DISK, "", disk_shared},
@@ -1561,7 +1563,7 @@ static std::vector<Case>& cases() {
         {"-disk_cleared_while_written", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1 NC_KV_POOL_PAGES=64 AF_SESSION_DEDUP=0", "", disk_cleared_while_written},
         {"disk_clear_writing", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1 NC_KV_POOL_PAGES=64", "", disk_clear_writing},
         {"disk_admin_knob", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1", "", disk_admin<Admin::KNOB>},
-        {"disk_admin_tag", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1 AF_GDP_SCAN_BF16=1", "", disk_admin<Admin::TAG>},
+        {"disk_admin_tag", nullptr, DISK "AF_ALLOW_RUNTIME_KNOBS=1", "", disk_admin<Admin::TAG>},
         {"disk_write_errors_0", nullptr, DISK "TOY_RANK=0", "", disk_write_errors},
         {"disk_write_errors_1", nullptr, DISK "TOY_RANK=1", "", disk_write_errors},
         {"disk_rotation_4", "AF_SESSION_DISK=0", DISK "TOY_CLIENTS=4 NC_KV_POOL_PAGES=60 NC_PREFIX_GLOBAL_LRU=12", "a client that returns starts from zero", disk_rotation},

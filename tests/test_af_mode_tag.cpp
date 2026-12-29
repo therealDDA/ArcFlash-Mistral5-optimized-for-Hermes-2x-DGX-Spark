@@ -77,23 +77,19 @@ static void tag() {
     CHECK(af_mode_tag(upstream(0, 0, 0, 5, 5, 5), all) != af_mode_tag(upstream(0, 0, 0, 5, 5, 1), all));
 }
 
-// AF_GDP_WY3 computes upstream's bits. Where it takes every chunk, AF_GDP_SCAN_BF16 has no effect and no bit.
+// AF_GDP_SCAN_BF16 wins over AF_GDP_WY3 in the launcher, so it has its bit whenever it is on. AF_GDP_WY3 has upstream's bits and changes nothing.
 static void wy3() {
-    af_set(AfKnob::AF_GDP_SCAN_BF16, 1);
-    const uint32_t bf16 = af_prefill_num_bits();
-    CHECK(single(bf16) && af_prefill_num_bits(20) == bf16 && !af_gdp_wy3_takes(20, 4096));
-    for (int mode = 1; mode <= af_info(AfKnob::AF_GDP_WY3).hi; ++mode) {
-        af_set(AfKnob::AF_GDP_WY3, mode);
-        CHECK(af_gdp_wy3_takes(20, 16) && af_gdp_wy3_takes(20, 32) && !af_gdp_wy3_takes(20, 15));
-        CHECK(af_prefill_num_bits(20) == 0);
-        for (int heads : {0, 1, 5, 10, 24, 40}) CHECK(!af_gdp_wy3_takes(heads, 4096) && af_prefill_num_bits(heads) == bf16);
-        af_set(AfKnob::AF_PF_PACK, 8192);               // the others keep theirs
-        CHECK(single(af_prefill_num_bits(20)) && af_prefill_num_bits(10) == (af_prefill_num_bits(20) | bf16));
-        af_set(AfKnob::AF_PF_PACK, 0);
+    for (int on = 0; on < 2; ++on) {
+        af_set(AfKnob::AF_GDP_SCAN_BF16, on);
+        const uint32_t bits = af_prefill_num_bits();
+        CHECK(on ? single(bits) : bits == 0);
+        for (int mode = 1; mode <= af_info(AfKnob::AF_GDP_WY3).hi; ++mode) {
+            af_set(AfKnob::AF_GDP_WY3, mode);
+            CHECK(af_prefill_num_bits() == bits);
+        }
+        af_set(AfKnob::AF_GDP_WY3, 0);
     }
     af_set(AfKnob::AF_GDP_SCAN_BF16, 0);
-    CHECK(af_prefill_num_bits(20) == 0 && af_prefill_num_bits(10) == 0);
-    af_set(AfKnob::AF_GDP_WY3, 0);
 }
 
 static std::string lines() {

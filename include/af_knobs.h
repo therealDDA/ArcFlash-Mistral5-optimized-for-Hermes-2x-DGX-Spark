@@ -59,17 +59,12 @@ int af_load_env(std::string* report = nullptr);
 std::string af_dump(bool only_changed = false);
 uint64_t    af_digest();
 
-// The prefill chunks that AF_GDP_WY3 takes. Its launcher and the numeric mode tag both ask here.
-constexpr int AF_GDP_WY3_HEADS = 20, AF_GDP_WY3_ROWS = 16;
-inline bool af_gdp_wy3_takes(int heads, int rows) { return af_get(AfKnob::AF_GDP_WY3) != 0 && heads == AF_GDP_WY3_HEADS && rows >= AF_GDP_WY3_ROWS; }
-
 // One bit per PREFILL_NUM knob in the order of the registry, set while it differs from its off value. The engine puts them into the numeric
 // mode tag of every stored prefix. A prompt may still mix the paths that one setting allows (a chunk of an idle engine and one beside
 // running replies), so the tag names the setting and not a path. A new PREFILL_NUM knob belongs behind the last one in the registry: the bits
 // of those after it would move, and session files keep the tag.
-// With the GDP heads of a rank given, AF_GDP_SCAN_BF16 has no bit where AF_GDP_WY3 takes every chunk that it could run on.
 constexpr int AF_PREFILL_TAG_BITS = 14;
-uint32_t af_prefill_num_bits(int gdp_heads = 0);
+uint32_t af_prefill_num_bits();
 
 // Upstream's tag holds switches of the prefill in bits 0 to 8 and the weight formats of GDP, trunk and LM head in bits 12 to 20. The knobs
 // get the others: 21 to 31, then 9 to 11. Without a knob the tag is upstream's.

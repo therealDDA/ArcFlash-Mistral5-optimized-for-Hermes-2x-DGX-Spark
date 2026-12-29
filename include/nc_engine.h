@@ -726,9 +726,7 @@ private:
     int dense_prefill_fuse_mask_      = 0;
     uint32_t prefill_numeric_mode_tag_ = 0;
     // [AF:KNOBS] Bits 21 to 31 and 9 to 11: the PREFILL_NUM knobs that are on (af_mode_tag). After init and after every knob change, on both ranks
-    void af_update_mode_tag() {
-        prefill_numeric_mode_tag_ = af_mode_tag(prefill_numeric_mode_tag_, af_prefill_num_bits(weights_.cfg.local_gdp_heads(weights_.rt.tp_world)));
-    }
+    void af_update_mode_tag() { prefill_numeric_mode_tag_ = af_mode_tag(prefill_numeric_mode_tag_, af_prefill_num_bits()); }
     // [/AF]
     SeqTrunkWire seq_wire_;
     SeqTrunk     seq_trunk_;                             // [/AF]

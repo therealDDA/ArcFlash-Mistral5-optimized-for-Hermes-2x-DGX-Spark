@@ -181,14 +181,10 @@ std::string af_rule_refusal(const AfValueOf& value) {
     return {};
 }
 
-uint32_t af_prefill_num_bits(int gdp_heads) {
-    const bool no_bf16 = af_gdp_wy3_takes(gdp_heads, 32);   // the engine sends chunks of 32 rows and more to these kernels
+uint32_t af_prefill_num_bits() {
     uint32_t bits = 0;
     for (int i = 0, n = 0; i < kCount; ++i) {
-        if (kInfo[i].numerics != PREFILL_NUM) continue;
-        const auto k = static_cast<AfKnob>(i);
-        const bool on = af_get(k) != kInfo[i].off && !(no_bf16 && k == AfKnob::AF_GDP_SCAN_BF16);
-        bits |= (on ? 1u : 0u) << n++;
+        if (kInfo[i].numerics == PREFILL_NUM) bits |= (af_get(static_cast<AfKnob>(i)) != kInfo[i].off ? 1u : 0u) << n++;
     }
     return bits;
 }
