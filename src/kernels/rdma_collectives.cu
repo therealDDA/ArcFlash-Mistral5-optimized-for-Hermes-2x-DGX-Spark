@@ -4684,7 +4684,9 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
 // - Extra `pf_plan.ctas` CTAs execute band-interleaved L2 prefetching of next GEMMs during RDMA wait
 // - Optional `moe_latent_f32_in` fuses 36x f32->bf16 directly into the RDMA pack loop (bit-exact)
 // - Optional `DO_A8_OUT` fuses 40x FFN sign_in+WHT128+INT8 quant + zero_sum_out directly into the epilogue (bit-exact)
-template <int EXTRA_MODE, bool HAS_MOE_COALESCE, bool DO_READ1, bool DO_READ2, bool DO_A8_OUT>
+// [AF:AF_AR_A8_EXACT] Order and optional BF16 output adapted from hackenschere, NemoChonk-Engine #67.
+template <int EXTRA_MODE, bool HAS_MOE_COALESCE, bool DO_READ1, bool DO_READ2, bool DO_A8_OUT, bool EXACT_A8 = false>
+// [/AF]
 __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -4710,6 +4712,11 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
     constexpr int  NV            = 3;
     constexpr bool HAS_EXTRA     = (EXTRA_MODE != 0);
     constexpr bool SHARDED_EXTRA = (EXTRA_MODE == 2);
+    // [AF:AF_AR_A8_EXACT] Thread 0 owns the last read of smem after the A8 sum barrier.
+    // A second reduction here would need a new barrier before reusing the array.
+    static_assert(!(DO_A8_OUT && DO_READ2));
+    static_assert(!EXACT_A8 || DO_A8_OUT);
+    // [/AF]
 
     const uint64_t s = rdma_next_seq(ch);
     const unsigned n_ar = static_cast<unsigned>(T);
@@ -4769,7 +4776,7 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
     rdma_post_grid(ch, s, total_nbytes, RDMA_OP_ALLREDUCE, n_ar);
 
     // 2. Peer-independent loads, issued while the NIC works
-    __shared__ float smem[8];
+    __shared__ float smem[EXACT_A8 ? 16 : 8]; // [AF:AF_AR_A8_EXACT] [/AF]
     __shared__ float s_write[4], s_ret[4], s_r1[4], s_r2[4];
     __shared__ alignas(16) __nv_bfloat16 s_out1[DO_A8_OUT ? 6144 : 8];
     if (tx < NS) {
@@ -4868,6 +4875,11 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
                 (&o.x)[w] = *reinterpret_cast<const uint32_t*>(&b);
             }
             sv_out[dv] = o;
+            // [AF:AF_AR_A8_EXACT] The caller can request both representations.
+            if constexpr (EXACT_A8) {
+                if (out1_normed) reinterpret_cast<uint4*>(out1_normed)[static_cast<size_t>(t) * d_vec + dv] = o;
+            }
+            // [/AF]
         }
         __syncthreads();
         const int warp_id = tx >> 5;
@@ -4875,7 +4887,9 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
         const int n_blks  = D >> 7;
         uint32_t* qm = fitq_a8.a8_q + static_cast<int64_t>(t) * (D >> 2);
         float* scm   = fitq_a8.a8_scale + static_cast<int64_t>(t) * n_blks;
-        float w_sum = 0.0f;
+        // [AF:AF_AR_A8_EXACT] Split the even and odd passes into two partials per warp.
+        float w_sum = 0.0f, high = 0.0f;
+        // [/AF]
         for (int blk = warp_id; blk < n_blks; blk += 8) {
             const int base = (blk << 7) + (lane << 2);
             uint2 raw = *reinterpret_cast<const uint2*>(s_out1 + base);
@@ -4893,16 +4907,22 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel(
             qm[(blk << 5) + lane] = packed;
             if (lane == 0) {
                 scm[blk] = sc;
-                w_sum = fmaf(sc, static_cast<float>(bsum), w_sum);
+                // [AF:AF_AR_A8_EXACT] Each partial sees exactly the standalone sequence blk, blk+16, ...
+                if (EXACT_A8 && (blk & 8)) high = fmaf(sc, static_cast<float>(bsum), high);
+                else w_sum = fmaf(sc, static_cast<float>(bsum), w_sum);
             }
         }
-        if (lane == 0) smem[warp_id] = w_sum;
+        if (lane == 0) {
+            smem[warp_id] = w_sum;
+            if constexpr (EXACT_A8) smem[warp_id + 8] = high;
+        }
         __syncthreads();
         if (tx == 0) {
             if (fitq_a8.a8_sum != nullptr) {
                 float tot = 0.0f;
                 #pragma unroll
-                for (int w = 0; w < 8; ++w) tot += smem[w];
+                for (int w = 0; w < (EXACT_A8 ? 16 : 8); ++w) tot += smem[w];
+                // [/AF]
                 fitq_a8.a8_sum[t] = tot;
             }
             if (fitq_a8.zero_sum_out != nullptr) fitq_a8.zero_sum_out[t] = 0.0f;
@@ -7030,19 +7050,22 @@ void launch_rdma_fused_allreduce_wide_residual(
         const RdmaFitqA8Out a8_arg = do_a8 ? *fitq_a8_out : RdmaFitqA8Out{};
         const int grid = T + pf_plan->ctas;
         if (do_a8 && !has_extra && !do_r2 && ((D & 127) == 0)) {
-            if (has_moe) {
-                rdma_fused_ar_wide_v2_kernel<0, true, true, false, true><<<grid, 256, 0, stream>>>(
+            // [AF:AF_AR_A8_EXACT] Select once per graph capture. Keep the original kernels when off.
+            const auto launch = [&](auto moe, auto exact) {
+                rdma_fused_ar_wide_v2_kernel<0, decltype(moe)::value, true, false, true, decltype(exact)::value><<<grid, 256, 0, stream>>>(
                     ch, wide_streams, mixer_partial, extra_update, moe_latent_io, moe_latent_f32_in, L,
                     write_logit, retention_logit, max_forget,
                     read1_logit, norm1_weight, out1_normed,
                     read2_logit, norm2_weight, out2_normed, T, D, eps, *pf_plan, a8_arg);
+            };
+            if (af(AF_AR_A8_EXACT)) {
+                if (has_moe) launch(std::true_type{}, std::true_type{});
+                else launch(std::false_type{}, std::true_type{});
             } else {
-                rdma_fused_ar_wide_v2_kernel<0, false, true, false, true><<<grid, 256, 0, stream>>>(
-                    ch, wide_streams, mixer_partial, extra_update, moe_latent_io, moe_latent_f32_in, L,
-                    write_logit, retention_logit, max_forget,
-                    read1_logit, norm1_weight, out1_normed,
-                    read2_logit, norm2_weight, out2_normed, T, D, eps, *pf_plan, a8_arg);
+                if (has_moe) launch(std::true_type{}, std::false_type{});
+                else launch(std::false_type{}, std::false_type{});
             }
+            // [/AF]
             return;
         }
         #define DISPATCH_AR_WIDE_V2(EXM, MC, R2) \
