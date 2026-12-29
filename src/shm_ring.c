@@ -97,10 +97,10 @@ nc_shm_ring_t* nc_shm_ring_create(const char* shm_name) {
     if (fd < 0) return NULL;
     /* [AF:AF_KV_ATTIC] Hand shm ring ownership to invoking host user when rank 0 runs as root for spark-attic. */
     if (geteuid() == 0) {
-        const char* owner = getenv("AF_IPC_OWNER");
+        const char* owner = getenv("NC_IPC_OWNER");
         unsigned long uid = 0, gid = 0;
         if (owner && sscanf(owner, "%lu:%lu", &uid, &gid) == 2) {
-            (void)fchown(fd, (uid_t)uid, (gid_t)gid);
+            if (fchown(fd, (uid_t)uid, (gid_t)gid) != 0) {}
         }
     }
     /* [/AF] */

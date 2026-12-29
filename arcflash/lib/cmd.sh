@@ -32,7 +32,7 @@ af_build_cmds() {
   if af_attic_on; then
     # spark-attic's socket and key are root-owned; mount read-only and hand socket/shm ownership back to the invoking user.
     attic=(-v /run/spark-attic:/run/spark-attic:ro -v /etc/spark-attic/key:/etc/spark-attic/key:ro)
-    r0_user=(-e "AF_IPC_OWNER=$(id -u):$(id -g)")
+    r0_user=(-e "NC_IPC_OWNER=$(id -u):$(id -g)")
     r1_user=()
   fi
   local model1="$AF_WORKER_MODEL_DIR"
