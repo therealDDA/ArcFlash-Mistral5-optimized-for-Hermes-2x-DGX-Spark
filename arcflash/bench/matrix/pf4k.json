@@ -31,10 +31,20 @@
    "touches": ["prefill/*"],
    "about": "SAME_BITS AF_SHARED16_COMBINE=1 alone (DS 4.1 0260 on-chip shared W2 + routed-up join)"
   },
+  "owner": {
+   "env": {"AF_OWNER_FFN": 1},
+   "touches": ["prefill/*"],
+   "about": "SAME_BITS AF_OWNER_FFN=1 alone (+867.6 MiB/rank peer shared weights, cuts 36 FFN RS + 24 AG)"
+  },
   "pf4k": {
    "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_SHARED16_COMBINE": 1},
    "touches": ["prefill/*", "needle", "score/*", "agree/*"],
    "about": "Full 4K prefill stack: 32K chunk + 47/47 shadows + AF_KV_ATTIC + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15 + AF_SHARED16_COMBINE=1"
+  },
+  "pf4k-owner": {
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_OWNER_FFN": 1},
+   "touches": ["prefill/*", "needle", "score/*", "agree/*"],
+   "about": "Full 4K prefill stack with AF_OWNER_FFN=1: 32K chunk + AF_KV_ATTIC + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15 + AF_OWNER_FFN=1"
   }
  }
 }

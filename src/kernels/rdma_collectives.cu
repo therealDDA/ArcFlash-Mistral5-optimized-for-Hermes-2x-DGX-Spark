@@ -1,5 +1,6 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "af_knobs.h"  // [AF:AF_A8_SUM16] [/AF]
+#include "af_owner_ffn.h"
 #include "af_rdma_order.h"
 #include "af_seq_part.h"
 #include "nc_rdma.h"
@@ -5873,6 +5874,52 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     mark_train(T, true);   // [AF:SEQ_PART]
 }
 
+// [AF:AF_OWNER_FFN] One macro of the A8 reduction above for callers that place the owned rows themselves. `own` holds this
+// rank's partial with its first owned row in front. The A8 rows go to row a8_row of the output set, everything else as above.
+namespace {
+template <class P> P* rows_before(P* p, int64_t rows, int64_t per_row) {   // the kernel adds the global row, which may lie past `rows`
+    return p == nullptr ? nullptr : reinterpret_cast<P*>(reinterpret_cast<uintptr_t>(p) - static_cast<uintptr_t>(rows * per_row * static_cast<int64_t>(sizeof(P))));
+}
+
+struct ReduceWideA8 {
+    __nv_bfloat16* wide; const __nv_bfloat16 *write, *retention; float max_forget;
+    const __nv_bfloat16 *read1, *norm1; const uint32_t* sign_in; uint32_t* aq; float *asc, *asum; __nv_bfloat16* out1;
+    const __nv_bfloat16 *read2, *norm2; __nv_bfloat16* out2;
+    int T, D, S; float eps; cudaStream_t stream;
+
+    void operator()(const RdmaDevChannel& ch, const __nv_bfloat16* own, int a8_row, int row_base, int own_base, int q_rows, uint32_t off, int post) const {
+        const int first = row_base + ch.rank * q_rows;   // global row of the first owned row
+        const __nv_bfloat16* in = rows_before(own, first, D);
+        uint32_t* q  = rows_before(aq, first - a8_row, D >> 2);
+        float*    sc = rows_before(asc, first - a8_row, D >> 7);
+        float*    su = rows_before(asum, first - a8_row, 1);
+        const bool vec4 = use_rdma_wide_vec4(D), sum16 = vec4 && ch.world == 2 && S == 3 && af(AF_A8_SUM16);
+        auto launch = [&](auto read_tag, auto vec_tag, auto sum_tag) {
+            constexpr bool two = decltype(read_tag)::value;
+            const __nv_bfloat16 *r2 = two ? read2 : nullptr, *n2 = two ? norm2 : nullptr;
+            __nv_bfloat16* o2 = two ? out2 : nullptr;
+            if constexpr (decltype(vec_tag)::value) {
+                rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel<two, decltype(sum_tag)::value><<<q_rows, 256, 0, stream>>>(
+                    ch, wide, in, write, retention, max_forget, read1, norm1, sign_in, q, sc, su, out1, r2, n2, o2,
+                    row_base, own_base, q_rows, T, D, S, eps, off, off, post);
+            } else {
+                rdma_pipe_reduce_wide_post_ag_a8_kernel<two><<<q_rows, 256, 0, stream>>>(
+                    ch, wide, in, write, retention, max_forget, read1, norm1, sign_in, q, sc, su, out1, r2, n2, o2,
+                    row_base, own_base, q_rows, T, D, S, eps, off, off, post);
+            }
+        };
+        auto pick = [&](auto read_tag) {
+            if (!vec4)      launch(read_tag, std::false_type{}, std::false_type{});
+            else if (sum16) launch(read_tag, std::true_type{}, std::true_type{});
+            else            launch(read_tag, std::true_type{}, std::false_type{});
+        };
+        if (read2 != nullptr && norm2 != nullptr && out2 != nullptr) pick(std::true_type{});
+        else                                                        pick(std::false_type{});
+    }
+};
+} // namespace
+// [/AF]
+
 void launch_rdma_allgather_decay_beta(
     const RdmaDevChannel& ch,
     const __nv_bfloat16* db_owned,
@@ -6005,7 +6052,8 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     const __nv_bfloat16* read2_logit,
     const __nv_bfloat16* norm2_weight,
     __nv_bfloat16* out2_owned,
-    int stripe_step_macros, cudaEvent_t* stripe_events, int max_stripe_events) // [AF:AF_QP_SMQA] [/AF]
+    int stripe_step_macros, cudaEvent_t* stripe_events, int max_stripe_events, // [AF:AF_QP_SMQA] [/AF]
+    const RdmaA8Owned* a8) // [AF:AF_OWNER_FFN] [/AF]
 {
     if (T <= 0) return;
     RdmaUse use(ch, "reducescatter_bf16_wide_owned", stream); // [AF:RDMA_ORDER] [/AF]
@@ -6031,7 +6079,17 @@ void launch_rdma_reducescatter_bf16_wide_owned(
             ch, in_partial, m_row_base(m), m_q_rows(m), T, D, static_cast<uint32_t>(m), 1);
     };
     const bool vec4_wide = use_rdma_wide_vec4(D);
+    // [AF:AF_OWNER_FFN] The reduction that also prepares an A8 all-gather, without the all-gather. It still fills this rank's send
+    // buffer of the slot. Nobody reads that: the peer's message m arrived, so the peer is done with everything sent before.
+    auto reduce_a8 = [&](int m) {
+        const ReduceWideA8 reduce{wide_streams, write_logit, retention_logit, max_forget, read1_logit, norm1_weight, a8->sign_in, a8->aq, a8->asc, a8->asum,
+                                  out1_owned, read2_logit, norm2_weight, out2_owned, T, D, num_streams, eps, stream};
+        const int first = m_row_base(m) + ch.rank * m_q_rows(m);
+        reduce(ch, in_partial + static_cast<size_t>(first) * D, OwnerFfn::a8_row(m, a8->unit_rows, a8->n_units),
+               m_row_base(m), m_own_base(m), m_q_rows(m), static_cast<uint32_t>(m), 0);
+    };   // [/AF]
     auto do_reduce = [&](int m) {
+        if (a8 != nullptr) return reduce_a8(m);   // [AF:AF_OWNER_FFN] [/AF]
         if (vec4_wide) {
             if (do_read1 && do_read2) {
                 rdma_rs_wide_owned_reduce_vec4_kernel<true, true><<<m_q_rows(m), 256, 0, stream>>>(
@@ -6401,7 +6459,8 @@ void launch_rdma_wide_local_ag_a8(
     int max_stripe_events,
     cudaEvent_t last_pack_event,
     const __nv_bfloat16* in_owned_b,
-    bool round_pair) // [AF:AF_QP_SMQA] [/AF]
+    bool round_pair, // [AF:AF_QP_SMQA] [/AF]
+    bool pair_as_reduce) // [AF:AF_OWNER_FFN] [/AF]
 {
     RdmaUse use(ch, "wide_local_ag_a8", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
@@ -6423,7 +6482,19 @@ void launch_rdma_wide_local_ag_a8(
     };
 
     const bool vec4_wide = use_rdma_wide_vec4(D);
+    // [AF:AF_OWNER_FFN] The reduction finds the other partial where a message would have arrived: in every slot of this copy.
+    const bool as_reduce = pair_as_reduce && ch.world == 2 && in_owned_b != nullptr;
+    auto reduce_pair = [&](int m) {
+        const size_t o = static_cast<size_t>(m_own_base(m)) * static_cast<size_t>(D);
+        const __nv_bfloat16* part[2] = {in_owned + o, in_owned_b + o};
+        RdmaDevChannel local = ch;
+        for (int s = 0; s < RDMA_SLOTS; ++s) local.src[s][1 - ch.rank] = reinterpret_cast<uint8_t*>(const_cast<__nv_bfloat16*>(part[1 - ch.rank]));
+        const ReduceWideA8 reduce{wide_streams, write_logit, retention_logit, max_forget, read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum,
+                                  out1_bf16_owned, read2_logit, norm2_weight, out2_owned, T, D, num_streams, eps, stream};
+        reduce(local, part[ch.rank], m_row_base(m) + ch.rank * m_q_rows(m), m_row_base(m), m_own_base(m), m_q_rows(m), static_cast<uint32_t>(m), 1);
+    };   // [/AF]
     auto do_pack = [&](int m) {
+        if (as_reduce) reduce_pair(m); else   // [AF:AF_OWNER_FFN] [/AF]
         // [AF:AF_QP_SMQA] Two WO partials in logical rank order. Only the FFN read is needed.
         if (round_pair && !do_read2 && in_owned_b) {
             if (vec4_wide) {

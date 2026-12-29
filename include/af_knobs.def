@@ -261,6 +261,9 @@ AF_KNOB(AF_DECODE_FQ3P5_SHADOW, BOOT, DECODE_NUM, 0, 0, 0, 2, "Flash TP2 decode 
 AF_SKNOB(AF_MTP_ADAPTER, BOOT, "", "TP2, numerics DECODE_NUM: NCMTPA01 file, the same on both ranks, that corrects the drafter's hidden state in front of the draft LM head. Changes what is drafted, the verifier keeps the distribution of the replies. Empty = off")
 AF_SKNOB(AF_MTP_TRACE_OUT, BOOT, "", "TP2, rank 0, numerics SAME_BITS: file that receives a training record for every draft position the verifier reached (anchor, drafter and trunk hidden state, 33800 bytes). Continues a file of whole records. The hidden states come from users' text. Empty = off")
 AF_KNOB(AF_MTP_TRACE_MAX, BOOT, SAME_BITS, 100000, 100000, 1, 1000000, "with AF_MTP_TRACE_OUT: records in the file at which collecting ends. 100000 are 3.15 GiB")
+// --- Shared expert on the row owner ---
+AF_KNOB(AF_OWNER_FFN, BOOT, SAME_BITS, 0, 0, 0, 1, "TP2 sequence trunk: keep the other half of the shared expert too, +867.6 MiB/rank, and compute both halves on the owned rows, so that the FFN output of a block with experts needs no reduce-scatter. Needs AF_CHUNK of 3072 or more")
+AF_RULE("AF_OWNER_FFN!=0 AF_TP2_SEQ_TRUNK=0", "AF_OWNER_FFN=1 needs AF_TP2_SEQ_TRUNK=1")
 
 #undef AF_KNOB
 #undef AF_SKNOB

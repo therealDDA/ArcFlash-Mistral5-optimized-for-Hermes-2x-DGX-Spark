@@ -117,6 +117,19 @@ def test_qp_smqa_slices():
         assert old_shadows == new_shadows
 
 
+def test_owner_ffn_slices():
+    T, _ = mp.load_tensors()
+    for rank in (0, 1):
+        base = dict(mp.DEFAULTS, AF_TP2_SEQ_TRUNK=1)
+        old, old_shadows = mp.weights(T, rank, base)
+        new, new_shadows = mp.weights(T, rank, dict(base, AF_OWNER_FFN=1))
+        # 36 blocks with experts: the other half of W1 and W2 in 5 bit codes, with row scales and sign vectors. 867.6 MiB.
+        extra = 36 * (2 * 3584 * 5632 * 5 // 8 + 4 * (3584 + 5632) + 2 * (3584 + 5632) // 8)
+        assert extra == 909739008
+        assert new.total() - old.total() == new.by()["owner_ffn_peer"] == extra
+        assert old_shadows == new_shadows   # the plan never pays for it with an optional copy
+
+
 def test_upstream_fits_and_has_no_arena():
     d = plan()
     assert d["fits"] and all(p["arena"] is None for p in d["ranks"])
@@ -136,6 +149,8 @@ def test_refusals():
         "AF_QP_SMQA=1": "needs AF_TP2_SEQ_TRUNK=1",
         "AF_MTP_MXFP4=2": "AF_MTP_MXFP4 must be 0 or 1",
         "AF_QP_SMQA=2": "AF_QP_SMQA must be 0 or 1",
+        "AF_OWNER_FFN=1": "needs AF_TP2_SEQ_TRUNK=1",
+        "AF_OWNER_FFN=2": "AF_OWNER_FFN must be 0 or 1",
         "AF_SLOTS=33": "AF_SLOTS",
         "AF_VISION_ARENA_ALIAS=1": "needs AF_SCRATCH_ARENA",
         "AF_VISION_RESIDENCY=disk": "resident, cached or stream",
@@ -299,7 +314,7 @@ def test_same_plan_as_the_engine():
         print("no C++ compiler, plan comparison skipped")
         return
     names = dict(AF_CHUNK="chunk", AF_SLOTS="slots", AF_CTX="ctx", AF_PREFIX_ENTRIES="prefix", AF_MTP="mtp", AF_MTP_MXFP4="mtp_mxfp4", AF_KV_SPLIT="split", PLAN_PCA="pca",
-                 AF_SCRATCH_ARENA="arena", AF_SCRATCH_CANARY="canary", AF_MOE_EARLY="early", AF_TP2_SEQ_TRUNK="seq", AF_QP_SMQA="qp", AF_PREFILL_YIELD="yield",
+                 AF_SCRATCH_ARENA="arena", AF_SCRATCH_CANARY="canary", AF_MOE_EARLY="early", AF_TP2_SEQ_TRUNK="seq", AF_QP_SMQA="qp", AF_OWNER_FFN="owner", AF_PREFILL_YIELD="yield",
                  AF_FITQ_WS_LAZY="lazy", PLAN_VISION="vision", NC_FITQ2_TP2_VISION_RANK1="vision_rank", AF_VISION_COMPACT="compact",
                  AF_VISION_ARENA_ALIAS="alias", AF_MEM_DEBT_MIB="debt", AF_PF_CURSOR_TP2="cursor", PLAN_FFN_FULL="ffn_full",
                  AF_WIN3_PIPE="win3", AF_KV_ATTIC="attic", AF_KV_SPLIT_UNION_TOKENS="union_tokens")
@@ -313,6 +328,7 @@ def test_same_plan_as_the_engine():
              ["PLAN_VISION=0", "AF_SCRATCH_ARENA=1", "AF_PREFILL_YIELD=1", "AF_SLOTS=16", "AF_PREFIX_ENTRIES=40"], ["AF_PF_CURSOR_TP2=1", "AF_TP2_SEQ_TRUNK=1"],
              big + ["AF_MTP_MXFP4=1"], ["AF_MTP_MXFP4=1", "AF_MTP=0"],
              big + ["AF_TP2_SEQ_TRUNK=1", "AF_QP_SMQA=1", "AF_CHUNK=32768"],
+             big + ["AF_TP2_SEQ_TRUNK=1", "AF_OWNER_FFN=1"], big + ["AF_TP2_SEQ_TRUNK=1", "AF_QP_SMQA=1", "AF_OWNER_FFN=1", "AF_KV_ATTIC=1", "AF_CHUNK=32768"],
              big + ["AF_PF_CURSOR_TP2=1", "NC_PREFILL_P2B_PIPE=0"], big + ["NC_FITQ2_MOE_K128=0", "AF_FFN_ROWS_FIX=0"],
              big + ["AF_SESSION_DISK=1"], ["AF_SESSION_DISK=1", "AF_SESSION_STAGING_MIB=75"], ["AF_SESSION_STAGING_MIB=256"],
              ["AF_WIN3_PIPE=12"], big + ["AF_WIN3_PIPE=16", "AF_TP2_SEQ_TRUNK=1", "AF_MEM_DEBT_MIB=300"]]

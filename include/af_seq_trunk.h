@@ -9,7 +9,11 @@
 //   * routed_up runs on this rank's half of the latent columns and is added to the shared expert before the reduction
 // The default keeps the tensor-parallel weight split except full decay/beta (160 x 5632 BF16 per GDP layer).
 // AF_QP_SMQA additionally keeps the other half of WQ and WO for prefill on the owners of the SMQA rows.
+// AF_OWNER_FFN additionally keeps the other half of the shared expert: the owner of a row computes both halves of the FFN
+// output of a block with experts, which then needs no reduce-scatter (af_owner_ffn.h). The all-gather of the FFN input goes as well,
+// except behind an AF_QP_SMQA mixer.
 
+#include "af_owner_ffn.h"
 #include "af_seq_plan.h"
 #include "af_qp_smqa.h"
 #include "nc_rdma.h"
@@ -51,6 +55,7 @@ struct SeqTrunkBufs {
     __nv_bfloat16* w_dequant        = nullptr;
     size_t         w_dequant_bytes  = 0;
     bool           qp_smqa          = false;
+    bool           owner_ffn        = false;
 };
 
 // proj (AF_RDMA_PRIO=2, nullptr = off): the projections of the next mixer leave main. Those of a GDP mixer run on proj, which needs no FITQ2
@@ -96,6 +101,7 @@ private:
     bool         ready_ = false;
     int          stripe_pairs_ = 4, unit_stripes_ = 2, ffn_ahead_ = 0;
     SeqSlots     slots_{0, 0, 0, 0, 0};
+    OwnerFfn::Slots own_slots_;
     __nv_bfloat16 *own_a_ = nullptr, *own_b_ = nullptr, *own_db_ = nullptr, *own_latent_ = nullptr;
     int32_t*     own_ids_ = nullptr;
     float*       own_wts_ = nullptr;

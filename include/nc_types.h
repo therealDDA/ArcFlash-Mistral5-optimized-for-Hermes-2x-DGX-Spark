@@ -193,6 +193,10 @@ struct MoeLayerWeights {
     LinearWeight shared_w2;                       // [3072, 4096]
     LinearWeight shared_w1_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [7168, 5632] permanent Option-C INT8 shadow
     LinearWeight shared_w2_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [5632, 7168] permanent Option-C INT8 shadow
+    // [AF:AF_OWNER_FFN] The other rank's halves, packed. Only the two-rank sequence trunk reads them.
+    LinearWeight peer_w1;                         // [3584, 5632]
+    LinearWeight peer_w2;                         // [5632, 3584]
+    // [/AF]
 };
 
 // Per-layer Dense FFN weights (4 layers)

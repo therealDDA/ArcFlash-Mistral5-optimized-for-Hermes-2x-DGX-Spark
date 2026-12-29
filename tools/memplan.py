@@ -48,7 +48,7 @@ DEFAULTS = {
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
-    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_QP_SMQA": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1, "AF_WIN3_PIPE": 0,
+    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_QP_SMQA": 0, "AF_OWNER_FFN": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1, "AF_WIN3_PIPE": 0,
     "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0, "AF_SESSION_DISK": 0, "AF_SESSION_STAGING_MIB": 128,
     "NC_PREFILL_BF16_SHADOW": 2, "NC_FITQ2_PCA_U8_SHADOW": 1, "NC_FITQ2_OPTC_SHADOW": 1, "NC_FITQ2_TP2_VISION_RANK1": 1,
     # not settings of the engine, only of the plan
@@ -62,7 +62,7 @@ ALIASES = {
     "prefix_entries": "AF_PREFIX_ENTRIES", "reserve_gib": "AF_RESERVE_GIB", "floor_gib": "AF_MEMGUARD_GIB", "mtp_steps": "AF_MTP",
     "http_workers": "AF_HTTP_WORKERS", "arena": "AF_SCRATCH_ARENA", "lazy_ws": "AF_FITQ_WS_LAZY", "img_window": "AF_IMG_EMBED_WINDOW",
     "vision_arena_alias": "AF_VISION_ARENA_ALIAS", "vision_mode": "AF_VISION_RESIDENCY", "moe_early": "AF_MOE_EARLY",
-    "seq_trunk": "AF_TP2_SEQ_TRUNK", "qp_smqa": "AF_QP_SMQA", "sessions_mib": "PLAN_SESSIONS_MIB",
+    "seq_trunk": "AF_TP2_SEQ_TRUNK", "qp_smqa": "AF_QP_SMQA", "owner_ffn": "AF_OWNER_FFN", "sessions_mib": "PLAN_SESSIONS_MIB",
 }
 
 
@@ -335,6 +335,9 @@ def weights(T, rank, cfg):
         sh = 7168 // tp
         fitq("shared_experts", p + ".shared_experts.w1.weight", sh, D, f"L{i}.in.shared_experts.w1.signs")
         fitq("shared_experts", p + ".shared_experts.w2.weight", D, sh, f"L{i}.in.shared_experts.w2.signs")
+        if cfg["AF_OWNER_FFN"]:  # the other rank's halves, with their own row scales and signs
+            fitq("owner_ffn_peer", p + ".shared_experts.w1.weight", sh, D, f"L{i}.in.shared_experts.w1.signs")
+            fitq("owner_ffn_peer", p + ".shared_experts.w2.weight", D, sh, f"L{i}.in.shared_experts.w2.signs")
         optc["shared_w1"].append(sh * D)
         optc["shared_w2"].append(sh * D)
         optc["routed_down"].append(L * D)
@@ -873,6 +876,10 @@ def static_errors(cfg):
         e.append("AF_QP_SMQA must be 0 or 1")
     elif c["AF_QP_SMQA"] and c["AF_TP2_SEQ_TRUNK"] != 1:
         e.append("AF_QP_SMQA=1 needs AF_TP2_SEQ_TRUNK=1")
+    if c["AF_OWNER_FFN"] not in (0, 1):
+        e.append("AF_OWNER_FFN must be 0 or 1")
+    elif c["AF_OWNER_FFN"] and c["AF_TP2_SEQ_TRUNK"] != 1:
+        e.append("AF_OWNER_FFN=1 needs AF_TP2_SEQ_TRUNK=1")
     if c["AF_SHADOW_RECHECK"] and not c["AF_SHADOW_SYMMETRIC"]:
         e.append("AF_SHADOW_RECHECK=1 needs AF_SHADOW_SYMMETRIC=1")
     if sorted(c["AF_SHADOW_ORDER"].split(",")) != ["bf16", "optc", "u8"]:

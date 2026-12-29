@@ -10,6 +10,7 @@
 //   --variants LIST: pairs AF_RDMA_PRIO:AF_SEQ_FFN_AHEAD to run, 0 or 2 (1 changes no launch, only the level of a stream) and 0 to 2. Each has
 //             to give the bits of A and a schedule that none before it had: a variant that changes nothing was not tested. AF_SEQ_FFN_AHEAD=2
 //             differs from 1 only with three units or more, for example --stripes 1,2 --T 4096
+//   --owner: the trunk with AF_OWNER_FFN, against the same serial model. --vec4: also with the vec4 kernels, off against on byte for byte
 //   AF_FITQ_WS_LAZY=1 also checks that no variant needs a FITQ2 workspace for a third stream
 //
 // Model: six blocks that contain every transition of the hybrid pattern (GDP+dense, GDP without FFN, SMQA+MoE, GDP+MoE twice,
@@ -39,7 +40,7 @@ extern "C" __attribute__((weak)) unsigned long long gpuemu_schedule();
 extern "C" __attribute__((weak)) void gpuemu_mark(const char* text);
 
 static int g_rank = 0, g_ctl = -1;
-static bool g_a8_ab = false;
+static bool g_a8_ab = false, g_owner = false, g_vec4 = false;
 static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false, g_gather = false;
 
 static std::string swap_str(uint64_t mine, uint64_t& peer) {   // both sides write, then read: 8 bytes always fit
@@ -107,6 +108,10 @@ struct Model {
                 m.routed_down_proj = fitq(a, FitqCode::FQ5, L, D, c0 + 80, c0 + 83, 1.0f); m.routed_norm = a.put(rnd16(L, c0 + 84, 0.2f, 0.9f));
                 m.routed_up_proj = fitq(a, i == 4 ? FitqCode::FQ6 : FitqCode::FQ5, D, L, c0 + 85, c0 + 88, 0.5f);
                 m.shared_w1 = fitq(a, FitqCode::FQ5, h, D, r0 + 50, c0 + 50, 1.0f); m.shared_w2 = fitq(a, g_w2, D, h, r0 + 60, r0 + 63, 0.5f);
+                if (g_owner || g_vec4) {   // what the other rank has just built
+                    const uint32_t p0 = c0 + 1000000u * (2 - rank);
+                    m.peer_w1 = fitq(a, FitqCode::FQ5, h, D, p0 + 50, c0 + 50, 1.0f); m.peer_w2 = fitq(a, g_w2, D, h, p0 + 60, p0 + 63, 0.5f);
+                }
                 auto& x = m.experts; x.is_fitq2 = true; x.num_experts = E; x.hidden_dim = H; x.latent_dim = L; const float se = 1.0f / (12.0f * std::sqrt(float(L)));
                 x.fitq_w1_streams = a.put(rnd32(size_t(E) * (H / 16) * (L / 16) * 28, r0 + 90)); x.fitq_w2_streams = a.put(rnd32(size_t(E) * (L / 16) * (H / 16) * 28, r0 + 91));
                 x.fitq_w1_srow = a.put(rndf(size_t(E) * H, r0 + 92, 0.7f * se, 1.3f * se)); x.fitq_w2_srow = a.put(rndf(size_t(E) * L, r0 + 93, 0.7f * se, 1.3f * se));
@@ -280,15 +285,26 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
     {
         Model m(D, g_rank, st[0]); Scratch sc(m.w, B); Tap tap(m.w, B);
         Rig rig{m, sc, lt, st[0], st[1], st[2], mesh.dev(), &tap};
-        const std::string why = SeqTrunk::refusal(m.w, sc.bufs(), 2);
+        bool owner = g_owner;
+        auto bufs = [&] { SeqTrunkBufs b = sc.bufs(); b.owner_ffn = owner; return b; };
+        const std::string why = SeqTrunk::refusal(m.w, bufs(), 2);
         if (!why.empty()) { std::printf("refused: %s\n", why.c_str()); std::exit(4); }
+        if (owner) {
+            ModelWeights w = m.w; w.blocks[3].moe.peer_w2 = LinearWeight{};
+            check(g_rank, "refusal without the other half of a matrix", SeqTrunk::refusal(w, bufs(), 2).find("AF_OWNER_FFN") == std::string::npos, true);
+            const size_t w1 = size_t(m.w.cfg.local_moe_shared_hidden(2)) * D, need = OwnerFfn::Slots(w1, w1, size_t(D) * m.w.cfg.moe_latent_dim / 2).end;
+            SeqTrunkBufs b = bufs(); b.moe_inter_bytes = need;
+            check(g_rank, "expert scratch of just the right size", !SeqTrunk::refusal(m.w, b, 2).empty(), true);
+            b.moe_inter_bytes = need - 1;
+            check(g_rank, "refusal with one byte of expert scratch less", SeqTrunk::refusal(m.w, b, 2).find("AF_OWNER_FFN") == std::string::npos, true);
+        }
         for (int T : Ts) {
             const std::string tag = "T=" + std::to_string(T) + " D=" + std::to_string(D);
             const auto h0 = rnd16(size_t(T) * 3 * D, 77u + T, 1.0f);
             auto fresh = [&] { CK(cudaMemset(tap.wide, 0x7f, tap.wide.n * 2)); tap.wide.put(h0); };
             unsigned long long schedule = 0;   // of the last trunk run: streams and kernels in the order of their launches
             auto trunk = [&](int stripe, int unit, const Variant& var) {
-                SeqTrunk tr; tr.init(m.w, sc.bufs(), stripe, unit, var.ahead); fresh();
+                SeqTrunk tr; tr.init(m.w, bufs(), stripe, unit, var.ahead); fresh();
                 launch_wide_read_rmsnorm(tap.wide, m.w.blocks[0].attn_res.read_logit, m.w.blocks[0].attn_norm, sc.normed_a, T, D, 3, m.w.cfg.norm_eps, st[0]);
                 size_t mb = 0;   // the latent reduction runs once per MoE block, on the stream that also delivered its routing
                 if (gpuemu_mark) gpuemu_mark((tag + " stripes " + std::to_string(stripe) + "," + std::to_string(unit) + var.text()).c_str());
@@ -298,6 +314,9 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                        [&](bf16* b, size_t n, cudaStream_t s) {
                            while (m.w.blocks[mb].spec.ffn != FfnType::MOE) ++mb;
                            CK(cudaMemcpyAsync(tap.ids[mb++], sc.ids, size_t(T) * 40, cudaMemcpyDeviceToDevice, s)); rig.allreduce(b, n, s);
+                       },
+                       [&](int bi, bool launched) {   // the owner path has no all-reduce of the latents: the ids of a block are complete on the RDMA stream here
+                           if (owner && launched && m.w.blocks[bi].spec.ffn == FfnType::MOE) CK(cudaMemcpyAsync(tap.ids[bi], sc.ids, size_t(T) * 40, cudaMemcpyDeviceToDevice, st[2]));
                        });
                 if (gpuemu_schedule) schedule = gpuemu_schedule();
                 CK(cudaMemcpyAsync(tap.fin, sc.final_hidden(), size_t(T) * D * 2, cudaMemcpyDeviceToDevice, st[0]));
@@ -359,6 +378,19 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                 seen.push_back(schedule);
             }
             if (sweep) for (auto p : {std::pair<int, int>{1, 1}, {1, 3}, {2, 1}, {3, 2}, {64, 1}}) for (const Variant& v : vars) exact(trunk(p.first, p.second, v), name(p.first, p.second, v));
+            if (g_vec4) {
+                set_rdma_wide_vec4_opt(true);
+                auto same = [&](const Shot& x, const Shot& y) { const Diff z = compare(x, y, T, D, m.w); return z.wide.diff + z.fin.diff + z.qkv.diff + z.aux.diff + z.route; };
+                for (int sum16 : {0, 1}) {
+                    if (!af_set(AfKnob::AF_A8_SUM16, sum16)) std::exit(2);
+                    owner = false; const Shot off = trunk(pairs, unit, vars[0]);
+                    owner = true;  const Shot on = trunk(pairs, unit, vars[0]);
+                    owner = g_owner;
+                    check(g_rank, tag + " vec4, AF_A8_SUM16=" + std::to_string(sum16) + ": AF_OWNER_FFN off and on", same(off, on));
+                    check(g_rank, tag + " vec4: guard zones", sc.guards() + tap.wide.guard());
+                }
+                af_set(AfKnob::AF_A8_SUM16, 0); set_rdma_wide_vec4_opt(false);
+            }
             if (g_quick) continue;
             show(tag + " trunk against upstream arithmetic (B)", compare(Bs, X, T, D, m.w));
             set_rdma_wide_vec4_opt(true);
@@ -381,6 +413,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--a8-ab") g_a8_ab = true;
+        if (a == "--owner") g_owner = true;
+        if (a == "--vec4") g_vec4 = true;
         if (a == "--T") { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) Ts.push_back(std::atoi(t)); }
         else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5; else if (a == "--quick") g_quick = true; else if (a == "--gather") g_gather = true;
     }
@@ -401,6 +435,8 @@ int main(int argc, char** argv) {
             if (const char* t = std::getenv("EMU_ORDER_TRACE")) setenv("EMU_ORDER_TRACE", (std::string(t) + ".1").c_str(), 1);   // a trace per rank
             std::vector<std::string> v = {argv[0], "--T", joined, "--D", std::to_string(D), "--B", std::to_string(B)}; if (sweep) v.push_back("--sweep"); if (g_w2 == FitqCode::FQ5) v.push_back("--w2-fq5"); if (g_quick) v.push_back("--quick"); if (g_gather) v.push_back("--gather");
             if (g_a8_ab) v.push_back("--a8-ab");
+            if (g_owner) v.push_back("--owner");
+            if (g_vec4) v.push_back("--vec4");
             std::vector<char*> p; for (auto& s : v) p.push_back(s.data()); p.push_back(nullptr);
             execv("/proc/self/exe", p.data()); std::perror("execv"); _exit(1);
         }

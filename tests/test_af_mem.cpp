@@ -57,6 +57,7 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.moe_early = get("early", 0) != 0;
     s.seq_trunk = get("seq", 0) != 0;
     s.qp_smqa = get("qp", 0) != 0;
+    s.owner_ffn = get("owner", 0) != 0;
     s.prefill_yield = get("yield", 0) != 0;
     s.pf_cursor = get("cursor", 0) != 0;
     s.ffn_full = get("ffn_full", 0) != 0;
@@ -219,6 +220,22 @@ static void test_tensors() {
         }
     }
     s.qp_smqa = false;
+    for (uint64_t bpw : {5u, 6u}) {
+        const uint64_t stream = 7168u * 5632u * bpw / 8;
+        for (bool owner : {false, true}) {
+            s.owner_ffn = owner;
+            CHECK(af_mem_tensor_bytes(s, "layers.5.shared_experts.w1.weight.streams", stream, 5632) == (owner ? stream + 3584 * 4 + (3584 + 5632) / 8 : stream / 2));
+            CHECK(af_mem_tensor_bytes(s, "layers.5.shared_experts.w2.weight.streams", stream, 7168) == (owner ? stream + 5632 * 4 + (3584 + 5632) / 8 : stream / 2));
+            CHECK(af_mem_tensor_bytes(s, "layers.5.shared_experts.w1.weight.s_row", 28672, 7168) == 14336);
+            CHECK(af_mem_tensor_bytes(s, "layers.0.ffn.ffn.w1.weight.streams", stream, 5632) == stream / 2);
+        }
+        // The draft layer is not part of the trunk.
+        s.owner_ffn = false;
+        const uint64_t draft = af_mem_tensor_bytes(s, "mtp_layers.0.shared_experts.w1.weight", 80740352, 7168);
+        s.owner_ffn = true;
+        CHECK(af_mem_tensor_bytes(s, "mtp_layers.0.shared_experts.w1.weight", 80740352, 7168) == draft);
+    }
+    s.owner_ffn = false;
     for (const bool seq : {false, true}) {
         s.seq_trunk = seq;
         CHECK(af_mem_tensor_bytes(s, "layers.0.attention.w_decay.weight", 1000, 40) == (seq ? 1000 : 500));

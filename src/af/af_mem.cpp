@@ -114,6 +114,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     s.moe_early     = af_opt("AF_MOE_EARLY", 0) != 0;
     s.seq_trunk     = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
     s.qp_smqa       = af(AF_QP_SMQA) != 0;
+    s.owner_ffn     = af(AF_OWNER_FFN) != 0;
     s.prefill_yield = af_opt("AF_PREFILL_YIELD", 0) != 0;
     s.pf_cursor     = af_opt("AF_PF_CURSOR_TP2", 0) != 0;
     s.ws_lazy       = af(AF_FITQ_WS_LAZY) != 0;
@@ -247,6 +248,12 @@ uint64_t af_mem_tensor_bytes(const AfMemSetup& s, const std::string& name, uint6
             return bytes + n * 4 + (q / TP + d) / 8;
         }
     }
+    // [AF:AF_OWNER_FFN] Both halves of the codes. The other half has row scales and two sign vectors of its own, as in load_fitq2_pieces.
+    if (s.owner_ffn && has(name, ".shared_experts.w") && has(name, ".weight.streams")) {
+        const uint64_t half = static_cast<uint64_t>(s.cfg.local_moe_shared_hidden(TP)), d = static_cast<uint64_t>(s.cfg.dim);
+        return bytes + (has(name, ".w1.") ? half : d) * 4 + (half + d) / 8;
+    }
+    // [/AF]
     if (has(name, ".down.s_row") || has(name, ".indexer.") || shared_kv()) return bytes;
     if (starts(name, "output.weight") || has(name, ".experts.") || has(name, ".attention.w") || has(name, "_conv1d.") || has(name, ".attention.o_norm") ||
         has(name, ".ffn.ffn.") || has(name, ".shared_experts."))
