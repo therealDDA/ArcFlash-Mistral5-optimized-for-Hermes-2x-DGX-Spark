@@ -1,0 +1,15 @@
+{
+ "name": "even2",
+ "about": "AF_MULTI_EVEN2=1 (DECODE_NUM) on four short sampled lanes: screens second proposals to favor even trunk row counts. Checks C4 prose and code plus C1/C8 controls and sampled verification.",
+ "profile": "max",
+ "base_env": {
+  "AF_VISION_RESIDENCY": "stream",
+  "AF_MEM_DEBT": 1,
+  "AF_RESERVE_GIB": 5,
+  "AF_SHADOW_ORDER": "u8,bf16,optc"
+ },
+ "suites": ["decode c4x2 c4+program c1x1 c8x1", "sampled 4x2"],
+ "arms": {
+  "on": {"env": {"AF_MULTI_EVEN2": 1}, "touches": ["decode/c4", "decode/c4+program", "sampled/4"]}
+ }
+}
