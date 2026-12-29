@@ -43,6 +43,10 @@ void run(int rank, const RdmaDevChannel& ch, cudaStream_t s, int T, int D) {
     for (auto& e : events) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     cudaStream_t consumer;
     CK(cudaStreamCreateWithFlags(&consumer, cudaStreamNonBlocking));
+    // Buf fills sentinels on the default stream. Finish setup before either
+    // nonblocking stream uses a buffer. The snapshots still wait only on
+    // stripe events once the producers start.
+    CK(cudaStreamSynchronize(nullptr));
 
     launch_rdma_allreduce_bf16_rs_ag_wide(ch, ref, part, wl, rl, forget, r1, n1, full, r2, n2, o2,
                                            T, D, S, eps, s, 0, nullptr, o1);
@@ -66,6 +70,7 @@ void run(int rank, const RdmaDevChannel& ch, cudaStream_t s, int T, int D) {
     Buf<float> scale(T * D / 128), local_scale(scale.n, 0x67), sum(T), local_sum(T, 0x67);
     ref.put(wide);
     got.put(wide);
+    CK(cudaStreamSynchronize(nullptr));
     launch_rdma_allreduce_bf16_rs_ag_wide_a8(ch, ref, part, wl, rl, forget, r1, n1, sign, codes, scale, sum,
                                              nullptr, nullptr, nullptr, nullptr, T, D, S, eps, s);
     launch_rdma_wide_local_ag_a8(ch, got, local, wl, rl, forget, r1, n1, sign, local_codes, local_scale, local_sum,
