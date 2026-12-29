@@ -28,6 +28,7 @@
 #include "af_gdp_wy3.cuh"
 #include "af_knobs.h"
 #include "af_moe.cuh"
+#include "af_strict_sums.cuh"
 #include "af_trunk_plan.h"
 #include "af_win3.cuh"
 #include "nc_kernels.cuh"
@@ -433,7 +434,13 @@ void measure(const std::string& part, const Case& c) {
     std::vector<Arm> arms;
     for (const auto& v : c.vars) { arms.push_back({&v}); open(arms.back()); }
 
-    // Outputs: control twice, then every variant once
+    // Outputs: control twice, then every variant once. The scorer fills a list in the order of its atomics, and equal scores compete for the last
+    // place in that order too, so upstream does not repeat its lists. AF_STRICT_SUMS puts every list into one order behind the same kernels and
+    // counts those that are no top-k. A captured graph keeps the kernels of its capture, there only the sets are compared.
+    const bool strict = !c.graph && std::any_of(c.outs.begin(), c.outs.end(), [](const Output& o) { return o.set_row != 0; });
+    const bool values = std::any_of(c.outs.begin(), c.outs.end(), [](const Output& o) { return o.set_row == 0; });
+    const int64_t strict_before = af(AF_STRICT_SUMS);
+    if (strict) af_set(AfKnob::AF_STRICT_SUMS, 1);
     auto produce = [&](const Arm& a) {
         for (const auto& o : c.outs) if (!o.keep) NC_CUDA_CHECK(cudaMemsetAsync(o.p, 0x5A, o.bytes, g_s));     // nothing stale can look right
         if (c.prep) c.prep();
@@ -441,8 +448,8 @@ void measure(const std::string& part, const Case& c) {
         if (c.post) c.post();
         NC_CUDA_CHECK(cudaStreamSynchronize(g_s));
     };
-    struct Seen { uint64_t words = 0, order = 0; uint32_t rows = 0; double err = 0.0; std::string where; };       // where: outputs that differ
-    auto differs = [](const Seen& s) { return s.words != 0 || s.rows != 0; };
+    struct Seen { uint64_t words = 0, order = 0; uint32_t rows = 0, wrong = 0; double err = 0.0; std::string where; };       // where: outputs that differ
+    auto differs = [strict](const Seen& s) { return s.words != 0 || s.rows != 0 || s.wrong != 0 || (strict && s.order != 0); };
     std::vector<Seen> seen(arms.size() + 1);
     {
         Pool m;
@@ -450,8 +457,10 @@ void measure(const std::string& part, const Case& c) {
         for (const auto& o : c.outs) ref.push_back(m.get<uint8_t>(o.bytes));
         Diff* d = m.get<Diff>(1);
         auto look = [&](const Arm& a, Seen& most) {
+            const uint32_t wrong = strict ? af_strict_stats().wrong : 0;
             produce(a);
             Seen s;
+            if (strict) s.wrong = af_strict_stats().wrong - wrong;
             for (size_t i = 0; i < c.outs.size(); ++i) {
                 const auto& o = c.outs[i];
                 NC_CUDA_CHECK(cudaMemsetAsync(d, 0, sizeof(Diff), g_s));
@@ -464,7 +473,7 @@ void measure(const std::string& part, const Case& c) {
                 if ((h.words != 0 || h.rows != 0) && c.outs.size() > 1) s.where += (s.where.empty() ? " in " : ", ") + std::string(o.name);
             }
             if (!s.where.empty()) most.where = s.where;
-            most.words = std::max(most.words, s.words); most.order = std::max(most.order, s.order); most.rows = std::max(most.rows, s.rows); most.err = std::max(most.err, s.err);
+            most.words = std::max(most.words, s.words); most.order = std::max(most.order, s.order); most.rows = std::max(most.rows, s.rows); most.wrong = std::max(most.wrong, s.wrong); most.err = std::max(most.err, s.err);
         };
         if (!c.outs.empty()) {
             produce(ctl);
@@ -478,15 +487,18 @@ void measure(const std::string& part, const Case& c) {
             for (int i = 0; suspect && i < 8 && !differs(seen[0]); ++i) look(ctl, seen[0]);
         }
     }
+    if (strict) af_set(AfKnob::AF_STRICT_SUMS, strict_before);
     const bool repeats = !differs(seen[0]);
     auto bits = [&](const Seen& s, const Variant* v) -> std::string {
         char t[300];
         if (c.outs.empty()) return "";
-        if (!differs(s)) return s.order == 0 ? "same bits" : "same sets, other order";
-        const int n = s.rows ? std::snprintf(t, sizeof t, "%llu words, %u top-k sets differ%s, max err %.1e", static_cast<unsigned long long>(s.words), s.rows, s.where.c_str(), s.err)
-                             : std::snprintf(t, sizeof t, "%llu words differ%s, max err %.1e", static_cast<unsigned long long>(s.words), s.where.c_str(), s.err);
+        if (!differs(s)) return strict ? "same bits with AF_STRICT_SUMS" : s.order == 0 ? "same bits" : "same sets, other order";
+        int n = 0;
+        if (values) n += std::snprintf(t, sizeof t, "%llu words differ%s, max err %.1e", static_cast<unsigned long long>(s.words), s.where.c_str(), s.err);
+        if (s.rows || !values) n += std::snprintf(t + n, sizeof t - n, "%s%u top-k sets differ%s", n ? ", " : "", s.rows, values ? "" : s.where.c_str());
+        if (strict) n += std::snprintf(t + n, sizeof t - n, ", %u lists are no top-k", s.wrong);
         if (!v) std::snprintf(t + n, sizeof t - n, " between two control runs");
-        else if (!repeats) std::snprintf(t + n, sizeof t - n, s.err > 10.0 * seen[0].err || s.rows > seen[0].rows ? ", control varies far LESS" : ", control varies too");
+        else if (!repeats) std::snprintf(t + n, sizeof t - n, s.err > 10.0 * seen[0].err || s.rows > seen[0].rows || s.wrong > seen[0].wrong ? ", control varies far LESS" : ", control varies too");
         else std::snprintf(t + n, sizeof t - n, " (%s)%s", class_name(numerics(*v)), numerics(*v) == AfNum::SAME_BITS ? " WRONG" : "");
         if (v && numerics(*v) == AfNum::SAME_BITS) ++(repeats ? g_wrong : g_unjudged);
         return t;
@@ -1142,6 +1154,17 @@ struct Attention {
     int pages = 0;                      // physical pages of the pool
     uint8_t *kv, *idx;
 };
+void random_keys(const Attention& a) {                                          // the whole index cache
+    Pool t;
+    const int rows = a.pages * 256, step = std::min(rows, 4096);
+    bf16* k = t.get<bf16>(static_cast<size_t>(step) * 128);
+    for (int p = 0; p < rows; p += step) {
+        const int n = std::min(step, rows - p);
+        fill(k, static_cast<size_t>(n) * 256, BF16_NORMAL, 1.0f, 0.0f);
+        launch_dsa_indexer_cache_k_only(k, a.idx, n, p, g_s, nullptr);
+    }
+    NC_CUDA_CHECK(cudaStreamSynchronize(g_s));
+}
 Attention attention(Pool& m, int pages, bool decode) {
     const int D = g_dim.D;
     Attention a{};
@@ -1151,14 +1174,13 @@ Attention attention(Pool& m, int pages, bool decode) {
     a.pages = pages;
     a.kv = m.get<uint8_t>(static_cast<size_t>(pages) * KV_PAGE_BYTES); a.idx = m.get<uint8_t>(static_cast<size_t>(pages) * INDEXER_PAGE_BYTES);
     // The engine's own writers fill the caches, page by page in physical order
+    random_keys(a);
     Pool t;
     const int step = std::min(pages * 256, 4096);
-    bf16 *k = normal(t, static_cast<size_t>(step) * 128), *q = normal(t, static_cast<size_t>(step) * SMQA_QKV);
+    bf16* q = normal(t, static_cast<size_t>(step) * SMQA_QKV);
     for (int p = 0; p < pages * 256; p += step) {
         const int n = std::min(step, pages * 256 - p);
-        fill(k, static_cast<size_t>(n) * 256, BF16_NORMAL, 1.0f, 0.0f);
         fill(q, static_cast<size_t>(n) * SMQA_QKV * 2, BF16_NORMAL, 1.0f, 0.0f);
-        launch_dsa_indexer_cache_k_only(k, a.idx, n, p, g_s, nullptr);
         launch_sparse_mqa_write_fp8_kv_strided(q, SMQA_QKV, ATT_Q, a.kv, n, p, g_s, nullptr);
     }
     return a;
@@ -1209,14 +1231,14 @@ void part_smqa() {
     NC_CUDA_CHECK(cudaMemsetAsync(topk, 0xff, n * TOPK * 4, g_s));
 
     // Index part of run_sparse_mqa_layer() for the rows of one rank. Short chunks are not split, there both ranks score every row.
-    auto index = [=](int T, int start, int rank, bool rounds512) {
+    auto index = [=](int T, int start, int rank) {
         const int t_short = std::max(0, std::min(T, TOPK - start)), T_long = T - t_short;
         launch_layernorm(kw, a.kn_w, a.kn_b, kn, T, 128, DSA_EPS, g_s, KW);
         const bf16* x_long = x + static_cast<size_t>(t_short) * D;
         if (T_long >= g_dim.sp_min) {
             launch_dsa_indexer_cache_k_only(kn, a.idx, T, start, g_s, pt);
             std::vector<int> off, len; std::vector<DsaSpRound> rd;
-            build_dsa_sp_plan_tp2(T_long, rank, start + T <= 65535 || rounds512, off, len, rd);
+            build_dsa_sp_plan_tp2(T_long, rank, start + T <= 65535, off, len, rd);
             int own = 0;
             for (size_t i = 0; i < off.size(); ++i) {
                 launch_layernorm(x_long + static_cast<size_t>(off[i]) * D, a.qn_w, a.qn_b, qn + static_cast<size_t>(own) * D, len[i], D, DSA_EPS, g_s);
@@ -1255,25 +1277,21 @@ void part_smqa() {
     for (int T : rows) for (int h = 0; h < 3; ++h) {
         if (h == 2 && T != rows[0]) continue;                                    // no history: only the point that the projection needs
         const int start = h < 2 ? g_dim.hist[h] : 0;
+        random_keys(a);                                                          // the case before left its chunk of keys: twins with equal scores for this one
         Case c;
         c.rows = T; c.x = start;
         c.name = "DSA index, history " + std::to_string(start / 1024) + "K";
         const double own = T >= g_dim.sp_min ? 0.5 * T : T;
         c.bytes = a.wq.data_bytes() + 2.0 * own * D + own / 256.0 * (start + T / 2.0) * 132 + own * TOPK * 4;
-        auto packed = std::make_shared<bool>(false);
-        c.run  = [=] { *packed = false; index(T, start, 0, false); };
-        c.post = [=] { index(T, start, 1, *packed); };                           // the rows of the peer, by the same plan
-        // Compared by sets: the scorer writes a row in the order of its atomics
+        c.run  = [=] { index(T, start, 0); };
+        c.post = [=] { index(T, start, 1); };                                    // the rows of the peer, by the same plan
         c.outs = {{"topk", topk, static_cast<size_t>(T) * TOPK * 4, 'w', TOPK}};
         // The control has AF_DSA_KHOIST=1, the new baseline. Past 12288 positions only AF_DSA_PIPE acts, so there is nothing to see without a history
         af_set(AfKnob::AF_DSA_KHOIST, 1);
         const auto pipe = [](int v) { return Setting{AfKnob::AF_DSA_PIPE, v}; };
         c.vars = {{"DSA_PIPE=1 scorer", {pipe(1)}}, {"DSA_PIPE=2 selection", {pipe(2)}}, {"DSA_PIPE=3", {pipe(3)}}};
-        if (T >= g_dim.sp_min && start + T > 65535 && af_dsa_high_bits(static_cast<int64_t>(start) + T) >= 0) {
-            c.vars.push_back({"DSA_PIPE=3 AG_PACK rounds", {pipe(3)}, [=] { *packed = true; index(T, start, 0, true); }});
-        }
         measure("smqa", c);
-        index(T, start, 0, false); index(T, start, 1, false);                    // the second call supplies the rows that RDMA would bring
+        index(T, start, 0); index(T, start, 1);                                  // the second call supplies the rows that RDMA would bring
         c.vars.clear(); c.post = nullptr;
         c.name = "sparse attention, history " + std::to_string(start / 1024) + "K";
         c.bytes = 0.0;                                                           // depends on how the selected rows overlap

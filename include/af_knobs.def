@@ -5,7 +5,7 @@
 //   class     BOOT     read at init or allocation time
 //             GRAPH    captured in CUDA graphs, needs a restart
 //             RUNTIME  read on every use through af(NAME); never cache it in a static
-//   numerics  SAME_BITS    output is bit identical to upstream
+//   numerics  SAME_BITS    output is bit identical to upstream, with AF_STRICT_SUMS=1 where upstream does not repeat its own (DSA lists in arrival order)
 //             PREFILL_NUM  can change prefill numerics (keeps prefix caches apart)
 //             DECODE_NUM   can change decode numerics or draft proposals
 //             FIX          corrects an upstream defect, on by default
