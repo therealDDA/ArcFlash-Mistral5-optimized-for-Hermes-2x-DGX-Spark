@@ -38,6 +38,7 @@ AF_KNOB(AF_DRAFT_CAL_ALL, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: calibrat
 AF_KNOB(AF_ALLOC_TP2_CAL, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: use AF_ALLOC_DENSE_US and AF_ALLOC_EXP_US in the host depth allocator")
 AF_KNOB(AF_ALLOC_DENSE_US, RUNTIME, DECODE_NUM, 20000, 20000, 0, 200000, "depth allocator: fixed cost of one trunk pass in us (AF_ALLOC_TP2_CAL)")
 AF_KNOB(AF_ALLOC_EXP_US, RUNTIME, DECODE_NUM, 690, 690, 0, 20000, "depth allocator: cost of one unique expert per layer in us (AF_ALLOC_TP2_CAL)")
+AF_KNOB(AF_ALLOC_RETRY, RUNTIME, DECODE_NUM, 0, 0, 0, 1000, "TP=2 FITQ2: a lane that the host depth allocator left without a draft for this many steps tries one draft token again, from the second miss in a row on after twice as many, up to 16 times as many. For example 7, 0 = off. The fused graphs do not need it")
 AF_KNOB(AF_KV_RESERVE_FIX, RUNTIME, FIX, 0, 1, 0, 1, "fused graphs never draft past the KV pages reserved for a lane when the pool is exhausted")
 AF_KNOB(AF_MULTI_B8_TP2, BOOT, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: fused draft, trunk and verify graph for 5 to 8 lanes (upstream: 2 to 4)")
 AF_KNOB(AF_MULTI_B8_RHO5, RUNTIME, DECODE_NUM, 110, 110, 0, 10000, "AF_MULTI_B8_TP2: value of time with 5 lanes in tokens per second, all lanes together")
