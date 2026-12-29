@@ -109,6 +109,16 @@
    },
    "touches": ["decode/*", "score/*", "agree/*"],
    "about": "Clean TV=0 + AF_ARENA_QB_SLIM=1 (+870 MiB/rank extra room -> near-full-52-block FQ3P5 decode shadow!)"
+  },
+  "fq3p5-clean": {
+   "env": {
+    "AF_ARENA_QB_SLIM": 1,
+    "AF_MULTI_COPY6": 1,
+    "AF_FITQ_SK2": 1,
+    "AF_DECODE_FQ3P5_SHADOW": 1
+   },
+   "touches": ["decode/*", "score/*", "agree/*"],
+   "about": "Pure winners only (dropped mtp4 -3.4% and thin1 C8 -2.1%): AF_ARENA_QB_SLIM + COPY6 + SK2 + near-full FQ3P5 decode shadow"
   }
  }
 }
