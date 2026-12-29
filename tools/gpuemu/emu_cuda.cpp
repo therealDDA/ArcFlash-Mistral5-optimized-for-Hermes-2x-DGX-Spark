@@ -357,6 +357,16 @@ cudaError_t __cudaLaunchKernel_ptsz(cudaKernel_t k, dim3 g, dim3 b, void** args,
 }
 extern "C" cudaError_t cudaLaunchKernel(const void* f, dim3 g, dim3 b, void** args, size_t sh, cudaStream_t s) { auto* k = any_kernel(f); if (!k) return tl_err = cudaErrorInvalidDeviceFunction; return launch(k, g, b, args, sh, s); }
 
+// Programmatic stream serialization allows early execution, but does not
+// require it. Keep the stronger ordinary stream edge, also in captured graphs.
+// No other non-default launch attributes are emulated.
+extern "C" cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t* c, const void* f, void** args) {
+    if (!c || (c->numAttrs && !c->attrs)) return tl_err = cudaErrorInvalidValue;
+    if (c->numAttrs > 1 || (c->numAttrs && c->attrs[0].id != cudaLaunchAttributeProgrammaticStreamSerialization))
+        return tl_err = cudaErrorNotSupported;
+    return cudaLaunchKernel(f, c->gridDim, c->blockDim, args, c->dynamicSmemBytes, c->stream);
+}
+
 // ====================================================================================================================
 // device and errors
 // ====================================================================================================================

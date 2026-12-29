@@ -1143,6 +1143,13 @@ class Entry:
     def op_createpolicy(self, opc, m, o):
         return self.set(o[0], '0', 'b64')
 
+    def op_griddepcontrol(self, opc, m, o):
+        # The emulator serializes the producer and consumer grids in stream
+        # order. This executes the arithmetic, without modeling any overlap.
+        if m == ['wait'] and not o:
+            return ';'
+        raise Unsupported(opc)
+
     def op_membar(self, opc, m, o):
         return 'emu_fence(t);'
 

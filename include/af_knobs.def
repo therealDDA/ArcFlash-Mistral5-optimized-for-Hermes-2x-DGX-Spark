@@ -82,6 +82,8 @@ AF_KNOB(AF_RDMA_PRIO, BOOT, SAME_BITS, 0, 0, 0, 2, "TP=2: let the RDMA stream ru
 // --- short prompt diagnostics ---
 AF_KNOB(AF_MOE_CENSUS, BOOT, SAME_BITS, 0, 0, 0, 1, "test only, synchronize to count active experts and tiles in K128 prefill above 32 rows")
 // --- decode projection splits ---
+// --- Small-row dependent launch ---
+AF_KNOB(AF_DENSE_PDL, GRAPH, SAME_BITS, 0, 0, 0, 1, "TP2 decode graphs at 1 to 8 rows can fetch immutable N128 weights before the activation producer becomes visible")
 AF_KNOB(AF_FITQ_SK2, GRAPH, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2 decode graphs above 8 rows: split K twice for 17 to 32 N128 tiles when the original split is three")
 // --- decode routed experts ---
 AF_KNOB(AF_MOE_W2_NOATOMIC, BOOT, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2 decode graphs through 16 rows: write routed W2 partials and reduce in top-10 order. AF_STRICT_SUMS takes precedence")

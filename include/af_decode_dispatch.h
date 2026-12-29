@@ -19,4 +19,11 @@ private:
     bool saved_;
 };
 
+// Only the N128 short-row GEMMs called immediately after the same-stream
+// quantizer, fused W1, or strict row sum are valid secondary grids.
+inline bool af_dense_pdl(bool enabled, int m, int n, int k) {
+    return enabled && AfDecodeDispatch::active() && 1 <= m && m <= 8 &&
+           128 <= n && n <= 65536 && n % 128 == 0 && k >= 128 && k % 128 == 0;
+}
+
 } // namespace nc
