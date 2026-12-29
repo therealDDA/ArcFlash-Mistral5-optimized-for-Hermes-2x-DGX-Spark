@@ -59,6 +59,7 @@
   "AF_MOE_M128_MIN_T": "From how many rows on the larger blocks are used.",
   "AF_MOE_M128_W1": "Block size of the first expert step only.",
   "AF_MOE_M128_W2": "Block size of the second expert step only.",
+  "AF_MOE_PF_TURBO": "Reading: faster SAME_BITS kernels for the routed experts (bitmask: 1 K-loop, 2 dual-row epilogue, 4 output reduction, 8 routing setup and LPT chunk order).",
   "AF_MOE_W2_NOATOMIC": "Generation: adds each token’s ten expert results in a fixed order.",
   "AF_MTP_MXFP4": "Writing: smaller copies of five draft matrices save bandwidth. The main model still checks the proposals.",
   "AF_MTP_CATCHUP_NOBCAST": "Writing: drops two exchanges per step whose data both machines already have.",

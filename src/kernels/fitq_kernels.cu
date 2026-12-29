@@ -9301,6 +9301,12 @@ void launch_moe_fitq2_reduce_og10(
     if (T <= 0) return;
     const int L = experts.latent_dim;
     const uint8_t* og10_buf = static_cast<const uint8_t*>(o_grouped_scratch);
+    // [AF:AF_MOE_PF_TURBO]
+    if (T >= 256 && (af(AF_MOE_PF_TURBO) & 4) != 0) {
+        af_launch_moe_reduce_og10_turbo(og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L, persist_grid, stream);
+        return;
+    }
+    // [/AF]
     if (persist_grid > 0) {
         const int grid = std::max(1, std::min(persist_grid, (T + 31) / 32));
         fitq_moe_reduce_og10_1warp_persist_kernel<<<grid, 1024, 0, stream>>>(
@@ -9338,13 +9344,16 @@ void launch_moe_fitq2_latent(
     const int H = experts.hidden_dim;
     const int L = experts.latent_dim;
     const int total_slots = T * TOP_K;
+    const int pf_turbo = (T >= 256) ? static_cast<int>(af(AF_MOE_PF_TURBO)) : 0; // [AF:AF_MOE_PF_TURBO] [/AF]
     FitqStreamWorkspace& ws = get_fitq_ws(stream);
 
     // 1. Rotate + dynamic block-128 INT8 quantize x_latent [T, L] once
     if (T <= 16) {
         fitq_rot_quant_a8_decode_kernel<<<T, 512, 0, stream>>>(
             x_latent, experts.fitq_w1_sign_in, ws.a8_q, ws.a8_scale, nullptr, L);
-    } else {
+    } else if ((pf_turbo & 8) != 0) { // [AF:AF_MOE_PF_TURBO]
+        af_launch_moe_rot_quant_a8_turbo(x_latent, experts.fitq_w1_sign_in, ws.a8_q, ws.a8_scale, T, L, stream);
+    } else { // [/AF]
         dim3 g_in(((L >> 7) + 3) / 4, T);
         fitq_rot_quant_a8_batch_kernel<<<g_in, 128, 0, stream>>>(
             x_latent, experts.fitq_w1_sign_in, ws.a8_q, ws.a8_scale, L);
@@ -9428,11 +9437,20 @@ void launch_moe_fitq2_latent(
         if (use_k128) {
             ensure_moe_k128_smem_attr();
             NC_CUDA_CHECK(cudaMemsetAsync(ws.d_exp_counts, 0, 512 * sizeof(int32_t), stream));
+            if ((pf_turbo & 8) != 0) { // [AF:AF_MOE_PF_TURBO]
+                af_launch_moe_hist_turbo(topk_ids, ws.d_exp_counts, total_slots, stream);
+            } else // [/AF]
             fitq_moe_hist_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, ws.d_exp_counts, total_slots);
             const bool m64 = g_fitq_moe_m64;
             // [AF:AF_MOE_M128] W1 and W2 share one chunk list, so both take 128 row tiles or neither does
             const AfMoeM128Plan af128 = (m64 && use_og && g_fitq_moe_og10) ? af_moe_m128_plan(T, H, L) : AfMoeM128Plan{};
+            if ((pf_turbo & 8) != 0 && experts.num_experts <= 512) { // [AF:AF_MOE_PF_TURBO]
+                af_launch_moe_prefix_chunks_lpt(
+                    ws.d_exp_counts, ws.d_exp_offsets, ws.d_exp_cursor,
+                    reinterpret_cast<AfMoeChunk*>(ws.d_chunks128), ws.d_num_chunks128,
+                    experts.num_experts, (m64 && !af128) ? 6 : 7, FITQ_MOE_MAX_CHUNKS, stream);
+            } else // [/AF]
             if (m64 && !af128) {
             // [/AF]
                 fitq_moe_prefix_and_chunks_k128_kernel<6><<<1, 256, 0, stream>>>(
@@ -9449,6 +9467,11 @@ void launch_moe_fitq2_latent(
                               H, L, m64 && !af128 ? 64 : 128, stream);
             // [/AF]
             int32_t* tok_to_slot = use_og ? reinterpret_cast<int32_t*>(x_grouped_scratch) : nullptr;
+            if ((pf_turbo & 8) != 0) { // [AF:AF_MOE_PF_TURBO]
+                af_launch_moe_scatter_inv_turbo(
+                    topk_ids, topk_weights, ws.d_exp_cursor,
+                    gather_idx_scratch, gather_wt_scratch, tok_to_slot, total_slots, TOP_K, stream);
+            } else // [/AF]
             fitq_moe_scatter_group_inv_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, ws.d_exp_cursor,
                 gather_idx_scratch, gather_wt_scratch, tok_to_slot, total_slots, TOP_K);
@@ -9483,7 +9506,8 @@ void launch_moe_fitq2_latent(
             if (af_chase) {
                 af_launch_moe_chase(af_args, af_chase, stream); // W1 and W2
             } else if (af128) {
-                af_launch_moe_w1_m128(af_args, af128.w1, stream);
+                if (af128.w1 == 1 && (pf_turbo & 3) != 0) af_launch_moe_w1_m128_turbo(af_args, pf_turbo, stream); // [AF:AF_MOE_PF_TURBO]
+                else af_launch_moe_w1_m128(af_args, af128.w1, stream); // [/AF]
             } else if (af_epi) {
                 af_launch_moe_w1_m64(af_args, stream);
             } else
@@ -9533,7 +9557,10 @@ void launch_moe_fitq2_latent(
                 if (m64 && g_fitq_moe_og10 && ((L & 127) == 0)) {
                     uint8_t* og10_buf = reinterpret_cast<uint8_t*>(o_grouped_scratch);
                     if (af128) { // [AF:AF_MOE_M128] [AF:AF_MOE_CHASE]
-                        if (!af_chase) af_launch_moe_w2_og10_m128(af_args, af128.w2, stream);
+                        if (!af_chase) {
+                            if (af128.w2 == 1 && (pf_turbo & 3) != 0) af_launch_moe_w2_og10_m128_turbo(af_args, pf_turbo, stream); // [AF:AF_MOE_PF_TURBO]
+                            else af_launch_moe_w2_og10_m128(af_args, af128.w2, stream); // [/AF]
+                        }
                     } else if (use_m64_w2_ldsm) { // [/AF]
                         fitq_moe_w2_a8_imma_prefill_m64_og10_1x8_ldsm_kernel<<<g_w2, 256, FITQ_MOE_M64_LDSM_SMEM_BYTES, stream>>>(
                             inter_i8, ws.d_inter_scale, ws.d_chunks128, ws.d_num_chunks128,
@@ -9551,6 +9578,10 @@ void launch_moe_fitq2_latent(
                         *out_deferred_og10 = true;
                         return;
                     }
+                    if ((pf_turbo & 4) != 0) { // [AF:AF_MOE_PF_TURBO]
+                        af_launch_moe_reduce_og10_turbo(og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L, 0, stream);
+                        return;
+                    } // [/AF]
                     const int blk_red = std::min(384, (L >> 7) * 32);
                     fitq_moe_reduce_og10_bf16_kernel<<<T, blk_red, 0, stream>>>(
                         og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L);

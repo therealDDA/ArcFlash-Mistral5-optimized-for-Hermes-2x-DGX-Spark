@@ -75,12 +75,13 @@ struct Rng {
     }
 };
 
-struct Knobs { int m128 = 0, w1 = -1, w2 = -1, min_t = 17, epi = 0, bound = 0, chase = 0, lag = 4, ring = 8; std::string name; };
+struct Knobs { int m128 = 0, w1 = -1, w2 = -1, min_t = 17, epi = 0, bound = 0, chase = 0, lag = 4, ring = 8, pfturbo = 0; std::string name; };
 const Knobs kOffKnobs{};
 void set_knobs(const Knobs& k) {
     const bool ok = af_set(AfKnob::AF_MOE_M128, k.m128) && af_set(AfKnob::AF_MOE_M128_W1, k.w1) && af_set(AfKnob::AF_MOE_M128_W2, k.w2) &&
                     af_set(AfKnob::AF_MOE_M128_MIN_T, k.min_t) && af_set(AfKnob::AF_MOE_EPI_FAST, k.epi) && af_set(AfKnob::AF_MOE_CHUNK_BOUND, k.bound) &&
-                    af_set(AfKnob::AF_MOE_CHASE, k.chase) && af_set(AfKnob::AF_MOE_CHASE_LAG, k.lag) && af_set(AfKnob::AF_MOE_CHASE_RING, k.ring);
+                    af_set(AfKnob::AF_MOE_CHASE, k.chase) && af_set(AfKnob::AF_MOE_CHASE_LAG, k.lag) && af_set(AfKnob::AF_MOE_CHASE_RING, k.ring) &&
+                    af_set(AfKnob::AF_MOE_PF_TURBO, k.pfturbo);
     if (!ok) { std::printf("knob value out of range in %s\n", k.name.c_str()); std::exit(2); }   // a rejected value would test something else
 }
 const Knobs& kOff = kOffKnobs;
@@ -716,6 +717,64 @@ void suite_lmhead() {
     }
 }
 
+void suite_pfturbo() {
+    Rng r(29);
+    auto pt = [](const std::string& name, int m128, int bits) {
+        Knobs k = knobs(name, m128);
+        k.pfturbo = bits;
+        return k;
+    };
+    const std::vector<Knobs> ks = {
+        pt("m128 turbo=1 (kloop)", 1, 1),
+        pt("m128 turbo=2 (epi2)", 1, 2),
+        pt("m128 turbo=3 (kloop+epi2)", 1, 3),
+        pt("m128 turbo=4 (reduce)", 1, 4),
+        pt("m128 turbo=8 (setup+lpt)", 1, 8),
+        pt("m128 turbo=15 (all)", 1, 15),
+        pt("m64 turbo=12 (reduce+setup)", 0, 12),
+    };
+    // T >= 256 with full (128), partial (1..127), multi-chunk (>128), and empty (0) experts,
+    // covering both (K/128) % 4 == 0 (vec4 scales) and (K/128) % 4 != 0 (scalar cp4 scales).
+    const std::vector<int> counts = {
+        0, 1, 7, 8, 15, 16, 17, 31, 32, 63, 64, 65, 95, 96, 127, 128,
+        129, 192, 255, 256, 257, 384, 512, 0, 5, 130, 67, 11
+    };
+    const int shapes[][2] = {{512, 512}, {640, 384}};
+    for (const auto& s : shapes) {
+        int T = 0;
+        const auto ids = ids_from_counts(r, counts, T);
+        Experts e(r, static_cast<int>(counts.size()), s[0], s[1]);
+        Moe m(r, ids, T, s[0], s[1], true);
+        compare("pfturbo H" + std::to_string(s[0]) + " L" + std::to_string(s[1]) + " T" + std::to_string(T), m, e, ks, 16.0f);
+        e.damage();
+        compare("pfturbo NaN/Inf srow H" + std::to_string(s[0]) + " L" + std::to_string(s[1]), m, e, {ks[5], ks[6]}, 16.0f);
+    }
+    // Deferred vs non-deferred og10 reducer on both arms for T=260
+    {
+        int T = 0;
+        const auto ids = ids_from_counts(r, counts, T);
+        Experts e(r, static_cast<int>(counts.size()), 512, 512);
+        Moe m(r, ids, T, 512, 512);
+        m.stream = shared_stream();
+        const Result ref0 = m.run(e, kOff, 16.0f, false);
+        const Result got0 = m.run(e, ks[5], 16.0f, false);
+        const Result got1 = m.run(e, ks[5], 16.0f, true);
+        std::string d0, d1;
+        check("pfturbo=15 non-deferred", same(ref0, got0, false, d0), d0);
+        check("pfturbo=15 deferred persist_grid=32", same(ref0, got1, false, d1), d1);
+        set_knobs(kOff);
+    }
+    // Low-T guard (T=32): AF_MOE_PF_TURBO must leave decode batches untouched and bit-exact.
+    {
+        const int E = 32, T = 32;
+        std::vector<int32_t> ids(static_cast<size_t>(T) * 10);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int32_t>((i * 7 + (i / 10)) % E);
+        Experts e(r, E, 256, 256);
+        Moe m(r, ids, T, 256, 256);
+        compare("pfturbo decode guard T32", m, e, {pt("m128 turbo=15", 1, 15), pt("m64 turbo=15", 0, 15)}, 6.0f);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -723,7 +782,7 @@ int main(int argc, char** argv) {
     const Suite suites[] = {{"tiles", suite_tiles, true}, {"full", suite_full, true}, {"lowt", suite_lowt, true}, {"nan", suite_nan, true},
                             {"range", suite_range, true}, {"lmhead", suite_lmhead, true}, {"chase", suite_chase, true},
                             {"chasefull", suite_chasefull, true}, {"graph", suite_graph, true}, {"mix", suite_mix, true}, {"streams", suite_streams, true},
-                            {"fuzz", suite_fuzz, true}, {"skew", suite_skew, false}, {"big", suite_big, false}, {"deadlock", suite_deadlock, false}};
+                            {"fuzz", suite_fuzz, true}, {"pfturbo", suite_pfturbo, true}, {"skew", suite_skew, false}, {"big", suite_big, false}, {"deadlock", suite_deadlock, false}};
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
