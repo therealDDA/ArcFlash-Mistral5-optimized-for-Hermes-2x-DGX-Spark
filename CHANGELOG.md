@@ -2,6 +2,34 @@
 
 All notable changes to **`ArcFlash-Mistral5-4M-2x-Spark`** (and upstream **NemoChonk-Engine**) are documented in this file.
 
+## 2026-12-29 (`ArcFlash v0.9.0-beta`)
+
+Major Blackwell (`sm_121a`) prefill, decode, memory-arena, and launcher release for **`NemoChonk-Flash-422B-A24B` (FITQ2 3.5 bpw)** on **2x NVIDIA DGX Spark (TP=2 RoCE v2)** (`710` commits, `+97,177 / -1,997` lines across `503` files, `72` custom `src/af/` CUDA/C++ modules, `185` registered `AF_*` knobs, `123` automated test suites, `40` benchmark matrices).
+
+### Verified Hardware Results (`dafb8c31d291`, `5dc57182b22c`, `4a390f7844a8`)
+- **Paired `h2h` vs Stock Latest `MiaAI-Lab/NemoChonk-Engine@0febf4b` (Dec 29, 2026, `h2h-20261229-231549`, 0.0% prefill control spread, 47/47 copies both sides):**
+  - **32K cold prefill:** `3,263.0 -> 3,985.6 tok/s` (**`+22.1% WIN`**, peak `3,998.6`).
+  - **128K cold prefill:** `3,137.6 -> 3,842.6 tok/s` (**`+22.5% WIN`**, peak `3,858.3`).
+  - **C4 active decode:** `102.2 -> 108.3 tok/s` (**`+5.9% WIN`**, peak `112.5`).
+  - **C4 `whole_tok_s`:** `76.7 -> 97.9 tok/s` (**`+27.4% WIN`**, last-client TTFT `9.09 -> 1.53 s`, **`7.3 ms` lockstep spread**).
+  - **Lowest Free RAM (portable `max`, `AF_RESERVE_GIB=5`):** **`3.93 / 4.71 GiB`**.
+- **Paired 8-Client `h2h8` (`h2h8-20261229-211650`, 8 slots both sides):**
+  - **C8 `whole_tok_s`:** `94.6 -> 136.3 tok/s` (**`+44.0% WIN`**, last TTFT `23.94 -> 2.77 s`, active `159.5 tok/s`).
+  - **C8+system `whole_tok_s`:** `56.7 -> 107.4 tok/s` (**`+89.4% WIN`**, last TTFT `27.05 -> 6.06 s`, active `157.0 tok/s`).
+- **Opt-In `spark-attic` (`AF_KV_ATTIC=1`, `+1.67 GiB/rank` early RAM):**
+  - **Double-4K Cold Prefill (`pf4k-owner`, `AF_OWNER_FFN=1 AF_QP_LOCAL_FFN=1 AF_CHUNK=26624`):** **`4,096.6 tok/s` (32K, peak `4,109.9`) / `4,002.5 tok/s` (128K, peak `4,013.0`)**, `4.01 / 4.76 GiB` free, `99.46%` agree.
+  - **`FQ3P5` Decode (`v2-wave2` `fq3p5-clean`):** **`52.2 tok/s` C1 (`+9.7% WIN`, peak `54.6`–`58.0`)**, **`110.8` C4** (peak `115.0`–`121.7`), **`170.6` C8** (peak `177.5`, `138.5` whole), `3.93 / 4.32 GiB` free.
+- **Full Quality Gate (`checks-20261229-222628`, `dafb8c31d291`):** **`PASSED`** — `236/236` crosstalk (including `24/24` `8+image`), `8/8` needles, `score/65536 +0.000255`, `score/16384@3 -0.001629`, `agree/1 97.66%` / `agree/8 96.73%`, `0/1024` C1 / `0/4096` C4 / `1/6144` C8 sampled tokens, `paused/32768 -0.000735` / `paused/131072 -0.000202`, `0` OOMs.
+
+### Added & Changed
+- **Prefill Kernels & Collectives:** `AF_QP_SMQA=1`, `AF_QP_DSA_BATCH=1`, `AF_QP_SMQA_TURBO=1` (L2-segmented 32-head flash prefill, `0 B` spills), `AF_MOE_PF_TURBO=15`, `AF_WY3_PF_TURBO=1` (spill-free 40L GDP WY3 scan), and opt-in `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1`.
+- **Decode & Memory:** `AF_ARENA_QB_SLIM=1` (4,096-row MoE chunk-wave slimmed QB arena), `AF_DECODE_FQ3P5_SHADOW=1` (budgeted 3.5-bit WHT dense decode-only shadows), `AF_FITQ_SK2=1`, `AF_MULTI_COPY6=1`, `AF_KV_ATTIC=1` (`spark-attic` v0.1.9 VMM loan), `AF_SHADOW_RECHECK=1`, `AF_RESERVE_GIB=5` in `max.conf`, and streamed-vision memory layout shared across `turbo`/`agents`/`quality`.
+- **Upstream Dec 29 Sync & Model Support:** Ported upstream PR/issue fixes `#39` (malformed forced tool-call HTTP 200), `#48` (`/health` vision), `#52` (zero-copy `--weight-overlay` safetensors loader), `#53` (quiet peer-reset close), `#61`–`#64`, `#67`–`#68`, `#71` (MTP draft-finalize WAR race barriers), and `cf68085` `#62`/`#67` fixups.
+- **Launcher & Profiles:** Added one-command `arcflash/download.sh [--derisk] [--sync-worker]` (auto-builds missing `nc_pca256.bin` with `tools/af_pca.py`), `./start-arcflash.sh --derisk [--download]` (`AF_DERISK=1`), `--weight-overlay` (`AF_WEIGHT_OVERLAY`), and cleaned user profiles to the 5 ArcFlash profiles (`max`, `turbo`, `agents`, `quality`, `sprint`).
+- **Release Visuals & Docs:** Standalone `README.md` with dedicated comparison section, 8 publication charts (`smoothness_stability.png`, `competition_comparison.png`), and `release_card_v090.png`.
+
+---
+
 ## 2026-12-29 (`ArcFlash v1.0.0-rc1`)
 
 First hardware-verified ArcFlash release for **`NemoChonk-Flash-422B-A24B-Preview` (FITQ2 3.5 bpw)** on **2x NVIDIA DGX Spark (GB10 `sm_121a`, TP=2)**, forked from `MiaAI-Lab/NemoChonk-Engine@8300e537` (`+77,842 / -1,000` lines across 611+ commits, with `98.7%` of upstream engine lines preserved untouched behind `AF_*` knobs).
