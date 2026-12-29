@@ -6,8 +6,14 @@
 // the next rows on a few SMs while the caller's stream multiplies the current ones. The number of blocks of the pass is fixed (the value of
 // the knob), and each block takes many rows: with one block per row, as upstream has it, the pass would take every SM that a tile leaves.
 //
-// No memory is added. The buffer of the quantized rows is cut into two or more slots, a pass waits until the projection has read its slot.
-// Every row goes through the same operations in the same order as upstream, so the bits are the same.
+// No buffer is added for the rows: the one of the quantized rows is cut into two or more slots, a pass waits until the projection has read its
+// slot. The small BF16 projection behind the wide pass runs on the helper stream too, and get_cached_cublas_handle() gives every stream that
+// calls cuBLAS its own handle and 32 MiB of workspace. The engine has two calling streams, so that is 64 MiB.
+//
+// The bits are upstream's. Wide pass and 5 bit projection treat every row alone, so a step may end at any row. The BF16 projection is a cuBLAS
+// GEMM, which promises the same bits only for the same call: its result for a row can change with the number of rows. So it keeps upstream's
+// tiles, also where a step ends inside one. With tiles of its own bench_layers on a GX10 found 180 words of a GDP window and 302 of an SMQA
+// window (16,384 rows) changed in the last place, as many for every number of blocks and rows per step.
 
 #include "af_knobs.h"
 #include "af_win3.cuh"
@@ -272,8 +278,10 @@ bool af_win3_pipe(const AfWin3& a, int rows, int max_tile, cublasLtHandle_t lt, 
     if (knob == 0 || W.N <= 0 || rows <= unit || W.mode != WeightQuantMode::FITQ2 || D <= 0 || (D & 127) != 0 || D > 6144 || a.streams > 4 || a.rd1 == nullptr || a.n1 == nullptr ||
         a.u2 == nullptr || a.tile == nullptr || a.aux->mode != WeightQuantMode::BF16) return false;     // other modes would need a workspace of the helper stream
     uint32_t* aq = nullptr; float *asc = nullptr, *asum = nullptr;
-    int cap = 0;
-    launch_fitq_get_pf_a8_ptrs(st, D, 1 << 20, aq, asc, asum, cap);                     // asks for the capacity of the buffer
+    int big = 0, cap = 0;
+    launch_fitq_get_pf_a8_ptrs(st, D, rows, aq, asc, asum, big);                        // rows of one pass of upstream
+    launch_fitq_get_pf_a8_ptrs(st, D, 1 << 20, aq, asc, asum, cap);                     // capacity of the buffer, and the pointers for it
+    const int tile = std::min(max_tile, big);
     const int slots = std::min(cap / unit, MAX_SLOTS);
     if (slots < 2) return false;
     // The knob holds for the 15,360 columns of a GDP layer. The pass costs the same in front of any matrix, so a narrower one, which is done
@@ -282,11 +290,14 @@ bool af_win3_pipe(const AfWin3& a, int rows, int max_tile, cublasLtHandle_t lt, 
     const bool read2 = a.rd2 != nullptr && a.n2 != nullptr && a.o2 != nullptr;
 
     const auto pass = [&](int r0, int n, int slot, bool whole_gpu, cudaStream_t s) {
-        for (int k0 = 0; k0 < n; k0 += max_tile) {
-            const int kb = std::min(max_tile, n - k0), row = slot * unit + k0;
-            const size_t gr = static_cast<size_t>(r0 + k0), gd = gr * D;
+        for (int r = r0, end; r < r0 + n; r = end) {
+            const int t0 = r - r % big % tile, t1 = std::min({t0 + tile, r - r % big + big, rows});      // upstream's tile around row r
+            end = std::min(r0 + n, t1);
+            const int kb = end - r, row = slot * unit + r - r0;
+            const size_t gd = static_cast<size_t>(r) * D, gt = static_cast<size_t>(t0);
             bf16* wide = a.wide + gd * a.streams;
-            bf16* out1 = a.keep_rows ? a.tile + gd : a.tile;
+            bf16* tile_rows = a.keep_rows ? a.tile + gt * D : a.tile;
+            bf16* out1 = tile_rows + static_cast<size_t>(r - t0) * D;
             bf16* out2 = a.o2 ? a.o2 + gd : nullptr;
             const bf16 *u1 = a.u1 ? a.u1 + gd : nullptr, *ext = a.ext ? a.ext + gd : nullptr;
             uint32_t* q = aq + static_cast<size_t>(row) * (D >> 2);
@@ -304,7 +315,8 @@ bool af_win3_pipe(const AfWin3& a, int rows, int max_tile, cublasLtHandle_t lt, 
                 else if (ext)   read2 ? go(af_win3_rows_kernel<false, true, true>)  : go(af_win3_rows_kernel<false, true, false>);
                 else            read2 ? go(af_win3_rows_kernel<false, false, true>) : go(af_win3_rows_kernel<false, false, false>);
             }
-            launch_linear(lt, out1, *a.aux, a.y_aux + gr * a.aux->N, nullptr, 0, kb, false, s);
+            // The rows of a tile that began in the step before are there: a pass runs behind the one before it
+            if (end == t1) launch_linear(lt, tile_rows, *a.aux, a.y_aux + gt * a.aux->N, nullptr, 0, t1 - t0, false, s);
         }
     };
 

@@ -1,6 +1,9 @@
 // AF_OPTC_TILE, AF_WIN3_PIPE and AF_FFN_PIPE against upstream, bit by bit, on small shapes with tails. For the CPU emulator:
-//   EMU_FADD=exact tools/gpuemu/run.sh -t tests/af/optc_tiles.cu -- [tile] [pair] [pipe] [ffnpipe]
+//   EMU_FADD=exact tools/gpuemu/run.sh -t tests/af/optc_tiles.cu -- [tile] [pair] [pipe] [ffnpipe] [small]
+// small leaves out the windows with 5,632 columns.
 // EMU_FADD=exact because upstream adds the row sums of the second matrix with atomicAdd over the column tiles, in the order of arrival.
+// The program sets EMU_GEMM=shape itself: a cuBLAS GEMM may give a row other bits when it gets another number of rows, on hardware it does.
+// Order of the streams: EMU_ORDER=1 EMU_FADD=exact tools/gpuemu/run.sh -t tests/af/optc_tiles.cu -- pipe ffnpipe small
 #include "af_knobs.h"
 #include "af_win3.cuh"
 #include "nc_kernels.cuh"
@@ -8,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -21,6 +25,7 @@ namespace {
 using bf16 = __nv_bfloat16;
 cudaStream_t g_s;
 int g_fail = 0, g_done = 0;
+bool g_small = false;
 std::mt19937 g_rng(7);
 std::vector<void*> g_mem;
 
@@ -137,9 +142,28 @@ void part_pipe() {
     for (int i = 0; i < 16; ++i) shapes.push_back({i & 1 ? 777 : 1300, 256, 128, i & 2 ? 256 : 1024, 512, i & 1 ? 7 : 16, (i & 1) != 0, (i & 2) != 0, (i & 4) != 0, (i & 8) != 0});
     shapes.push_back({4429, 5632, 128, 1024, 1024, 16, true, true, true, false});      // more steps than slots
     shapes.push_back({4429, 5632, 128, 1024, 2048, 24, false, false, true, true});
+    shapes.push_back({2700, 256, 128, 2048, 512, 5, true, true, false, false});        // a tile of the BF16 projection over four steps
+    shapes.push_back({4700, 256, 128, 1024, 512, 6, false, true, true, false});        // ten steps in eight slots
     cublasLtHandle_t lt = nullptr;
     cublasLtCreate(&lt);
+    {   // The proof needs a GEMM that notices how its rows are cut
+        const int M = 1024, K = 5632, N = 80;
+        LinearWeight w{};
+        w.N = N; w.K = K; w.mode = WeightQuantMode::BF16; w.data = up(noise(static_cast<size_t>(N) * K, 0.02f));
+        const bf16* x = up(noise(static_cast<size_t>(M) * K, 1.0f));
+        bf16 *whole = dev<bf16>(M * N), *halves = dev<bf16>(M * N);
+        launch_linear(lt, x, w, whole, nullptr, 0, M, false, g_s);
+        for (int m : {0, M / 2}) launch_linear(lt, x + static_cast<size_t>(m) * K, w, halves + m * N, nullptr, 0, M / 2, false, g_s);
+        NC_CUDA_CHECK(cudaStreamSynchronize(g_s));
+        const auto a = down(reinterpret_cast<uint16_t*>(whole), M * N), b = down(reinterpret_cast<uint16_t*>(halves), M * N);
+        size_t bad = 0;
+        for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
+        std::printf("  a GEMM of %d rows against two of %d: %zu of %zu values differ\n", M, M / 2, bad, a.size());
+        if (gpuemu_schedule && bad == 0) { std::printf("  [FAIL] EMU_GEMM=shape has no effect, the test proves nothing about the cuts\n"); ++g_fail; }
+        release();
+    }
     for (const auto& c : shapes) {
+        if (g_small && c.D > 1024) continue;
         const int D = c.D, S = 3, Naux = 80;
         const size_t n = static_cast<size_t>(c.rows) * D;
         const LinearWeight W = fitq(c.N, D, true);
@@ -199,6 +223,7 @@ void part_ffnpipe() {
     const Shape shapes[] = {{777, 256, 128, 512, 7, true, true}, {1300, 256, 384, 512, 16, false, true}, {1700, 256, 256, 512, 24, true, false}, {1700, 384, 128, 1024, 9, false, false},
                             {4429, 5632, 128, 2048, 16, false, false}};
     for (const auto& c : shapes) {
+        if (g_small && c.D > 1024) continue;
         const int D = c.D, S = 3;
         const size_t n = static_cast<size_t>(c.rows) * D, room = 2ULL * D * c.H + 512;
         const LinearWeight W1 = fitq(c.H, D, c.shadow), W2 = fitq(D, c.H, c.shadow);
@@ -233,9 +258,12 @@ void part_ffnpipe() {
 } // namespace
 
 int main(int argc, char** argv) {
+    setenv("EMU_GEMM", "shape", 1);
     NC_CUDA_CHECK(cudaStreamCreate(&g_s));
     set_fitq_optc_256x128_override(1);
-    auto wanted = [&](const char* p) { if (argc < 2) return true; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], p)) return true; return false; };
+    auto given = [&](const char* p) { for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], p)) return true; return false; };
+    g_small = given("small");
+    auto wanted = [&](const char* p) { return argc < 2 + g_small || given(p); };
     if (wanted("tile")) part_tile();
     if (wanted("pair")) part_pair();
     if (wanted("pipe")) part_pipe();

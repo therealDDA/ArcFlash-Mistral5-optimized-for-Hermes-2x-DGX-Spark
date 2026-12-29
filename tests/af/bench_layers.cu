@@ -418,7 +418,7 @@ void measure(const std::string& part, const Case& c) {
         if (c.post) c.post();
         NC_CUDA_CHECK(cudaStreamSynchronize(g_s));
     };
-    struct Seen { uint64_t words = 0, order = 0; uint32_t rows = 0; double err = 0.0; };
+    struct Seen { uint64_t words = 0, order = 0; uint32_t rows = 0; double err = 0.0; std::string where; };       // where: outputs that differ
     auto differs = [](const Seen& s) { return s.words != 0 || s.rows != 0; };
     std::vector<Seen> seen(arms.size() + 1);
     {
@@ -438,7 +438,9 @@ void measure(const std::string& part, const Case& c) {
                 float e, r; std::memcpy(&e, &h.err, 4); std::memcpy(&r, &h.ref, 4);
                 (o.set_row ? s.order : s.words) += h.words; s.rows += h.rows;
                 if (r > 0.0f) s.err = std::max(s.err, static_cast<double>(e) / r);
+                if ((h.words != 0 || h.rows != 0) && c.outs.size() > 1) s.where += (s.where.empty() ? " in " : ", ") + std::string(o.name);
             }
+            if (!s.where.empty()) most.where = s.where;
             most.words = std::max(most.words, s.words); most.order = std::max(most.order, s.order); most.rows = std::max(most.rows, s.rows); most.err = std::max(most.err, s.err);
         };
         if (!c.outs.empty()) {
@@ -455,11 +457,11 @@ void measure(const std::string& part, const Case& c) {
     }
     const bool repeats = !differs(seen[0]);
     auto bits = [&](const Seen& s, const Variant* v) -> std::string {
-        char t[200];
+        char t[300];
         if (c.outs.empty()) return "";
         if (!differs(s)) return s.order == 0 ? "same bits" : "same sets, other order";
-        const int n = s.rows ? std::snprintf(t, sizeof t, "%llu words, %u top-k sets differ, max err %.1e", static_cast<unsigned long long>(s.words), s.rows, s.err)
-                             : std::snprintf(t, sizeof t, "%llu words differ, max err %.1e", static_cast<unsigned long long>(s.words), s.err);
+        const int n = s.rows ? std::snprintf(t, sizeof t, "%llu words, %u top-k sets differ%s, max err %.1e", static_cast<unsigned long long>(s.words), s.rows, s.where.c_str(), s.err)
+                             : std::snprintf(t, sizeof t, "%llu words differ%s, max err %.1e", static_cast<unsigned long long>(s.words), s.where.c_str(), s.err);
         if (!v) std::snprintf(t + n, sizeof t - n, " between two control runs");
         else if (!repeats) std::snprintf(t + n, sizeof t - n, s.err > 10.0 * seen[0].err || s.rows > seen[0].rows ? ", control varies far LESS" : ", control varies too");
         else std::snprintf(t + n, sizeof t - n, " (%s)%s", class_name(numerics(*v)), numerics(*v) == AfNum::SAME_BITS ? " WRONG" : "");
@@ -764,9 +766,9 @@ struct Window3 {                                                                
     bool keep_rows;
 };
 enum { WIDE_PASS = 1, PROJECTION = 2 };
-void window3(const Window3& w, int gr0, int rows, int max_tile, int parts = WIDE_PASS | PROJECTION) {
+void window3(const Window3& w, int gr0, int rows, int max_tile, int parts = WIDE_PASS | PROJECTION, int cut = 0) {      // cut: rows per pass, 0 as upstream
     const int D = g_dim.D;
-    if (parts == (WIDE_PASS | PROJECTION)) {
+    if (parts == (WIDE_PASS | PROJECTION) && cut == 0) {
         const size_t g0 = static_cast<size_t>(gr0), d0 = g0 * D;
         if (af_win3_pipe(AfWin3{w.wide + d0 * STREAMS, w.u1 ? w.u1 + d0 : nullptr, w.r1.write, w.r1.keep, w.u2 + d0, w.ext ? w.ext + d0 : nullptr, w.r2.write, w.r2.keep, FORGET,
                                 w.rd1.read, w.n1, w.rd2.read, w.n2, w.o2 + d0, &w.main, w.optc, w.y_main + g0 * w.main.N, &w.aux, w.y_aux + g0 * w.aux.N,
@@ -775,6 +777,7 @@ void window3(const Window3& w, int gr0, int rows, int max_tile, int parts = WIDE
     uint32_t* aq = nullptr; float *asc = nullptr, *asum = nullptr;
     int m_big = 0;
     launch_fitq_get_pf_a8_ptrs(g_s, w.main.K, rows, aq, asc, asum, m_big);
+    if (cut > 0) m_big = std::min(m_big, cut);
     const int tile_k = std::min(max_tile, m_big);
     for (int m0 = 0; m0 < rows; m0 += m_big) {
         const int mb = std::min(m_big, rows - m0);
@@ -835,16 +838,29 @@ void part_trunk() {
                 uint32_t* aq; float *asc, *asum; int big0 = 0, big1 = 0;
                 launch_fitq_get_pf_a8_ptrs(g_s, D, split, aq, asc, asum, big0);
                 launch_fitq_get_pf_a8_ptrs(g_s, D, T - split, aq, asc, asum, big1);
-                const AfTrainPlan plan = af_train_plan_tiles(T, split, big0, tile0, big1, 1024, 4 * PAIR_ROWS, PAIR_ROWS);
-                if (plan.n >= 2) k.vars = {{"AR_TRAIN=4 stripes", {}, [=] { pass(); for (int s = 0; s < plan.n; ++s) window3(w, plan.row_begin(s), plan.row_end[s] - plan.row_begin(s), 1024); }}};
+                // Stripes as in the engine. AF_WIN3_PIPE looks at one stripe at a time and leaves those alone that are not longer than AF_WIN3_ROWS
+                for (int pairs : {4, 8}) {
+                    const AfTrainPlan plan = af_train_plan_tiles(T, split, big0, tile0, big1, 1024, pairs * PAIR_ROWS, PAIR_ROWS);
+                    if (plan.n < 2) continue;
+                    const auto train = [=] { pass(); for (int s = 0; s < plan.n; ++s) window3(w, plan.row_begin(s), plan.row_end[s] - plan.row_begin(s), 1024); };
+                    if (pairs == 4) k.vars.push_back({"AR_TRAIN=4 stripes", {}, train});
+                    for (int mask : {0, 26}) {
+                        Variant v = tile(mask, 12, 1024);
+                        v.name = "TRAIN=" + std::to_string(pairs) + " " + v.name; v.run = train;
+                        k.vars.push_back(v);
+                    }
+                }
+                // Upstream's loop without a pipeline, only its passes have 2,048 rows, so that the BF16 GEMM behind the wide pass gets other groups of
+                // rows. It has to change the 180 (GDP) and 302 (SMQA) words of aux that the pipeline changed when it still had cuts of its own
+                k.vars.push_back({"other cuts, no PIPE", {}, [=] { pass(); window3(w, 0, split, tile0, WIDE_PASS | PROJECTION, 2048);
+                                                                   window3(w, split, T - split, 1024, WIDE_PASS | PROJECTION, 2048); }, AfNum::PREFILL_NUM});
                 // GX10, 16,384 rows: 4 to 8 blocks are too few (the pass becomes the longer part), 24 too many. One tile knob serves all
                 // projections, so the pipeline has to win beside the tile that the FFN pairs want, too
                 for (int mask : {8, 11, 26, 35}) k.vars.push_back(tile(mask));
-                for (int g : {10, 12, 14, 16}) k.vars.push_back(tile(0, g));
-                for (int g : {12, 16}) k.vars.push_back(tile(0, g, 1024));
-                for (int mask : {8, 11, 26}) k.vars.push_back(tile(mask, 12));
-                k.vars.push_back(tile(11, 16));
-                k.vars.push_back(tile(11, 12, 1024));
+                for (int g : {10, 12, 14, 16}) k.vars.push_back(tile(0, g, 1024));
+                for (int mask : {8, 11, 26}) k.vars.push_back(tile(mask, 12, 1024));
+                k.vars.push_back(tile(26, 16, 1024));
+                for (int mask : {0, 26}) k.vars.push_back(tile(mask, 12, 2048));
                 measure("trunk", k);
             }
         }
