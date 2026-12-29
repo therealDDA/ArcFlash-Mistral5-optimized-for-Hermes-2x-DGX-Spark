@@ -15,9 +15,9 @@ import fnmatch, os, re, subprocess, sys, time
 B = os.environ.get("EMU_BUILD", "build/emu"); M = f"{B}/mut"; JOBS = int(os.environ.get("EMU_MUT_JOBS", "2"))
 G, S, L, P = "src/kernels/gdp_kernels.cu", "src/kernels/sparse_mqa_kernels.cu", "src/kernels/lm_head_mtp.cu", "include/af_node_prio.h"
 MACRO = {G: "AF_GDP_SOURCE", S: "AF_SMQA_SOURCE"}
-KERNEL, LAUNCH = ("gdp_scan", ["kernel", "quick"], {}), ("gdp_scan", ["launcher", "quick"], {})
+KERNEL, LAUNCH = ("gdp_scan", ["kernel", "quick"], {}), ("gdp_scan", ["all", "quick"], {})       # all, like gpu-tests.sh: one section must not hide a mistake from the other
 RACE = ("gdp_scan", ["kernel", "quick"], {"EMU_RACE": "2", "EMU_ON_ERROR": "abort"})
-DENSE, PILOT, COMPACT, INDEX = (("dsa_hoist", [x], {}) for x in ("dense", "pilot", "compact", "launcher"))
+DENSE, PILOT, COMPACT, INDEX, SITES = (("dsa_hoist", [x], {}) for x in ("dense", "pilot", "compact", "launcher", "sites"))
 NAMES = ("node_prio", [], {})
 BF16, SHORT = ("trunk", ["bf16", "quick"], {}), ("pca_onepass", ["distinct"], {})
 LINKED = ("trunk", "pca_onepass")                                 # these call the engine, so the changed kernel file takes the place of the original in the link
@@ -41,6 +41,8 @@ MUTANTS = [
     ("scan_layout2_half",    G, KERNEL, "u_bar_ptr + v_sub * (M * 16) + m * 16 + vl", "u_bar_ptr + m * 16 + vl", V32),
     ("scan_pipe2_bank",      G, LAUNCH, "p_W + sel, p_K + sel, p_U + sel, p_Q + sel, p_M + sel, p_g + sel, ssm_state", "p_W + sel, p_K + sel, p_U, p_Q + sel, p_M + sel, p_g + sel, ssm_state", "if (af_scan_v32) { // AF_GDP_SCAN_V32"),
     ("scan_grid_20",         G, LAUNCH, "<<<dim3(20, 2), 256", "<<<dim3(20, 1), 256", "} else {\n                gdp_wy_prep_chunk16_fused_conv_kernel<20>"),
+    ("scan_no_limit",        G, LAUNCH, "if (af_scan_v32) {", "if (false) {", "const bool af_scan_v32 ="),
+    ("scan_no_limit_24",     G, LAUNCH, "NC_CUDA_CHECK(cudaFuncSetAttribute(gdp_wy_scan_chunk16_v32_8w_kernel<1, 24>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));", "", "const bool af_scan_v32 ="),
     ("scan_grid_10",         G, LAUNCH, "<<<dim3(10, 2), 256", "<<<dim3(9, 2), 256", "void launch_gdp_fused_conv_wy("),
     ("scan_grid_24",         G, LAUNCH, "<<<dim3(24, 2), 256", "<<<dim3(20, 2), 256", "void launch_gdp_fused_conv_wy("),
     ("scan_knob_ignored",    G, LAUNCH, "const bool af_scan_v32 = !af_scan_bf16 && af(AF_GDP_SCAN_V32) != 0;", "const bool af_scan_v32 = false;", "void launch_gdp_fused_conv_wy("),
@@ -55,6 +57,13 @@ MUTANTS = [
     ("hoist_dense_start",    S, INDEX,  "dense_scores, dense_stride, tb, sp, topk", "dense_scores, dense_stride, tb, sp - 1, topk", "dsa_prefill_dense_score_kernel<true, 8, true><<<"),
     ("hoist_compact_parts",  S, INDEX,  "tb, sp, topk, k_parts, page_table", "tb, sp, topk, k_parts + 1, page_table", "dsa_prefill_persist_compact_kernel<true, 8, true><<<"),
     ("hoist_compact_table",  S, INDEX,  "k_parts, page_table", "k_parts, nullptr", "dsa_prefill_persist_compact_kernel<true, 8, true><<<"),
+    ("hoist_pilot_table",    S, SITES,  "tiles_per_part, page_table", "tiles_per_part, nullptr", "dsa_prefill_pilot_score_kernel<true, 8, true><<<"),
+    ("hoist_pilot_start",    S, SITES,  "score_scratch, tb, sp, S_total", "score_scratch, tb, sp / 2, S_total", "dsa_prefill_pilot_score_kernel<true, 8, true><<<"),
+    ("hoist_pilot_missing",  S, SITES,  "dsa_prefill_pilot_score_kernel<true, 8, true><<<", "if (false) dsa_prefill_pilot_score_kernel<true, 8, true><<<", "void launch_dsa_indexer_score_topk_prefill("),
+    ("hoist_pilot_old",      S, SITES,  "dsa_prefill_pilot_score_kernel<true, 8, true><<<", "dsa_prefill_pilot_score_kernel<true, 8><<<", "void launch_dsa_indexer_score_topk_prefill("),
+    ("hoist_dense_old",      S, SITES,  "dsa_prefill_dense_score_kernel<true, 8, true><<<", "dsa_prefill_dense_score_kernel<true, 8><<<", "void launch_dsa_indexer_score_topk_prefill("),
+    ("hoist_compact_old",    S, SITES,  "dsa_prefill_persist_compact_kernel<true, 8, true><<<", "dsa_prefill_persist_compact_kernel<true, 8><<<", "void launch_dsa_indexer_score_topk_prefill("),
+    ("hoist_no_limit",       S, PILOT,  "set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel<true, 8, true>));", "", "auto set_smem = "),
     ("hoist_knob_ignored",   S, INDEX,  "const bool k_hoist = (af(AF_DSA_KHOIST) != 0);", "const bool k_hoist = false;", "void launch_dsa_indexer_score_topk_prefill("),
     ("ldsm_key_swapped",     S, DENSE,  "(b0_0[ks], b0_1[ks], b1_0[ks], b1_1[ks], k_addr)", "(b0_0[ks], b1_0[ks], b0_1[ks], b1_1[ks], k_addr)", LDSM),
     ("ldsm_query_swapped",   S, PILOT,  "(a0[nxt], a1[nxt], a2[nxt], a3[nxt], q_addr_nxt)", "(a0[nxt], a2[nxt], a1[nxt], a3[nxt], q_addr_nxt)", LDSM),
@@ -77,6 +86,7 @@ MUTANTS = [
     ("pca_knob_ignored",     L, SHORT,  "if (af(AF_PCA_B8_ONEPASS) != 0 && ", "if (false && ", ONE),
     ("prio_w1_name",         P, NAMES,  'has("fitq_moe_w1_a8_imma_prefill_m64")', 'has("fitq_moe_w1_a8_imma_prefill64")', "return mode"),
     ("prio_w2_name",         P, NAMES,  'has("af_moe_w2_og10_kernel")', 'has("af_moe_w2_kernel")', "return mode"),
+    ("prio_other_kernel",    P, NAMES,  'has("af_moe_w2_og10_kernel"))', 'has("af_moe_w2_og10_kernel") || has("fitq_moe_hist"))', "return mode"),
     ("prio_mode_1_too",      P, NAMES,  "mode >= 2 && rows > 16", "mode >= 1 && rows > 16", "af_node_prio_expert("),
     ("prio_row_edge",        P, NAMES,  "rows > 16", "rows > 17", "af_node_prio_expert("),
 ]
@@ -132,7 +142,7 @@ def main():
     sel = [m for m in MUTANTS if len(sys.argv) == 2 or any(fnmatch.fnmatch(m[0], p) for p in sys.argv[2:])]
     if sys.argv[1] == "list": print("\n".join(f"{m[0]:24s} {m[2][0]} {' '.join(m[2][1])}" for m in sel)); return 0
     if sys.argv[1] == "build": return build(sel)
-    for i, spec in enumerate((KERNEL, LAUNCH, RACE, DENSE, PILOT, COMPACT, INDEX, NAMES, BF16, SHORT)):
+    for i, spec in enumerate((KERNEL, LAUNCH, RACE, DENSE, PILOT, COMPACT, INDEX, NAMES, SITES, BF16, SHORT)):
         if not any(m[2] is spec for m in sel): continue
         rc, out, dt = run_one(f"unchanged_{i}_{spec[0]}", f"{B}/{spec[0]}", spec); print(f"unchanged {spec[0]} {' '.join(spec[1])} {spec[2] or ''}: exit {rc}, {dt} s", flush=True)
         if rc: print("\n".join(out.splitlines()[-15:])); return 1

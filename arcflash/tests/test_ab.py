@@ -347,6 +347,15 @@ class Matrices(unittest.TestCase):
         same.proven_by = "decode"
         self.assertEqual(len(mx.not_proven(same, reg)), len(same.env), "a matrix that measures speed proves no bits")
 
+    def test_kwin_leaves_the_bits_to_strict(self):
+        reg = af_config.load_registry(ab.registry_path(None))
+        for a in mx.load("kwin", reg).arms:
+            self.assertEqual((a.proven_by, a.untested(), mx.not_proven(a, reg)), ("strict", ["exact"], []), a.name)
+        a.env["AF_NODE_PRIO_TP2"] = "0"
+        self.assertEqual(mx.not_proven(a, reg), ["AF_NODE_PRIO_TP2=0"])
+        a.proven_by = "decode"
+        self.assertEqual(len(mx.not_proven(a, reg)), len(a.env), "a matrix that measures speed proves no bits")
+
     def test_missing_knobs_are_named(self):
         m = self.load(arms={"a": {"env": {"AF_FAST": 1}}, "b": {"env": {"AF_OTHER": 1}}})
         self.assertEqual([a.missing for a in m.arms], [[], ["AF_OTHER"]])

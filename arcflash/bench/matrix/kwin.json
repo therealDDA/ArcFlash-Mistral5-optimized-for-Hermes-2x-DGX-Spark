@@ -1,6 +1,6 @@
 {
  "name": "kwin",
- "about": "prefill kernels that must not change a bit and graph priorities up to 32 rows, on top of max without AF_GDP_PIPE2 and AF_MOE_EARLY",
+ "about": "prefill kernels that must not change a bit and graph priorities up to 32 rows, on top of max without AF_GDP_PIPE2 and AF_MOE_EARLY. Speed only. Matrix strict compares the bits: without AF_STRICT_SUMS two starts with equal settings can write other tokens, so exact would blame an arm for nothing",
  "profile": "max",
  "env": {
   "AF_GDP_PIPE2": 0,
@@ -11,12 +11,12 @@
   "NC_FITQ2_OPTC_SHADOW": 0,
   "NC_FITQ2_PCA_U8_SHADOW": 0
  },
- "suites": ["prefill 32768x2 131072x2", "decode c8x2", "exact 100 2049 16385"],
+ "suites": ["prefill 32768x2 131072x2", "decode c8x2"],
  "arms": {
-  "a8": {"env": {"AF_A8_SUM16": 1}, "touches": ["prefill/*"], "about": "scale sums of the exchange side by side"},
-  "gdpv32": {"env": {"AF_GDP_SCAN_V32": 1}, "touches": ["prefill/*"], "about": "GDP scan with 32 columns per block"},
-  "khoist": {"env": {"AF_DSA_KHOIST": 1}, "touches": ["prefill/*"], "about": "index keys loaded once for all heads"},
-  "prio32": {"env": {"AF_NODE_PRIO_TP2": 2}, "touches": ["decode/c8"], "about": "graphs of 17 to 32 rows as well"},
-  "all": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_V32": 1, "AF_DSA_KHOIST": 1, "AF_NODE_PRIO_TP2": 2}, "touches": ["prefill/*", "decode/c8"], "about": "all four"}
+  "a8": {"env": {"AF_A8_SUM16": 1}, "touches": ["prefill/*"], "proven_by": "strict", "about": "scale sums of the exchange side by side"},
+  "gdpv32": {"env": {"AF_GDP_SCAN_V32": 1}, "touches": ["prefill/*"], "proven_by": "strict", "about": "GDP scan with 32 columns per block"},
+  "khoist": {"env": {"AF_DSA_KHOIST": 1}, "touches": ["prefill/*"], "proven_by": "strict", "about": "index keys loaded once for all heads"},
+  "prio32": {"env": {"AF_NODE_PRIO_TP2": 2}, "touches": ["decode/c8"], "proven_by": "strict", "about": "graphs of 17 to 32 rows as well. Same kernels with other priorities. Requests that run together do not repeat their bits, so strict can only show that no prompts are mixed"},
+  "all": {"env": {"AF_A8_SUM16": 1, "AF_GDP_SCAN_V32": 1, "AF_DSA_KHOIST": 1, "AF_NODE_PRIO_TP2": 2}, "touches": ["prefill/*", "decode/c8"], "proven_by": "strict", "about": "all four"}
  }
 }

@@ -1,4 +1,4 @@
-// AF_NODE_PRIO_TP2: does af_node_prio_expert() find exactly one W1 and one W2 kernel in what launch_moe_fitq2_latent puts into a graph? The graphs are
+// AF_NODE_PRIO_TP2: does af_node_prio_expert() find one W1 and one W2 kernel and nothing else in what launch_moe_fitq2_latent puts into a graph? The graphs are
 // captured and never launched. One layer, all row counts of a decode graph, with every knob that picks another expert kernel.
 //   tools/gpuemu/run.sh -t tests/af/node_prio.cu
 //   make TARGET=spark build/af/node_prio && build/af/node_prio
@@ -16,7 +16,7 @@ using namespace nc;
 template <class T> static T* dev(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); return p; }
 
 int main() {
-    constexpr int L = 1536, H = 3584, E = 256, MAX_T = 32, S = MAX_T * 10;      // the experts of this model on one of two ranks
+    constexpr int L = 1536, H = 3584, E = 512, MAX_T = 32, S = MAX_T * 10;      // this model on two ranks: each has all experts and half of their hidden rows
     int checks = 0, fails = 0;
     const auto check = [&](const std::string& n, bool ok) { checks++; fails += !ok; std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", n.c_str()); };
     cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
@@ -31,18 +31,18 @@ int main() {
     bind_fitq_workspace(s);                                                      // no allocations inside a capture
 
     struct K { const char* name; int m128, w1, w2, epi, bound, chase; };
-    const auto count = [&](int T, int mode, int* w1, int* w2, std::string* names) {
+    const auto count = [&](int T, int mode, int* w1, int* w2, int* marked, std::string* names) {
         cudaGraph_t g; CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
         launch_moe_fitq2_latent(x, ids, wts, w, inter, acc, out, T, 16.0f, s, xg, og, gidx, gwt);
         CK(cudaStreamEndCapture(s, &g));
         size_t n = 0; CK(cudaGraphGetNodes(g, nullptr, &n)); std::vector<cudaGraphNode_t> nodes(n); CK(cudaGraphGetNodes(g, nodes.data(), &n));
-        *w1 = *w2 = 0; names->clear();
+        *w1 = *w2 = *marked = 0; names->clear();
         for (auto nd : nodes) {
             cudaGraphNodeType t{}; CK(cudaGraphNodeGetType(nd, &t)); if (t != cudaGraphNodeTypeKernel) continue;
             cudaKernelNodeParams p{}; CK(cudaGraphKernelNodeGetParams(nd, &p));
             const char* nm = nullptr; CK(cudaFuncGetName(&nm, p.func));
             if (!af_node_prio_expert(nm, mode, T)) continue;
-            *w1 += std::strstr(nm, "moe_w1") != nullptr; *w2 += std::strstr(nm, "moe_w2") != nullptr; *names += std::string(" ") + nm;
+            ++*marked; *w1 += std::strstr(nm, "moe_w1") != nullptr; *w2 += std::strstr(nm, "moe_w2") != nullptr; *names += std::string(" ") + nm;
         }
         CK(cudaGraphDestroy(g));
     };
@@ -51,10 +51,10 @@ int main() {
         af_set(AfKnob::AF_MOE_M128, k.m128); af_set(AfKnob::AF_MOE_M128_W1, k.w1); af_set(AfKnob::AF_MOE_M128_W2, k.w2); af_set(AfKnob::AF_MOE_M128_MIN_T, 17);
         af_set(AfKnob::AF_MOE_EPI_FAST, k.epi); af_set(AfKnob::AF_MOE_CHUNK_BOUND, k.bound); af_set(AfKnob::AF_MOE_CHASE, k.chase);
         for (int T = 9; T <= MAX_T; T++) for (int mode : {1, 2}) {
-            int a, b; std::string names; count(T, mode, &a, &b, &names);
+            int a, b, all; std::string names; count(T, mode, &a, &b, &all, &names);
             const int want = T <= 16 || mode == 2 ? 1 : 0;
-            const bool ok = a == want && b == want;
-            if (!ok || T == 16 || T == 17) check(std::string(k.name) + " rows=" + std::to_string(T) + " mode=" + std::to_string(mode) + ": W1 " + std::to_string(a) + ", W2 " + std::to_string(b) + names, ok);
+            const bool ok = a == want && b == want && all == 2 * want;      // the engine gives up on priorities when it finds more or fewer
+            if (!ok || T == 16 || T == 17) check(std::string(k.name) + " rows=" + std::to_string(T) + " mode=" + std::to_string(mode) + ": W1 " + std::to_string(a) + ", W2 " + std::to_string(b) + ", marked " + std::to_string(all) + names, ok);
             else checks++;
         }
     }
