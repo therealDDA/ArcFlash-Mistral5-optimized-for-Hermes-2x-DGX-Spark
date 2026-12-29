@@ -113,4 +113,17 @@ void af_launch_moe_w2_combine(const AfMoeCombine& a, int grid_chunks, int splits
 // For tests: the K128 scales of the last W1 output on this stream, [slots, H/128], unless AF_MOE_CHASE ran.
 const float* af_moe_inter_scale(cudaStream_t stream);
 
+// AF_MOE_PF_TURBO: bitmask of SAME_BITS prefill MoE optimizations (T >= 256).
+//   1 = M128N128 K-loop, 2 = M128N128 dual-row epilogue, 4 = pipelined reduce_og10, 8 = setup + LPT chunk order
+void af_launch_moe_w1_m128_turbo(const AfMoeArgs& a, int flags, cudaStream_t stream);
+void af_launch_moe_w2_og10_m128_turbo(const AfMoeArgs& a, int flags, cudaStream_t stream);
+void af_launch_moe_reduce_og10_turbo(const uint8_t* og10_buf, const int32_t* tok_to_slot, const int32_t* topk_ids,
+                                     const uint32_t* w2_sign_out, void* out_bf16, int T, int L, int persist_grid, cudaStream_t stream);
+void af_launch_moe_rot_quant_a8_turbo(const void* x_bf16, const uint32_t* sign_in, uint32_t* a_q, float* a_sc, int T, int L, cudaStream_t stream);
+void af_launch_moe_hist_turbo(const int32_t* topk_ids, int32_t* exp_counts, int total_slots, cudaStream_t stream);
+void af_launch_moe_prefix_chunks_lpt(const int32_t* exp_counts, int32_t* exp_offsets, int32_t* exp_cursor,
+                                     AfMoeChunk* chunks, int32_t* num_chunks_out, int num_experts, int chunk_shift, int max_chunks, cudaStream_t stream);
+void af_launch_moe_scatter_inv_turbo(const int32_t* topk_ids, const float* topk_weights, int32_t* exp_cursor,
+                                     int32_t* gather_tok, float* gather_wt, int32_t* tok_to_slot, int total_slots, int top_k, cudaStream_t stream);
+
 } // namespace nc

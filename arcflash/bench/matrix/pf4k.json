@@ -1,0 +1,35 @@
+{
+ "name": "pf4k",
+ "about": "4,000 tok/s cold prefill push at AF_CHUNK=32768 with AF_KV_ATTIC=1 (+2.0 GiB/rank) + 47/47 Option-C shadows: isolates AF_QP_SMQA=1 + AF_QP_DSA_BATCH=1 + AF_MOE_PF_TURBO (bitmask 15 and ablations)",
+ "profile": "max",
+ "allow_memory_change": true,
+ "env": {
+  "AF_KV_ATTIC": 1,
+  "AF_SHADOW_SYMMETRIC": 1,
+  "AF_SHADOW_RECHECK": 1,
+  "AF_CHUNK": 32768,
+  "AF_ALLOW_BIG_CHUNK": 1,
+  "AF_RESERVE_GIB": 4,
+  "AF_GDP_WY3_RING": 4,
+  "AF_OPTC_TILE": 8,
+  "AF_RDMA_PRIO": 0
+ },
+ "suites": ["prefill 32768x2 131072x2", "needle 32768 131072", "score 65536", "agree 8@4096"],
+ "arms": {
+  "qp-dsa": {
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1},
+   "touches": ["prefill/*", "needle", "score/*", "agree/*"],
+   "about": "32K chunk + 47/47 shadows + AF_KV_ATTIC + AF_QP_SMQA=1 + AF_QP_DSA_BATCH=1 (4.00x fewer QP DSA passes)"
+  },
+  "moe15": {
+   "env": {"AF_MOE_PF_TURBO": 15},
+   "touches": ["prefill/*"],
+   "about": "SAME_BITS AF_MOE_PF_TURBO=15 alone (K-loop + dual-row epi + pipelined reduce + SMEM/LPT setup)"
+  },
+  "pf4k": {
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15},
+   "touches": ["prefill/*", "needle", "score/*", "agree/*"],
+   "about": "Full 4K prefill stack: 32K chunk + 47/47 shadows + AF_KV_ATTIC + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15"
+  }
+ }
+}

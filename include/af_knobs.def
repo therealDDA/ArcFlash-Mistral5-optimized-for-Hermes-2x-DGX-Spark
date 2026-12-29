@@ -251,6 +251,8 @@ AF_KNOB(AF_MTP_MXFP4, BOOT, DECODE_NUM, 0, 0, 0, 1, "Flash TP2: MXFP4 copies of 
 // --- Query-parallel SMQA DSA macro batching ---
 AF_KNOB(AF_QP_DSA_BATCH, RUNTIME, SAME_BITS, 0, 0, 0, 1, "AF_QP_SMQA: batch up to four full 128-row TP2 macros (512 owned rows) per DSA prefill index pass")
 AF_RULE("AF_QP_DSA_BATCH!=0 AF_QP_SMQA=0", "AF_QP_DSA_BATCH=1 needs AF_QP_SMQA=1")
+// --- Prefill MoE turbo kernels (SAME_BITS, T>=256) ---
+AF_KNOB(AF_MOE_PF_TURBO, RUNTIME, SAME_BITS, 0, 0, 0, 15, "prefill MoE (T>=256): SAME_BITS bitmask. 1 = M128N128 K-loop (W2 magic i2f, issue-before-decode, overlapped decode in nm=0, full-128 fast path, vec4 scales), 2 = dual-row interleaved W1/W2 epilogue, 4 = pipelined 2-way WHT reduce_og10, 8 = shared-mem hist, LPT chunk order, warp-agg scatter and fast rot_quant")
 
 AF_KNOB(AF_DECODE_FQ3P5_SHADOW, BOOT, DECODE_NUM, 0, 0, 0, 2, "Flash TP2 decode graphs up to 32 rows: 1 admits GDP, shared and dense pairs within the shared budget, 2 requires all pairs including SMQA and latent. Lossy, keeps FQ5 for prompts")
 
