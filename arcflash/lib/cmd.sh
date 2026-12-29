@@ -31,9 +31,10 @@ af_build_cmds() {
   fi
   if af_attic_on; then
     # spark-attic's socket and key are root-owned; mount read-only and hand socket/shm ownership back to the invoking user.
+    # Pass NC_IPC_OWNER to both ranks so AF_PAIR_CHECK=1 sees identical NC_* environments.
     attic=(-v /run/spark-attic:/run/spark-attic:ro -v /etc/spark-attic/key:/etc/spark-attic/key:ro)
     r0_user=(-e "NC_IPC_OWNER=$(id -u):$(id -g)")
-    r1_user=()
+    r1_user=(-e "NC_IPC_OWNER=$(id -u):$(id -g)")
   fi
   local model1="$AF_WORKER_MODEL_DIR"
   [[ "${af_weights:-local}" != nfs ]] || model1="arcflash-m5-model"
