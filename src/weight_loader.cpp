@@ -1007,6 +1007,16 @@ bool load_sparse_mqa_fitq2(
     if (!load_fitq2_pieces(arc, w, wo_pieces, ls + ".in.attention.wo.signs", D, q_local, smqa.wo, stream))
         return false;
 
+    // [AF:AF_QP_SMQA] Only the FITQ2 trunk reaches this loader. Keep the two WO quantization domains independent.
+    if (tp == 2 && af(AF_QP_SMQA)) {
+        const int other = (1 - rank) * q_local;
+        if (!load_fitq2_pieces(arc, w, {{pfx + ".attention.wq.weight", "", other, q_local, 0, D}},
+                               ls + ".in.attention.wq.signs", q_local, D, smqa.qp_wq, stream) ||
+            !load_fitq2_pieces(arc, w, {{pfx + ".attention.wo.weight", "", 0, D, other, q_local}},
+                               ls + ".in.attention.wo.signs", D, q_local, smqa.qp_wo, stream)) return false;
+    }
+    // [/AF]
+
     // Round 20 Bet 3 (FITQ2 TP=4 main 12 SMQA layers): Load full wqkv_full [8704, 5632] & wo_full [5632, 8192]
     // for Query-Parallel 32-head SMQA (+0.37 GiB net after dropping TP-sharded SMQA Option-C shadows).
     static const bool env_qp_smqa_weights = []() {

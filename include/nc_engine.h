@@ -398,6 +398,11 @@ private:
     void run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat16* out_final_hidden, int slot_idx);
     // [/AF]
 
+    // [AF:AF_QP_SMQA] Sequence trunk only, QKV and index keys already projected.
+    void run_sparse_mqa_layer_qp_tp2(const SparseMqaLayerWeights& smqa, int layer, const __nv_bfloat16* owned,
+                                      int T, int start, __nv_bfloat16* partials, int slot);
+    // [/AF]
+
     // Round 20 Bet 3: Query-Parallel 32-head SMQA on compact RDMA owner rows (ZERO normed_a AG / topk AG / wo RS!)
     void run_sparse_mqa_layer_qp(
         const SparseMqaLayerWeights& smqa,

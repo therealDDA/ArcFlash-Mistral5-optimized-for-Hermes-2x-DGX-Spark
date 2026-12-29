@@ -54,10 +54,22 @@ int main() {
         const int64_t was = af_get(k);
         CHECK(af_set(k, af_info(k).off == af_info(k).hi ? af_info(k).lo : af_info(k).hi));
         const uint32_t bits = af_prefill_num_bits();
+        if (k == AfKnob::AF_QP_SMQA) CHECK(bits == (1u << 12));
         const bool one = bits != 0 && (bits & (bits - 1)) == 0 && (bits & seen) == 0 && bits < (1u << AF_PREFILL_TAG_BITS);
         CHECK(af_info(k).numerics == AfNum::PREFILL_NUM ? one : bits == 0);
         seen |= bits;
         af_set(k, was);
+    }
+
+    // Every lower-12 tag stays bit-identical with QP off. Toggling QP
+    // uses free bit 10 (af_mode_tag) without touching upstream bits 0..8 or 12..20.
+    for (uint32_t legacy = 0; legacy != 4096; ++legacy) {
+        const uint32_t upstream = (legacy * 0x58f3u) & ~AF_TAG_MASK;
+        const uint32_t old = af_mode_tag(upstream, legacy);
+        const uint32_t qp = af_mode_tag(old, legacy | 4096u);
+        CHECK(qp == (old | (1u << 10)));
+        CHECK(af_mode_tag(qp, legacy) == old);
+        CHECK(af_mode_tag(qp, 0) == upstream);
     }
 
     // Rules: every one names knobs that exist, can apply, and is silent for the defaults

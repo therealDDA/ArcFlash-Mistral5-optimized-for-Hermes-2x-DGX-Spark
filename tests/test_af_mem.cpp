@@ -51,6 +51,7 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.canary = get("canary", 0) != 0;
     s.moe_early = get("early", 0) != 0;
     s.seq_trunk = get("seq", 0) != 0;
+    s.qp_smqa = get("qp", 0) != 0;
     s.prefill_yield = get("yield", 0) != 0;
     s.pf_cursor = get("cursor", 0) != 0;
     s.ffn_full = get("ffn_full", 0) != 0;
@@ -163,6 +164,20 @@ static void test_tensors() {
     CHECK(af_mem_tensor_bytes(s, "vision_encoder.patch_conv.weight", 1000, 2048) == 1000);
     CHECK(af_mem_tensor_bytes(s, "layers.0.attention.wq.weight.streams", 1000, 320) == 500);
     CHECK(af_mem_tensor_bytes(s, "tok_embeddings.weight", 1000, 262144) == 1000);
+    for (uint64_t bpw : {5u, 6u}) {
+        const uint64_t stream = 8192u * 5632u * bpw / 8;
+        const uint64_t gdp_stream = 5120u * 5632u * bpw / 8;
+        for (bool qp : {false, true}) {
+            s.qp_smqa = qp;
+            const uint64_t wq = af_mem_tensor_bytes(s, "layers.5.attention.wq.weight.streams", stream, 5632);
+            const uint64_t wo = af_mem_tensor_bytes(s, "layers.5.attention.wo.weight.streams", stream, 8192);
+            CHECK(wq == (qp ? stream + 4096 * 4 + (4096 + 5632) / 8 : stream / 2));
+            CHECK(wo == (qp ? stream + 5632 * 4 + (4096 + 5632) / 8 : stream / 2));
+            // The adjacent GDP layer remains sharded.
+            CHECK(af_mem_tensor_bytes(s, "layers.4.attention.wq.weight.streams", gdp_stream, 5632) == gdp_stream / 2);
+        }
+    }
+    s.qp_smqa = false;
     for (const bool seq : {false, true}) {
         s.seq_trunk = seq;
         CHECK(af_mem_tensor_bytes(s, "layers.0.attention.w_decay.weight", 1000, 40) == (seq ? 1000 : 500));

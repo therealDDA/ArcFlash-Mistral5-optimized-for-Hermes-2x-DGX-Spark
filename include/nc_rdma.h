@@ -229,7 +229,17 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     cudaStream_t stream,
     const __nv_bfloat16* read2_logit = nullptr,
     const __nv_bfloat16* norm2_weight = nullptr,
-    __nv_bfloat16* out2_owned = nullptr);
+    __nv_bfloat16* out2_owned = nullptr,
+    int stripe_step_macros = 0, cudaEvent_t* stripe_events = nullptr, int max_stripe_events = 0); // [AF:AF_QP_SMQA] [/AF]
+
+// [AF:AF_QP_SMQA] Split history may place KV and index rows on different physical pages.
+void launch_rdma_smqa_kv_idx_allgather(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* qkv_owned, int qkv_stride, int kv_col_offset,
+    const __nv_bfloat16* idx_k_norm_owned, uint8_t* kv_cache, uint8_t* idx_cache,
+    const uint32_t* page_table, const uint32_t* idx_page_table,
+    int T, int start_pos, cudaStream_t stream);
+// [/AF]
 
 // Round 20 Bet 3: Query-Parallel SMQA packed FP8 KV (528 B) + idx_k (132 B) AllGather (672 B/row, 40x smaller!)
 //   Quantizes owned K/V and idx_k byte-identically, scatters all 4 ranks through page_table (gt < T guarded)!
@@ -347,7 +357,8 @@ void launch_rdma_wide_local_ag_a8(
     cudaEvent_t* stripe_events = nullptr,
     int max_stripe_events = 0,
     cudaEvent_t last_pack_event = nullptr,
-    const __nv_bfloat16* in_owned_b = nullptr);
+    const __nv_bfloat16* in_owned_b = nullptr,
+    bool round_pair = false); // [AF:AF_QP_SMQA] round the local WO sum as in TP2 reduce-scatter [/AF]
 
 // Round 20 Bet 2: Owner-FFN Local WideResidual + Pure BF16 Row AG (non-GDP next block / final block)
 void launch_rdma_wide_local_ag_bf16(

@@ -28,6 +28,7 @@ bool refuse(const std::string& why) {
 bool NemoChonkEngine::seq_configure(const RuntimeConfig& rt) {
     seq_wire_              = SeqTrunkWire{};
     seq_wire_.enabled      = static_cast<int32_t>(af(AF_TP2_SEQ_TRUNK));
+    if (af(AF_QP_SMQA)) seq_wire_.enabled |= 2;
     seq_wire_.stripe_pairs = static_cast<int32_t>(af(AF_TP2_SEQ_STRIPE_PAIRS));
     seq_wire_.unit_stripes = static_cast<int32_t>(af(AF_TP2_SEQ_UNIT_STRIPES));
     seq_wire_.max_batch    = rt.max_batch_tokens;
@@ -37,6 +38,7 @@ bool NemoChonkEngine::seq_configure(const RuntimeConfig& rt) {
     SeqTrunkWire peer;
     if (!swap_with_peer(tp_, seq_wire_, peer)) return refuse("no settings received from the other rank");
     if (const std::string diff = seq_first_difference(seq_wire_, peer); !diff.empty()) return refuse(diff + " differs between the two ranks");
+    if (seq_wire_.enabled == 2) return refuse("AF_QP_SMQA=1 needs AF_TP2_SEQ_TRUNK=1");
     if (const std::string why = seq_batch_refusal(rt.max_batch_tokens, seq_wire_.enabled != 0); !why.empty()) {
         if (seq_wire_.enabled != 0) return refuse(why);
         std::fprintf(stderr, "[seq-trunk] Warning: %s.\n", why.c_str());   // upstream starts with any MAX_BATCH, so the off setting does too
@@ -52,6 +54,7 @@ bool NemoChonkEngine::seq_attach() {
     const size_t B  = static_cast<size_t>(weights_.rt.max_batch_tokens);
 
     SeqTrunkBufs b;
+    b.qp_smqa            = seq_wire_.qp_smqa();
     b.max_batch          = weights_.rt.max_batch_tokens;
     b.normed_a           = scratch_.normed_a;
     b.normed_b           = scratch_.normed_b;
@@ -82,6 +85,12 @@ bool NemoChonkEngine::seq_attach() {
     std::string why;
     if (!tp_.rdma_active() || rdma_stream_ == nullptr || moe_stream_ == nullptr) why = "the RDMA mesh is not active";
     else if (dense_prefill_mx8_mask_ != 0) why = "NC_DENSE_PREFILL_MX8 is on";
+    else if (b.qp_smqa && (!scratch_.smqa_attn_out || !scratch_.idx_q_norm || !scratch_.idx_q_raw ||
+             !scratch_.idx_k_norm || !scratch_.idx_q_fp8 || !scratch_.idx_weights || !scratch_.idx_scores ||
+             !scratch_.idx_topk || scratch_.max_score_rows < 1 || !dsa_local_ready_ev_ || !dsa_ag_done_ev_))
+        why = "AF_QP_SMQA needs DSA scratch and both gather events";
+    else if (b.qp_smqa && tp_.rdma_dev().cap < SEQ_QUARTER_ROWS * size_t(cfg.dim) * sizeof(__nv_bfloat16))
+        why = "AF_QP_SMQA needs an RDMA slot for 128 BF16 residual rows";
     else why = SeqTrunk::refusal(weights_, b, tp);
     if (!why.empty()) std::fprintf(stderr, "[seq-trunk] AF_TP2_SEQ_TRUNK=1 cannot be used on rank %d: %s.\n", tp_.rank(), why.c_str());
 
@@ -95,6 +104,7 @@ bool NemoChonkEngine::seq_attach() {
     // AF_SEQ_FFN_AHEAD is not part of the agreement: it reorders the MoE stream of a rank and no collective.
     const int ahead = static_cast<int>(af(AF_SEQ_FFN_AHEAD));
     seq_trunk_.init(weights_, b, seq_wire_.stripe_pairs, seq_wire_.unit_stripes, ahead);
+    if (b.qp_smqa) std::printf("[seq-trunk] AF_QP_SMQA=1, 32 heads per owned row, packed KV and index exchange.\n");
     std::printf("[seq-trunk] Two-rank sequence-parallel prefill on for chunks of %d to %d rows (stripes of %d rows, units of %d stripes).\n",
                 SEQ_MIN_ROWS, b.max_batch, seq_wire_.stripe_pairs * SEQ_PAIR_ROWS, seq_wire_.unit_stripes);
     if (ahead > 0) std::printf("[seq-trunk] AF_SEQ_FFN_AHEAD=%d: up to %d shared FFN units run before the expert latents are waited for.\n", ahead, ahead + 1);
@@ -128,8 +138,12 @@ void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat1
                 run_gdp_layer(blk.gdp, blk.spec.gdp_idx, normed, rows, /*record_spec_snapshots=*/false, out, slot_idx,
                               /*defer_allreduce=*/true, precomputed);
             } else {
-                // [AF:AF_KV_SPLIT] not gathered ahead (AF_KV_SPLIT_PRELAUNCH=0): now, but still behind the shortcut all-gather, which may be open [/AF]
+                // [AF:AF_KV_SPLIT] Late history goes on the RDMA stream with the other collectives. [/AF]
                 if (kvs_.on && kvs_.ready_layer < 0) kvs_gather_on_rdma_stream(blk.spec.smqa_idx, slot_idx, st.cur_pos, rows);
+                if (seq_wire_.qp_smqa()) {
+                    run_sparse_mqa_layer_qp_tp2(blk.smqa, blk.spec.smqa_idx, normed, rows, st.cur_pos, out, slot_idx);
+                    return;
+                }
                 run_sparse_mqa_layer(blk.smqa, blk.spec.smqa_idx, normed, rows, st.cur_pos, out, slot_idx,
                                      /*defer_allreduce=*/true, precomputed);
             }
