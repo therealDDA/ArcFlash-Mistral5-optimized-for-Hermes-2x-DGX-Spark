@@ -30,9 +30,9 @@ Durations are estimates. [CLUSTER_DAY.md](CLUSTER_DAY.md) has the commands for a
 | 10 | One hour of mixed load: a 1M prompt, eight sessions, an image in the middle of a long prompt | no error, no memory guard event, memory flat in the last half hour | 2 h |
 | 11 | Break it: `docker kill` rank 1 during a prompt, then stop the HTTP process | a capture is written, rank 0 ends with code 75, both ranks are down, the supervisor starts both again, the next request is right | 30 min |
 
-**Step 3, what we measured.** Upstream's settings on our build, December 29: 3,048 tok/s for a prompt of 131,072 tokens, 46.4 tok/s for one client and 102.4 for
-four. Upstream published 50.2 and 111.7 for writing, so ours was about 8% lower. Single repetitions with one client gave 42.9 to 54.2 tok/s: repeat the test
-before you look for a fault.
+**Step 3, what we measured.** Upstream's settings on our build, two runs on December 29: 3,048 and 3,049 tok/s for a prompt of 131,072 tokens, 46.4 and 43.5
+tok/s for one client, 102.4 and 103.5 for four. Upstream published 50.2 and 111.7 for writing, so ours was about 7 to 13% lower. Single repetitions with one
+client gave 42.6 to 54.2 tok/s: repeat the test before you look for a fault.
 
 **Step 5, free memory.** On December 28 `turbo` fell below 3 GiB on both machines, see [RESULTS.md](RESULTS.md#memory). If everything else in the step is right,
 go on, but do not serve with `turbo`. Serve with `sprint`, or with `max` if step 7 passes and `max` stays above 3 GiB on both.

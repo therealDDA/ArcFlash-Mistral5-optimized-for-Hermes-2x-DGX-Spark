@@ -64,7 +64,7 @@ answers one by one instead of together, and lets the last tokens of a prompt wai
 three switches of `max`: short questions got their first word sooner, and running replies had a longer pause. Alone they have not been measured.
 
 `AF_PREFILL_YIELD` and `AF_PF_CURSOR_TP2` let short requests in while a long prompt is being read, so they need the suite `paused` as well before they
-move. It compares a prompt that was interrupted with the same prompt read in one go. `AF_PF_CURSOR_TP2` has passed it as a part of `max` on December 28.
+move. It compares a prompt that was interrupted with the same prompt read in one go. `AF_PF_CURSOR_TP2` has passed it as a part of `max` on December 28 and 29.
 `AF_PREFILL_YIELD` has not run and is in no preset.
 
 A split pool is read by both ranks while tokens are written: each rank computes the attention over its own half of the rows, inside the CUDA graphs.
@@ -151,8 +151,9 @@ another run, with engine `12e4613f1ef4`. The benchmark marks that one as `OPEN`,
   been tried and may leave less than 3 GiB free (estimate).
 
 **What is not known.** Many switches of the set were only measured together, so some of them may do nothing. Most of its faster kernels have no proof on the
-path of long prompts that their numbers are the same, only `AF_OPTC_TILE` has one. No test has filled the pool (**PENDING: row fill-a**, which uses more of it
-than any test before). An hour of mixed load has not been run. [RESULTS.md](RESULTS.md) has every number with its conditions, and the open points.
+path of long prompts that their numbers are the same. Only `AF_OPTC_TILE` has one, with prompts of up to 16,385 tokens. No test has filled the pool
+(**PENDING: row fill-a**, which is meant to use more of it than any test before). An hour of mixed load has not been run. [RESULTS.md](RESULTS.md) has every
+number with its conditions, and the open points.
 
 A start of `max` warns that `AF_SCRATCH_ARENA` and `AF_TP2_SEQ_TRUNK` have never run together on hardware. That sentence is out of date. They ran together
 in every measurement of `max`, and once with the guards that the warning asks for, without an alarm (engine `1518d8a21958`).
