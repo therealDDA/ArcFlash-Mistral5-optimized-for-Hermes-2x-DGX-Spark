@@ -847,7 +847,7 @@ void part_gdp() {
         };
         c.run = [=] { launch_gdp_fused_conv_wy(gate, QKVG, conv, conv_st, dec, A_log, dt, ssm_st, attn, T, g_s, 0, -1, GDP_H, DECAY_LB); };
         c.outs = {{"out", attn, static_cast<size_t>(T) * GDP_OUT * 2, 'h'}, {"conv", conv_st, conv_n * 2, 'h', 0, true}, {"ssm", ssm_st, ssm_n * 4, 'f', 0, true}};
-        if (T >= 256) c.vars = {{"GDP_PIPE2", {{AfKnob::AF_GDP_PIPE2, 1}}}};
+        if (T >= 256) c.vars = {{"GDP_PIPE2", {{AfKnob::AF_GDP_PIPE2, 1}}}, {"GDP_SCAN_V32", {{AfKnob::AF_GDP_SCAN_V32, 1}}}};
         measure("gdp", c);
         c.prep = nullptr; c.vars.clear();
         c.name = "GDP gate, norm and wo"; c.bytes = wo.data_bytes() + 2.0 * T * (2 * GDP_OUT + D);
@@ -992,8 +992,10 @@ void part_smqa() {
         c.post = [=] { index(T, start, 1, *packed); };                           // the rows of the peer, by the same plan
         // Compared by sets: the scorer writes a row in the order of its atomics
         c.outs = {{"topk", topk, static_cast<size_t>(T) * TOPK * 4, 'w', TOPK}};
+        c.vars = {{"DSA_KHOIST", {{AfKnob::AF_DSA_KHOIST, 1}}}};
         if (T >= g_dim.sp_min && start + T > 65535 && af_dsa_high_bits(static_cast<int64_t>(start) + T) >= 0) {
-            c.vars = {{"DSA_AG_PACK rounds", {}, [=] { *packed = true; index(T, start, 0, true); }}};
+            c.vars.push_back({"DSA_AG_PACK rounds", {}, [=] { *packed = true; index(T, start, 0, true); }});
+            c.vars.push_back({"DSA_AG_PACK + KHOIST", {{AfKnob::AF_DSA_KHOIST, 1}}, [=] { *packed = true; index(T, start, 0, true); }});
         }
         measure("smqa", c);
         index(T, start, 0, false); index(T, start, 1, false);                    // the second call supplies the rows that RDMA would bring
@@ -1272,7 +1274,7 @@ int main(int argc, char** argv) {
 
     // The settings of NemoChonkEngine::init() for a FITQ2 checkpoint on two ranks. Every knob of the control arm is off.
     for (int k = 0; k < static_cast<int>(AfKnob::COUNT_); ++k) if (std::strncmp(af_info(static_cast<AfKnob>(k)).name, "AF_MOE_", 7) == 0) af_set(static_cast<AfKnob>(k), af_info(static_cast<AfKnob>(k)).off);
-    for (AfKnob k : {AfKnob::AF_LMHEAD_M32, AfKnob::AF_DSA_WIDE8, AfKnob::AF_DSA_SHARED8, AfKnob::AF_GDP_PIPE2}) af_set(k, 0);
+    for (AfKnob k : {AfKnob::AF_LMHEAD_M32, AfKnob::AF_DSA_WIDE8, AfKnob::AF_DSA_SHARED8, AfKnob::AF_DSA_KHOIST, AfKnob::AF_GDP_PIPE2, AfKnob::AF_GDP_SCAN_V32}) af_set(k, 0);
     af_set(AfKnob::AF_FITQ_WS_LAZY, 1);                                          // one stream, one workspace. Changes memory only
     set_moe_prefill_qmma_default(false); set_moe_prefill_allow_persist_l2(false); set_moe_prefill_track_a_cohort_default(0); set_gdp_wy_persist_default(false);
     set_smqa_fitq2_r13_opt(true); set_wide_residual_vec4_opt(true); set_rdma_wide_vec4_opt(true);
