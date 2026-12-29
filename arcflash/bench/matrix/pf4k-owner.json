@@ -31,6 +31,11 @@
    "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_OWNER_FFN": 1},
    "touches": ["prefill/*", "needle", "score/*", "agree/*"],
    "about": "Full 26,624 stack with AF_OWNER_FFN=1 + AF_QP_SMQA + AF_QP_DSA_BATCH + AF_MOE_PF_TURBO=15"
+  },
+  "all-owner-wy3": {
+   "env": {"AF_QP_SMQA": 1, "AF_QP_DSA_BATCH": 1, "AF_MOE_PF_TURBO": 15, "AF_OWNER_FFN": 1, "AF_WY3_PF_TURBO": 1},
+   "touches": ["prefill/*", "needle", "score/*", "agree/*"],
+   "about": "Full 26,624 stack + AF_WY3_PF_TURBO=1 (spill-free 40L GDP WY3 scan, SAME_BITS)"
   }
  }
 }

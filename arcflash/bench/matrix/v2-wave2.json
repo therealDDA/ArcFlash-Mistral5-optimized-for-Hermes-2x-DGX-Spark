@@ -1,6 +1,6 @@
 {
  "name": "v2-wave2",
- "about": "Paired hardware ABBA for Wave 2 staged decode breakthroughs on top of preset max with AF_KV_ATTIC=1 (+2.0 GiB/rank) and AF_SHADOW_RECHECK=1 (symmetric 47/47 copies)",
+ "about": "Paired hardware ABBA for Wave 2 + Wave 3 decode breakthroughs on top of preset max with AF_KV_ATTIC=1 (+1.67 GiB net/rank) and AF_SHADOW_RECHECK=1 (symmetric 47/47 copies)",
  "profile": "max",
  "allow_memory_change": true,
  "env": {
@@ -15,30 +15,77 @@
    "touches": ["decode/c1", "decode/c4"],
    "about": "DS 4.1 0275 Blackwell PDL early weight prefetch for TP2 N128 decode graphs R1..8 (SAME_BITS)"
   },
+  "split-ar1": {
+   "env": {"AF_SPLIT_AR1_FUSED": 1},
+   "touches": ["decode/c4", "decode/c4+program", "decode/c8"],
+   "about": "Full-range R=5..32 async Split-AR#1 + fused AR#1b + R=17..32 dual_gate_down (SAME_BITS, 0 B)"
+  },
+  "kvs32h": {
+   "env": {"AF_KVS_DECODE_32H": 7},
+   "touches": ["decode/*"],
+   "about": "Single-pass 32-head Split-KV decode attn (2x less KV read) + fused wo A8 + wait L2PF (SAME_BITS, 0 B)"
+  },
+  "gdp-fuse": {
+   "env": {"AF_GDP_DECODE_FUSE": 1},
+   "touches": ["decode/*"],
+   "about": "40L GDP recurrent mixer fused into 1 decode launch (-80 launches/step, SAME_BITS, 0 B)"
+  },
+  "catchup": {
+   "env": {"AF_CATCHUP_GRAPH": 1},
+   "touches": ["decode/*"],
+   "about": "Graph-captured Flash TP2 mtp_cache_only catch-up + single-frame commit/stage (SAME_BITS, 0 B)"
+  },
   "thin1": {
    "env": {"AF_MOE_THIN": 1},
    "touches": ["decode/c4", "decode/c4+program", "decode/c8"],
-   "about": "DS 4.1 0276 dynamic 8/16 thin-group MoE decode R9..64 (skips upper IMMA tiles when count<=8)"
+   "about": "DS 4.1 0276 dynamic 8/16 thin-group MoE decode R9..64 (DECODE_NUM)"
   },
   "mtp4": {
    "env": {"AF_MTP_MXFP4": 1},
    "touches": ["decode/*"],
    "about": "Lossless TV=0 MXFP4 shadow for 5 fixed MTP layer-0 matrices (61.4 MiB/rank, -48.75 MB/wave)"
   },
-  "tv0": {
-   "env": {"AF_DENSE_PDL": 1, "AF_MOE_THIN": 1, "AF_MTP_MXFP4": 1, "AF_MULTI_COPY6": 1, "AF_FITQ_SK2": 1},
+  "mega-same": {
+   "env": {
+    "AF_DENSE_PDL": 1,
+    "AF_SPLIT_AR1_FUSED": 1,
+    "AF_KVS_DECODE_32H": 7,
+    "AF_GDP_DECODE_FUSE": 1,
+    "AF_CATCHUP_GRAPH": 1
+   },
    "touches": ["decode/*"],
-   "about": "Combined TV=0 target-lossless Wave 2 decode stack"
+   "about": "All 5 SAME_BITS Wave 2+3 decode wins stacked (0 B extra RAM, zero token drift)"
   },
-  "fq3p5": {
-   "env": {"AF_DECODE_FQ3P5_SHADOW": 1},
-   "touches": ["decode/*", "score/*", "agree/*"],
-   "about": "Opt-in Tier-A WHT-128 FQ3P5 (3.5bpw) dense decode trunk shadow (-4.47 ms/step est., exact FQ5 prefill)"
+  "mega-tv0": {
+   "env": {
+    "AF_DENSE_PDL": 1,
+    "AF_SPLIT_AR1_FUSED": 1,
+    "AF_KVS_DECODE_32H": 7,
+    "AF_GDP_DECODE_FUSE": 1,
+    "AF_CATCHUP_GRAPH": 1,
+    "AF_MOE_THIN": 1,
+    "AF_MTP_MXFP4": 1,
+    "AF_MULTI_COPY6": 1,
+    "AF_FITQ_SK2": 1
+   },
+   "touches": ["decode/*"],
+   "about": "All 9 TV=0 / SAME_BITS Wave 2+3 decode wins stacked (target-lossless)"
   },
-  "fq3p5-all": {
-   "env": {"AF_DENSE_PDL": 1, "AF_MOE_THIN": 1, "AF_MTP_MXFP4": 1, "AF_MULTI_COPY6": 1, "AF_FITQ_SK2": 1, "AF_DECODE_FQ3P5_SHADOW": 1},
+  "mega-fq3p5": {
+   "env": {
+    "AF_DENSE_PDL": 1,
+    "AF_SPLIT_AR1_FUSED": 1,
+    "AF_KVS_DECODE_32H": 7,
+    "AF_GDP_DECODE_FUSE": 1,
+    "AF_CATCHUP_GRAPH": 1,
+    "AF_MOE_THIN": 1,
+    "AF_MTP_MXFP4": 1,
+    "AF_MULTI_COPY6": 1,
+    "AF_FITQ_SK2": 1,
+    "AF_DECODE_FQ3P5_SHADOW": 1
+   },
    "touches": ["decode/*", "score/*", "agree/*"],
-   "about": "Full Wave 2 stack + Tier-A FQ3P5 dense decode shadow (bandwidth breaker)"
+   "about": "Full Wave 2+3 decode stack + Tier-A WHT-128 FQ3P5 dense decode shadow"
   }
  }
 }
