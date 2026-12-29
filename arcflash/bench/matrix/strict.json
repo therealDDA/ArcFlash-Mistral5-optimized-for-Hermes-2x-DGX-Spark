@@ -6,7 +6,7 @@
  "env": {"AF_STRICT_SUMS": 1},
  "suites": ["exact 100 2049 16385 turns", "score 81920", "crosstalk 8"],
  "groups": {
-  "kernels": {"suites": ["exact 16385", "score 81920"]},
+  "kernels": {"suites": ["exact 100 2049 16385", "score 81920"]},
   "lanes": {"suites": ["exact 100 2049", "score 16384", "crosstalk 8 prefix queued image"]},
   "start-a": {"suites": ["exact 100 2049", "score 16384", "crosstalk 8 prefix queued image"], "together": true},
   "start-b": {"suites": ["exact 100 2049", "score 16384", "crosstalk 8 prefix queued image"], "together": true},
@@ -19,7 +19,7 @@
   "m128-m256": {"env": {"AF_MOE_M128": 1, "AF_MOE_M128_W1": 1, "AF_MOE_M128_W2": 2}, "about": "one size per matrix"},
   "chase-ring": {"env": {"AF_MOE_M128": 2, "AF_MOE_CHASE": 8, "AF_MOE_CHASE_LAG": 2, "AF_MOE_CHASE_RING": 16}, "about": "both matrices in one launch, with another ring"},
   "train": {"env": {"AF_AR_TRAIN": 4}, "group": "kernels", "about": "stripes"},
-  "early": {"env": {"AF_MOE_EARLY": 1}, "about": "experts next to the mixer"},
+  "early": {"env": {"AF_MOE_EARLY": 1}, "group": "kernels", "about": "experts next to the mixer"},
   "pipe2": {"env": {"AF_GDP_PIPE2": 1}, "group": "kernels", "about": "prep next to the scan"},
   "scan32": {"env": {"AF_GDP_SCAN_V32": 1}, "group": "kernels", "about": "GDP scan with 32 columns per block"},
   "ldsm": {"env": {"AF_DSA_LDSM": 1}, "group": "kernels", "about": "index queries loaded with ldmatrix"},
