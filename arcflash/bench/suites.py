@@ -3,6 +3,8 @@
   prefill   cold prompt, one token of reply          prefill 16384x3 32768x3 65536x2 131072x2 131105x1 262144x1
   decode    N clients, 512 tokens each, prose        decode c1x3 c4x2 c8x1
             c1+program, c4+program: 512 tokens of source code from generated programming tasks with sample data
+            c4+greedy, c8+greedy: 256 tokens at temperature 0. Greedy lanes stay out of the fused graphs for several clients (AF_MULTI_MIXED
+            without bit 4), so another part of the engine picks their drafts, and no other decode case shows it
             c4@65536: each client's prompt is that long, all but its last 256 tokens are the same for all clients
             c8+direct: the requests as the HTTP server sends them for an answer without thinking, with the hint that the last two tokens of the
             prompt are not worth storing. c8+short: the same with prompts of 200 tokens. c8+system: a system prompt of about 600 tokens in front,
@@ -100,7 +102,7 @@ MORE = {"prefill": [("ttft_ms", "lower")], "decode": [("user_tok_s", "higher"), 
 # decode: these count only while all clients write. A window shorter than this share of a reply says nothing
 COMMON_RATE, WINDOW = ("tok_s", "gap_p95_ms"), 0.25
 # decode: (tokens of a prompt, tokens of its reply) by kind. Startup cases use shorter replies.
-ASKS = {"": (1000, 512), "program": (1024, 512), "direct": (1000, 256), "short": (200, 128), "system": (1000, 256)}
+ASKS = {"": (1000, 512), "program": (1024, 512), "direct": (1000, 256), "short": (200, 128), "system": (1000, 256), "greedy": (1000, 256)}
 SYSTEM = 600
 
 PREFIX, TAIL = 14848, 1000
@@ -207,7 +209,7 @@ def decode(n: int, reps: int, context=0, kind="") -> Case:
             common = c.prompts[f"{name}/{rep}/common"]
             s = ec.ask(c.sock, ec.Stream(common, 1), case.limit)        # stored once, so that the clients do not all read it
             first = s.done["prompt_tokens"]
-        ss = [ec.Stream(common + c.prompts[f"{name}/{rep}/{i}"], tokens, 0.6, 1000 * rep + i, **hint) for i in range(n)]
+        ss = [ec.Stream(common + c.prompts[f"{name}/{rep}/{i}"], tokens, 0.0 if kind == "greedy" else 0.6, 1000 * rep + i, **hint) for i in range(n)]
         ec.drive(c.sock, ss, case.limit)
         r = result(name, ss, cold=not context)
         r["prompt_tokens"] += first

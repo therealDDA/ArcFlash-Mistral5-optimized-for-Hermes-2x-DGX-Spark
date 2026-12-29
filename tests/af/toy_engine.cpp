@@ -424,6 +424,17 @@ void run_step_rows(const View& v, const int32_t* win, __nv_bfloat16* wide, __nv_
     for (const auto& b : specs()) run_block(v, wide, b);
     run_final(v, wide, out);
 }
+// TOY_SURVIVAL=1: 1 for a draft that hits, 0 from the first miss on, as the kernels report a greedy lane. Otherwise 0.6, so that the depths do not
+// depend on the text.
+void survival(float* sw, int hits, int n) {
+    static const bool by_hit = std::getenv("TOY_SURVIVAL") != nullptr;
+    for (int d = 0; d < n; ++d) sw[d] = by_hit ? (d < hits ? 1.0f : 0.0f) : 0.6f;
+}
+// TOY_MISS=1: the drafter proposes a token that is never right
+int drafted(int tok) {
+    static const bool miss = std::getenv("TOY_MISS") != nullptr;
+    return miss ? 99 : toy_guess(tok);
+}
 void verify_rows(const __nv_bfloat16* h, int row0, int k, const int32_t* win, int32_t* acc, int32_t* next, float* sw) {
     int tau = 0;
     while (tau < k) {
@@ -434,7 +445,7 @@ void verify_rows(const __nv_bfloat16* h, int row0, int k, const int32_t* win, in
     const Row& r = hid_row(h, row0 + tau);
     *acc = tau;
     *next = head(r);
-    for (int d = 0; d < k; ++d) sw[d] = 0.6f;
+    survival(sw, tau, k);
 }
 
 struct FusedSpecWire { int32_t init_tok, pad0; FusedSpecCondCfg cond_cfg; DraftLaneDesc draft_descs[5]; ParallelVerifyRowDesc pv_rows[6]; };
@@ -628,7 +639,7 @@ void NemoChonkEngine::run_lm_head_logits(const __nv_bfloat16* h, int T, bool, in
 bool NemoChonkEngine::run_lm_head_draft_dist(int B_d, bool, int, int, int, const DraftLaneDesc*, DraftLaneDesc* d_descs, bool) {
     const __nv_bfloat16* h = scratch_.mtp_hidden;
     int32_t* win = scratch_.d_verify_window;
-    on_stream(main_stream_, [=] { for (int i = 0; i < B_d; ++i) win[d_descs[i].out_win_idx] = toy_guess(hid_row(h, i).tok); });
+    on_stream(main_stream_, [=] { for (int i = 0; i < B_d; ++i) win[d_descs[i].out_win_idx] = drafted(hid_row(h, i).tok); });
     return true;
 }
 bool NemoChonkEngine::run_lm_head_verify_dist(int, int B, bool, const ParallelVerifyRowDesc*, const ParallelVerifyLaneDesc* h_lanes,
@@ -686,7 +697,7 @@ void fused(NemoChonkEngine& e, std::vector<FusedLane> ls, const int32_t* init, i
             if (l.plain) mtp_row(l.v, l.mtp_pos, h, win[0], true);  // the first wave fills the drafter cache of every lane
             for (int d = 0; d < k; ++d) {
                 h = mtp_row(l.v, l.mtp_pos + d, h, win[d], true);
-                win[d + 1] = toy_guess(win[d]);
+                win[d + 1] = drafted(win[d]);
             }
             l.v.row0 = row;
             l.v.rows = k + 1;
@@ -813,7 +824,7 @@ void launch_greedy_verify_from_argmax(const int32_t* arg, int B, const ParallelV
             while (t < ld[b].k && arg[ld[b].row0 + t] == win[ld[b].win_base + t + 1]) ++t;
             acc[b] = t;
             next[b] = arg[ld[b].row0 + t];
-            for (int d = 0; d < stride; ++d) sw[b * stride + d] = 0.6f;
+            survival(sw + b * stride, t, stride);
         }
     });
 }
