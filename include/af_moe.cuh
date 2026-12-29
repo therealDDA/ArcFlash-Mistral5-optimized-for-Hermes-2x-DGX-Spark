@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 namespace nc {
@@ -77,6 +78,37 @@ void af_moe_note_path(int T, const AfMoeM128Plan& tiles, const AfMoeChase& chase
 // AF_MOE_W2_NOATOMIC: one inverse permutation per top-10 routing and
 // one weighted [slot, latent] row per split. Uses stream-private FITQ buffers.
 void af_moe_w2_reduce(const float* partial, const int32_t* slot, float* out, int rows, int latent, int splits, cudaStream_t stream);
+
+// AF_MOE_COMBINE: decode only, at most 16 rows, see src/af/moe_combine.cu. All buffers belong to the FITQ workspace of the stream or to the
+// caller of launch_moe_fitq2_latent. Same bits as AF_MOE_W2_NOATOMIC.
+constexpr int    AF_MOE_COMBINE_COUNTERS      = 512;         // entries of the workspace's self-resetting arrival counters
+constexpr size_t AF_MOE_COMBINE_PARTIAL_BYTES = 1U << 20;    // the front of xrot_bf16, as in AF_MOE_W2_NOATOMIC
+struct AfMoeCombine {
+    const __nv_bfloat16* x;          // [T, L]
+    const uint32_t* w1_sign_in;      // [L/32]
+    const int32_t*  topk_ids;        // [T, 10]
+    const float*    topk_weights;    // [T, 10]
+    uint32_t*   x_q;                 // [T, L/4], prep writes it and W1 reads it
+    float*      x_sc;                // [T, L/128]
+    int32_t*    gather_tok;          // [T * 10]
+    float*      gather_wt;           // [T * 10]
+    AfMoeChunk* chunks;              // [T * 10]
+    int32_t*    num_chunks;          // [1]
+    int32_t*    slot;                // [T, 10] row of every route in the grouped order, -1 = invalid route
+    const uint32_t* inter_q;         // [T * 10, H/4]
+    const float*    inter_sc;        // [T * 10, H/128]
+    const uint32_t* w2_streams;      // [E, L/16, H/16, 28]
+    const float*    w2_srow;         // [E, L]
+    const uint32_t* w2_sign_out;     // [E, L/32]
+    float*          partial;         // [splits, T * 10, L]
+    int32_t*        arrive;          // [L/128], zero before and after every launch
+    float*          out_f32;         // [T, L]
+    __nv_bfloat16*  out_bf16;        // [T, L], null: write out_f32, else out_f32 is left alone
+    int T, H, L, num_experts;
+};
+bool af_moe_combine_fits(int T, int H, int L, int num_experts, int splits);
+void af_launch_moe_prep_combine(const AfMoeCombine& a, cudaStream_t stream);
+void af_launch_moe_w2_combine(const AfMoeCombine& a, int grid_chunks, int splits, cudaStream_t stream);
 
 // For tests: the K128 scales of the last W1 output on this stream, [slots, H/128], unless AF_MOE_CHASE ran.
 const float* af_moe_inter_scale(cudaStream_t stream);

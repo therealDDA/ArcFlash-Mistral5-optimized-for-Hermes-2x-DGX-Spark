@@ -9340,6 +9340,22 @@ void launch_moe_fitq2_latent(
     const int total_slots = T * TOP_K;
     FitqStreamWorkspace& ws = get_fitq_ws(stream);
 
+    // [AF:AF_MOE_COMBINE] src/af/moe_combine.cu. Decode graphs only: AfDecodeDispatch is never active while a prompt is read.
+    const int af_splits = (H >= 2048 && T <= 6) ? 2 : 1;           // W2 split of the decode path below
+    const bool af_combine = T <= 16 && af(AF_MOE_COMBINE) && AfDecodeDispatch::active() && !af_strict() &&
+                            experts.fitq_w1_sign_in != nullptr && af_moe_combine_fits(T, H, L, experts.num_experts, af_splits);
+    AfMoeCombine af_comb{};
+    if (af_combine) {
+        static_assert(sizeof(FitqChunkMeta) == sizeof(AfMoeChunk) && offsetof(FitqChunkMeta, count) == offsetof(AfMoeChunk, count));
+        static_assert(FITQ_MOE_MAX_CHUNKS >= 16 * TOP_K && FITQ_PREFILL_XROT_ELEMS * sizeof(__nv_bfloat16) >= AF_MOE_COMBINE_PARTIAL_BYTES);
+        af_comb = {x_latent, experts.fitq_w1_sign_in, topk_ids, topk_weights, ws.a8_q, ws.a8_scale,
+                   gather_idx_scratch, gather_wt_scratch, reinterpret_cast<AfMoeChunk*>(ws.d_chunks), ws.d_num_chunks, ws.d_exp_cursor,
+                   reinterpret_cast<const uint32_t*>(inter_scratch), ws.d_inter_scale,
+                   experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                   reinterpret_cast<float*>(ws.xrot_bf16), ws.d_sk_arrive, out_accum_f32, skip_f32_to_bf16 ? nullptr : out_latent,
+                   T, H, L, experts.num_experts};
+        af_launch_moe_prep_combine(af_comb, stream);
+    } else // [/AF]
     // 1. Rotate + dynamic block-128 INT8 quantize x_latent [T, L] once
     if (T <= 16) {
         fitq_rot_quant_a8_decode_kernel<<<T, 512, 0, stream>>>(
@@ -9364,7 +9380,9 @@ void launch_moe_fitq2_latent(
             experts.num_experts <= 512 &&
             experts.num_experts > 0 && H > 0 && L > 0 && !((H | L) & 127) &&
             static_cast<size_t>(splits) * total_slots * L * sizeof(float) <= (1U << 20);
-        if (slots_on) {
+        if (af_combine) {
+            // [AF:AF_MOE_COMBINE] grouped by af_moe_prep_combine_kernel [/AF]
+        } else if (slots_on) {
             fitq_moe_group_decode_fused_kernel<<<1, 256, 0, stream>>>(
                 topk_ids, topk_weights, gather_idx_scratch, gather_wt_scratch,
                 ws.d_chunks, ws.d_num_chunks, ws.d_exp_cursor,
@@ -9386,6 +9404,10 @@ void launch_moe_fitq2_latent(
 
         // [AF:AF_MOE_W2_NOATOMIC] Keep the original split and the original strict-sums path.
         dim3 g_w2(L >> 7, max_chunks, splits);
+        if (af_combine) { // [AF:AF_MOE_COMBINE] writes out_accum_f32 or out_latent, so there is no reduction and no conversion left
+            af_launch_moe_w2_combine(af_comb, max_chunks, af_splits, stream);
+            return;
+        } // [/AF]
         if (slots_on) {
             float* partial = reinterpret_cast<float*>(ws.xrot_bf16);
             fitq_moe_w2_a8_imma_kernel<1, true><<<g_w2, 256, 0, stream>>>(
