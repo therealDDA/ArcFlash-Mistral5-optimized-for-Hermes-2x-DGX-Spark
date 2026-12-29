@@ -260,6 +260,14 @@ struct ModelWeights {
 
     std::vector<DecoderBlockWeights> blocks;       // 40 blocks
     MtpWeights mtp;
+    // [AF:AF_MTP_MXFP4] Shares everything except five projections. Device
+    // allocations belong to device_allocs. Above 16 rows launch_linear would
+    // expand MXFP4 into scratch shared by the overlapping MoE and FFN streams.
+    MtpWeights mtp_mxfp4;
+    const MtpWeights& mtp_for_draft(int rows) const {
+        return rows <= 16 && mtp_mxfp4.mtp_linear.data ? mtp_mxfp4 : mtp;
+    }
+    // [/AF]
     VisionWeights* vision               = nullptr; // Pixtral 30-layer Vision Encoder (~3.11 GiB)
 
     // Single arena / slab allocations tracked for clean teardown

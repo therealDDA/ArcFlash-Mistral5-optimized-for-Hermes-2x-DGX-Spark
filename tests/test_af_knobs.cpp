@@ -15,6 +15,9 @@ int main() {
     unsetenv("AF_NEUTRAL");
     unsetenv("AF_LOG_KNOBS");
     CHECK(af(AF_LOG_KNOBS) == af_info(AfKnob::AF_LOG_KNOBS).def);
+    const auto& draft = af_info(AfKnob::AF_MTP_MXFP4);
+    CHECK(draft.klass == AfClass::BOOT && draft.numerics == AfNum::DECODE_NUM);
+    CHECK(draft.def == 0 && draft.off == 0 && draft.lo == 0 && draft.hi == 1);
     const uint64_t d0 = af_digest();
     setenv("AF_LOG_KNOBS", "0", 1);
     CHECK(af_load_env() == 0);

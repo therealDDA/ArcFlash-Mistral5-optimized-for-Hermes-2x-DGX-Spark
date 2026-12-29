@@ -45,6 +45,7 @@ static AfMemSetup setup(int argc, char** argv, int first) {
     s.max_seq_len = static_cast<int>(get("ctx", 1048576));
     s.prefix_entries = static_cast<int>(get("prefix", 16));
     s.mtp_steps = static_cast<int>(get("mtp", 3));
+    s.mtp_mxfp4 = get("mtp_mxfp4", 0) != 0;
     s.pool_pages = get("pages", 6400);
     s.kv_split = get("split", 0);
     s.kv_attic = get("attic", 0) != 0;
@@ -224,7 +225,25 @@ static void test_tensors() {
         CHECK(af_mem_tensor_bytes(s, "layers.0.attention.w_beta.weight", 1000, 120) == (seq ? 1000 : 500));
     }
     CHECK(af_mem_tensor_bytes(s, "__fitq_pad_3", 1000, 128) == 0);
+    for (int rank : {0, 1}) {
+        s.rank = rank;
+        const auto delta = [&](const char* name, uint64_t bytes) {
+            s.mtp_mxfp4 = false;
+            const uint64_t original = af_mem_tensor_bytes(s, name, bytes, 0);
+            s.mtp_mxfp4 = true;
+            return af_mem_tensor_bytes(s, name, bytes, 0) - original;
+        };
+        CHECK(delta("mtp_linear.weight", 126877696) == 33701888);
+        CHECK(delta("mtp_layers.0.shared_experts.w1.weight", 80740352) == 10723328);
+        CHECK(delta("mtp_layers.0.shared_experts.w2.weight", 80740352) == 10723328);
+        CHECK(delta("mtp_layers.0.routed_expert_down_proj.weight", 17301504) == 4595712);
+        CHECK(delta("mtp_layers.0.routed_expert_up_proj.weight", 17301504) == 4595712);
+        CHECK(delta("mtp_layers.0.gate.weight", 5767168) == 0);
+        CHECK(delta("mtp_layers.0.attention.wq.weight", 92274688) == 0);
+        CHECK(delta("layers.0.shared_experts.w1.weight", 80740352) == 0);
+    }
     s.mtp_steps = 0;
+    CHECK(af_mem_tensor_bytes(s, "mtp_linear.weight", 126877696, 5632) == 0);
     CHECK(af_mem_tensor_bytes(s, "mtp_layers.0.gate.weight", 1000, 512) == 0);
 }
 

@@ -817,7 +817,8 @@ bool load_linear_pieces(
     LinearWeight& out,
     __nv_bfloat16* staging_bf16,
     float* staging_qscale,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    LinearWeight* draft_mxfp4 = nullptr) // [AF:AF_MTP_MXFP4] [/AF]
 {
     out.N = N;
     out.K = K;
@@ -917,6 +918,18 @@ bool load_linear_pieces(
         return false;
     }
 
+    // [AF:AF_MTP_MXFP4] Consume the original BF16 slice before this stream
+    // reuses staging. No extra checkpoint read or MXFP8 round trip.
+    if (draft_mxfp4) {
+        auto& d = *draft_mxfp4;
+        d.N = N;
+        d.K = K;
+        d.mode = WeightQuantMode::MXFP4;
+        d.data = alloc_gpu(w, d.data_bytes());
+        d.scale = static_cast<uint8_t*>(alloc_gpu(w, d.scale_bytes()));
+        launch_quantize_bf16_to_mxfp4(bf16_dst, static_cast<uint8_t*>(d.data), d.scale, N, K, stream);
+    }
+    // [/AF]
     if (target_mode == WeightQuantMode::BF16) {
         return true;
     }
@@ -951,7 +964,8 @@ bool load_linear_stacked(
     LinearWeight& out,
     __nv_bfloat16* staging_bf16,
     float* staging_qscale,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    LinearWeight* draft_mxfp4 = nullptr) // [AF:AF_MTP_MXFP4] [/AF]
 {
     std::vector<LinearPiece> pieces;
     pieces.reserve(weight_names.size());
@@ -961,7 +975,7 @@ bool load_linear_stacked(
         if (i < scale_names.size()) pc.scale_name = scale_names[i];
         pieces.push_back(std::move(pc));
     }
-    return load_linear_pieces(arc, w, pieces, N, K, target_mode, out, staging_bf16, staging_qscale, stream);
+    return load_linear_pieces(arc, w, pieces, N, K, target_mode, out, staging_bf16, staging_qscale, stream, draft_mxfp4);
 }
 
 bool load_sparse_mqa(
@@ -1346,7 +1360,8 @@ bool load_moe_layer(
     MoeLayerWeights& moe,
     __nv_bfloat16* staging_bf16,
     float* staging_qscale,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    MoeLayerWeights* draft_mxfp4 = nullptr) // [AF:AF_MTP_MXFP4] [/AF]
 {
     const auto& cfg = w.cfg;
     const int tp    = rt.tp_world;
@@ -1372,25 +1387,29 @@ bool load_moe_layer(
 
     if (!load_linear_stacked(
             arc, w, {pfx + ".routed_expert_down_proj.weight"}, {},
-            L, D, rt.latent_quant, moe.routed_down_proj, staging_bf16, staging_qscale, stream))
+            L, D, rt.latent_quant, moe.routed_down_proj, staging_bf16, staging_qscale, stream,
+            draft_mxfp4 ? &draft_mxfp4->routed_down_proj : nullptr))
         return false;
 
     if (!load_linear_stacked(
             arc, w, {pfx + ".routed_expert_up_proj.weight"}, {},
-            D, L, rt.latent_quant, moe.routed_up_proj, staging_bf16, staging_qscale, stream))
+            D, L, rt.latent_quant, moe.routed_up_proj, staging_bf16, staging_qscale, stream,
+            draft_mxfp4 ? &draft_mxfp4->routed_up_proj : nullptr))
         return false;
 
     // Shared expert: row-shard w1, col-shard w2 across TP ranks
     if (!load_linear_pieces(
             arc, w,
             {{pfx + ".shared_experts.w1.weight", pfx + ".shared_experts.w1.qscale_weight", rank * SH_local, SH_local, 0, D}},
-            SH_local, D, rt.trunk_quant, moe.shared_w1, staging_bf16, staging_qscale, stream))
+            SH_local, D, rt.trunk_quant, moe.shared_w1, staging_bf16, staging_qscale, stream,
+            draft_mxfp4 ? &draft_mxfp4->shared_w1 : nullptr))
         return false;
 
     if (!load_linear_pieces(
             arc, w,
             {{pfx + ".shared_experts.w2.weight", pfx + ".shared_experts.w2.qscale_weight", 0, D, rank * SH_local, SH_local}},
-            D, SH_local, rt.trunk_quant, moe.shared_w2, staging_bf16, staging_qscale, stream))
+            D, SH_local, rt.trunk_quant, moe.shared_w2, staging_bf16, staging_qscale, stream,
+            draft_mxfp4 ? &draft_mxfp4->shared_w2 : nullptr))
         return false;
 
     // Routed MXFP4 experts: TP-shard along hidden_dim (H_local = H_full / tp)
@@ -2153,6 +2172,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
     }
 
     // 4. Load 1-layer MTP Drafter (if enabled)
+    w.mtp_mxfp4 = {}; // [AF:AF_MTP_MXFP4] [/AF]
     if (rt.mtp_steps > 0) {
         w.mtp.norm_e     = upload_tensor<__nv_bfloat16>(arc, w, "mtp_norm_e.weight", stream);
         w.mtp.norm_h     = upload_tensor<__nv_bfloat16>(arc, w, "mtp_norm_h.weight", stream);
@@ -2160,13 +2180,39 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         w.mtp.attn_norm  = upload_tensor<__nv_bfloat16>(arc, w, "mtp_layers.0.attention_norm.weight", stream);
         w.mtp.ffn_norm   = upload_tensor<__nv_bfloat16>(arc, w, "mtp_layers.0.ffn_norm.weight", stream);
 
-        if (!load_linear_stacked(
-                arc, w, {"mtp_linear.weight"}, {"mtp_linear.qscale_weight"},
-                D, 2 * D, rt.trunk_quant, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream) ||
-            !load_sparse_mqa(arc, w, "mtp_layers.0", rt.trunk_quant, w.mtp.smqa, staging_bf16, staging_qscale, stream) ||
-            !load_moe_layer(arc, w, "mtp_layers.0", false, rt, w.mtp.moe, staging_bf16, staging_qscale, stream)) {
+        // [AF:AF_MTP_MXFP4] Keep full row ranges for eager drafting and
+        // non-sharded configurations. Graph decode slices the local rows.
+        const bool shadow = tp == 2 && cfg.is_flash() && af(AF_MTP_MXFP4);
+        LinearWeight linear;
+        MoeLayerWeights moe;
+        if (shadow && (D % 32 || cfg.moe_latent_dim % 32 || cfg.local_moe_shared_hidden(tp) % 32)) {
+            std::fprintf(stderr, "[loader] AF_MTP_MXFP4 requires K divisible by 32.\n");
             cleanup_staging(); return false;
         }
+        // [/AF]
+        if (!load_linear_stacked(
+                arc, w, {"mtp_linear.weight"}, {"mtp_linear.qscale_weight"},
+                D, 2 * D, rt.trunk_quant, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream, shadow ? &linear : nullptr) ||
+            !load_sparse_mqa(arc, w, "mtp_layers.0", rt.trunk_quant, w.mtp.smqa, staging_bf16, staging_qscale, stream) ||
+            !load_moe_layer(arc, w, "mtp_layers.0", false, rt, w.mtp.moe, staging_bf16, staging_qscale, stream, shadow ? &moe : nullptr)) {
+            cleanup_staging(); return false;
+        }
+        // [AF:AF_MTP_MXFP4] Publish only the complete draft view. Prefill
+        // and post-verify cache repair continue to use w.mtp.
+        if (shadow) {
+            auto& d = w.mtp_mxfp4;
+            d = w.mtp;
+            d.mtp_linear = linear;
+            d.moe.shared_w1 = moe.shared_w1;
+            d.moe.shared_w2 = moe.shared_w2;
+            d.moe.routed_down_proj = moe.routed_down_proj;
+            d.moe.routed_up_proj = moe.routed_up_proj;
+            size_t bytes = 0;
+            for (const auto* m : {&linear, &moe.shared_w1, &moe.shared_w2, &moe.routed_down_proj, &moe.routed_up_proj})
+                bytes += m->data_bytes() + m->scale_bytes();
+            std::printf("[loader] AF_MTP_MXFP4: five draft projections, %zu bytes/rank.\n", bytes);
+        }
+        // [/AF]
     }
 
     // 5. Load Pixtral Vision Encoder weights (~3.15 GiB BF16).

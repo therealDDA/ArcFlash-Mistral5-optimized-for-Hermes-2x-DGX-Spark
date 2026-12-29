@@ -96,6 +96,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     s.slots       = std::max(1, std::min(32, rt.max_slots));
     s.max_seq_len = rt.max_seq_len;
     s.mtp_steps   = rt.mtp_steps;
+    s.mtp_mxfp4   = rt.tp_world == TP && cfg.is_flash() && af(AF_MTP_MXFP4) != 0;
     if (const char* e = std::getenv("NC_PREFIX_GLOBAL_LRU")) s.prefix_entries = std::max(1, std::min(64, std::atoi(e)));
     if (const char* e = std::getenv("NC_KV_POOL_PAGES")) if (std::atoi(e) > 0) s.pool_pages = std::atoi(e);
     s.kv_split      = af_opt("AF_KV_SPLIT", 0);
@@ -209,6 +210,17 @@ uint64_t af_mem_tensor_bytes(const AfMemSetup& s, const std::string& name, uint6
     const auto shared_kv = [&] { return (has(name, "attention.wk.weight") || has(name, "attention.wv.weight")) && rows <= 256; };
     if (mtp) {
         const auto mxfp8 = [](uint64_t bf16) { return bf16 / 2 + bf16 / 64; };                            // values plus one scale per 32
+        // [AF:AF_MTP_MXFP4] Each 64 bytes of BF16 becomes 16 bytes of
+        // E2M1 and one UE8M0 scale. Only the shared pair is stored sharded.
+        if (s.mtp_mxfp4) {
+            const uint64_t copy = bytes / 64 * 17;
+            if (name == "mtp_linear.weight") return mxfp8(bytes) + copy;
+            if (name == "mtp_layers.0.shared_experts.w1.weight" || name == "mtp_layers.0.shared_experts.w2.weight")
+                return (mxfp8(bytes) + copy) / TP;
+            if (name == "mtp_layers.0.routed_expert_down_proj.weight" || name == "mtp_layers.0.routed_expert_up_proj.weight")
+                return bytes + copy;
+        }
+        // [/AF]
         if (has(name, ".experts.")) return bytes / TP;
         if (has(name, "mtp_linear.") || has(name, "indexer.wq_b.") || shared_kv()) return mxfp8(bytes);
         if (has(name, ".attention.w") || has(name, ".shared_experts.")) return mxfp8(bytes) / TP;

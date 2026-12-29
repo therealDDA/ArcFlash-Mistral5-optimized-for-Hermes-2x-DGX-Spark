@@ -44,7 +44,7 @@ SWITCHES = ("NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_WIDE_FFN NC_GDP_WY_FUSE_CONV NC_P
             "NC_PREFILL_P2B_PIPE NC_FITQ2_MOE_OG10 NC_FITQ2_MOE_M64 NC_FITQ2_MOE_K128 NC_FITQ2_MOE_OGROUPED NC_MTP_CACHE_ONLY").split()
 DEFAULTS = {
     "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_KV_ATTIC": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
-    "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_HTTP_WORKERS": 2,
+    "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_MTP_MXFP4": 0, "AF_HTTP_WORKERS": 2,
     "AF_SCRATCH_ARENA": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
@@ -374,6 +374,10 @@ def weights(T, rank, cfg):
         if mp + ".shared_experts.w1.weight" in T:
             mxfp8("mtp_shared", sh, D)
             mxfp8("mtp_shared", D, sh)
+        if cfg["AF_MTP_MXFP4"]:
+            # Keep all rows for eager drafts. Only the shared matrices are TP slices at load.
+            for n, k in ((D, 2 * D), (sh, D), (D, sh), (L, D), (D, L)):
+                a.add("mtp_draft_mxfp4", n * (k // 2 + k // 32))
         a.add("mtp_experts_mxfp4", E * sh * (L // 2) + E * sh * (L // 32) + E * (sh // 32) * (L // 256) * 4352)
     if has_vision(cfg, rank):
         for k, (_, _, nb) in T.items():
@@ -845,6 +849,8 @@ def static_errors(cfg):
         e.append("AF_KV_ATTIC must be 0 or 1")
     elif c["AF_KV_ATTIC"] and not attic_savings(c):
         e.append("AF_KV_ATTIC requires more than 2044 MiB of KV pages before scratch")
+    if c["AF_MTP_MXFP4"] not in (0, 1):
+        e.append("AF_MTP_MXFP4 must be 0 or 1")
     if c["AF_QP_SMQA"] not in (0, 1):
         e.append("AF_QP_SMQA must be 0 or 1")
     elif c["AF_QP_SMQA"] and c["AF_TP2_SEQ_TRUNK"] != 1:

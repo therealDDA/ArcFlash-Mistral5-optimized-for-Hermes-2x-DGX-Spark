@@ -232,7 +232,8 @@ public:
         __nv_bfloat16* out_mtp_hidden,
         const int* d_img_embed_idx = nullptr,
         const __nv_bfloat16* d_image_embeds = nullptr,
-        int slot_idx = 0);
+        int slot_idx = 0,
+        bool draft = false); // [AF:AF_MTP_MXFP4] [/AF]
 
     // Batched multi-stream 1-layer MTP pass (shared drafting & post-verify KV catch-up across lanes!)
     void forward_mtp_lanes(
@@ -241,7 +242,8 @@ public:
         const SpecLane* lanes,
         int num_lanes,
         int total_rows,
-        __nv_bfloat16* out_mtp_hidden);
+        __nv_bfloat16* out_mtp_hidden,
+        bool draft = false); // [AF:AF_MTP_MXFP4] [/AF]
 
     // Round 2: Cache-Only MTP Layer (populates smqa_kv_cache[8] & smqa_idx_cache[8] bit-identically,
     // skipping Q[0..4095], DSA scoring, SMQA attention, wo, shared expert, and MTP routed MoE!)

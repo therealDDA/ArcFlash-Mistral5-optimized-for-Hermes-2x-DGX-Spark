@@ -73,6 +73,18 @@ def test_split_presets_keep_headroom():
         assert a["shadows"] == b["shadows"] and a["shadows"]["optc"] < d["ranks"][0]["shadows"]["optc"], name
 
 
+def test_mtp_mxfp4():
+    T, _ = mp.load_tensors()
+    for rank in (0, 1):
+        for steps in (0, 3):
+            cfg = dict(mp.DEFAULTS, AF_MTP=steps)
+            old, optional = mp.weights(T, rank, cfg)
+            new, new_optional = mp.weights(T, rank, dict(cfg, AF_MTP_MXFP4=1))
+            expected = 64339968 if steps else 0
+            assert new.by().get("mtp_draft_mxfp4", 0) == new.total() - old.total() == expected
+            assert optional == new_optional
+
+
 def test_qp_smqa_slices():
     T, _ = mp.load_tensors()
     for rank in (0, 1):
@@ -101,6 +113,7 @@ def test_refusals():
         "AF_CHUNK=16385": "AF_CHUNK",
         "AF_CHUNK=65536": "AF_CHUNK",
         "AF_QP_SMQA=1": "needs AF_TP2_SEQ_TRUNK=1",
+        "AF_MTP_MXFP4=2": "AF_MTP_MXFP4 must be 0 or 1",
         "AF_QP_SMQA=2": "AF_QP_SMQA must be 0 or 1",
         "AF_SLOTS=33": "AF_SLOTS",
         "AF_VISION_ARENA_ALIAS=1": "needs AF_SCRATCH_ARENA",
@@ -264,7 +277,7 @@ def test_same_plan_as_the_engine():
     if cxx is None:
         print("no C++ compiler, plan comparison skipped")
         return
-    names = dict(AF_CHUNK="chunk", AF_SLOTS="slots", AF_CTX="ctx", AF_PREFIX_ENTRIES="prefix", AF_MTP="mtp", AF_KV_SPLIT="split", PLAN_PCA="pca",
+    names = dict(AF_CHUNK="chunk", AF_SLOTS="slots", AF_CTX="ctx", AF_PREFIX_ENTRIES="prefix", AF_MTP="mtp", AF_MTP_MXFP4="mtp_mxfp4", AF_KV_SPLIT="split", PLAN_PCA="pca",
                  AF_SCRATCH_ARENA="arena", AF_SCRATCH_CANARY="canary", AF_MOE_EARLY="early", AF_TP2_SEQ_TRUNK="seq", AF_QP_SMQA="qp", AF_PREFILL_YIELD="yield",
                  AF_FITQ_WS_LAZY="lazy", PLAN_VISION="vision", NC_FITQ2_TP2_VISION_RANK1="vision_rank", AF_VISION_COMPACT="compact",
                  AF_VISION_ARENA_ALIAS="alias", AF_MEM_DEBT_MIB="debt", AF_PF_CURSOR_TP2="cursor", PLAN_FFN_FULL="ffn_full",
@@ -277,6 +290,7 @@ def test_same_plan_as_the_engine():
              big, big + ["AF_VISION_ARENA_ALIAS=1", "AF_CHUNK=32768"], big + ["AF_VISION_ARENA_ALIAS=1", "AF_VISION_RESIDENCY=stream", "AF_CHUNK=24576"],
              big + ["AF_VISION_RESIDENCY=cached", "AF_SCRATCH_ARENA=2", "AF_SCRATCH_CANARY=1"], big + ["AF_TP2_SEQ_TRUNK=1", "AF_MOE_EARLY=1", "AF_MEM_DEBT_MIB=300"],
              ["PLAN_VISION=0", "AF_SCRATCH_ARENA=1", "AF_PREFILL_YIELD=1", "AF_SLOTS=16", "AF_PREFIX_ENTRIES=40"], ["AF_PF_CURSOR_TP2=1", "AF_TP2_SEQ_TRUNK=1"],
+             big + ["AF_MTP_MXFP4=1"], ["AF_MTP_MXFP4=1", "AF_MTP=0"],
              big + ["AF_TP2_SEQ_TRUNK=1", "AF_QP_SMQA=1", "AF_CHUNK=32768"],
              big + ["AF_PF_CURSOR_TP2=1", "NC_PREFILL_P2B_PIPE=0"], big + ["NC_FITQ2_MOE_K128=0", "AF_FFN_ROWS_FIX=0"],
              big + ["AF_SESSION_DISK=1"], ["AF_SESSION_DISK=1", "AF_SESSION_STAGING_MIB=75"], ["AF_SESSION_STAGING_MIB=256"],

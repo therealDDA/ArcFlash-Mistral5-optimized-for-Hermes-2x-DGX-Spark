@@ -2625,6 +2625,10 @@ static inline LinearWeight slice_fitq_linear_rows(const LinearWeight& W, int row
     return sub;
 }
 
+namespace {
+inline LinearWeight slice_linear_rows(const LinearWeight& W, int row_start, int num_rows);
+}
+
 void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
     const MoeLayerWeights& moe,
     const __nv_bfloat16* shortcut_normed,
@@ -2661,6 +2665,17 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
             launch_fitq_linear(shortcut_normed, down_w, scratch_.moe_latent_in,
                                scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
         }
+    } else if (moe.routed_down_proj.mode == WeightQuantMode::MXFP4) {
+        // [AF:AF_MTP_MXFP4] Keep the gate and latent all-gather sharded.
+        LinearWeight gate_w;
+        gate_w.data = const_cast<__nv_bfloat16*>(gate_ptr);
+        gate_w.N = E_local;
+        gate_w.K = D;
+        launch_linear_f32_out(shortcut_normed, gate_w, scratch_.moe_router_logits, T, stream);
+        const auto down = slice_linear_rows(moe.routed_down_proj, rank * L_local, L_local);
+        launch_linear(lt_handle_, shortcut_normed, down, scratch_.moe_latent_in,
+                      scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+        // [/AF]
     } else {
         const __nv_bfloat16* down_ptr = static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data) +
                                         static_cast<size_t>(rank) * static_cast<size_t>(L_local) * D;
@@ -7114,7 +7129,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
 {
     kvs_qp_begin(d_smqa_batch, B_d, B_d, long_ctx); // [AF:AF_KV_SPLIT_DECODE] [/AF]
     const auto& cfg = weights_.cfg;
-    const auto& mtp = weights_.mtp;
+    const auto& mtp = weights_.mtp_for_draft(B_d); // [AF:AF_MTP_MXFP4] [/AF]
     const auto& smqa = mtp.smqa;
     const int tp         = weights_.rt.tp_world;
     const int attn_h_loc = cfg.local_attn_heads(tp);
@@ -7167,8 +7182,11 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     }
 
     const bool ov_moe    = weights_.rt.enable_shortcut_overlap;
-    const bool shard_pre = enable_sharded_moe_pre_ && (mtp.moe.routed_down_proj.mode == WeightQuantMode::BF16);
-    const bool shard_up  = enable_sharded_moe_up_  && (mtp.moe.routed_up_proj.mode == WeightQuantMode::BF16);
+    // [AF:AF_MTP_MXFP4] Only Flash's no-shortcut path has a packed sharded up projection.
+    const bool packed = !has_shortcut && &mtp == &weights_.mtp_mxfp4;
+    const bool shard_pre = enable_sharded_moe_pre_ && (packed || mtp.moe.routed_down_proj.mode == WeightQuantMode::BF16);
+    const bool shard_up  = enable_sharded_moe_up_  && (packed || mtp.moe.routed_up_proj.mode == WeightQuantMode::BF16);
+    // [/AF]
 
     if (has_shortcut && ov_moe) {
         if (shard_pre) {
@@ -7307,19 +7325,20 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
         if (shard_up) {
             // Round 6: Fused AR(moe_latent_o) + rmsnorm -> moe_latent_n + L2PF(mtp.moe.routed_up_proj shard)!
             const int d_local = cfg.dim / tp;
-            const __nv_bfloat16* up_shard = static_cast<const __nv_bfloat16*>(mtp.moe.routed_up_proj.data) +
-                                            static_cast<size_t>(tp_.rank()) * static_cast<size_t>(d_local) * cfg.moe_latent_dim;
-            const void* pf_up_p = (rdma_l2pf_bytes_ > 0u) ? static_cast<const void*>(up_shard) : nullptr;
-            uint32_t pf_up_b = (pf_up_p != nullptr)
-                ? static_cast<uint32_t>(std::min<size_t>(rdma_l2pf_bytes_, static_cast<size_t>(d_local) * cfg.moe_latent_dim * sizeof(__nv_bfloat16)))
-                : 0u;
+            // [AF:AF_MTP_MXFP4] Slice both payload and scales, and bound L2 prefetch to the local payload.
+            const LinearWeight up_w = slice_linear_rows(mtp.moe.routed_up_proj, tp_.rank() * d_local, d_local);
+            const void* pf_up_p = rdma_l2pf_bytes_ > 0u ? up_w.data : nullptr;
+            uint32_t pf_up_b = static_cast<uint32_t>(std::min<size_t>(rdma_l2pf_bytes_, up_w.data_bytes()));
             launch_rdma_ar_rmsnorm(
                 tp_.rdma_dev(), scratch_.moe_latent_o, nullptr, mtp.moe.routed_norm,
                 scratch_.moe_latent_n, B_d, cfg.moe_latent_dim, cfg.norm_eps, main_stream_, pf_up_p, pf_up_b);
-            LinearWeight up_w = mtp.moe.routed_up_proj;
-            up_w.N    = d_local;
-            up_w.data = const_cast<__nv_bfloat16*>(up_shard);
-            launch_linear_bf16_nosplitk(scratch_.moe_latent_n, up_w, scratch_.routed_out, B_d, main_stream_);
+            if (packed) {
+                launch_linear(lt_handle_, scratch_.moe_latent_n, up_w, scratch_.routed_out,
+                              scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
+            } else {
+                launch_linear_bf16_nosplitk(scratch_.moe_latent_n, up_w, scratch_.routed_out, B_d, main_stream_);
+            }
+            // [/AF]
             const void* pf_hp = nullptr;
             uint32_t pf_hb = 0u;
             if (rdma_l2pf_bytes_ > 0u) {
@@ -10474,10 +10493,11 @@ void NemoChonkEngine::forward_mtp_lanes(
     const SpecLane* lanes,
     int num_lanes,
     int total_rows,
-    __nv_bfloat16* out_mtp_hidden)
+    __nv_bfloat16* out_mtp_hidden,
+    bool draft)
 {
     const auto& cfg = weights_.cfg;
-    const auto& mtp = weights_.mtp;
+    const auto& mtp = draft ? weights_.mtp_for_draft(total_rows) : weights_.mtp; // [AF:AF_MTP_MXFP4] [/AF]
 
     if (tp_.active() && tp_.is_master()) {
         std::vector<TpLaneWire> wlanes(num_lanes);
@@ -10489,6 +10509,7 @@ void NemoChonkEngine::forward_mtp_lanes(
         hdr.a  = num_lanes;
         hdr.b  = total_rows;
         hdr.payload_bytes = static_cast<uint32_t>(wlanes.size() * sizeof(TpLaneWire));
+        hdr.e = (&mtp == &weights_.mtp_mxfp4); // [AF:AF_MTP_MXFP4] eager draft only [/AF]
         tp_.send_cmd(hdr, wlanes.data());
     }
     if (tp_.active()) {
@@ -10616,10 +10637,11 @@ void NemoChonkEngine::forward_mtp_layer(
     __nv_bfloat16* out_mtp_hidden,
     const int* d_img_embed_idx,
     const __nv_bfloat16* d_image_embeds,
-    int slot_idx)
+    int slot_idx,
+    bool draft)
 {
     const auto& cfg = weights_.cfg;
-    const auto& mtp = weights_.mtp;
+    const auto& mtp = draft ? weights_.mtp_for_draft(T) : weights_.mtp; // [AF:AF_MTP_MXFP4] [/AF]
     const bool has_mm = (d_img_embed_idx != nullptr && d_image_embeds != nullptr);
 
     if (tp_.active() && tp_.is_master()) {
@@ -10629,6 +10651,7 @@ void NemoChonkEngine::forward_mtp_layer(
         hdr.b  = T;
         hdr.c  = mtp_start_pos;
         hdr.d  = has_mm ? 1 : 0;
+        hdr.e = (&mtp == &weights_.mtp_mxfp4); // [AF:AF_MTP_MXFP4] eager draft only [/AF]
         tp_.send_cmd(hdr);
         if (!has_mm) {
             tp_.broadcast_i32(const_cast<int*>(d_token_ids), static_cast<size_t>(T), main_stream_);
@@ -11530,7 +11553,7 @@ GenerationStats NemoChonkEngine::generate(
                 af_upload(scratch_.d_tokens, &verify_window[d], sizeof(int), /*upstream_async=*/false);
                 // [/AF]
                 forward_mtp_layer(scratch_.d_tokens, scratch_.mtp_hidden, 1,
-                                  mtp_base_pos + d, scratch_.mtp_hidden, nullptr, nullptr, SLOT);
+                                  mtp_base_pos + d, scratch_.mtp_hidden, nullptr, nullptr, SLOT, /*draft=*/true);
 
                 float* d_probs_slot = use_stochastic_spec
                     ? (scratch_.mtp_draft_probs + static_cast<size_t>(d) * weights_.cfg.vocab_size)
@@ -16044,7 +16067,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         prev_ran_flash_dist = false;
                         launch_gather_draft_tokens(scratch_.d_verify_window, d_map_d, scratch_.d_tokens, B_d, main_stream_);
                         forward_mtp_lanes(scratch_.d_tokens, scratch_.mtp_hidden,
-                                          draft_lanes.data(), B_d, B_d, scratch_.mtp_hidden);
+                                          draft_lanes.data(), B_d, B_d, scratch_.mtp_hidden, /*draft=*/true);
                         if (B_d >= 2) moe_small_dedup_warmed_ = true;
                         if (use_pca_flash) {
                             run_lm_head_draft_dist(B_d, false, d, B * Scratchpad::PROP_STRIDE, eff_loc_k, h_dd_d, d_dd_d, /*use_pca=*/true);
@@ -17191,7 +17214,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 }
                 tp_.broadcast_bf16(scratch_.final_hidden, static_cast<size_t>(T) * cfg.dim, main_stream_);
                 forward_mtp_layer(tok_ptr, scratch_.final_hidden, T, mtp_pos,
-                                  scratch_.mtp_hidden, nullptr, nullptr, s);
+                                  scratch_.mtp_hidden, nullptr, nullptr, s, /*draft=*/hdr.e != 0);
                 break;
             }
             case TpOp::FORWARD_MTP_LANES: {
@@ -17203,7 +17226,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     lanes[l] = SpecLane{wl[l].slot_id, wl[l].row0, wl[l].rows, wl[l].start_pos};
                 }
                 forward_mtp_lanes(scratch_.d_tokens, scratch_.final_hidden,
-                                  lanes.data(), num_lanes, total_rows, scratch_.mtp_hidden);
+                                  lanes.data(), num_lanes, total_rows, scratch_.mtp_hidden, /*draft=*/hdr.e != 0);
                 break;
             }
             case TpOp::FORWARD_MTP_CACHE_ONLY: {
