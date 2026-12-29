@@ -20,7 +20,8 @@ extern char** environ;
 namespace nc {
 
 // Raise this by hand when a change to the kernels alters what a prefill or decode step stores by more than low order bits, or alters
-// the layout of a page or of the recurrent state. Session files of another number are not used.
+// the layout of a page or of the recurrent state. The same for a new default of an upstream setting, or a new meaning of the off value of a
+// knob, because the identity below has no line for them. Session files of another number are not used.
 constexpr int AF_SESSION_NUMERIC_ABI = 1;
 
 // =====================================================================================================================
@@ -95,15 +96,6 @@ void CudaTierGpu::state(Lane lane, int entry, SessSection what, uint64_t off, ui
 // =====================================================================================================================
 namespace {
 
-bool numeric_knob(AfKnob key) {
-    // [AF:AF_PF_PACK] Appended after all prior settings. Keep the original on-disk identity at cap zero.
-    if (key == AfKnob::AF_PF_PACK && !af(AF_PF_PACK)) return false;
-    const auto& k = af_info(key);
-    // [/AF]
-    return k.numerics == AfNum::PREFILL_NUM || k.numerics == AfNum::DECODE_NUM ||
-           (k.numerics == AfNum::FIX && k.lo == 0 && k.hi == 1);
-}
-
 // Upstream settings that say where, when or how fast something runs, those of the HTTP server, which can be in the environment here too,
 // and secrets. Everything else that starts with NC_ counts as numerics.
 bool ignored_env(const std::string& name) {
@@ -159,15 +151,6 @@ struct TierWire { uint64_t job; CkptRef ref; int32_t pages; int32_t pad; };  // 
 
 } // namespace
 
-uint64_t af_session_numerics() {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
-        const AfKnob k = static_cast<AfKnob>(i);
-        if (numeric_knob(k)) h = (h ^ static_cast<uint64_t>(af_get(k) + i + 1)) * 0x100000001b3ull;
-    }
-    return h;
-}
-
 // =====================================================================================================================
 // start, both ranks
 // =====================================================================================================================
@@ -222,8 +205,11 @@ void NemoChonkEngine::af_disk_start() {
     common.add("model_tag", af_str(AF_SESSION_MODEL_TAG));
     for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
         const AfKnob k = static_cast<AfKnob>(i);
-        if (numeric_knob(k)) common.add(af_info(k).name, af_get(k));
+        if (af_session_knob(k)) common.add(af_info(k).name, af_get(k));
     }
+    // Upstream's settings are here at any value, also at their default. Their defaults stand all over its code, some follow the GPU, the model
+    // or another setting (NC_GDP_WY_PERSIST, NC_FITQ2_MOE_M64_L2MODE, NC_DENSE_PREFILL_FUSE), and nothing here could tell. mode_tag, which is
+    // always there, has the prefill switches and weight formats that came out of settings, defaults and command line.
     std::map<std::string, std::string> env;
     for (char** e = environ; *e != nullptr; ++e) {
         const std::string s = *e;
@@ -249,7 +235,7 @@ void NemoChonkEngine::af_disk_start() {
     kv_pool_.page_uid.assign(static_cast<size_t>(kv_pool_.page_capacity), 0);
     auto d = std::make_shared<AfSessionDisk>();
     d->gpu      = std::make_unique<CudaTierGpu>(device, kv_pool_, global_prefixes_, main_stream_);
-    d->numerics = af_session_numerics();
+    d->numerics = af_session_numerics(prefill_numeric_mode_tag_);
     d->keep_all = af_str(AF_SESSION_KEEP) == "all";
     d->start_by = AfSessionDisk::Clock::now() + std::chrono::milliseconds(af(AF_SESSION_RESTORE_MS));
     std::function<void()> wake;
@@ -355,7 +341,7 @@ void NemoChonkEngine::af_disk_published(int idx) {
     if (!af_disk_ || af_disk_->off) return;
     PrefixCheckpoint& e = global_prefixes_[static_cast<size_t>(idx)];
     if (e.af_disk != DiskCopy::NO || e.len < af(AF_SESSION_DISK_MIN) || (!e.mtp_valid && weights_.rt.mtp_steps > 0)) return;
-    if (missing_fix() != nullptr || af_session_numerics() != af_disk_->numerics) return;
+    if (missing_fix() != nullptr || af_session_numerics(prefill_numeric_mode_tag_) != af_disk_->numerics) return;
     if (!af_disk_->keep_all) {
         const bool between = e.af_kind == static_cast<uint8_t>(PrefixKind::INTERMEDIATE);
         const int64_t gain = between ? af(AF_SESSION_CKPT_EVERY) : af(AF_SESSION_MIN_GAIN);
@@ -493,7 +479,7 @@ void NemoChonkEngine::af_disk_events(uint64_t& lru) {
             PrefixCheckpoint& e = global_prefixes_[static_cast<size_t>(r->entry)];
             TierRestored& got = *ev.data;
             // The numerics may have been changed by an admin command since the read began
-            if (got.mode_tag != prefill_numeric_mode_tag_ || af_session_numerics() != d.numerics || static_cast<int>(got.tokens.size()) != r->len) {
+            if (got.mode_tag != prefill_numeric_mode_tag_ || af_session_numerics(prefill_numeric_mode_tag_) != d.numerics || static_cast<int>(got.tokens.size()) != r->len) {
                 clear_global_prefix_entry(e);
                 break;
             }
@@ -543,7 +529,7 @@ void NemoChonkEngine::af_disk_round(int active_sessions, int owed_pages, uint64_
     const auto now = AfSessionDisk::Clock::now();
     d.woken = false;
     af_disk_events(lru);
-    const bool usable = !d.off && missing_fix() == nullptr && af_session_numerics() == d.numerics;
+    const bool usable = !d.off && missing_fix() == nullptr && af_session_numerics(prefill_numeric_mode_tag_) == d.numerics;
     const bool may_read = usable && !d.closing;
     const auto longest = std::chrono::milliseconds(af(AF_SESSION_RESTORE_MS));
     const int64_t gain = af(AF_SESSION_MIN_GAIN);

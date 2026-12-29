@@ -181,12 +181,35 @@ std::string af_rule_refusal(const AfValueOf& value) {
     return {};
 }
 
-uint32_t af_prefill_num_bits() {
+uint32_t af_prefill_num_bits(int gdp_heads) {
+    const bool no_bf16 = af_gdp_wy3_takes(gdp_heads, 32);   // the engine sends chunks of 32 rows and more to these kernels
     uint32_t bits = 0;
     for (int i = 0, n = 0; i < kCount; ++i) {
-        if (kInfo[i].numerics == PREFILL_NUM) bits |= (af_get(static_cast<AfKnob>(i)) != kInfo[i].off ? 1u : 0u) << n++;
+        if (kInfo[i].numerics != PREFILL_NUM) continue;
+        const auto k = static_cast<AfKnob>(i);
+        const bool on = af_get(k) != kInfo[i].off && !(no_bf16 && k == AfKnob::AF_GDP_SCAN_BF16);
+        bits |= (on ? 1u : 0u) << n++;
     }
     return bits;
+}
+
+bool af_session_knob(AfKnob key) {
+    const auto& k = af_info(key);
+    if (af_get(key) == k.off) return false;
+    return k.numerics == PREFILL_NUM || k.numerics == DECODE_NUM || (k.numerics == FIX && k.lo == 0 && k.hi == 1);
+}
+
+uint64_t af_session_numerics(uint32_t mode_tag) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto add = [&h](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+    add(mode_tag);
+    for (int i = 0; i < kCount; ++i) {
+        const auto k = static_cast<AfKnob>(i);
+        if (!af_session_knob(k)) continue;
+        add(static_cast<uint64_t>(i));  // apart from the value, or one knob at 2 would look like the next one at 1
+        add(static_cast<uint64_t>(af_get(k)));
+    }
+    return h;
 }
 
 std::string af_dump(bool only_changed) {

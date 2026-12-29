@@ -3592,8 +3592,8 @@ void launch_gdp_fused_conv_wy(
     const bool use_persist_l2 = (persist_l2_override >= 0) ? (persist_l2_override != 0)
                                 : ((env_persist_l2 >= 0) ? (env_persist_l2 != 0) : g_gdp_wy_persist_default);
     const int max_macro_for_heads = GdpWyWorkspaceV4::MAX_TOTAL_CHUNKS / n_heads;
-    // [AF:AF_GDP_SCAN_BF16]
-    const bool af_scan_bf16 = af(AF_GDP_SCAN_BF16) != 0 && (n_heads == 10 || n_heads == 20 || n_heads == 24);
+    // [AF:AF_GDP_SCAN_BF16] Not for a chunk that AF_GDP_WY3 should have taken: the numeric mode tag says that its bits are upstream's
+    const bool af_scan_bf16 = af(AF_GDP_SCAN_BF16) != 0 && (n_heads == 10 || n_heads == 20 || n_heads == 24) && !af_gdp_wy3_takes(n_heads, T);
     // [/AF]
     int macro_chunks = (macro_chunks_override > 0) ? macro_chunks_override : env_macro_chunks;
     if (macro_chunks <= 0) {

@@ -26,7 +26,8 @@ namespace {
 
 constexpr int KD = 128, VD = 64, HS = 3, B = 16, M = 48;
 constexpr int KP = 132, VP = 72;            // padded rows in shared memory, against bank conflicts
-constexpr int WY3_HEADS = 20, MAX_RING = 9;
+constexpr int WY3_HEADS = AF_GDP_WY3_HEADS, MAX_RING = 9;
+static_assert(AF_GDP_WY3_ROWS == B, "af_gdp_wy3_takes() has to ask for one whole chunk");
 
 // One prepared chunk of one head. All factors as TF32 bits, U_bar as FP32.
 struct Slot {
@@ -661,7 +662,7 @@ bool af_gdp_wy3(const __nv_bfloat16* qkv_in, int in_row_stride, const __nv_bfloa
                 const __nv_bfloat16* decay_beta, const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias, float* ssm_state,
                 __nv_bfloat16* out, int T, cudaStream_t stream, int n_heads, float decay_lower_bound, void* slab, size_t slab_bytes) {
     const int mode = static_cast<int>(af(AF_GDP_WY3));
-    if (mode == 0 || n_heads != WY3_HEADS || T < B) return false;
+    if (!af_gdp_wy3_takes(n_heads, T)) return false;
     // The counters of mode 3 are host state, a captured launch would repeat old ones. Prefill does not run in graphs.
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;

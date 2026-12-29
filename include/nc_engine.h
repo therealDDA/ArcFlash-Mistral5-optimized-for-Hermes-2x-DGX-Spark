@@ -725,9 +725,10 @@ private:
     int dense_prefill_mx8_mask_       = 0;
     int dense_prefill_fuse_mask_      = 0;
     uint32_t prefill_numeric_mode_tag_ = 0;
-    // [AF:KNOBS] Bits 21 to 31: the PREFILL_NUM knobs that are on. After init and after every knob change, on both ranks
-    static constexpr int AF_TAG_SHIFT = 32 - AF_PREFILL_TAG_BITS;
-    void af_update_mode_tag() { prefill_numeric_mode_tag_ = (prefill_numeric_mode_tag_ & ((1u << AF_TAG_SHIFT) - 1u)) | (af_prefill_num_bits() << AF_TAG_SHIFT); }
+    // [AF:KNOBS] Bits 21 to 31 and 9 to 11: the PREFILL_NUM knobs that are on (af_mode_tag). After init and after every knob change, on both ranks
+    void af_update_mode_tag() {
+        prefill_numeric_mode_tag_ = af_mode_tag(prefill_numeric_mode_tag_, af_prefill_num_bits(weights_.cfg.local_gdp_heads(weights_.rt.tp_world)));
+    }
     // [/AF]
     SeqTrunkWire seq_wire_;
     SeqTrunk     seq_trunk_;                             // [/AF]

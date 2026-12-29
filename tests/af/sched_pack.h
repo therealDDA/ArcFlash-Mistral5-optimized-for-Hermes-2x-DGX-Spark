@@ -29,16 +29,16 @@ static void pack_damage() {
     CHECK(b.e->af_health_fields().find("\"af_packed_passes\":1,\"af_packed_lanes\":7,\"af_packed_faults\":3") != std::string::npos);
 }
 
-// Reconstruct the session key from the registry without the appended knob.
-static uint64_t session_without_pack() {
-    uint64_t h = 0xcbf29ce484222325ull;
+// Reconstruct the session key from the registry without the appended knob. Like every knob at its off value it must leave no trace.
+static uint64_t session_without_pack(uint32_t tag) {
+    uint64_t h = (0xcbf29ce484222325ull ^ tag) * 0x100000001b3ull;
     for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
         const auto k = static_cast<AfKnob>(i);
-        if (k == AfKnob::AF_PF_PACK) continue;
         const auto& info = af_info(k);
+        if (k == AfKnob::AF_PF_PACK || af_get(k) == info.off) continue;
         if (info.numerics == AfNum::PREFILL_NUM || info.numerics == AfNum::DECODE_NUM ||
             (info.numerics == AfNum::FIX && info.lo == 0 && info.hi == 1))
-            h = (h ^ static_cast<uint64_t>(af_get(k) + i + 1)) * 0x100000001b3ull;
+            for (int64_t v : {static_cast<int64_t>(i), af_get(k)}) h = (h ^ static_cast<uint64_t>(v)) * 0x100000001b3ull;
     }
     return h;
 }
@@ -46,7 +46,9 @@ static uint64_t session_without_pack() {
 // One or more full-cap packs. The 2049 lane and the first request must both stay outside them.
 template<int cap> static void pack_limit() {
     Bench b(8, 16384, 8192);
-    CHECK((af_session_numerics() == session_without_pack()) == (cap == 0), "cap %d, wrong disk identity", cap);
+    const uint32_t tag = b.e->prefill_numeric_mode_tag_;
+    CHECK(af_session_knob(AfKnob::AF_PF_PACK) == (cap != 0), "cap %d, wrong lines in the disk identity", cap);
+    CHECK((af_session_numerics(tag) == session_without_pack(tag)) == (cap == 0), "cap %d, wrong disk identity", cap);
     uint32_t pack_bit = 0;
     for (int i = 0, b = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
         const auto k = static_cast<AfKnob>(i);
@@ -54,7 +56,8 @@ template<int cap> static void pack_limit() {
         if (k == AfKnob::AF_PF_PACK) { pack_bit = 1u << b; break; }
         ++b;
     }
-    CHECK(pack_bit != 0 && bool(af_prefill_num_bits() & pack_bit) == (cap != 0), "cap %d, wrong tag", cap);
+    CHECK(pack_bit != 0 && bool(af_prefill_num_bits() & pack_bit) == (cap != 0), "cap %d, wrong bits", cap);
+    CHECK(bool(tag & af_mode_tag(0, pack_bit)) == (cap != 0), "cap %d, wrong tag %08x", cap, tag);
     std::vector<Ask> asks;
     for (int n : {257, 2048, 2048, 2048, 2048, 2047, 2048, 2049})
         asks.push_back(nan_ask(3200 + static_cast<int>(asks.size()), n, 12));

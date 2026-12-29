@@ -59,11 +59,29 @@ int af_load_env(std::string* report = nullptr);
 std::string af_dump(bool only_changed = false);
 uint64_t    af_digest();
 
-// One bit per PREFILL_NUM knob, set while it differs from its off value. The engine puts them into the numeric mode tag of every stored
-// prefix. A prompt may still mix the paths that one setting allows (a chunk of an idle engine and one beside running replies), so the tag
-// names the setting and not a path.
-constexpr int AF_PREFILL_TAG_BITS = 12;
-uint32_t af_prefill_num_bits();
+// The prefill chunks that AF_GDP_WY3 takes. Its launcher and the numeric mode tag both ask here.
+constexpr int AF_GDP_WY3_HEADS = 20, AF_GDP_WY3_ROWS = 16;
+inline bool af_gdp_wy3_takes(int heads, int rows) { return af_get(AfKnob::AF_GDP_WY3) != 0 && heads == AF_GDP_WY3_HEADS && rows >= AF_GDP_WY3_ROWS; }
+
+// One bit per PREFILL_NUM knob in the order of the registry, set while it differs from its off value. The engine puts them into the numeric
+// mode tag of every stored prefix. A prompt may still mix the paths that one setting allows (a chunk of an idle engine and one beside
+// running replies), so the tag names the setting and not a path. A new PREFILL_NUM knob belongs behind the last one in the registry: the bits
+// of those after it would move, and session files keep the tag.
+// With the GDP heads of a rank given, AF_GDP_SCAN_BF16 has no bit where AF_GDP_WY3 takes every chunk that it could run on.
+constexpr int AF_PREFILL_TAG_BITS = 14;
+uint32_t af_prefill_num_bits(int gdp_heads = 0);
+
+// Upstream's tag holds switches of the prefill in bits 0 to 8 and the weight formats of GDP, trunk and LM head in bits 12 to 20. The knobs
+// get the others: 21 to 31, then 9 to 11. Without a knob the tag is upstream's.
+constexpr uint32_t AF_TAG_MASK = 0xFFE00E00u;
+static_assert(AF_PREFILL_TAG_BITS <= 14, "the numeric mode tag has 14 free bits");
+constexpr uint32_t af_mode_tag(uint32_t upstream, uint32_t bits) { return (upstream & ~AF_TAG_MASK) | (bits << 21) | ((bits >> 11) << 9); }
+
+// Is this knob part of the identity of session files now? Those that change stored bytes are, PREFILL_NUM, DECODE_NUM and the fixes that are
+// switches, but not at their off value, which is upstream's behaviour. So a new knob that is off leaves the files of earlier builds usable.
+bool af_session_knob(AfKnob k);
+// Digest of the numeric mode tag and of those knobs, to see inside one process whether stored bytes still fit
+uint64_t af_session_numerics(uint32_t mode_tag);
 
 // The AF_RULE lines of the registry. arcflash/lib/af_config.py applies the same ones before it starts anything.
 struct AfRule { const char* when; const char* message; };

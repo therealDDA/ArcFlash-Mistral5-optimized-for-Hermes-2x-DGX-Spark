@@ -327,12 +327,17 @@ static void disk_cancel_copy() {
 }
 
 // An admin command runs while a prefix is being read. The bytes on disk were computed with the settings that the engine started with, so
-// after a change nobody may use them, also when the read ends just before the command.
-template <bool KNOB> static void disk_admin() {
+// after a change nobody may use them, also when the read ends just before the command, and nothing with the new settings goes beside them.
+// AF_GDP_WY3 has the bits of upstream, but it takes the place of AF_GDP_SCAN_BF16 with 20 heads, and then only the mode tag changes.
+enum class Admin { CLEAR, KNOB, TAG };
+template <Admin WHAT> static void disk_admin() {
+    constexpr bool KNOB = WHAT != Admin::CLEAR;
     first_life("-disk_first_life");
     auto t = four_talks();
     const int had = static_cast<int>(t[2].prompt.size());
     Bench b(4);
+    if (WHAT == Admin::TAG) for (auto* e : {b.e.get(), toy_rank1()}) e->weights_.cfg.gdp_n_v_heads = 2 * AF_GDP_WY3_HEADS;  // the toy layers have no heads
+    const uint32_t tag = b.e->prefill_numeric_mode_tag_;
     b.start();
     std::atomic<bool> hold{false}, held{false};
     Ask first;  // keeps the scheduler busy until the read has ended and the command waits
@@ -357,16 +362,22 @@ template <bool KNOB> static void disk_admin() {
     while (toy_scatters < 2) usleep(100);
     hold = true;
     while (!held) usleep(100);
-    const std::string said = admin(b, KNOB ? "\"knobs\",\"set\":{\"AF_ALLOC_EXP_US\":691}" : "\"clear_prefixes\"");
+    const std::string said = admin(b, WHAT == Admin::TAG ? "\"knobs\",\"set\":{\"AF_GDP_WY3\":3}" :
+                                      KNOB ? "\"knobs\",\"set\":{\"AF_ALLOC_EXP_US\":691}" : "\"clear_prefixes\"");
     CHECK(has(said, "\"ok\":true"), "%s", said.c_str());
+    for (auto* e : {b.e.get(), toy_rank1()}) {
+        CHECK((e->prefill_numeric_mode_tag_ != tag) == (WHAT == Admin::TAG), "tag %08x, was %08x", e->prefill_numeric_mode_tag_, tag);
+    }
     b.wait({left, r});
     b.expect(t[2].ask(), *r);
     CHECK(KNOB ? r->st.cached_tokens == 0 : r->st.cached_tokens >= had, "%d tokens found", r->st.cached_tokens);
     toy_slow_scatter_us = 0;
-    t[2].next(2551, 200);
+    t[2].next(2551, 1500);  // more than AF_SESSION_MIN_GAIN, so it would go to disk
     turn(b, t, true);
     b.finish();
     for (auto& x : t) b.expect(x.ask(), *x.r);
+    const auto writes = disk_stats(b).writes;
+    CHECK((writes == 0) == KNOB, "%llu prefixes written", static_cast<unsigned long long>(writes));
 }
 
 // An admin command clears a prefix while it is copied out, and other requests get its pages at once. What goes to disk under its name must

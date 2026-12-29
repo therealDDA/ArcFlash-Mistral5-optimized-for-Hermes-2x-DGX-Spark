@@ -7,6 +7,7 @@
 //             RUNTIME  read on every use through af(NAME); never cache it in a static
 //   numerics  SAME_BITS    output is bit identical to upstream
 //             PREFILL_NUM  can change prefill numerics (keeps prefix caches apart)
+//                          A new one goes behind the last one of these: they have their bits in the numeric mode tag by order
 //             DECODE_NUM   can change decode numerics or draft proposals
 //             FIX          corrects an upstream defect, on by default
 //   off       value that reproduces upstream behaviour exactly (used by AF_NEUTRAL=1)
