@@ -59,7 +59,7 @@ AF_KNOB(AF_PF_QUANTUM_FRAC, RUNTIME, PREFILL_NUM, 50, 50, 5, 200, "AF_PF_CURSOR_
 AF_KNOB(AF_DSA_WIDE8, GRAPH, DECODE_NUM, 0, 0, 0, 1, "8 head DSA: tensor core index scorer for decode steps that reads the index once per lane instead of once per row")
 AF_KNOB(AF_DSA_SHARED8, GRAPH, SAME_BITS, 0, 0, 0, 1, "AF_DSA_WIDE8: lanes that share prefix pages score them in one pass")
 AF_KNOB(AF_MTP_CATCHUP_NOBCAST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2: the MTP cache pass after a decode step takes its inputs from rank-local buffers instead of two broadcasts")
-AF_KNOB(AF_NODE_PRIO_TP2, GRAPH, SAME_BITS, 0, 0, 0, 2, "TP=2: low graph node priority for MoE W1/W2 kernels in trunk graphs (1 = 9 to 16 rows, 2 = 9 to 32 rows including M64/M128 decode graphs)")
+AF_KNOB(AF_NODE_PRIO_TP2, GRAPH, SAME_BITS, 0, 0, 0, 2, "TP=2: low graph node priority for the two expert kernels of every layer in trunk graphs. 1 = graphs of 9 to 16 rows, 2 = graphs of 9 to 32 rows")
 AF_KNOB(AF_GRAPH_CANON, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: one set of trunk graphs for every lane count of the multi lane graph")
 AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2: capture the multi lane graphs while the engine is idle")
 // --- starts of short prompts ---
@@ -197,9 +197,9 @@ AF_RULE("AF_STRICT_SUMS=1 AF_SESSION_DISK!=0", "AF_STRICT_SUMS=1 repeats a run b
 // --- short held prompts, keep after all earlier PREFILL_NUM entries to preserve stored prefix tags ---
 AF_KNOB(AF_PF_PACK, BOOT, PREFILL_NUM, 0, 0, 0, 8192, "TP=2 FITQ2: under AF_PF_BURST_HOLD_MS, share one idle trunk for up to this many short text rows across 2 to 8 slots")
 
-// --- prefill kernels (GB10-proven SAME_BITS) ---
-AF_KNOB(AF_DSA_KHOIST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill DSA 8-head FP8 indexer: hoist shared MQA key tile s_K out of head loop (8x fewer s_K SMEM loads)")
-AF_KNOB(AF_GDP_SCAN_V32, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill GDP WY scan: 32-column V tile per CTA (40 CTAs, 59.9 KiB SMEM, 1.91x fewer FP32 slab reads)")
+// --- prefill kernels that do the same sums with fewer loads. Bits: tests/af/dsa_hoist.cu and tests/af/gdp_scan.cu ---
+AF_KNOB(AF_DSA_KHOIST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill index scores of the 8 head DSA in FP8: load a key tile from shared memory once for all heads instead of once per head")
+AF_KNOB(AF_GDP_SCAN_V32, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill GDP scan: 32 value columns per block instead of 16, so half as many blocks load the same factors. 59904 bytes of shared memory, one block per SM")
 // --- wave 2 kernel falsifiers ---
 AF_KNOB(AF_DSA_LDSM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill DSA 8-head FP8 indexer: ldmatrix.m8n8.x4 for s_Q on top of s_K hoist (3.55x fewer SMEM clocks)")
 AF_KNOB(AF_GDP_SCAN_BF16, RUNTIME, PREFILL_NUM, 0, 0, 0, 1, "prefill GDP WY prep+scan: BF16 slab matrices with mma_m16n8k16_bf16 and V=32 scan CTA (keeps FP32 ssm_state)")

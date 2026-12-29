@@ -130,6 +130,6 @@ int main(int argc, char** argv) {
             std::printf("\n"); std::fflush(stdout);
         }
     }
-    std::printf("%d of %d cases failed\n", bad, cases);
-    return bad ? 1 : 0;
+    std::printf("gdp_wy3: %d cases, %d failed\n", cases, bad);
+    return bad || !cases ? 1 : 0;
 }

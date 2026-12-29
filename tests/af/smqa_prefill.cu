@@ -20,8 +20,8 @@ using namespace nc;
 
 #define CU(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("CUDA error %s line %d\n", cudaGetErrorString(e_), __LINE__); std::exit(1); } } while (0)
 
-static int fails = 0;
-static void check(bool ok, const std::string& what) { if (!ok) ++fails; std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str()); std::fflush(stdout); }
+static int checks = 0, fails = 0;
+static void check(bool ok, const std::string& what) { ++checks; if (!ok) ++fails; std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str()); std::fflush(stdout); }
 template <class T> static T* dev(size_t n) { T* p = nullptr; CU(cudaMalloc(&p, n * sizeof(T))); return p; }
 template <class T> static T* up(const std::vector<T>& h) { T* p = dev<T>(h.size()); CU(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice)); return p; }
 template <class T> static std::vector<T> down(const T* d, size_t n) { std::vector<T> h(n); CU(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost)); return h; }
@@ -277,6 +277,6 @@ int main(int argc, char** argv) {
     CU(cudaStreamCreate(&s));
     if (only != "dsa") { choice(); attention(s); }
     if (only != "attn") { selection(s); index(s); }
-    std::printf("%s\n", fails ? "FAILED" : "all passed");
+    std::printf("smqa_prefill: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

@@ -1588,7 +1588,8 @@ int main(int argc, char** argv) {
 
     // The settings of NemoChonkEngine::init() for a FITQ2 checkpoint on two ranks. Every knob of the control arm is off.
     for (int k = 0; k < static_cast<int>(AfKnob::COUNT_); ++k) if (std::strncmp(af_info(static_cast<AfKnob>(k)).name, "AF_MOE_", 7) == 0) af_set(static_cast<AfKnob>(k), af_info(static_cast<AfKnob>(k)).off);
-    for (AfKnob k : {AfKnob::AF_LMHEAD_M32, AfKnob::AF_DSA_WIDE8, AfKnob::AF_DSA_SHARED8, AfKnob::AF_GDP_PIPE2, AfKnob::AF_GDP_WY3}) af_set(k, 0);
+    for (AfKnob k : {AfKnob::AF_LMHEAD_M32, AfKnob::AF_DSA_WIDE8, AfKnob::AF_DSA_SHARED8, AfKnob::AF_DSA_KHOIST, AfKnob::AF_DSA_LDSM, AfKnob::AF_DSA_PIPE,
+                     AfKnob::AF_GDP_PIPE2, AfKnob::AF_GDP_SCAN_V32, AfKnob::AF_GDP_SCAN_BF16, AfKnob::AF_GDP_WY3}) af_set(k, 0);
     af_set(AfKnob::AF_FITQ_WS_LAZY, 1);                                          // one stream, one workspace. Changes memory only
     set_moe_prefill_qmma_default(false); set_moe_prefill_allow_persist_l2(false); set_moe_prefill_track_a_cohort_default(0); set_gdp_wy_persist_default(false);
     set_smqa_fitq2_r13_opt(true); set_wide_residual_vec4_opt(true); set_rdma_wide_vec4_opt(true);

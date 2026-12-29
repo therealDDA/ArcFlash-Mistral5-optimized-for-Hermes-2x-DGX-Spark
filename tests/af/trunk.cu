@@ -1,10 +1,14 @@
 // Prefill trunk pieces on one or two emulated ranks, each compared bit by bit with the upstream path:
 //   train  events of launch_rdma_allreduce_bf16_rs_ag for AF_AR_TRAIN: rows are final when their event fires, on every path
 //   dsa    AF_DSA_AG_PACK and AF_DSA_AG_STREAM against the upstream 32-bit gather
-//   gdp    AF_GDP_PIPE2 against the upstream prep / scan loop
+//   gdp    AF_GDP_PIPE2 against the upstream prep / scan loop, then everything of bf16
+//   bf16   AF_GDP_SCAN_BF16 rounds more than upstream, so its output and its state are held against the FP32 loop over single rows
+//          (launch_gdp_householder3_recurrent), at most 1e-2 apart in relative L2, with the bits of the convolution history. Together with
+//          AF_GDP_SCAN_V32, AF_GDP_PIPE2, any number of chunks per macro and a prompt in two calls it has to give the bits it gives alone.
+//          persist needs 16 MiB of persistent L2, which the emulator does not have: only a GPU runs that path
 //   stripe the kernels AF_AR_TRAIN runs per stripe (wide residual and mixer projection, wide residual and dense FFN) give a row the same bits
 //          whatever other rows are in the call. Upstream's split, the plan of the engine and arbitrary cuts. Needs EMU_FADD=exact on the emulator
-//   tools/gpuemu/run.sh -t tests/af/trunk.cu [-- all|train|dsa|gdp|stripe [big]]
+//   tools/gpuemu/run.sh -t tests/af/trunk.cu [-- all|train|dsa|gdp|bf16|stripe [big]], and bf16 quick for two of its nine lengths
 //   Run it again with EMU_ORDER=1 and with EMU_STREAMS=rand EMU_WIRE_US=200, and `train` with NC_RDMA_PIPE_CONT=0. These runs are not optional: the
 //   default mode finishes every operation when it is submitted, so an event that fires too early or a wait that is missing passes there.
 //   Planted faults: event one pair early, prep without its wait, one bank for both macros are found by EMU_ORDER=1 and by rand, not by the default
@@ -15,9 +19,12 @@
 #include "nc_kernels.cuh"
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <random>
 #include <string>
+
+extern "C" __attribute__((weak)) unsigned long long gpuemu_schedule();
 
 using namespace nc;
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); std::exit(3); } } while (0)
@@ -128,6 +135,69 @@ static void gdp() {
         check(0, "gdp T=" + std::to_string(T) + " output", differ(o[0], o[1])); check(0, "gdp T=" + std::to_string(T) + " states", differ(c[0], c[1]) + differ(z[0], z[1]));
         CK(cudaFree(q)); CK(cudaFree(db)); CK(cudaFree(out));
     }
+    CK(af_set(AfKnob::AF_GDP_PIPE2, 0) ? cudaSuccess : cudaErrorInvalidValue);
+}
+
+// Relative L2 distance of a from b
+template <class T> static double apart(const std::vector<T>& a, const std::vector<T>& b) {
+    const auto f = [](T x) { if constexpr (sizeof(T) == 2) return double(__bfloat162float(x)); else return double(x); };
+    double e = 0, r = 0; for (size_t i = 0; i < a.size(); i++) { const double x = f(a[i]), y = f(b[i]); e += (x - y) * (x - y); r += y * y; }
+    return std::sqrt(e / std::max(r, 1e-30));
+}
+static void gdp_bf16(bool quick) {
+    struct Var { const char* name; int v32, pipe2, macro, persist, split; };       // split: rows of the first of two calls
+    struct Case { int heads, T; float bound; std::vector<Var> vars; };             // the most chunks per macro are 9 for 20 heads, 18 for 10 and 7 for 24
+    const Var V32{"SCAN_V32", 1, 0, 0, 0, 0}, PIPE{"PIPE2", 0, 1, 0, 0, 0};
+    const std::vector<Case> cases = {
+        {20, 33, -20.0f, {V32, {"macro 1", 0, 0, 1, 0, 0}, {"split 16", 0, 0, 0, 0, 16}}},
+        {20, 47, -20.0f, {{"macro 3", 0, 0, 3, 0, 0}, {"split 32", 0, 0, 0, 0, 32}}},
+        {20, 129, -1e9f, {V32, {"macro 1", 0, 0, 1, 0, 0}, {"macro 4", 0, 0, 4, 0, 0}, {"macro 9", 0, 0, 9, 0, 0}, {"split 64", 0, 0, 0, 0, 64}}},
+        {20, 513, -20.0f, {PIPE, {"PIPE2 SCAN_V32", 1, 1, 0, 0, 0}, {"persist", 0, 0, 0, 1, 0}, {"split 256", 0, 0, 0, 0, 256}}},
+        {20, 700, -20.0f, {PIPE, {"PIPE2 macro 3", 0, 1, 3, 0, 0}, {"PIPE2 macro 9", 0, 1, 9, 0, 0}, {"macro 16", 0, 0, 16, 0, 0}}},
+        {10, 33, -20.0f, {V32, {"macro 1", 0, 0, 1, 0, 0}}},
+        {10, 303, -20.0f, {V32, {"macro 4", 0, 0, 4, 0, 0}, {"macro 16", 0, 0, 16, 0, 0}, {"split 144", 0, 0, 0, 0, 144}}},
+        {24, 33, -20.0f, {V32, {"macro 1", 0, 0, 1, 0, 0}}},
+        {24, 303, -20.0f, {V32, {"macro 3", 0, 0, 3, 0, 0}, {"macro 16", 0, 0, 16, 0, 0}, {"split 144", 0, 0, 0, 0, 144}}},
+    };
+    struct Res { std::vector<__nv_bfloat16> out, conv; std::vector<float> state; unsigned long long launches = 0; size_t stray = 0; };
+    const auto knobs = [](int bf16, const Var& v) {
+        CK(af_set(AfKnob::AF_GDP_SCAN_BF16, bf16) && af_set(AfKnob::AF_GDP_SCAN_V32, v.v32) && af_set(AfKnob::AF_GDP_PIPE2, v.pipe2) ? cudaSuccess : cudaErrorInvalidValue);
+    };
+    const Var alone{"alone", 0, 0, 0, 0, 0};
+    cudaStream_t s = mkstream();
+    for (const Case& c : cases) {
+        if (quick && (c.heads != 20 || (c.T != 129 && c.T != 513))) continue;
+        const int NH = c.heads, T = c.T, CD = NH * 704, STRIDE = CD + NH * 64; const size_t row = size_t(NH) * 64, n = T * row;   // and one row of guard bytes behind the output
+        // From heads that forget within ten rows to heads that keep the state for tens of thousands
+        std::vector<__nv_bfloat16> hA(NH, __float2bfloat16(0.0f)), hd(NH); for (int i = 0; i < NH; i++) hd[i] = __float2bfloat16(-1.0f - 0.45f * i);
+        auto db0 = rnd16(size_t(T) * NH * 4, T + 1, 0.5f); for (auto& x : db0) x = __float2bfloat16(__bfloat162float(x) - 1.0f);
+        const auto cs0 = rnd16(size_t(CD) * 3, 3, 0.3f); std::vector<float> st0(size_t(NH) * 64 * 128); { std::mt19937 g(7); std::normal_distribution<float> d(0, 0.1f); for (auto& x : st0) x = d(g); }
+        auto *cw = up(rnd16(size_t(CD) * 4, 2, 0.3f), s), *A = up(hA, s), *dt = up(hd, s), *q = up(rnd16(size_t(T + 8) * STRIDE, T, 0.7f), s), *db = up(db0, s);
+        auto *cs = dev<__nv_bfloat16>(cs0.size()), *out = dev<__nv_bfloat16>(n + row), *cv = dev<__nv_bfloat16>(size_t(T) * CD); auto* st = dev<float>(st0.size());
+        const auto start = [&] { put(cs, cs0, s); put(st, st0, s); CK(cudaMemsetAsync(out, 0x55, (n + row) * 2, s)); if (gpuemu_schedule) gpuemu_schedule(); };
+        const auto take = [&] { Res r; if (gpuemu_schedule) r.launches = gpuemu_schedule(); r.out = down(out, n, s); r.conv = down(cs, cs0.size(), s); r.state = down(st, st0.size(), s); for (auto x : down(out + n, row, s)) { uint16_t u; memcpy(&u, &x, 2); r.stray += u != 0x5555; } return r; };
+        const auto run = [&](int bf16, const Var& v) {
+            knobs(bf16, v); start();
+            if (v.split) launch_gdp_fused_conv_wy(q, STRIDE, cw, cs, db, A, dt, st, out, v.split, s, v.macro, v.persist, NH, c.bound);
+            const size_t o = v.split; launch_gdp_fused_conv_wy(q + o * STRIDE, STRIDE, cw, cs, db + o * NH * 4, A, dt, st, out + o * NH * 64, T - v.split, s, v.macro, v.persist, NH, c.bound);
+            return take();
+        };
+        start(); launch_gdp_causal_conv1d_silu(q, STRIDE, cw, cs, nullptr, cv, T, CD, s); launch_gdp_householder3_recurrent(cv, db, A, dt, st, nullptr, out, T, s, NH, c.bound);
+        const Res loop = take(), bf = run(1, alone);
+        const std::string name = "bf16 heads=" + std::to_string(NH) + " T=" + std::to_string(T);
+        const double eo = apart(bf.out, loop.out), ez = apart(bf.state, loop.state); char e[96]; std::snprintf(e, sizeof e, ": %.2e and %.2e", eo, ez);
+        check(0, name + " output and state against the FP32 loop" + e, size_t(!(eo < 1e-2)) + size_t(!(ez < 1e-2)));
+        check(0, name + " convolution history", differ(bf.conv, loop.conv)); check(0, name + " behind the last row", bf.stray);
+        if (T < 200) { const Res f32 = run(0, alone); check(0, name + " is not what AF_GDP_SCAN_BF16=0 gives", differ(f32.out, bf.out) == 0 || (gpuemu_schedule && f32.launches == bf.launches)); }
+        for (const Var& v : c.vars) {
+            const Res x = run(1, v);
+            check(0, name + " " + v.name, differ(x.out, bf.out) + differ(x.state, bf.state) + differ(x.conv, bf.conv) + x.stray);
+            if (gpuemu_schedule && v.pipe2) check(0, name + " " + v.name + " prepares on another stream", x.launches == bf.launches);
+        }
+        for (auto* x : {cw, A, dt, q, db, cs, out, cv}) CK(cudaFree(x));
+        CK(cudaFree(st));
+    }
+    knobs(0, alone);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -179,9 +249,10 @@ static void stripe() {
 }
 
 int main(int argc, char** argv) {
-    std::string w = argc > 1 ? argv[1] : "all"; if (argc > 2 && std::string(argv[2]) == "big") g_big = true;
-    if (w == "all") w.clear(); else if (w != "gdp" && w != "train" && w != "dsa" && w != "stripe") { std::printf("unknown section %s\n", w.c_str()); return 2; }
+    std::string w = argc > 1 ? argv[1] : "all"; const std::string how = argc > 2 ? argv[2] : ""; if (how == "big") g_big = true;
+    if (w == "all") w.clear(); else if (w != "gdp" && w != "bf16" && w != "train" && w != "dsa" && w != "stripe") { std::printf("unknown section %s\n", w.c_str()); return 2; }
     if (w.empty() || w == "gdp") gdp();
+    if (w.empty() || w == "gdp" || w == "bf16") gdp_bf16(how == "quick");
     if (w.empty() || w == "stripe") stripe();
     if (w.empty() || w == "train") run_ranks(2, train_rank);
     if (w.empty() || w == "dsa") run_ranks(2, dsa_rank);
