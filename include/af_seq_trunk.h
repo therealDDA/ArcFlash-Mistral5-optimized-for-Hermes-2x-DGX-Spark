@@ -11,7 +11,7 @@
 // AF_QP_SMQA additionally keeps the other half of WQ and WO for prefill on the owners of the SMQA rows.
 // AF_OWNER_FFN additionally keeps the other half of the shared expert: the owner of a row computes both halves of the FFN
 // output of a block with experts, which then needs no reduce-scatter (af_owner_ffn.h). The all-gather of the FFN input goes as well,
-// except behind an AF_QP_SMQA mixer.
+// except behind an AF_QP_SMQA mixer, where AF_QP_LOCAL_FFN can remove the last input exchange.
 
 #include "af_owner_ffn.h"
 #include "af_seq_plan.h"
@@ -56,11 +56,18 @@ struct SeqTrunkBufs {
     size_t         w_dequant_bytes  = 0;
     bool           qp_smqa          = false;
     bool           owner_ffn        = false;
+    bool           qp_local_ffn     = false;
 };
 
 // proj (AF_RDMA_PRIO=2, nullptr = off): the projections of the next mixer leave main. Those of a GDP mixer run on proj, which needs no FITQ2
 // workspace and no cuBLAS handle, those of an SMQA mixer need both and run on moe.
 struct SeqTrunkStreams { cudaStream_t main = nullptr, moe = nullptr, rdma = nullptr, proj = nullptr; };
+
+// AF_QP_LOCAL_FFN schedules the wide update and local A8 for each stripe.
+// The caller records the final event as on the gathered path.
+void launch_qp_local_ffn(const SeqStripes& sp, int rank, const DecoderBlockWeights& blk, int D, int S, float forget, float eps,
+                         __nv_bfloat16* wide, const __nv_bfloat16* partials, uint32_t* aq, float* asc, float* asum,
+                         cudaEvent_t* ready, cudaStream_t stream);
 
 class SeqTrunk {
 public:

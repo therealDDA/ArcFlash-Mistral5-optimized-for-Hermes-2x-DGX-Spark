@@ -30,6 +30,7 @@ bool NemoChonkEngine::seq_configure(const RuntimeConfig& rt) {
     seq_wire_.enabled      = static_cast<int32_t>(af(AF_TP2_SEQ_TRUNK));
     if (af(AF_QP_SMQA)) seq_wire_.enabled |= 2;
     if (af(AF_OWNER_FFN)) seq_wire_.enabled |= 4;
+    if (af(AF_QP_LOCAL_FFN)) seq_wire_.enabled |= 8;
     seq_wire_.stripe_pairs = static_cast<int32_t>(af(AF_TP2_SEQ_STRIPE_PAIRS));
     seq_wire_.unit_stripes = static_cast<int32_t>(af(AF_TP2_SEQ_UNIT_STRIPES));
     seq_wire_.max_batch    = rt.max_batch_tokens;
@@ -39,6 +40,8 @@ bool NemoChonkEngine::seq_configure(const RuntimeConfig& rt) {
     SeqTrunkWire peer;
     if (!swap_with_peer(tp_, seq_wire_, peer)) return refuse("no settings received from the other rank");
     if (const std::string diff = seq_first_difference(seq_wire_, peer); !diff.empty()) return refuse(diff + " differs between the two ranks");
+    if (seq_wire_.qp_local_ffn() && !(seq_wire_.qp_smqa() && seq_wire_.owner_ffn()))
+        return refuse("AF_QP_LOCAL_FFN=1 needs AF_QP_SMQA=1 and AF_OWNER_FFN=1");
     if ((seq_wire_.enabled & 1) == 0 && seq_wire_.enabled != 0) return refuse(std::string(seq_wire_.qp_smqa() ? "AF_QP_SMQA" : "AF_OWNER_FFN") + "=1 needs AF_TP2_SEQ_TRUNK=1");
     if (const std::string why = seq_batch_refusal(rt.max_batch_tokens, seq_wire_.enabled != 0); !why.empty()) {
         if (seq_wire_.enabled != 0) return refuse(why);
@@ -57,6 +60,7 @@ bool NemoChonkEngine::seq_attach() {
     SeqTrunkBufs b;
     b.qp_smqa            = seq_wire_.qp_smqa();
     b.owner_ffn          = seq_wire_.owner_ffn();
+    b.qp_local_ffn       = seq_wire_.qp_local_ffn();
     b.max_batch          = weights_.rt.max_batch_tokens;
     b.normed_a           = scratch_.normed_a;
     b.normed_b           = scratch_.normed_b;
@@ -109,6 +113,7 @@ bool NemoChonkEngine::seq_attach() {
     if (b.qp_smqa) std::printf("[seq-trunk] AF_QP_SMQA=1, 32 heads per owned row, packed KV and index exchange.\n");
     std::printf("[seq-trunk] Two-rank sequence-parallel prefill on for chunks of %d to %d rows (stripes of %d rows, units of %d stripes).\n",
                 SEQ_MIN_ROWS, b.max_batch, seq_wire_.stripe_pairs * SEQ_PAIR_ROWS, seq_wire_.unit_stripes);
+    if (b.qp_local_ffn) std::printf("[seq-trunk] AF_QP_LOCAL_FFN=1, A8 rows stay local after query-parallel SMQA.\n");
     if (b.owner_ffn) {
         uint64_t bytes = 0;
         for (const auto& k : weights_.blocks) {

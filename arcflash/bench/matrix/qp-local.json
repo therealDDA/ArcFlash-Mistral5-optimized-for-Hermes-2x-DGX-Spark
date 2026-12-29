@@ -1,0 +1,30 @@
+{
+ "name": "qp-local",
+ "about": "Keep FFN inputs on the query owner at a matched 26,624-row chunk and 4M pool. Both arms use the same attention and shared weights.",
+ "profile": "max",
+ "env": {
+  "AF_KV_ATTIC": 1,
+  "AF_SHADOW_SYMMETRIC": 1,
+  "AF_SHADOW_RECHECK": 1,
+  "AF_CHUNK": 26624,
+  "AF_ALLOW_BIG_CHUNK": 1,
+  "AF_RESERVE_GIB": 4,
+  "AF_GDP_WY3_RING": 4,
+  "AF_OPTC_TILE": 8,
+  "AF_RDMA_PRIO": 0,
+  "AF_QP_SMQA": 1,
+  "AF_QP_DSA_BATCH": 1,
+  "AF_QP_SMQA_TURBO": 1,
+  "AF_MOE_PF_TURBO": 15,
+  "AF_OWNER_FFN": 1,
+  "AF_WY3_PF_TURBO": 1
+ },
+ "suites": ["prefill 32768x2 131072x2", "exact 100 2049 16385 26623 26624 26625", "score 65536", "needle 32768 131072", "agree 8@4096"],
+ "arms": {
+  "local": {
+   "env": {"AF_QP_LOCAL_FFN": 1},
+   "touches": ["prefill/*"],
+   "about": "Skip the FFN input exchange and redundant quantization after all 12 query-parallel layers."
+  }
+ }
+}

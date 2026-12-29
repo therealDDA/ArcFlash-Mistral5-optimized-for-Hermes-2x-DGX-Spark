@@ -4162,9 +4162,12 @@ __global__ void __launch_bounds__(256) rdma_gdp_owner_wo_a8_unpack_kernel(
     }
 }
 
-template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false> // [AF:AF_QP_SMQA] [/AF]
+// [AF:AF_QP_LOCAL_FFN] The local specialization accepts only a rank, never an RDMA channel.
+struct QpLocalRows { int rank; };
+// [/AF]
+template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false, class Rows = RdmaDevChannel> // [AF:AF_QP_LOCAL_FFN] [/AF]
 __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
-    RdmaDevChannel ch,
+    Rows ch, // [AF:AF_QP_LOCAL_FFN] [/AF]
     __nv_bfloat16* __restrict__ wide_streams,
     const __nv_bfloat16* __restrict__ in_owned,
     const __nv_bfloat16* __restrict__ in_owned_b,
@@ -4192,18 +4195,29 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
 {
     const int r_local = static_cast<int>(blockIdx.x);
     const int tid     = static_cast<int>(threadIdx.x);
-    const uint64_t s_ag = rdma_next_seq(ch) + static_cast<uint64_t>(ag_seq_off);
-    const int ag_slot   = rdma_slot(s_ag);
+    // [AF:AF_QP_LOCAL_FFN] A local stripe has no channel or send buffer.
+    constexpr bool local = std::is_same_v<Rows, QpLocalRows>;
+    static_assert(!local || (DO_A8 && ROUND_PAIR && !DO_READ2));
+    uint64_t s_ag = 0;
+    if constexpr (!local) s_ag = rdma_next_seq(ch) + static_cast<uint64_t>(ag_seq_off);
+    const int ag_slot   = rdma_slot(s_ag); // [/AF]
     const size_t row_b  = DO_A8 ? fitq_a8_packed_row_bytes(D) : (static_cast<size_t>(D) * sizeof(__nv_bfloat16));
     const uint32_t ag_bytes = static_cast<uint32_t>(static_cast<size_t>(q_rows) * row_b);
     const int d_vec     = D >> 3;
     const int n_blks    = D >> 7;
-    const int global_t  = row_base + ch.rank * q_rows + r_local;
-
-    __shared__ uint8_t* s_ag_base;
-    if (tid == 0) s_ag_base = ch.src[ag_slot][ch.rank];
-    __syncthreads();
-    uint8_t* ag_row = s_ag_base + static_cast<size_t>(r_local) * row_b;
+    // [AF:AF_QP_LOCAL_FFN] Wide is striped, the two WO halves and local FFN rows are compact.
+    constexpr int macro_rows = SEQ_TRUNK_WORLD * SEQ_QUARTER_ROWS;
+    const int global_t = local ? seq_owned_to_global_row(r_local, ch.rank, SEQ_TRUNK_WORLD, T / macro_rows, q_rows)
+                               : row_base + ch.rank * q_rows + r_local;
+    const int a8_t = local ? r_local : global_t;
+    uint8_t* ag_row = nullptr;
+    if constexpr (!local) {
+        __shared__ uint8_t* s_ag_base;
+        if (tid == 0) s_ag_base = ch.src[ag_slot][ch.rank];
+        __syncthreads();
+        ag_row = s_ag_base + static_cast<size_t>(r_local) * row_b;
+    }
+    // [/AF]
 
     if (global_t < T) {
         __shared__ float smem[8];
@@ -4334,10 +4348,12 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
             }
             const int warp = tid >> 5;
             const int lane = tid & 31;
-            uint32_t* qm     = out1_aq  + static_cast<size_t>(global_t) * (D >> 2);
-            float*    scm    = out1_asc + static_cast<size_t>(global_t) * n_blks;
+            // [AF:AF_QP_LOCAL_FFN]
+            uint32_t* qm     = out1_aq  + static_cast<size_t>(a8_t) * (D >> 2);
+            float*    scm    = out1_asc + static_cast<size_t>(a8_t) * n_blks;
             uint32_t* ag_qm  = reinterpret_cast<uint32_t*>(ag_row);
-            float*    ag_scm = reinterpret_cast<float*>(ag_row + static_cast<size_t>(D));
+            float*    ag_scm = local ? nullptr : reinterpret_cast<float*>(ag_row + static_cast<size_t>(D));
+            // [/AF]
 
             for (int blk = warp; blk < n_blks; blk += 8) {
                 const int base = (blk << 7) + (lane << 2);
@@ -4354,10 +4370,10 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
                 int32_t bsum = 0;
                 uint32_t packed = quant_block128_a8_warp_rdma(v0, v1, v2, v3, sc, bsum);
                 qm[(blk << 5) + lane]    = packed;
-                ag_qm[(blk << 5) + lane] = packed;
+                if constexpr (!local) ag_qm[(blk << 5) + lane] = packed; // [AF:AF_QP_LOCAL_FFN] [/AF]
                 if (lane == 0) {
                     scm[blk]        = sc;
-                    ag_scm[blk]     = sc;
+                    if constexpr (!local) ag_scm[blk] = sc; // [AF:AF_QP_LOCAL_FFN] [/AF]
                     s_blk_sc[blk]   = sc;
                     s_blk_bsum[blk] = bsum;
                 }
@@ -4373,9 +4389,13 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
                     }
                     tot += ws;
                 }
-                out1_asum[global_t] = tot;
-                uint4* ag_tail = reinterpret_cast<uint4*>(ag_row + static_cast<size_t>(D) + static_cast<size_t>(n_blks) * sizeof(float));
-                *ag_tail = make_uint4(__float_as_uint(tot), 0u, 0u, 0u);
+                // [AF:AF_QP_LOCAL_FFN]
+                out1_asum[a8_t] = tot;
+                if constexpr (!local) {
+                    uint4* ag_tail = reinterpret_cast<uint4*>(ag_row + static_cast<size_t>(D) + static_cast<size_t>(n_blks) * sizeof(float));
+                    *ag_tail = make_uint4(__float_as_uint(tot), 0u, 0u, 0u);
+                }
+                // [/AF]
             }
         } else {
             uint4* out1_v     = reinterpret_cast<uint4*>(out1_bf16 + static_cast<size_t>(global_t) * D);
@@ -4387,7 +4407,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
                 ag_stage_v[v] = o1;
             }
         }
-    } else {
+    } else if constexpr (!local) { // [AF:AF_QP_LOCAL_FFN] [/AF]
         uint4 z = make_uint4(0u, 0u, 0u, 0u);
         uint4* ag_v = reinterpret_cast<uint4*>(ag_row);
         const int row_u4 = static_cast<int>(row_b >> 4);
@@ -4404,13 +4424,13 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
         }
     }
 
-    rdma_post_grid(ch, s_ag, ag_bytes, RDMA_OP_ALLREDUCE);
+    if constexpr (!local) rdma_post_grid(ch, s_ag, ag_bytes, RDMA_OP_ALLREDUCE); // [AF:AF_QP_LOCAL_FFN] [/AF]
 }
 
 // Round 26 Prefill Bet 2 (FITQ2 TP=4): uint4 register-resident local wide + dual read + AG (BF16: 128 B SMEM, A8: 12.4 KiB SMEM!)
-template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false> // [AF:AF_QP_SMQA] [/AF]
+template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false, class Rows = RdmaDevChannel> // [AF:AF_QP_LOCAL_FFN] [/AF]
 __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
-    RdmaDevChannel ch,
+    Rows ch, // [AF:AF_QP_LOCAL_FFN] [/AF]
     __nv_bfloat16* __restrict__ wide_streams,
     const __nv_bfloat16* __restrict__ in_owned,
     const __nv_bfloat16* __restrict__ in_owned_b,
@@ -4438,18 +4458,29 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
 {
     const int r_local = static_cast<int>(blockIdx.x);
     const int tid     = static_cast<int>(threadIdx.x);
-    const uint64_t s_ag = rdma_next_seq(ch) + static_cast<uint64_t>(ag_seq_off);
-    const int ag_slot   = rdma_slot(s_ag);
+    // [AF:AF_QP_LOCAL_FFN] A local stripe has no channel or send buffer.
+    constexpr bool local = std::is_same_v<Rows, QpLocalRows>;
+    static_assert(!local || (DO_A8 && ROUND_PAIR && !DO_READ2));
+    uint64_t s_ag = 0;
+    if constexpr (!local) s_ag = rdma_next_seq(ch) + static_cast<uint64_t>(ag_seq_off);
+    const int ag_slot   = rdma_slot(s_ag); // [/AF]
     const size_t row_b  = DO_A8 ? fitq_a8_packed_row_bytes(D) : (static_cast<size_t>(D) * sizeof(__nv_bfloat16));
     const uint32_t ag_bytes = static_cast<uint32_t>(static_cast<size_t>(q_rows) * row_b);
     const int d_vec     = D >> 3;
     const int n_blks    = D >> 7;
-    const int global_t  = row_base + ch.rank * q_rows + r_local;
-
-    __shared__ uint8_t* s_ag_base;
-    if (tid == 0) s_ag_base = ch.src[ag_slot][ch.rank];
-    __syncthreads();
-    uint8_t* ag_row = s_ag_base + static_cast<size_t>(r_local) * row_b;
+    // [AF:AF_QP_LOCAL_FFN] Wide is striped, the two WO halves and local FFN rows are compact.
+    constexpr int macro_rows = SEQ_TRUNK_WORLD * SEQ_QUARTER_ROWS;
+    const int global_t = local ? seq_owned_to_global_row(r_local, ch.rank, SEQ_TRUNK_WORLD, T / macro_rows, q_rows)
+                               : row_base + ch.rank * q_rows + r_local;
+    const int a8_t = local ? r_local : global_t;
+    uint8_t* ag_row = nullptr;
+    if constexpr (!local) {
+        __shared__ uint8_t* s_ag_base;
+        if (tid == 0) s_ag_base = ch.src[ag_slot][ch.rank];
+        __syncthreads();
+        ag_row = s_ag_base + static_cast<size_t>(r_local) * row_b;
+    }
+    // [/AF]
 
     if (global_t < T) {
         __shared__ float smem1[8];
@@ -4603,10 +4634,12 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
             }
             __syncthreads();
 
-            uint32_t* qm     = out1_aq  + static_cast<size_t>(global_t) * (D >> 2);
-            float*    scm    = out1_asc + static_cast<size_t>(global_t) * n_blks;
+            // [AF:AF_QP_LOCAL_FFN]
+            uint32_t* qm     = out1_aq  + static_cast<size_t>(a8_t) * (D >> 2);
+            float*    scm    = out1_asc + static_cast<size_t>(a8_t) * n_blks;
             uint32_t* ag_qm  = reinterpret_cast<uint32_t*>(ag_row);
-            float*    ag_scm = reinterpret_cast<float*>(ag_row + static_cast<size_t>(D));
+            float*    ag_scm = local ? nullptr : reinterpret_cast<float*>(ag_row + static_cast<size_t>(D));
+            // [/AF]
 
             for (int blk = warp; blk < n_blks; blk += 8) {
                 const int base = (blk << 7) + (lane << 2);
@@ -4623,10 +4656,10 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
                 int32_t bsum = 0;
                 uint32_t packed = quant_block128_a8_warp_rdma(v0, v1, v2, v3, sc, bsum);
                 qm[(blk << 5) + lane]    = packed;
-                ag_qm[(blk << 5) + lane] = packed;
+                if constexpr (!local) ag_qm[(blk << 5) + lane] = packed; // [AF:AF_QP_LOCAL_FFN] [/AF]
                 if (lane == 0) {
                     scm[blk]        = sc;
-                    ag_scm[blk]     = sc;
+                    if constexpr (!local) ag_scm[blk] = sc; // [AF:AF_QP_LOCAL_FFN] [/AF]
                     s_blk_sc[blk]   = sc;
                     s_blk_bsum[blk] = bsum;
                 }
@@ -4642,9 +4675,13 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
                     }
                     tot += ws;
                 }
-                out1_asum[global_t] = tot;
-                uint4* ag_tail = reinterpret_cast<uint4*>(ag_row + static_cast<size_t>(D) + static_cast<size_t>(n_blks) * sizeof(float));
-                *ag_tail = make_uint4(__float_as_uint(tot), 0u, 0u, 0u);
+                // [AF:AF_QP_LOCAL_FFN]
+                out1_asum[a8_t] = tot;
+                if constexpr (!local) {
+                    uint4* ag_tail = reinterpret_cast<uint4*>(ag_row + static_cast<size_t>(D) + static_cast<size_t>(n_blks) * sizeof(float));
+                    *ag_tail = make_uint4(__float_as_uint(tot), 0u, 0u, 0u);
+                }
+                // [/AF]
             }
         } else {
             uint4* out1_v     = reinterpret_cast<uint4*>(out1_bf16 + static_cast<size_t>(global_t) * D);
@@ -4672,7 +4709,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
                 }
             }
         }
-    } else {
+    } else if constexpr (!local) { // [AF:AF_QP_LOCAL_FFN] [/AF]
         uint4 z = make_uint4(0u, 0u, 0u, 0u);
         uint4* ag_v = reinterpret_cast<uint4*>(ag_row);
         const int row_u4 = static_cast<int>(row_b >> 4);
@@ -4689,7 +4726,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
         }
     }
 
-    rdma_post_grid(ch, s_ag, ag_bytes, RDMA_OP_ALLREDUCE);
+    if constexpr (!local) rdma_post_grid(ch, s_ag, ag_bytes, RDMA_OP_ALLREDUCE); // [AF:AF_QP_LOCAL_FFN] [/AF]
 }
 
 // Round 17 (FITQ2 TP=4 decode): Fused AllReduce + WideResidual + Dual RMSNorm (1 row/CTA, T <= 32).
@@ -6706,6 +6743,30 @@ void launch_rdma_gdp_owner_wo_a8_rs(
         ch, out_aq_owned, out_asc_owned, out_asum_owned, n_owned_padded);
     rdma_pipe_wait_tx_and_finish_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, 0);
 }
+
+// [AF:AF_QP_LOCAL_FFN] One grid per stripe, including a possible short, uneven final macro.
+// The inputs are in logical WO rank order, so retain ROUND_PAIR even on rank 1.
+void launch_qp_local_ffn_stripe(
+    int rank, __nv_bfloat16* wide, const __nv_bfloat16* p0, const __nv_bfloat16* p1,
+    const __nv_bfloat16* write, const __nv_bfloat16* retention, float forget,
+    const __nv_bfloat16* read, const __nv_bfloat16* norm, const uint32_t* signs,
+    uint32_t* codes, float* scales, float* sums, int rows, int D, int streams, float eps, cudaStream_t stream)
+{
+    const SeqPart part(rows, SEQ_TRUNK_WORLD);
+    const int owned = part.n_valid(rank);
+    if (!owned) return;
+    const QpLocalRows local{rank};
+    if (use_rdma_wide_vec4(D)) {
+        rdma_wide_local_post_ag_vec4_kernel<false, true, true><<<owned, 256, 0, stream>>>(
+            local, wide, p0, p1, write, retention, forget, read, norm, nullptr, signs, codes, scales, sums,
+            nullptr, nullptr, nullptr, 0, 0, part.q_tail, rows, D, streams, eps, 0u);
+    } else {
+        rdma_wide_local_post_ag_kernel<false, true, true><<<owned, 256, 0, stream>>>(
+            local, wide, p0, p1, write, retention, forget, read, norm, nullptr, signs, codes, scales, sums,
+            nullptr, nullptr, nullptr, 0, 0, part.q_tail, rows, D, streams, eps, 0u);
+    }
+}
+// [/AF]
 
 void launch_rdma_wide_local_ag_a8(
     const RdmaDevChannel& ch,

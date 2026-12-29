@@ -24,6 +24,9 @@ int main() {
     const auto& owner = af_info(AfKnob::AF_OWNER_FFN);
     CHECK(owner.klass == AfClass::BOOT && owner.numerics == AfNum::SAME_BITS);
     CHECK(owner.def == 0 && owner.off == 0 && owner.lo == 0 && owner.hi == 1);
+    const auto& local = af_info(AfKnob::AF_QP_LOCAL_FFN);
+    CHECK(local.klass == AfClass::BOOT && local.numerics == AfNum::SAME_BITS);
+    CHECK(local.def == 0 && local.off == 0 && local.lo == 0 && local.hi == 1);
     const auto& dense = af_info(AfKnob::AF_DENSE_PF_TURBO);
     CHECK(dense.klass == AfClass::RUNTIME && dense.numerics == AfNum::SAME_BITS);
     CHECK(dense.def == 0 && dense.off == 0 && dense.lo == 0 && dense.hi == 1);

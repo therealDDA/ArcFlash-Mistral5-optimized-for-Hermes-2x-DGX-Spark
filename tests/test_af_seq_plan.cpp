@@ -63,6 +63,22 @@ static void check_owner(int T, int pairs, int per_unit) {
     for (int u = 0; u < s.n_units(); ++u) {
         const SeqPart part(s.unit_rows(u), SEQ_TRUNK_WORLD);
         const int base = s.unit_base(u);
+        for (int r = 0; r < 2; ++r) {
+            int cursor = 0;
+            for (int j = 0; j < s.unit_n_stripes(u); ++j) {
+                const int index = s.unit_stripe0(u) + j;
+                const SeqPart stripe(s.stripe_rows(index), 2);
+                const int dst = OwnerFfn::stripe_a8_row(s, index);
+                CHECK(dst == base + cursor, "T=%d r=%d stripe=%d destination", T, r, index);
+                const int n = stripe.n_valid(r);
+                if (n > 0) for (int i : {0, n - 1}) {
+                    CHECK(whole.global_row(base / 2 + cursor + i, r) == s.stripe_base(index) + stripe.global_row(i, r),
+                          "T=%d r=%d stripe=%d row=%d", T, r, index, i);
+                }
+                cursor += n;
+            }
+            CHECK(cursor == part.n_valid(r) && cursor <= s.unit_rows(u), "T=%d r=%d unit=%d", T, r, u);
+        }
         for (int k = 0; k < part.n_macros(); ++k, ++m) {
             const int at = OwnerFfn::a8_row(m, unit_rows, s.n_units());
             CHECK(at == base + part.own_base(k), "T=%d u=%d m=%d", T, u, m);
@@ -91,9 +107,14 @@ static void check_agreement() {
     differs([](SeqTrunkWire& b) { b.enabled = 0; }, "AF_TP2_SEQ_TRUNK");
     differs([](SeqTrunkWire& b) { b.enabled |= 2; }, "AF_QP_SMQA");
     differs([](SeqTrunkWire& b) { b.enabled |= 4; }, "AF_OWNER_FFN");
-    differs([](SeqTrunkWire& b) { b.enabled |= 8; }, "unknown");
+    differs([](SeqTrunkWire& b) { b.enabled |= 8; }, "AF_QP_LOCAL_FFN");
+    differs([](SeqTrunkWire& b) { b.enabled |= 16; }, "unknown");
     SeqTrunkWire both = a; both.enabled = 7;
     CHECK(seq_first_difference(both, both).empty() && both.qp_smqa() && both.owner_ffn() && sizeof(both) == 32, "all three settings");
+    SeqTrunkWire local = both; local.enabled |= 8;
+    CHECK(seq_first_difference(local, local).empty() && local.qp_local_ffn(), "local after QP");
+    CHECK(seq_first_difference(both, local).find("AF_QP_LOCAL_FFN") == 0 &&
+          seq_first_difference(local, both).find("AF_QP_LOCAL_FFN") == 0, "refuse asymmetric FFN exchange");
     differs([](SeqTrunkWire& b) { b.max_batch = 32768; }, "MAX_BATCH");
     differs([](SeqTrunkWire& b) { b.stripe_pairs = 2; }, "STRIPE_PAIRS");
     differs([](SeqTrunkWire& b) { b.unit_stripes = 1; }, "UNIT_STRIPES");

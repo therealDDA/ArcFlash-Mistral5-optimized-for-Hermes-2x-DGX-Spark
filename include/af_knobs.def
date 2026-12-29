@@ -287,6 +287,11 @@ AF_KNOB(AF_CATCHUP_GRAPH, BOOT, SAME_BITS, 0, 0, 0, 1, "Flash TP2: stage fused d
 AF_KNOB(AF_QP_SMQA_TURBO, RUNTIME, SAME_BITS, 0, 0, 0, 3, "AF_QP_SMQA 32-head prefill attention: upfront index/page translation, register-resident Q, 4-stage cp.async KV pipeline, and L2-fitted 512-key segmentation over the 48 MiB DSA scratch ring. 1 = auto segment past 24 MB KV history, 2 = whole rows, 3 = force 4 segments")
 AF_RULE("AF_QP_SMQA_TURBO!=0 AF_QP_SMQA=0", "AF_QP_SMQA_TURBO needs AF_QP_SMQA=1")
 
+// --- Query-parallel FFN input on the row owner ---
+AF_KNOB(AF_QP_LOCAL_FFN, BOOT, SAME_BITS, 0, 0, 0, 1, "TP2 prefill: keep quantized FFN inputs on their row owner after query-parallel SMQA. Requires AF_OWNER_FFN and AF_QP_SMQA")
+AF_RULE("AF_QP_LOCAL_FFN!=0 AF_QP_SMQA=0", "AF_QP_LOCAL_FFN=1 needs AF_QP_SMQA=1")
+AF_RULE("AF_QP_LOCAL_FFN!=0 AF_OWNER_FFN=0", "AF_QP_LOCAL_FFN=1 needs AF_OWNER_FFN=1")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

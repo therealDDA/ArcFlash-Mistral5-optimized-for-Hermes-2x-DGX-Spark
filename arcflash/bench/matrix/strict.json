@@ -13,7 +13,7 @@
   "start-b": {"suites": ["exact 100 2049", "score 16384", "crosstalk 8 queued image"], "together": true},
   "split": {"base": {"AF_KV_SPLIT": 2, "AF_KV_SPLIT_DECODE": 0}, "together": true},
   "split-graph": {"base": {"AF_KV_SPLIT": 2, "AF_KV_SPLIT_DECODE": 1}, "together": true},
-  "seq": {"base": {"AF_TP2_SEQ_TRUNK": 1, "AF_DSA_WIDE8": 1}, "suites": ["exact 100 2049 16385", "score 16384", "crosstalk 8 prefix"], "together": true},
+  "seq": {"base": {"AF_TP2_SEQ_TRUNK": 1, "AF_DSA_WIDE8": 1, "AF_QP_SMQA": 1}, "suites": ["exact 100 2049 16385", "score 16384", "crosstalk 8 prefix"], "together": true},
   "qp": {"base": {"AF_TP2_SEQ_TRUNK": 1, "AF_QP_SMQA": 1}, "suites": ["exact 2049 16385", "score 65536"]}
  },
  "arms": {
@@ -85,6 +85,7 @@
   "owner": {"env": {"AF_OWNER_FFN": 1}, "group": "seq", "about": "compute both halves of the shared expert on locally owned rows"},
   "shared8": {"env": {"AF_DSA_SHARED8": 1}, "group": "seq", "touches": ["crosstalk/8+prefix"], "about": "common pages scored once"},
   "qp-dsa": {"env": {"AF_QP_DSA_BATCH": 1}, "group": "qp", "about": "query-parallel SMQA: batch up to four 128-row TP2 macros (512 owned rows) per DSA index pass"},
+  "qp-local": {"env": {"AF_OWNER_FFN": 1, "AF_QP_LOCAL_FFN": 1}, "group": "seq", "about": "keep both shared halves and their A8 inputs local after query-parallel attention"},
   "qp-turbo": {"env": {"AF_QP_SMQA_TURBO": 1}, "group": "qp", "about": "switch from whole rows to segmented attention as the history grows"},
   "shared16": {"env": {"AF_SHARED16_COMBINE": 1}, "group": "qp", "about": "combine the shared and routed projections while keeping the rounded shared result"}
  },

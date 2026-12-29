@@ -99,6 +99,23 @@ int reduce_grid() {
 
 } // namespace
 
+void launch_qp_local_ffn(const SeqStripes& sp, int rank, const DecoderBlockWeights& blk, int D, int S, float forget, float eps,
+                         __nv_bfloat16* wide, const __nv_bfloat16* partials, uint32_t* aq, float* asc, float* asum,
+                         cudaEvent_t* ready, cudaStream_t stream)
+{
+    const size_t d = static_cast<size_t>(D);
+    const bf16* p1 = partials + QpSmqa::partial(SeqPart(sp.T, SEQ_TRUNK_WORLD).n_owned, 1, D);
+    for (int s = 0; s < sp.n_stripes(); ++s) {
+        const size_t r = sp.stripe_base(s), o = r / SEQ_TRUNK_WORLD;
+        const size_t a = OwnerFfn::stripe_a8_row(sp, s);
+        launch_qp_local_ffn_stripe(rank, wide + r * S * d, partials + o * d, p1 + o * d,
+            blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm,
+            blk.moe.shared_w1.fitq_sign_in, aq + a * (d >> 2), asc + a * (d >> 7), asum + a,
+            sp.stripe_rows(s), D, S, eps, stream);
+        if (s + 1 < sp.n_stripes()) record(ready[s], stream);
+    }
+}
+
 SeqTrunk::~SeqTrunk() {
     for (auto* v : {&a_, &y_, &n_}) for (cudaEvent_t e : *v) cudaEventDestroy(e);
     for (cudaEvent_t e : {mixed_, experts_, latent_, db_, db_all_, short_, short_all_, done_, expanded_, projected_}) if (e != nullptr) cudaEventDestroy(e);
@@ -297,6 +314,7 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         const bool smqa   = blk.spec.mixer != MixerType::GDP;
         const bool qp = smqa && b_.qp_smqa;
         const bool owner = is_moe && b_.owner_ffn;   // [AF:AF_OWNER_FFN]
+        const bool local_ffn = qp && owner && b_.qp_local_ffn;
         bool deferred = false;
 
         if (mark) mark(bi, false);
@@ -329,7 +347,11 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         } else {
             LinearWeight w1 = is_moe ? blk.moe.shared_w1 : blk.dense_ffn.w1;
             LinearWeight w2 = is_moe ? blk.moe.shared_w2 : blk.dense_ffn.w2;
-            if (qp) {
+            if (local_ffn) {
+                // No other rank reads these rows. Write the A8 input once into its unit
+                // and signal the same stripes as the gather, before waiting for experts.
+                launch_qp_local_ffn(sp, ch.rank, blk, D, S, forget, eps, wide, b_.mixer_out, aq, asc, asum, a_.data(), st.rdma);
+            } else if (qp) {
                 // [AF:AF_OWNER_FFN] also keeps the BF16 rows, from which each unit quantises its own set
                 launch_rdma_wide_local_ag_a8(
                     ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, w1.fitq_sign_in,
@@ -396,7 +418,7 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
                 const size_t f = static_cast<size_t>(r0);
                 uint32_t* q = aq + f * (d >> 2);
                 float *sc = asc + f * (d >> 7), *su = asum + f;
-                if (qp) launch_fitq_a8_rows(own_b_ + f / SEQ_TRUNK_WORLD * d, w1, q, sc, su, own, st.moe);
+                if (qp && !local_ffn) launch_fitq_a8_rows(own_b_ + f / SEQ_TRUNK_WORLD * d, w1, q, sc, su, own, st.moe);
                 launch_fitq_ffn_pair_a8_prefill(q, sc, su, w1, w2, partial(ch.rank, r0), own, cfg.clamp_scale, st.moe);
                 launch_fitq_ffn_pair_a8_prefill(q, sc, su, peer1, peer2, partial(other, r0), own, cfg.clamp_scale, st.moe);
             };

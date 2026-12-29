@@ -3,7 +3,7 @@
 //
 // Without it both ranks run their half of the shared expert and of routed_up on all rows and reduce-scatter the BF16 result.
 // With it a rank also holds the other half of shared_w1 and shared_w2, and computes both partial results for its own rows:
-//   mixer_out        reduce-scatter as before, the FFN input stays on the owner (no all-gather, except behind AF_QP_SMQA)
+//   mixer_out        reduce-scatter as before, the FFN input stays on the owner (AF_QP_LOCAL_FFN skips the AF_QP_SMQA exchange)
 //   expert latents   reduce-scatter instead of all-reduce
 //   FFN output       two local partials, no wire. They stay apart, because the sum of rank 0 and rank 1 is rounded to BF16
 // Every row goes through the same kernels with the same operands in the same order as without the setting.
@@ -20,6 +20,13 @@ struct OwnerFfn {
         const int row = m * SEQ_TRUNK_WORLD * SEQ_QUARTER_ROWS;
         const int u   = row / unit_rows < n_units ? row / unit_rows : n_units - 1;   // the last unit may be longer
         return u * unit_rows + (row - u * unit_rows) / SEQ_TRUNK_WORLD;
+    }
+
+    // Local QP stripes start on a full macro. Concatenate their owned rows within each
+    // FFN unit, leaving space after the last row for the next mixer's full-width gather.
+    static int stripe_a8_row(const SeqStripes& plan, int stripe) {
+        const int macro = plan.stripe_base(stripe) / (SEQ_TRUNK_WORLD * SEQ_QUARTER_ROWS);
+        return a8_row(macro, plan.per_unit * plan.stripe, plan.n_units());
     }
 
     // shared_out holds both partials, `half` is the rank that would have computed it. max_batch is a multiple of 256, so

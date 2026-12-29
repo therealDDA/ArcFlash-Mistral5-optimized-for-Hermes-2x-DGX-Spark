@@ -57,13 +57,14 @@ struct SeqSlots {
 struct SeqTrunkWire {
     uint32_t magic = 0x32514553u;   // "SEQ2"
     uint32_t version = 1;
-    int32_t  enabled = 0;           // bit 0 AF_TP2_SEQ_TRUNK, bit 1 AF_QP_SMQA, bit 2 AF_OWNER_FFN. Off preserves the existing wire size and values.
+    int32_t  enabled = 0;           // bit 0 AF_TP2_SEQ_TRUNK, bit 1 AF_QP_SMQA, bit 2 AF_OWNER_FFN, bit 3 AF_QP_LOCAL_FFN.
     int32_t  usable = 0;            // 0 when seq_trunk_refusal had a reason on this rank
     int32_t  stripe_pairs = 0, unit_stripes = 0;
     int32_t  max_batch = 0;
     int32_t  blocks = 0;
     bool qp_smqa() const { return (enabled & 2) != 0; }
     bool owner_ffn() const { return (enabled & 4) != 0; }
+    bool qp_local_ffn() const { return (enabled & 8) != 0; }
 };
 
 // Name of the first setting that differs, or an empty string.
@@ -73,7 +74,8 @@ inline std::string seq_first_difference(const SeqTrunkWire& a, const SeqTrunkWir
     if ((a.enabled & 1) != (b.enabled & 1)) return diff("AF_TP2_SEQ_TRUNK", a.enabled & 1, b.enabled & 1);
     if (a.qp_smqa() != b.qp_smqa()) return diff("AF_QP_SMQA", a.qp_smqa(), b.qp_smqa());
     if (a.owner_ffn() != b.owner_ffn()) return diff("AF_OWNER_FFN", a.owner_ffn(), b.owner_ffn());
-    if ((a.enabled | b.enabled) & ~7) return "engine build (unknown sequence trunk settings)";
+    if (a.qp_local_ffn() != b.qp_local_ffn()) return diff("AF_QP_LOCAL_FFN", a.qp_local_ffn(), b.qp_local_ffn());
+    if ((a.enabled | b.enabled) & ~15) return "engine build (unknown sequence trunk settings)";
     if (a.max_batch != b.max_batch) return diff("MAX_BATCH", a.max_batch, b.max_batch);
     if (a.enabled == 0) return "";
     if (a.stripe_pairs != b.stripe_pairs) return diff("AF_TP2_SEQ_STRIPE_PAIRS", a.stripe_pairs, b.stripe_pairs);

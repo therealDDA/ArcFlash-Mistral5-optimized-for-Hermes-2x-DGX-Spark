@@ -246,6 +246,15 @@ struct RdmaA8Owned {
 };
 // [/AF]
 
+// [AF:AF_QP_LOCAL_FFN] Both input partials and the A8 output are packed by owner.
+// The wide residual has all rows of the stripe. No RDMA resources are touched.
+void launch_qp_local_ffn_stripe(
+    int rank, __nv_bfloat16* wide, const __nv_bfloat16* p0, const __nv_bfloat16* p1,
+    const __nv_bfloat16* write, const __nv_bfloat16* retention, float forget,
+    const __nv_bfloat16* read, const __nv_bfloat16* norm, const uint32_t* signs,
+    uint32_t* codes, float* scales, float* sums, int rows, int D, int streams, float eps, cudaStream_t stream);
+// [/AF]
+
 // Round 20 Bet 2b/3: RS-Only + WideResidual + Read1 (optional Read2) RMSNorm -> compact owner rows (drops AG!)
 void launch_rdma_reducescatter_bf16_wide_owned(
     const RdmaDevChannel& ch,
