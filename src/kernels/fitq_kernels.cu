@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <mutex>
+#include <type_traits> // [AF:AF_MOE_W2_NOATOMIC] [/AF]
 #include <stdexcept> // [AF] [/AF]
 
 namespace nc {
@@ -4132,6 +4133,9 @@ __global__ void fitq_unrotate_cols_inplace_bf16_kernel(
 
 // Single-CTA fused decode grouping kernel (T <= 16, total_slots <= 160, E <= 512):
 // SMEM histogram + parallel 8-warp prefix sum + chunk emission + scatter + out_accum_f32 zeroing!
+// [AF:AF_MOE_W2_NOATOMIC] One specialization clears the float accumulator,
+// the other records the destination of every input route (NemoChonk-Engine #68).
+template <class Destination> // [/AF]
 __global__ void fitq_moe_group_decode_fused_kernel(
     const int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_weights,
@@ -4139,7 +4143,7 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     float* __restrict__ gather_wt,
     FitqChunkMeta* __restrict__ chunks,
     int32_t* __restrict__ num_chunks_out,
-    float* __restrict__ out_accum_f32,
+    Destination* __restrict__ out_or_slot, // [AF:AF_MOE_W2_NOATOMIC] [/AF]
     int total_slots, int top_k, int num_experts, int total_out_f32)
 {
     __shared__ int32_t s_cnt[512];
@@ -4154,11 +4158,16 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     // 1. Zero SMEM counts + zero out_accum_f32 in parallel!
     s_cnt[tid] = 0;
     s_cnt[tid + 256] = 0;
-    int n_f4 = total_out_f32 >> 2;
-    float4* out4 = reinterpret_cast<float4*>(out_accum_f32);
-    for (int i = tid; i < n_f4; i += 256) {
-        out4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // [AF:AF_MOE_W2_NOATOMIC] The slot reducer overwrites every output element.
+    constexpr bool save_slots = std::is_same_v<Destination, int32_t>;
+    if constexpr (!save_slots) {
+        int n_f4 = total_out_f32 >> 2;
+        float4* out4 = reinterpret_cast<float4*>(out_or_slot);
+        for (int i = tid; i < n_f4; i += 256) {
+            out4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
     }
+    // [/AF]
     __syncthreads();
 
     // 2. Histogram topk_ids into SMEM
@@ -4241,7 +4250,13 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     // 5. Scatter gather_tok & gather_wt using SMEM cursor (s_off)!
     if (tid < total_slots) {
         int e = topk_ids[tid];
+        // [AF:AF_MOE_W2_NOATOMIC] Match the histogram's range check. A missing route contributes zero.
+        if constexpr (save_slots) {
+            if (e < 0 || e >= num_experts) { out_or_slot[tid] = -1; return; }
+        }
         int dst = atomicAdd(&s_off[e], 1);
+        if constexpr (save_slots) out_or_slot[tid] = dst;
+        // [/AF]
         gather_tok[dst] = tid / top_k;
         gather_wt[dst]  = topk_weights[tid];
     }
@@ -4745,7 +4760,7 @@ __global__ void fitq_moe_w1_a8_imma_kernel(
 // Unified W2 IMMA kernel: NM=1 (CHUNK_M=8 decode) with CTA-level SPLIT_K (blockIdx.z) + 3-stage evict_first!
 // Because WHT-128 + sign_out + s_row + wt + atomicAdd are 100% linear (and fq3p5 has zero centre bias!),
 // splitting K across blockIdx.z (e.g. gridDim.z=2) eliminates W2 wave quantization with ZERO extra buffer!
-template <int NM>
+template <int NM, bool SLOTS = false> // [AF:AF_MOE_W2_NOATOMIC] [/AF]
 __global__ void fitq_moe_w2_a8_imma_kernel(
     const uint32_t* __restrict__ inter_q,        // [total_slots, H/4]
     const float* __restrict__ inter_sc,          // [total_slots, H/128]
@@ -4887,13 +4902,23 @@ __global__ void fitq_moe_w2_a8_imma_kernel(
         float v0 = z4.x, v1 = z4.y, v2 = z4.z, v3 = z4.w;
         wht128_warp(v0, v1, v2, v3);
         apply_signs4(v0, v1, v2, v3, sw_w2_out, bit0);
-        int tok = gather_tok[start + m];
-        float wt = gather_wt[start + m];
-        float* dst = out_accum_f32 + static_cast<int64_t>(tok) * L + (blk << 7) + idx;
-        atomicAdd(dst + 0, v0 * wt);
-        atomicAdd(dst + 1, v1 * wt);
-        atomicAdd(dst + 2, v2 * wt);
-        atomicAdd(dst + 3, v3 * wt);
+        // [AF:AF_MOE_W2_NOATOMIC] gridDim.y is exactly T * 10 in this specialization.
+        if constexpr (SLOTS) {
+            const int slot = start + m;
+            const float wt = gather_wt[slot];
+            const int row = sk_id * gridDim.y + slot;
+            float* dst = out_accum_f32 + static_cast<int64_t>(row) * L + (blk << 7) + idx;
+            *reinterpret_cast<float4*>(dst) = make_float4(v0 * wt, v1 * wt, v2 * wt, v3 * wt);
+        } else {
+            int tok = gather_tok[start + m];
+            float wt = gather_wt[start + m];
+            float* dst = out_accum_f32 + static_cast<int64_t>(tok) * L + (blk << 7) + idx;
+            atomicAdd(dst + 0, v0 * wt);
+            atomicAdd(dst + 1, v1 * wt);
+            atomicAdd(dst + 2, v2 * wt);
+            atomicAdd(dst + 3, v3 * wt);
+        }
+        // [/AF]
     }
 }
 
@@ -9319,7 +9344,20 @@ void launch_moe_fitq2_latent(
     const bool use_chunk32 = (T > 16);
 
     if (!use_chunk32) {
-        // Single-CTA 256-thread fused histogram + parallel scan + chunking + scatter + out_accum_f32 zeroing!
+        // [AF:AF_MOE_W2_NOATOMIC] d_exp_cursor (512 entries) and xrot_bf16 are otherwise
+        // idle in this stream's decode MoE. Neither is a shared arena allocation.
+        static_assert(FITQ_MOE_MAX_CHUNKS >= 16 * TOP_K && 512 >= 16 * TOP_K);
+        static_assert(FITQ_PREFILL_XROT_ELEMS * sizeof(__nv_bfloat16) >= (1U << 20));
+        const int splits = (H >= 2048 && T <= 6) ? 2 : 1;
+        const bool slots_on = af(AF_MOE_W2_NOATOMIC) && !af_strict() && experts.num_experts <= 512 &&
+            experts.num_experts > 0 && H > 0 && L > 0 && !((H | L) & 127) &&
+            static_cast<size_t>(splits) * total_slots * L * sizeof(float) <= (1U << 20);
+        if (slots_on) {
+            fitq_moe_group_decode_fused_kernel<<<1, 256, 0, stream>>>(
+                topk_ids, topk_weights, gather_idx_scratch, gather_wt_scratch,
+                ws.d_chunks, ws.d_num_chunks, ws.d_exp_cursor,
+                total_slots, TOP_K, experts.num_experts, T * L);
+        } else // [/AF]
         fitq_moe_group_decode_fused_kernel<<<1, 256, 0, stream>>>(
             topk_ids, topk_weights, gather_idx_scratch, gather_wt_scratch,
             ws.d_chunks, ws.d_num_chunks, out_accum_f32,
@@ -9334,7 +9372,17 @@ void launch_moe_fitq2_latent(
             experts.fitq_w1_sign_out, experts.fitq_w2_sign_in,
             inter_i8, ws.d_inter_scale, H, L, clamp_scale);
 
-        dim3 g_w2(L >> 7, max_chunks, (H >= 2048 && T <= 6) ? 2 : 1);
+        // [AF:AF_MOE_W2_NOATOMIC] Keep the original split and the original strict-sums path.
+        dim3 g_w2(L >> 7, max_chunks, splits);
+        if (slots_on) {
+            float* partial = reinterpret_cast<float*>(ws.xrot_bf16);
+            fitq_moe_w2_a8_imma_kernel<1, true><<<g_w2, 256, 0, stream>>>(
+                inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks,
+                gather_idx_scratch, gather_wt_scratch,
+                experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                partial, H, L);
+            af_moe_w2_reduce(partial, ws.d_exp_cursor, out_accum_f32, T, L, splits, stream);
+        } else // [/AF]
         // [AF:AF_STRICT_SUMS] the same kernel writes one row per slot, the rows of a token are added in the order of the list
         if (af_strict()) {
             const AfStrictSlots slots = af_strict_slots(total_slots, L, stream);
