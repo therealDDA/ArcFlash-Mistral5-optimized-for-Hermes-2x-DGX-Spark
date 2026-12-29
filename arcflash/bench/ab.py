@@ -826,7 +826,10 @@ def cmd_check(knobs: str, say=print) -> int:
         missing = sorted({n for a in m.arms for n in m.missing + a.missing})
         say(f"ok    {name}: {len(m.arms)} arms, about {estimate(m, m.arms)['minutes'] / 60:.1f} h (estimate)" + (f", not in this engine: {', '.join(missing)}" if missing else ""))
         for x in m.arms:
-            if not m.covers and m.profile != "upstream" and (left := x.untested()):
+            if x.proven_by and (left := mx.not_proven(x, reg)):
+                say(f"FAIL  {name}: {x.name} has {', '.join(left)}, which matrix {x.proven_by} does not compare bit by bit")
+                bad += 1
+            if not m.covers and m.profile != "upstream" and (left := [s for s in x.untested() if s != "exact" or not x.proven_by]):
                 say(f"FAIL  {name}: {x.name} {'must not' if x.same_bits else 'can'} change tokens and does not run {', '.join(left)}")
                 bad += 1
         if m.strict:
@@ -1035,7 +1038,7 @@ def plan_or_run(a, ap, pair_class) -> int:
                    "args": {k: getattr(a, k) for k in keep}, "names": suites.NAMES, "blocks": m.blocks,
                    "arms": {x.name: {"env": x.env, "base_env": x.base_env, "touches": x.touches, "about": x.about, "same_bits": x.same_bits, "runtime": x.runtime,
                                     "changes": x.changes, "classes": x.classes, "untested": [] if m.covers else x.untested(), "group": group_key(x),
-                                    "missing": x.missing} for x in (m.arms if m.strict else arms)},
+                                    "proven_by": x.proven_by, "missing": x.missing} for x in (m.arms if m.strict else arms)},
                    "strict": m.strict, "leaves_out": m.leaves_out,
                    "control_changes": af_config.can_change(resolved["knobs"], registry)})
     r = Runner(m, arms, out, pair, {"settings": resolved["settings"], "registry": registry, "budget": a.budget, "cool_c": float(c), "cool_s": float(s or 60)})

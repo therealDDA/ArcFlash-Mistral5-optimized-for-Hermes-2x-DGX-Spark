@@ -500,7 +500,7 @@ class Result:
         if loss:
             return "HURTS", ", ".join(loss)
         if win and (left := self.run["arms"][arm].get("untested")):
-            return "OPEN", f"{', '.join(win)}. " + ("Its tokens were not compared here: exact" if self.run["arms"][arm]["same_bits"] else
+            return "OPEN", f"{', '.join(win)}. " + ("Its tokens were not compared here: exact" + (f". Matrix {p} compares the bits of its knobs" if (p := self.run["arms"][arm].get("proven_by")) else "") if self.run["arms"][arm]["same_bits"] else
                                                     f"It can change tokens and its quality was not tested here: {', '.join(left)}")
         if win and why:
             return "OPEN", f"{', '.join(win)}, but {why}"

@@ -10,7 +10,9 @@
           "touches": ["decode/c8"],         cases it can change. The others show how much the machine drifted. "decode/* whole_tok_s" is only
                                             this number of these cases, for a knob that changes how replies start and not how they are written
           "about": "...", "suites": [...],  suites replace those of the matrix for this arm and its controls
-          "after": ["m32"]}},               on top of the settings of these arms, the control has them too
+          "after": ["m32"],                 on top of the settings of these arms, the control has them too
+          "proven_by": "strict"}},          this strict matrix compares the bits of every knob of the arm, so that exact does not have to run here. Without
+                                            AF_STRICT_SUMS two controls can write other tokens, and exact would blame the arm
  "groups": {"g": {"base": {"AF_KV_SPLIT": 2}, "suites": [...], "together": true}},      what the arms with "group": "g" have in common.
                                             base: settings that they and their control have on top of the matrix
  "strict": true,                            compares every number bit by bit instead of measuring speed, see strict.json. Arms of a group with
@@ -40,7 +42,7 @@ import suites  # noqa: E402
 
 BASE = "base"
 KEYS = {"name", "about", "profile", "env", "suites", "arms", "companions", "covers", "allow_memory_change", "blocks", "groups", "strict", "leaves_out"}
-ARM_KEYS = {"env", "touches", "about", "suites", "after", "group"}
+ARM_KEYS = {"env", "touches", "about", "suites", "after", "group", "proven_by"}
 GROUP_KEYS = {"base", "suites", "together"}
 STRICT_SUITES = ("exact", "score", "crosstalk")
 STRICT = "AF_STRICT_SUMS"       # the debug switch behind a strict matrix
@@ -68,6 +70,7 @@ class Arm:
     start: dict = field(default_factory=dict)       # the part of base_env that needs a start of the engine
     together: str = ""              # strict: arms with the same word share a start
     strict: bool = False
+    proven_by: str = ""
 
     def untested(self) -> list:
         """Suites that a knob of its class needs and this arm does not run."""
@@ -186,7 +189,7 @@ def load(name: str, registry: dict) -> Matrix:
             raise MatrixError(f"{where}: no group {a['group']!r}")
         g = groups.get(a.get("group"), {})
         arm = Arm(n, text_env(a.get("env", {}), where), list(a.get("touches", ["*"])), a.get("about", ""), list(a.get("suites") or g.get("suites") or d.get("suites") or []),
-                  text_env(g.get("base", {}), where), together=a["group"] if g.get("together") else "", strict=m.strict)
+                  text_env(g.get("base", {}), where), together=a["group"] if g.get("together") else "", strict=m.strict, proven_by=a.get("proven_by", ""))
         for prior in a.get("after", []):
             if prior not in own:
                 raise MatrixError(f"{where}: comes after {prior}, which is not an earlier arm")
@@ -225,6 +228,12 @@ def check_strict(arm: Arm, cases: list, others: list, where: str):
     for x in others:
         if bad := [k for k, v in arm.env.items() if x.env.get(k, v) != v]:
             raise MatrixError(f"{where}: shares a start with {x.name}, which sets {bad[0]} to {x.env[bad[0]]}")
+
+
+def not_proven(arm: Arm, registry: dict) -> list:
+    """Settings of an arm that the matrix in its proven_by does not compare bit by bit"""
+    there = load(arm.proven_by, registry)
+    return [f"{k}={v}" for k, v in arm.env.items() if not there.strict or not any(a.env.get(k) == v for a in there.arms)]
 
 
 def unproven(m: Matrix, registry: dict) -> tuple[list, list]:
