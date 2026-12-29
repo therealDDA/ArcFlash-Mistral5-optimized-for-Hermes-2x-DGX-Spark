@@ -702,9 +702,10 @@ static void admin_beside_prewarm() {
     b.finish();
 }
 
-// Short prompts that are scored and one that is not, packed into one prefill step.
+// Short prompts that are scored and one that is not, packed into one prefill step. With TOY_BATCH=128 the longer one is read in two parts, so
+// its last rows have to land behind the first ones.
 static void score_packed() {
-    Bench b(4);
+    Bench b(4, 16384, getenv("TOY_BATCH") ? atoi(getenv("TOY_BATCH")) : 4096);
     std::vector<std::string> said(2);
     std::vector<std::thread> ts;
     for (int i = 0; i < 2; ++i) ts.emplace_back([&b, &said, i] {
@@ -1505,6 +1506,7 @@ static std::vector<Case>& cases() {
         {"admin_while_parked", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1 AF_PARK=1 AF_ADMIT_OUT=64 NC_KV_POOL_PAGES=16", "", admin_while_parked},
         {"admin_beside_prewarm", nullptr, "AF_ALLOW_RUNTIME_KNOBS=1", "", admin_beside_prewarm},
         {"score_packed", nullptr, "AF_SCORE=1", "", score_packed},
+        {"score_parts", nullptr, "AF_SCORE=1 TOY_BATCH=128", "", score_packed},
         {"nan_decode", "TOY_GUARD=0", "", "the reply goes on with token 0 and the damaged state is stored", nan_decode},
         {"nan_decode_eager", "TOY_GUARD=0", "NC_FLASH_V7_FUSED_MULTI=0 NC_FLASH_V6_COND_GRAPH=0", "the same without the fused graphs", nan_decode},
         {"nan_first_token", "TOY_GUARD=0", "", "the reply starts with token 0 and the damaged prompt is stored", nan_first_token},
