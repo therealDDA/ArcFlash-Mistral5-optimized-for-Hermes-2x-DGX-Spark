@@ -54,7 +54,7 @@
   "AF_MOE_CHASE_LAG": "Fine tuning of AF_MOE_CHASE.",
   "AF_MOE_CHASE_RING": "Fine tuning of AF_MOE_CHASE.",
   "AF_MOE_CHUNK_BOUND": "Writing for many clients: skips empty blocks in the expert layers.",
-  "AF_MOE_COMBINE": "Generation: runs the expert layers in fewer separate steps and adds each token’s results in a fixed order.",
+  "AF_MOE_COMBINE": "Runs the expert layers in fewer steps and adds each token’s results in a fixed order. AF_MOE_THIN takes priority on eligible batches of 9 to 16 rows.",
   "AF_MOE_EARLY": "Reading: starts the expert layers next to the step before them instead of after it.",
   "AF_MOE_EPI_FAST": "A cheaper last step in the expert layers, mostly for writing.",
   "AF_MOE_M128": "Reading: larger blocks in the expert layers, so the same data is loaded less often.",

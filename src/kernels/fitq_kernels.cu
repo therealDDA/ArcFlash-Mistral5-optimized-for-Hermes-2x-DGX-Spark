@@ -9430,9 +9430,14 @@ void launch_moe_fitq2_latent(
     const int pf_turbo = (T >= 256) ? static_cast<int>(af(AF_MOE_PF_TURBO)) : 0; // [AF:AF_MOE_PF_TURBO] [/AF]
     FitqStreamWorkspace& ws = get_fitq_ws(stream);
 
+    // [AF:AF_MOE_THIN] Choose the group width before rotating the inputs.
+    // The combined prep also groups routes, which THIN would have to redo.
+    const int thin = af_moe_thin_width(af(AF_MOE_THIN), AfDecodeDispatch::active(), af_strict(), T,
+                                       experts.num_experts, H, L, FITQ_PREFILL_XROT_ELEMS * sizeof(__nv_bfloat16));
+    // [/AF]
     // [AF:AF_MOE_COMBINE] src/af/moe_combine.cu. Decode graphs only: AfDecodeDispatch is never active while a prompt is read.
     const int af_splits = (H >= 2048 && T <= 6) ? 2 : 1;           // W2 split of the decode path below
-    const bool af_combine = T <= 16 && af(AF_MOE_COMBINE) && AfDecodeDispatch::active() && !af_strict() &&
+    const bool af_combine = !thin && T <= 16 && af(AF_MOE_COMBINE) && AfDecodeDispatch::active() && !af_strict() &&
                             experts.fitq_w1_sign_in != nullptr && af_moe_combine_fits(T, H, L, experts.num_experts, af_splits);
     AfMoeCombine af_comb{};
     if (af_combine) {
@@ -9466,8 +9471,6 @@ void launch_moe_fitq2_latent(
     // histogram compacts valid slots into contiguous runs per expert.
     // T>=9 has no K split. Each route writes one FP32 row, then the
     // original top-10 order is restored before the ordinary BF16 cast.
-    const int thin = af_moe_thin_width(af(AF_MOE_THIN), AfDecodeDispatch::active(), af_strict(), T,
-                                       experts.num_experts, H, L, FITQ_PREFILL_XROT_ELEMS * sizeof(__nv_bfloat16));
     if (thin) {
         static_assert(FITQ_MOE_MAX_CHUNKS >= 64 * TOP_K && FITQ_MOE_MAX_SLOTS >= 64 * TOP_K);
         static_assert(FITQ_A8_MAX_ELEMS >= 64 * FITQ_MAX_DIM);

@@ -1,5 +1,5 @@
 // Check the full FITQ2 route, quantize, W1, W2 and restore sequence.
-// tools/gpuemu/run.sh -t tests/af/moe_thin.cu -- [--wide | --controls]
+// tools/gpuemu/run.sh -t tests/af/moe_thin.cu -- [--wide | --controls | --combine]
 #include "af_decode_dispatch.h"
 #include "af_knobs.h"
 #include "seq_test_util.h"
@@ -12,7 +12,30 @@ constexpr int K = 10;
 cudaStream_t stream;
 void set(AfKnob k, int v) { if (!af_set(k, v)) std::exit(2); }
 
-void exercise(int t, int e, int h, int l, bool holes, bool skip = false, bool controls = false) {
+// Comparing results alone would miss the case where the combined
+// rotation groups routes and the thin path immediately groups them again.
+size_t check_groups(cudaGraph_t graph, bool thin) {
+    size_t n = 0;
+    CK(cudaGraphGetNodes(graph, nullptr, &n));
+    std::vector<cudaGraphNode_t> nodes(n);
+    CK(cudaGraphGetNodes(graph, nodes.data(), &n));
+    int groups = 0, prep = 0, w2 = 0;
+    for (auto node : nodes) {
+        cudaGraphNodeType type{};
+        CK(cudaGraphNodeGetType(node, &type));
+        if (type != cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams args{};
+        CK(cudaGraphKernelNodeGetParams(node, &args));
+        const char* name = nullptr;
+        CK(cudaFuncGetName(&name, args.func));
+        groups += std::strstr(name, "fitq_moe_group_decode_fused_kernel") != nullptr;
+        prep += std::strstr(name, "af_moe_prep_combine_kernel") != nullptr;
+        w2 += std::strstr(name, "af_moe_w2_combine_kernel") != nullptr;
+    }
+    return (groups != int(thin)) + (prep != int(!thin)) + (w2 != int(!thin));
+}
+
+void exercise(int t, int e, int h, int l, bool holes, bool skip = false, bool controls = false, bool combine = false) {
     const int slots = t * K;
     const size_t words = size_t(e) * (h / 16) * (l / 16) * 28;
     Buf<uint32_t> w1(rnd32(words, 31)), w2(rnd32(words, 37)), in1(rnd32(l/32, 41)), out1(rnd32(e*h/32, 43)),
@@ -56,6 +79,7 @@ void exercise(int t, int e, int h, int l, bool holes, bool skip = false, bool co
     size_t bad = 0;
     AfDecodeDispatch decode(true);
     set(AfKnob::AF_MOE_THIN, 0);
+    set(AfKnob::AF_MOE_COMBINE, 0);
     set(AfKnob::AF_MOE_W2_NOATOMIC, 1);
     if (controls) {
         // Strict, prompt, R8 and R65 must retain their original kernels.
@@ -65,8 +89,17 @@ void exercise(int t, int e, int h, int l, bool holes, bool skip = false, bool co
         fill(0);
         enqueue(0, t); CK(cudaStreamSynchronize(stream));
         const auto ref = y.get();
+        set(AfKnob::AF_MOE_COMBINE, combine);
         for (int mode : {1, 2}) {
             set(AfKnob::AF_MOE_THIN, mode);
+            if (combine) {
+                cudaGraph_t graph{};
+                CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                enqueue(0, t);
+                CK(cudaStreamEndCapture(stream, &graph));
+                bad += check_groups(graph, false);
+                CK(cudaGraphDestroy(graph));
+            }
             enqueue(0, t); CK(cudaStreamSynchronize(stream));
             const auto result = y.get();
             for (int j = 0; j < t*l; ++j)
@@ -94,6 +127,7 @@ void exercise(int t, int e, int h, int l, bool holes, bool skip = false, bool co
         }
         bad += hash_of(reference[0]) == hash_of(reference[1]);
         set(AfKnob::AF_MOE_W2_NOATOMIC, 0);
+        set(AfKnob::AF_MOE_COMBINE, combine);
         for (int mode : {1, 2}) {
             set(AfKnob::AF_MOE_THIN, mode);
             cudaGraph_t graph{};
@@ -101,6 +135,7 @@ void exercise(int t, int e, int h, int l, bool holes, bool skip = false, bool co
             CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
             enqueue(0, t);
             CK(cudaStreamEndCapture(stream, &graph));
+            if (combine) bad += check_groups(graph, true);
             CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             for (int rep : {0, 1, 0}) {
                 fill(rep);
@@ -128,10 +163,16 @@ void exercise(int t, int e, int h, int l, bool holes, bool skip = false, bool co
 int main(int argc, char** argv) {
     const bool wide = argc == 2 && std::string(argv[1]) == "--wide";
     const bool controls = argc == 2 && std::string(argv[1]) == "--controls";
-    if ((!wide && !controls && argc != 1) || af(AF_MOE_THIN)) return 2;
+    const bool combine = argc == 2 && std::string(argv[1]) == "--combine";
+    if ((!wide && !controls && !combine && argc != 1) || af(AF_MOE_THIN)) return 2;
     set(AfKnob::AF_FITQ_WS_LAZY, 1);
     CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    if (controls) {
+    if (combine) {
+        exercise(8, 10, 256, 256, false, false, true, true);
+        exercise(9, 10, 256, 256, true, false, false, true);
+        exercise(16, 10, 1792, 1536, false, true, false, true);
+        exercise(17, 16, 128, 256, false, false, false, true);
+    } else if (controls) {
         set_fitq_moe_m64(true);
         set_fitq_moe_og10(false);
         for (int t : {8, 17, 32, 65}) exercise(t, 10, 256, 256, false, false, true);
