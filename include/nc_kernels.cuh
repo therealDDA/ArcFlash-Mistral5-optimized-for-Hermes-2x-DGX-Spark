@@ -804,7 +804,8 @@ void launch_dsa_indexer_score_topk_prefill(
     bool use_native_fp8 = true,
     int force_bad_tau_mode = 0, // 0=normal, 1=force underflow repair test, 2=force overflow repair test
     const uint32_t* page_table = nullptr,
-    int dsa_n_heads = 4);
+    int dsa_n_heads = 4,
+    int row_gap = 0); // [AF:AF_QP_DSA_BATCH] extra global-position stride per 128-row sub-block [/AF]
 
 // Write K [T, 256] and V [T, 256] into exact 528-byte FP8 Sparse MQA cache rows!
 void launch_sparse_mqa_write_fp8_kv(

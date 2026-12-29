@@ -40,7 +40,7 @@ void af_strict_reduce_slots(const AfStrictSlots& slots, const int32_t* gather_to
 // DSA top-k lists: positions in ascending order, ties at the edge go to the lowest positions. The list of the normal kernels goes in and is
 // checked: if it is not one of the correct answers it stays as it is and is counted, so that this switch never hides a wrong selection.
 // Rows with no more than topk positions keep their upstream list 0, 1, 2, ...
-void af_strict_topk_dense(const float* scores, int stride, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream);
+void af_strict_topk_dense(const float* scores, int stride, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream, int row_gap = 0);
 void af_strict_topk_lanes(const float* scores, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows, int32_t* topk_indices, int topk,
                           cudaStream_t stream);
 struct AfStrictCands {        // what the long prefill path keeps per row (DsaPrefillArena)
@@ -52,7 +52,7 @@ struct AfStrictCands {        // what the long prefill path keeps per row (DsaPr
 };
 // Rows whose candidates do not hold every tie are scored and selected again, with the formula of the upstream repair kernel.
 void af_strict_topk_cands(const AfStrictCands& c, const uint8_t* q_fp8, const float* weights, const uint8_t* idx_k_cache,
-                          const uint32_t* page_table, int n_heads, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream);
+                          const uint32_t* page_table, int n_heads, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream, int row_gap = 0);
 
 // Draft candidates of this rank, instead of dist_draft_local_compact_kernel: the columns that pass min_p, in ascending order. Of more than
 // max_k the lowest ones stay. The count goes on beyond max_k, as upstream's does.

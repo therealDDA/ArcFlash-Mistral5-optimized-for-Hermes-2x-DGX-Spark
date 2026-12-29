@@ -84,6 +84,7 @@
   "AF_PREFILL_ORDER": "With several waiting prompts, the shortest one is read first.",
   "AF_PREFILL_YIELD": "A long prompt makes short pauses, so that short requests do not have to wait for it.",
   "AF_PROFILE": "A whole preset instead of one switch.",
+  "AF_QP_DSA_BATCH": "Reading with AF_QP_SMQA: scores up to 512 owned rows per index pass instead of 128, cutting three-quarters of the index launches.",
   "AF_RDMA_CPU_FENCE": "Keeps one processor core free for the network.",
   "AF_RDMA_PRIO": "Reading: what arrives from the other machine is handled first. 1 also changes writing, 2 only long prompts.",
   "AF_RESERVE_GIB": "How much memory stays free.",

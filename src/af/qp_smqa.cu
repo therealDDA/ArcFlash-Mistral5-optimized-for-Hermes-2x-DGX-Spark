@@ -54,14 +54,17 @@ void NemoChonkEngine::run_sparse_mqa_layer_qp_tp2(const SparseMqaLayerWeights& s
     if (sparse) {
         static const bool native = nc_env_on("NC_DSA_NATIVE_FP8", true);
         const int64_t capacity = int64_t(scratch_.max_score_rows) * st.max_seq_len;
-        for (int m = 0; m < sp.n_macros(); ++m) {
-            const auto span = QpSmqa::sparse(sp, rank, m, start);
-            if (!span.rows) continue;
-            const size_t row = span.owned;
+        const int max_macros = af(AF_QP_DSA_BATCH) ? QpSmqa::dsa_batch_macros : 1; // [AF:AF_QP_DSA_BATCH] [/AF]
+        for (int m = 0; m < sp.n_macros(); ) {
+            const auto batch = QpSmqa::sparse_batch(sp, rank, m, start, max_macros);
+            m += batch.macros;
+            if (!batch.rows) continue;
+            const size_t row = batch.owned;
             launch_dsa_indexer_score_topk_prefill(
                 scratch_.idx_q_fp8 + row * c.dsa_q_dim(), scratch_.idx_weights + row * c.dsa_n_heads,
                 cache.idx, scratch_.idx_scores, capacity, scratch_.idx_topk + row * QpSmqa::topk,
-                span.rows, span.pos, QpSmqa::topk, main_stream_, native, 0, cache.pt_idx, c.dsa_n_heads);
+                batch.rows, batch.pos, QpSmqa::topk, main_stream_, native, 0, cache.pt_idx, c.dsa_n_heads,
+                batch.gap); // [AF:AF_QP_DSA_BATCH] [/AF]
         }
     }
     if (af_dbg_ != 0) af_phase_attention(T);

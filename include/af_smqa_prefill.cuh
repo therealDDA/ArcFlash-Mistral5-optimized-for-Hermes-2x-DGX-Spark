@@ -38,11 +38,11 @@ struct AfDsaCands {
 // dsa_prefill_persist_compact_kernel<true, 8>: every position above the threshold of its row, in the order of the atomics
 void launch_af_dsa_pipe(
     const uint8_t* q_fp8, const float* weights, const uint8_t* idx_k_cache, const AfDsaCands& c,
-    int T_macro, int start_pos, int topk, int q_tiles, int k_parts, const uint32_t* page_table, cudaStream_t stream);
+    int T_macro, int start_pos, int topk, int q_tiles, int k_parts, const uint32_t* page_table, cudaStream_t stream, int row_gap = 0);
 
 // dsa_prefill_certify_topk_kernel with the scores in registers instead of four reads of the list
 void launch_af_dsa_certify(
     const AfDsaCands& c, int32_t* topk_indices, int32_t* repair_ids, uint32_t* repair_cnt,
-    int T_macro, int start_pos, int topk, cudaStream_t stream);
+    int T_macro, int start_pos, int topk, cudaStream_t stream, int row_gap = 0);
 
 } // namespace nc

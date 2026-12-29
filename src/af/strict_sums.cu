@@ -204,9 +204,9 @@ __device__ void order_list(const Row& row, int32_t* __restrict__ dst, int topk, 
 }
 
 __global__ void af_strict_topk_dense_kernel(const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_indices, int start_pos, int topk,
-                                            uint32_t* stats) {
+                                            uint32_t* stats, int row_gap) {
     __shared__ ListSmem s;
-    const int t = blockIdx.x, len = start_pos + t + 1;
+    const int t = blockIdx.x, len = start_pos + t + ((t >> 7) * row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     if (len <= topk) return;
     order_list(DenseRow{scores + static_cast<int64_t>(t) * stride, static_cast<uint32_t>(len)}, topk_indices + static_cast<int64_t>(t) * topk, topk, s, stats);
 }
@@ -229,11 +229,11 @@ __device__ __forceinline__ bool complete(uint32_t gt, uint32_t eq, int cap, int 
     return gt >= k ? gt <= static_cast<uint32_t>(cap) : (gt + eq >= k && eq < k);
 }
 
-__global__ void af_strict_topk_cands_kernel(AfStrictCands c, int32_t* __restrict__ topk_indices, int start_pos, int topk, uint32_t* stats) {
+__global__ void af_strict_topk_cands_kernel(AfStrictCands c, int32_t* __restrict__ topk_indices, int start_pos, int topk, uint32_t* stats, int row_gap) {
     __shared__ ListSmem s;
     const int t = blockIdx.x;
     const uint32_t gt = c.gt_cnt[t], eq = c.eq_cnt[t];
-    if (start_pos + t + 1 <= topk || !complete(gt, eq, c.cand_cap, topk)) return;
+    if (start_pos + t + ((t >> 7) * row_gap) + 1 <= topk || !complete(gt, eq, c.cand_cap, topk)) return; // [AF:AF_QP_DSA_BATCH] [/AF]
     const CandRow row{static_cast<const Cand*>(c.cand) + static_cast<int64_t>(t) * c.cand_cap, c.eq_keys + static_cast<int64_t>(t) * topk,
                       gt, gt < static_cast<uint32_t>(topk) ? eq : 0u};
     order_list(row, topk_indices + static_cast<int64_t>(t) * topk, topk, s, stats);
@@ -243,8 +243,8 @@ __global__ void af_strict_topk_cands_kernel(AfStrictCands c, int32_t* __restrict
 template <int H>
 __global__ void af_strict_topk_rescan_kernel(AfStrictCands c, const uint8_t* __restrict__ q_fp8, const float* __restrict__ weights,
                                              const uint8_t* __restrict__ idx_k_cache, const uint32_t* __restrict__ page_table,
-                                             int32_t* __restrict__ topk_indices, int start_pos, int topk, uint32_t* stats) {
-    const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, len = start_pos + t + 1;
+                                             int32_t* __restrict__ topk_indices, int start_pos, int topk, uint32_t* stats, int row_gap) {
+    const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, len = start_pos + t + ((t >> 7) * row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     if (len <= topk || complete(c.gt_cnt[t], c.eq_cnt[t], c.cand_cap, topk)) return;
     int32_t* dst = topk_indices + static_cast<int64_t>(t) * topk;
 
@@ -421,9 +421,10 @@ void af_strict_reduce_slots(const AfStrictSlots& slots, const int32_t* gather_to
     af_strict_reduce_slots_kernel<<<T, 256, 0, stream>>>(slots.out, gather_tok, total_slots, top_k, out_accum, L);
 }
 
-void af_strict_topk_dense(const float* scores, int stride, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream) {
+void af_strict_topk_dense(const float* scores, int stride, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream, int row_gap) {
     check_topk(topk);
-    if (T > 0 && start_pos + T > topk) af_strict_topk_dense_kernel<<<T, 256, 0, stream>>>(scores, stride, topk_indices, start_pos, topk, stats_mem());
+    if (T > 0 && start_pos + (T - 1) + (((T - 1) >> 7) * row_gap) + 1 > topk)
+        af_strict_topk_dense_kernel<<<T, 256, 0, stream>>>(scores, stride, topk_indices, start_pos, topk, stats_mem(), row_gap);
 }
 
 void af_strict_topk_lanes(const float* scores, const SmqaLaneBatch* d_batch, int num_lanes, int max_rows, int32_t* topk_indices, int topk,
@@ -433,14 +434,14 @@ void af_strict_topk_lanes(const float* scores, const SmqaLaneBatch* d_batch, int
 }
 
 void af_strict_topk_cands(const AfStrictCands& c, const uint8_t* q_fp8, const float* weights, const uint8_t* idx_k_cache,
-                          const uint32_t* page_table, int n_heads, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream) {
+                          const uint32_t* page_table, int n_heads, int32_t* topk_indices, int T, int start_pos, int topk, cudaStream_t stream, int row_gap) {
     check_topk(topk);
-    if (T <= 0 || start_pos + T <= topk) return;
-    af_strict_topk_cands_kernel<<<T, 256, 0, stream>>>(c, topk_indices, start_pos, topk, stats_mem());
+    if (T <= 0 || start_pos + (T - 1) + (((T - 1) >> 7) * row_gap) + 1 <= topk) return;
+    af_strict_topk_cands_kernel<<<T, 256, 0, stream>>>(c, topk_indices, start_pos, topk, stats_mem(), row_gap);
     if (n_heads == 8) {
-        af_strict_topk_rescan_kernel<8><<<T, 256, 0, stream>>>(c, q_fp8, weights, idx_k_cache, page_table, topk_indices, start_pos, topk, stats_mem());
+        af_strict_topk_rescan_kernel<8><<<T, 256, 0, stream>>>(c, q_fp8, weights, idx_k_cache, page_table, topk_indices, start_pos, topk, stats_mem(), row_gap);
     } else {
-        af_strict_topk_rescan_kernel<4><<<T, 256, 0, stream>>>(c, q_fp8, weights, idx_k_cache, page_table, topk_indices, start_pos, topk, stats_mem());
+        af_strict_topk_rescan_kernel<4><<<T, 256, 0, stream>>>(c, q_fp8, weights, idx_k_cache, page_table, topk_indices, start_pos, topk, stats_mem(), row_gap);
     }
 }
 

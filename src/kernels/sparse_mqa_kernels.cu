@@ -307,11 +307,11 @@ __global__ void dsa_indexer_prep_q_only_kernel(
 // Fast path when total_len <= topk: every causal token 0..pos is selected (no scan needed!)
 __global__ void fill_causal_indices_kernel(
     int32_t* __restrict__ topk_indices,
-    int T, int start_pos, int topk)
+    int T, int start_pos, int topk, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     int t = blockIdx.x;
     if (t >= T) return;
-    int valid_len = start_pos + t + 1;
+    int valid_len = start_pos + t + ((t >> 7) * row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     int32_t* dst = topk_indices + static_cast<int64_t>(t) * topk;
     for (int i = threadIdx.x; i < topk; i += blockDim.x) {
         dst[i] = (i < valid_len) ? i : -1;
@@ -2737,6 +2737,12 @@ __device__ __forceinline__ void compact_row_subgroup4(
     }
 }
 
+// [AF:AF_QP_DSA_BATCH] Strided global position for TP2 QP batched macros (row_gap == 0 on contiguous calls).
+__host__ __device__ __forceinline__ int dsa_row_pos(int start_pos, int q, int row_gap) {
+    return start_pos + q + ((q >> 7) * row_gap);
+}
+// [/AF]
+
 // Stage A1: Adaptive uniform individual-key pilot scorer (BQ=64 for 4H / BQ=32 for 8H, BK=64, 49,664 B SMEM)
 template <bool USE_NATIVE_FP8, int DSA_H = 4, bool K_HOIST = false, bool USE_LDSM = false> // [AF:AF_DSA_KHOIST] [AF:AF_DSA_LDSM] [/AF]
 __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel(
@@ -2745,7 +2751,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel(
     const uint8_t* __restrict__ idx_k_cache, // planar IndexPage
     float* __restrict__ pilot_scores,        // [T_macro, pilot_stride]
     int T_macro, int start_pos, int S_total, int pilot_stride, int tiles_per_part,
-    const uint32_t* __restrict__ page_table)
+    const uint32_t* __restrict__ page_table, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     constexpr int BQ = (DSA_H == 8) ? 32 : 64;
     constexpr int N_TILES = (DSA_H == 8) ? 2 : 4;
@@ -2758,7 +2764,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel(
 
     int t_base = blockIdx.x * BQ;
     if (t_base >= T_macro) return;
-    int n_common = start_pos + t_base + 1;
+    int n_common = dsa_row_pos(start_pos, t_base, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     int tile_begin = blockIdx.y * tiles_per_part;
     int tile_end   = tile_begin + tiles_per_part;
     int total_tiles = (S_total + 63) >> 6;
@@ -2874,7 +2880,8 @@ __global__ void dsa_prefill_pilot_thresh_kernel(
     float* __restrict__ d_tau,
     uint32_t* __restrict__ d_gt_cnt,
     uint32_t* __restrict__ d_eq_cnt,
-    uint32_t* __restrict__ d_repair_cnt)
+    uint32_t* __restrict__ d_repair_cnt,
+    int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     int q = blockIdx.x;
     if (q >= T_macro) return;
@@ -2884,7 +2891,7 @@ __global__ void dsa_prefill_pilot_thresh_kernel(
         if (q == 0) *d_repair_cnt = 0u;
     }
 
-    int valid_len = start_pos + q + 1;
+    int valid_len = dsa_row_pos(start_pos, q, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     if (force_bad_tau_mode == 1) {
         if (threadIdx.x == 0) d_tau[q] = FLT_MAX; // Force underflow -> tests exact repair
         return;
@@ -2895,7 +2902,7 @@ __global__ void dsa_prefill_pilot_thresh_kernel(
     }
 
     int t_base = q & bq_mask;
-    int n_common = start_pos + t_base + 1;
+    int n_common = dsa_row_pos(start_pos, t_base, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     constexpr int TARGET_SURV = 5120;
     int rank_r = static_cast<int>((static_cast<int64_t>(TARGET_SURV) * S_total) / n_common);
     if (rank_r < 1) rank_r = 1;
@@ -2959,7 +2966,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel(
     uint32_t* __restrict__ gt_cnt,           // [T_macro]
     uint32_t* __restrict__ eq_cnt,           // [T_macro]
     int T_macro, int start_pos, int topk, int k_parts,
-    const uint32_t* __restrict__ page_table)
+    const uint32_t* __restrict__ page_table, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     constexpr int BQ = (DSA_H == 8) ? 32 : 64;
     constexpr int N_TILES = (DSA_H == 8) ? 2 : 4;
@@ -2974,7 +2981,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel(
     int t_base = blockIdx.x * BQ;
     if (t_base >= T_macro) return;
     int t_last = (t_base + BQ - 1 < T_macro) ? (t_base + BQ - 1) : (T_macro - 1);
-    int max_valid_tile = start_pos + t_last + 1;
+    int max_valid_tile = dsa_row_pos(start_pos, t_last, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     if (max_valid_tile <= topk) return;
 
     int total_k_tiles = (max_valid_tile + 63) >> 6;
@@ -3013,8 +3020,10 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel(
 
     int q0 = t_base + wq * 16 + g;
     int q1 = q0 + 8;
-    int valid_lim0 = (q0 < T_macro && (start_pos + q0 + 1 > topk)) ? (start_pos + q0) : -1;
-    int valid_lim1 = (q1 < T_macro && (start_pos + q1 + 1 > topk)) ? (start_pos + q1) : -1;
+    int pos0 = dsa_row_pos(start_pos, q0, row_gap); // [AF:AF_QP_DSA_BATCH] [/AF]
+    int pos1 = dsa_row_pos(start_pos, q1, row_gap);
+    int valid_lim0 = (q0 < T_macro && (pos0 + 1 > topk)) ? pos0 : -1;
+    int valid_lim1 = (q1 < T_macro && (pos1 + 1 > topk)) ? pos1 : -1;
     float tau0 = (q0 < T_macro) ? d_tau[q0] : FLT_MAX;
     float tau1 = (q1 < T_macro) ? d_tau[q1] : FLT_MAX;
 
@@ -3110,11 +3119,11 @@ __global__ void dsa_prefill_certify_topk_kernel(
     int32_t* __restrict__ topk_indices,
     int32_t* __restrict__ repair_ids,
     uint32_t* __restrict__ repair_cnt,
-    int T_macro, int start_pos, int topk)
+    int T_macro, int start_pos, int topk, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     int q = blockIdx.x;
     if (q >= T_macro) return;
-    int valid_len = start_pos + q + 1;
+    int valid_len = dsa_row_pos(start_pos, q, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     int32_t* dst = topk_indices + static_cast<int64_t>(q) * topk;
 
     if (valid_len <= topk) {
@@ -3221,7 +3230,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel(
     float* __restrict__ dense_scores,        // [T_macro, dense_stride] (aliased inside cand_buf!)
     int dense_stride,
     int T_macro, int start_pos, int topk, int k_parts,
-    const uint32_t* __restrict__ page_table)
+    const uint32_t* __restrict__ page_table, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     constexpr int BQ = (DSA_H == 8) ? 32 : 64;
     constexpr int N_TILES = (DSA_H == 8) ? 2 : 4;
@@ -3235,7 +3244,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel(
     int t_base = blockIdx.x * BQ;
     if (t_base >= T_macro) return;
     int t_last = (t_base + BQ - 1 < T_macro) ? (t_base + BQ - 1) : (T_macro - 1);
-    int max_valid_tile = start_pos + t_last + 1;
+    int max_valid_tile = dsa_row_pos(start_pos, t_last, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     if (max_valid_tile <= topk) return;
 
     int total_k_tiles = (max_valid_tile + 63) >> 6;
@@ -3273,8 +3282,10 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel(
 
     int q0 = t_base + wq * 16 + g;
     int q1 = q0 + 8;
-    int valid_lim0 = (q0 < T_macro && (start_pos + q0 + 1 > topk)) ? (start_pos + q0) : -1;
-    int valid_lim1 = (q1 < T_macro && (start_pos + q1 + 1 > topk)) ? (start_pos + q1) : -1;
+    int pos0 = dsa_row_pos(start_pos, q0, row_gap); // [AF:AF_QP_DSA_BATCH] [/AF]
+    int pos1 = dsa_row_pos(start_pos, q1, row_gap);
+    int valid_lim0 = (q0 < T_macro && (pos0 + 1 > topk)) ? pos0 : -1;
+    int valid_lim1 = (q1 < T_macro && (pos1 + 1 > topk)) ? pos1 : -1;
 
     float w_reg[DSA_H][2];
     #pragma unroll
@@ -3361,11 +3372,11 @@ __global__ void dsa_prefill_dense_radix_reg_kernel(
     const float* __restrict__ dense_scores,
     int dense_stride,
     int32_t* __restrict__ topk_indices,
-    int T_macro, int start_pos, int topk)
+    int T_macro, int start_pos, int topk, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     int q = blockIdx.x;
     if (q >= T_macro) return;
-    int valid_len = start_pos + q + 1;
+    int valid_len = dsa_row_pos(start_pos, q, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     int32_t* dst = topk_indices + static_cast<int64_t>(q) * topk;
 
     if (valid_len <= topk) {
@@ -3623,14 +3634,14 @@ __global__ void dsa_prefill_repair_score_kernel(
     const uint32_t* __restrict__ repair_cnt,
     float* __restrict__ score_scratch,
     int repair_stride, int start_pos,
-    const uint32_t* __restrict__ page_table)
+    const uint32_t* __restrict__ page_table, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     uint32_t rcnt = *repair_cnt;
     uint32_t ri = blockIdx.y;
     if (ri >= rcnt) return;
 
     int q = repair_ids[ri];
-    int valid_len = start_pos + q + 1;
+    int valid_len = dsa_row_pos(start_pos, q, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int warps_per_blk = blockDim.x >> 5;
@@ -3672,14 +3683,14 @@ __global__ void dsa_prefill_repair_select_kernel(
     const int32_t* __restrict__ repair_ids,
     const uint32_t* __restrict__ repair_cnt,
     int32_t* __restrict__ topk_indices,
-    int repair_stride, int start_pos, int topk)
+    int repair_stride, int start_pos, int topk, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     uint32_t rcnt = *repair_cnt;
     uint32_t ri = blockIdx.x;
     if (ri >= rcnt) return;
 
     int q = repair_ids[ri];
-    int valid_len = start_pos + q + 1;
+    int valid_len = dsa_row_pos(start_pos, q, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     const float* row = score_scratch + static_cast<int64_t>(ri) * repair_stride;
     int32_t* dst = topk_indices + static_cast<int64_t>(q) * topk;
 
@@ -3744,14 +3755,14 @@ __global__ void dsa_prefill_repair_overflow_kernel(
     const uint32_t* __restrict__ repair_cnt,
     int32_t* __restrict__ topk_indices,
     int start_pos, int topk, int fast_limit,
-    const uint32_t* __restrict__ page_table)
+    const uint32_t* __restrict__ page_table, int row_gap = 0) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     uint32_t rcnt = *repair_cnt;
     uint32_t ri = static_cast<uint32_t>(fast_limit) + blockIdx.x;
     if (ri >= rcnt) return;
 
     int q = repair_ids[ri];
-    int valid_len = start_pos + q + 1;
+    int valid_len = dsa_row_pos(start_pos, q, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     int32_t* dst = topk_indices + static_cast<int64_t>(q) * topk;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -6647,12 +6658,13 @@ void launch_dsa_indexer_score_topk_prefill(
     bool use_native_fp8,
     int force_bad_tau_mode,
     const uint32_t* page_table,
-    int dsa_n_heads)
+    int dsa_n_heads,
+    int row_gap) // [AF:AF_QP_DSA_BATCH] [/AF]
 {
     if (T <= 0) return;
-    int max_valid_all = start_pos + T;
+    int max_valid_all = dsa_row_pos(start_pos, T - 1, row_gap) + 1; // [AF:AF_QP_DSA_BATCH] [/AF]
     if (max_valid_all <= topk) {
-        fill_causal_indices_kernel<<<T, 256, 0, stream>>>(topk_indices, T, start_pos, topk);
+        fill_causal_indices_kernel<<<T, 256, 0, stream>>>(topk_indices, T, start_pos, topk, row_gap);
         return;
     }
     ensure_dsa_prefill_arena();
@@ -6665,8 +6677,8 @@ void launch_dsa_indexer_score_topk_prefill(
 
     for (int t0 = 0; t0 < T; t0 += DSA_MACRO_ROWS) {
         int tb = (t0 + DSA_MACRO_ROWS <= T) ? DSA_MACRO_ROWS : (T - t0);
-        int sp = start_pos + t0;
-        int max_valid = sp + tb;
+        int sp = dsa_row_pos(start_pos, t0, row_gap); // [AF:AF_QP_DSA_BATCH] [/AF]
+        int max_valid = dsa_row_pos(sp, tb - 1, row_gap) + 1;
         int n_qtiles = (tb + bq - 1) / bq;
 
         const uint8_t* q_sub = q_fp8 + static_cast<size_t>(t0) * static_cast<size_t>(dsa_n_heads) * 128;
@@ -6674,7 +6686,7 @@ void launch_dsa_indexer_score_topk_prefill(
         int32_t* topk_sub    = topk_indices + static_cast<size_t>(t0) * topk;
 
         if (max_valid <= topk) {
-            fill_causal_indices_kernel<<<tb, 256, 0, stream>>>(topk_sub, tb, sp, topk);
+            fill_causal_indices_kernel<<<tb, 256, 0, stream>>>(topk_sub, tb, sp, topk, row_gap);
             continue;
         }
 
@@ -6698,41 +6710,41 @@ void launch_dsa_indexer_score_topk_prefill(
                     // [AF:AF_DSA_LDSM]
                     if (use_ldsm) {
                         dsa_prefill_dense_score_kernel<true, 8, true, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                            q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                            q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table, row_gap);
                     } else
                     // [/AF]
                     // [AF:AF_DSA_KHOIST]
                     if (k_hoist) {
                         dsa_prefill_dense_score_kernel<true, 8, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                            q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                            q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table, row_gap);
                     } else
                     // [/AF]
                     dsa_prefill_dense_score_kernel<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table, row_gap);
                 } else {
                     dsa_prefill_dense_score_kernel<false, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table, row_gap);
                 }
             } else {
                 if (use_native_fp8) {
                     dsa_prefill_dense_score_kernel<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table, row_gap);
                 } else {
                     dsa_prefill_dense_score_kernel<false, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table, row_gap);
                 }
             }
             if (max_valid <= 4096) {
                 dsa_prefill_dense_radix_reg_kernel<16><<<tb, 256, 0, stream>>>(
-                    dense_scores, dense_stride, topk_sub, tb, sp, topk);
+                    dense_scores, dense_stride, topk_sub, tb, sp, topk, row_gap);
             } else if (max_valid <= 8192) {
                 dsa_prefill_dense_radix_reg_kernel<32><<<tb, 256, 0, stream>>>(
-                    dense_scores, dense_stride, topk_sub, tb, sp, topk);
+                    dense_scores, dense_stride, topk_sub, tb, sp, topk, row_gap);
             } else {
                 dsa_prefill_dense_radix_reg_kernel<48><<<tb, 256, 0, stream>>>(
-                    dense_scores, dense_stride, topk_sub, tb, sp, topk);
+                    dense_scores, dense_stride, topk_sub, tb, sp, topk, row_gap);
             }
-            if (af_strict()) af_strict_topk_dense(dense_scores, dense_stride, topk_sub, tb, sp, topk, stream); // [AF:AF_STRICT_SUMS] [/AF]
+            if (af_strict()) af_strict_topk_dense(dense_scores, dense_stride, topk_sub, tb, sp, topk, stream, row_gap); // [AF:AF_STRICT_SUMS] [/AF]
             continue;
         }
 
@@ -6763,35 +6775,35 @@ void launch_dsa_indexer_score_topk_prefill(
                     // [AF:AF_DSA_LDSM]
                     if (use_ldsm) {
                         dsa_prefill_pilot_score_kernel<true, 8, true, true><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                            q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                            q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table, row_gap);
                     } else
                     // [/AF]
                     // [AF:AF_DSA_KHOIST]
                     if (k_hoist) {
                         dsa_prefill_pilot_score_kernel<true, 8, true><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                            q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                            q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table, row_gap);
                     } else
                     // [/AF]
                     dsa_prefill_pilot_score_kernel<true, 8><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table, row_gap);
                 } else {
                     dsa_prefill_pilot_score_kernel<false, 8><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table, row_gap);
                 }
             } else {
                 if (use_native_fp8) {
                     dsa_prefill_pilot_score_kernel<true, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table, row_gap);
                 } else {
                     dsa_prefill_pilot_score_kernel<false, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
-                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table, row_gap);
                 }
             }
         }
 
         dsa_prefill_pilot_thresh_kernel<<<tb, 256, 0, stream>>>(
             score_scratch, tb, sp, S_total, pilot_stride, topk, skip_pilot, force_bad_tau_mode, bq_mask,
-            g_dsa_pf.tau, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, g_dsa_pf.repair_cnt);
+            g_dsa_pf.tau, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, g_dsa_pf.repair_cnt, row_gap);
 
         // Stage B: Persistent-K Native FP8 TC Scorer + 4-Lane Subgroup Compaction
         int total_k_tiles = (max_valid + 63) / 64;
@@ -6804,7 +6816,7 @@ void launch_dsa_indexer_score_topk_prefill(
         const int af_pipe = is_8h && use_native_fp8 ? static_cast<int>(af(AF_DSA_PIPE)) : 0;
         const AfDsaCands af_cands{g_dsa_pf.tau, g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, DSA_CAND_CAP};
         if (af_pipe & 1) {
-            launch_af_dsa_pipe(q_sub, w_sub, idx_k_cache, af_cands, tb, sp, topk, n_qtiles, k_parts, page_table, stream);
+            launch_af_dsa_pipe(q_sub, w_sub, idx_k_cache, af_cands, tb, sp, topk, n_qtiles, k_parts, page_table, stream, row_gap);
         } else
         // [/AF]
         if (is_8h) {
@@ -6814,7 +6826,7 @@ void launch_dsa_indexer_score_topk_prefill(
                     dsa_prefill_persist_compact_kernel<true, 8, true, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                         g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
-                        tb, sp, topk, k_parts, page_table);
+                        tb, sp, topk, k_parts, page_table, row_gap);
                 } else
                 // [/AF]
                 // [AF:AF_DSA_KHOIST]
@@ -6822,42 +6834,42 @@ void launch_dsa_indexer_score_topk_prefill(
                     dsa_prefill_persist_compact_kernel<true, 8, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                         g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
-                        tb, sp, topk, k_parts, page_table);
+                        tb, sp, topk, k_parts, page_table, row_gap);
                 } else
                 // [/AF]
                 dsa_prefill_persist_compact_kernel<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
-                    tb, sp, topk, k_parts, page_table);
+                    tb, sp, topk, k_parts, page_table, row_gap);
             } else {
                 dsa_prefill_persist_compact_kernel<false, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
-                    tb, sp, topk, k_parts, page_table);
+                    tb, sp, topk, k_parts, page_table, row_gap);
             }
         } else {
             if (use_native_fp8) {
                 dsa_prefill_persist_compact_kernel<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
-                    tb, sp, topk, k_parts, page_table);
+                    tb, sp, topk, k_parts, page_table, row_gap);
             } else {
                 dsa_prefill_persist_compact_kernel<false, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
-                    tb, sp, topk, k_parts, page_table);
+                    tb, sp, topk, k_parts, page_table, row_gap);
             }
         }
 
         // Stage C: Certified Compact Top-2048 + Zero-Sync Exact Repair
         // [AF:AF_DSA_PIPE]
         if (af_pipe & 2) {
-            launch_af_dsa_certify(af_cands, topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk, stream);
+            launch_af_dsa_certify(af_cands, topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk, stream, row_gap);
         } else
         // [/AF]
         dsa_prefill_certify_topk_kernel<<<tb, 256, 0, stream>>>(
             g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
-            topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk);
+            topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk, row_gap);
 
         int repair_stride = ((max_valid + 15) / 16) * 16;
         int fast_limit = static_cast<int>(score_cap_floats / std::max(1, repair_stride));
@@ -6868,30 +6880,30 @@ void launch_dsa_indexer_score_topk_prefill(
             if (is_8h) {
                 dsa_prefill_repair_score_kernel<8><<<rscore_grid, 256, 0, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
-                    score_scratch, repair_stride, sp, page_table);
+                    score_scratch, repair_stride, sp, page_table, row_gap);
             } else {
                 dsa_prefill_repair_score_kernel<4><<<rscore_grid, 256, 0, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
-                    score_scratch, repair_stride, sp, page_table);
+                    score_scratch, repair_stride, sp, page_table, row_gap);
             }
             dsa_prefill_repair_select_kernel<<<fast_limit, 256, 0, stream>>>(
                 score_scratch, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
-                topk_sub, repair_stride, sp, topk);
+                topk_sub, repair_stride, sp, topk, row_gap);
         }
         if (tb > fast_limit) {
             if (is_8h) {
                 dsa_prefill_repair_overflow_kernel<8><<<tb - fast_limit, 256, 0, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
-                    topk_sub, sp, topk, fast_limit, page_table);
+                    topk_sub, sp, topk, fast_limit, page_table, row_gap);
             } else {
                 dsa_prefill_repair_overflow_kernel<4><<<tb - fast_limit, 256, 0, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
-                    topk_sub, sp, topk, fast_limit, page_table);
+                    topk_sub, sp, topk, fast_limit, page_table, row_gap);
             }
         }
         if (af_strict()) { // [AF:AF_STRICT_SUMS]
             af_strict_topk_cands({g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, DSA_CAND_CAP},
-                                 q_sub, w_sub, idx_k_cache, page_table, dsa_n_heads, topk_sub, tb, sp, topk, stream);
+                                 q_sub, w_sub, idx_k_cache, page_table, dsa_n_heads, topk_sub, tb, sp, topk, stream, row_gap);
         } // [/AF]
     }
 }
