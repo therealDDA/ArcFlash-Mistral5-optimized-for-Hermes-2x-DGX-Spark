@@ -1,0 +1,255 @@
+// AF_DSA_KHOIST: the scorer of the sparse attention index that loads a key tile once for all eight heads, against the one that loads it once per head.
+//   dense     raw scores of dsa_prefill_dense_score_kernel, byte by byte, with the unwritten rest of every row
+//   pilot     raw scores of dsa_prefill_pilot_score_kernel, byte by byte
+//   compact   dsa_prefill_persist_compact_kernel: the same counts and per row the same set of (score, position) pairs. Their order depends on the
+//             order of the blocks in both kernels
+//   launcher  launch_dsa_indexer_score_topk_prefill with the knob off, on, off and on in one process, on its dense and its compact path. The chosen
+//             positions of a row may differ between two runs of the same kernel when scores tie, so this compares the scores of the chosen
+//             positions, which have to be the 2048 largest ones. The knob has to change the launches for 8 heads with FP8 and for nothing else
+//   tools/gpuemu/run.sh -t tests/af/dsa_hoist.cu [-- all|dense|pilot|compact|launcher]
+//   With EMU_LOCKSTEP=off run dense, pilot and compact only: the upstream selection behind the dense scores needs lockstep (tools/gpuemu/README.md)
+//   make TARGET=spark build/af/dsa_hoist && build/af/dsa_hoist
+// The kernels have no external name, so this program compiles its own copy of the source file. tests/af/kern_mutants.py puts mistakes into that copy.
+#include "nc_kernels.cuh"
+#include "af_dsa_wide8.cuh"
+#include "af_kvs_decode.cuh"
+#include "af_knobs.h"
+#include "af_strict_sums.cuh"
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#ifndef AF_SMQA_SOURCE
+#define AF_SMQA_SOURCE "../../src/kernels/sparse_mqa_kernels.cu"
+#endif
+namespace nc_copy { using namespace ::nc; }
+#define nc nc_copy
+#include AF_SMQA_SOURCE
+#undef nc
+
+extern "C" __attribute__((weak)) unsigned long long gpuemu_schedule();
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); std::exit(3); } } while (0)
+
+namespace {
+int g_checks = 0, g_fail = 0;
+void check(const std::string& n, size_t bad) {
+    g_checks++; if (bad) g_fail++;
+    std::printf("  [%s] %s (%zu)\n", bad ? "FAIL" : "PASS", n.c_str(), bad);
+}
+cudaStream_t g_s;
+void sync() { CK(cudaGetLastError()); CK(cudaStreamSynchronize(g_s)); }
+template <class T> T* dev(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); return p; }
+// cudaMemset and the end of a small cudaMemcpy run on the default stream after the call has returned, and nothing orders that stream against the
+// non-blocking g_s. So clears go into g_s, and a copy to the GPU is waited for. Before, a kernel could meet its own clear (seen on GB10)
+template <class T> void put(T* p, const std::vector<T>& v) { CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); CK(cudaStreamSynchronize(nullptr)); }
+void clear(void* p, int byte, size_t bytes) { CK(cudaMemsetAsync(p, byte, bytes, g_s)); }
+template <class T> T* up(const std::vector<T>& v) { T* p = dev<T>(v.size()); put(p, v); return p; }
+template <class T> std::vector<T> down(const T* p, size_t n) { std::vector<T> v(n); CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
+size_t differ(const std::vector<float>& a, const std::vector<float>& b) {
+    size_t n = a.size() != b.size();
+    for (size_t i = 0; i < a.size() && i < b.size(); i++) n += std::memcmp(&a[i], &b[i], 4) != 0;
+    return n;
+}
+
+constexpr int TOPK = 2048, MACRO = 512, CAP = 12288, PAGES = 56, MAX_POS = PAGES * 256, MAX_T = 560;
+
+// Queries, weights and an index in shuffled pages. With few patterns many positions have the same score
+struct Keys {
+    int heads, patterns;
+    uint8_t *q, *k; float* w; uint32_t* table;
+    Keys(int heads_, int patterns_, int seed) : heads(heads_), patterns(patterns_) {
+        std::mt19937 rng(seed);
+        const auto fp8 = [&](size_t n) { std::vector<uint8_t> v(n); for (auto& b : v) b = uint8_t(((rng() & 1u) << 7) | ((3 + rng() % 6) << 3) | (rng() & 7u)); return v; };
+        const auto floats = [&](size_t n, float lo, float hi) { std::uniform_real_distribution<float> u(lo, hi); std::vector<float> v(n); for (auto& x : v) x = u(rng); return v; };
+        const auto pat = fp8(size_t(patterns) * 128); const auto norm = floats(patterns, 0.2f, 2.0f);
+        std::vector<uint32_t> t(PAGES); for (int i = 0; i < PAGES; ++i) t[i] = i;
+        std::shuffle(t.begin(), t.end(), rng);
+        std::vector<uint8_t> pages(size_t(PAGES) * nc::INDEXER_PAGE_BYTES);
+        for (int j = 0; j < MAX_POS; ++j) {
+            const int p = patterns == MAX_POS ? j : int(rng() % patterns);
+            uint8_t* page = pages.data() + size_t(t[j >> 8]) * nc::INDEXER_PAGE_BYTES;
+            std::memcpy(page + (j & 255) * 128, &pat[size_t(p) * 128], 128);
+            std::memcpy(page + nc::INDEXER_PAGE_K_BYTES + (j & 255) * 4, &norm[p], 4);
+        }
+        q = up(fp8(size_t(MAX_T) * heads * 128)); w = up(floats(size_t(MAX_T) * heads, -0.5f, 1.5f)); k = up(pages); table = up(t);
+    }
+};
+std::string label(const Keys& K, int start, int T) { return " start=" + std::to_string(start) + " T=" + std::to_string(T) + " patterns=" + std::to_string(K.patterns); }
+
+// The grid of the launcher for GB10
+int parts(int tiles, int qtiles) { return std::max(1, std::min(tiles, (96 + qtiles - 1) / qtiles)); }
+
+float* g_dense = nullptr;                                         // [MAX_T, stride]
+std::vector<float> dense(const Keys& K, int start, int T, bool hoist, int k_parts, int stride) {
+    using namespace nc_copy;
+    const size_t n = size_t(T + 1) * stride;                      // one row more, nobody may write it
+    clear(g_dense, 0x5A, n * 4);
+    const dim3 grid((T + 31) / 32, k_parts);
+    if (hoist) dsa_prefill_dense_score_kernel<true, 8, true><<<grid, 256, DSA_PERSIST_SMEM_B, g_s>>>(K.q, K.w, K.k, g_dense, stride, T, start, TOPK, k_parts, K.table);
+    else       dsa_prefill_dense_score_kernel<true, 8><<<grid, 256, DSA_PERSIST_SMEM_B, g_s>>>(K.q, K.w, K.k, g_dense, stride, T, start, TOPK, k_parts, K.table);
+    sync();
+    return down(g_dense, n);
+}
+std::vector<float> dense(const Keys& K, int start, int T, bool hoist) { return dense(K, start, T, hoist, parts((start + T + 63) / 64, (T + 31) / 32), (start + T + 31) & ~31); }
+
+bool blank(float x) { uint32_t u; std::memcpy(&u, &x, 4); return u == 0x5A5A5A5Au; }
+
+void dense_cases(const Keys& K) {
+    struct C { int start, T, parts; };
+    // first list row in the middle of a block, tile and page edges, one row, cut blocks of 16 and 32 rows, whole blocks, more keys than one part has
+    for (C c : std::vector<C>{{2040, 20, 0}, {2047, 1, 0}, {2048, 16, 0}, {2100, 17, 0}, {2303, 33, 0}, {4090, 6, 0}, {4095, 32, 0}, {5000, 63, 3}, {8191, 47, 1}, {12224, 64, 0}, {13000, 95, 0}}) {
+        const int stride = (c.start + c.T + 31) & ~31, p = c.parts ? c.parts : parts((c.start + c.T + 63) / 64, (c.T + 31) / 32);
+        const auto a = dense(K, c.start, c.T, false, p, stride), b = dense(K, c.start, c.T, true, p, stride);
+        size_t odd = 0; double sum = 0;                           // the reference writes exactly the valid positions of rows that need a list
+        for (int t = 0; t <= c.T; t++) for (int j = 0; j < stride; j++) {
+            const float x = a[size_t(t) * stride + j]; const bool want = t < c.T && c.start + t + 1 > TOPK && j <= c.start + t;
+            odd += blank(x) == want || (want && !std::isfinite(x)); if (want) sum += std::fabs(x);
+        }
+        const std::string n = "dense" + label(K, c.start, c.T) + " parts=" + std::to_string(p);
+        check(n + " reference", odd + ((sum > 0) != (c.start + c.T > TOPK)));
+        check(n, differ(a, b));
+    }
+}
+
+float* g_scratch = nullptr; constexpr int64_t SCRATCH = 8 << 20;
+void pilot_cases(const Keys& K) {
+    using namespace nc_copy;
+    struct C { int start, T, S, tiles; };
+    for (C c : std::vector<C>{{12288, 1, 256, 1}, {12288, 32, 256, 4}, {12500, 47, 320, 2}, {13001, 81, 512, 3}}) {
+        std::vector<float> o[2];
+        const size_t n = size_t(c.T + 1) * c.S;
+        const dim3 grid((c.T + 31) / 32, (c.S / 64 + c.tiles - 1) / c.tiles);
+        for (int h = 0; h < 2; h++) {
+            clear(g_scratch, 0x5A, n * 4);
+            if (h) dsa_prefill_pilot_score_kernel<true, 8, true><<<grid, 256, DSA_PERSIST_SMEM_B, g_s>>>(K.q, K.w, K.k, g_scratch, c.T, c.start, c.S, c.S, c.tiles, K.table);
+            else   dsa_prefill_pilot_score_kernel<true, 8><<<grid, 256, DSA_PERSIST_SMEM_B, g_s>>>(K.q, K.w, K.k, g_scratch, c.T, c.start, c.S, c.S, c.tiles, K.table);
+            sync(); o[h] = down(g_scratch, n);
+        }
+        size_t odd = 0; for (size_t i = 0; i < n; i++) odd += blank(o[0][i]) == (i < size_t(c.T) * c.S);
+        const std::string s = "pilot" + label(K, c.start, c.T) + " samples=" + std::to_string(c.S);
+        check(s + " reference", odd); check(s, differ(o[0], o[1]));
+    }
+}
+
+using Pair = std::pair<uint32_t, uint32_t>;                       // score bits, position
+void compact_cases(const Keys& K) {
+    using namespace nc_copy;
+    struct C { int start, T; };
+    for (C c : std::vector<C>{{2045, 9}, {4000, 33}, {12288, 1}, {12300, 47}, {13000, 65}}) {
+        const int stride = (c.start + c.T + 31) & ~31, p = parts((c.start + c.T + 63) / 64, (c.T + 31) / 32);
+        const auto all = dense(K, c.start, c.T, false);
+        std::vector<float> tau(c.T, 0.0f);                        // the score at some place behind the list, so that at least one position is equal to it
+        for (int t = 0; t < c.T; t++) if (const int n = c.start + t + 1; n > TOPK) {
+            std::vector<float> v(all.begin() + size_t(t) * stride, all.begin() + size_t(t) * stride + n);
+            const int at = std::min(n - 1, TOPK - 200 + 400 * (t % 8));
+            std::nth_element(v.begin(), v.begin() + at, v.end(), [](float a, float b) { return a > b; }); tau[t] = v[at];
+        }
+        std::vector<uint32_t> gt[2], eq[2]; std::vector<std::vector<Pair>> set[2]; std::vector<std::vector<uint32_t>> ties[2];
+        size_t odd = 0;
+        for (int h = 0; h < 2; h++) {
+            const dim3 grid((c.T + 31) / 32, p);
+            put(g_dsa_pf.tau, tau); clear(g_dsa_pf.gt_cnt, 0, MACRO * 4); clear(g_dsa_pf.eq_cnt, 0, MACRO * 4);
+            clear(g_dsa_pf.cand_buf, 0x5A, size_t(c.T) * CAP * 8); clear(g_dsa_pf.eq_keys, 0x5A, size_t(c.T) * TOPK * 4);
+            if (h) dsa_prefill_persist_compact_kernel<true, 8, true><<<grid, 256, DSA_PERSIST_SMEM_B, g_s>>>(K.q, K.w, K.k, g_dsa_pf.tau, g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, c.T, c.start, TOPK, p, K.table);
+            else   dsa_prefill_persist_compact_kernel<true, 8><<<grid, 256, DSA_PERSIST_SMEM_B, g_s>>>(K.q, K.w, K.k, g_dsa_pf.tau, g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, c.T, c.start, TOPK, p, K.table);
+            sync();
+            gt[h] = down(g_dsa_pf.gt_cnt, c.T); eq[h] = down(g_dsa_pf.eq_cnt, c.T);
+            const auto cand = down(reinterpret_cast<const uint32_t*>(g_dsa_pf.cand_buf), size_t(c.T) * CAP * 2); const auto keys = down(g_dsa_pf.eq_keys, size_t(c.T) * TOPK);
+            for (int t = 0; t < c.T; t++) {
+                std::vector<Pair> v; for (uint32_t i = 0; i < std::min<uint32_t>(gt[h][t], CAP); i++) v.push_back({cand[(size_t(t) * CAP + i) * 2], cand[(size_t(t) * CAP + i) * 2 + 1]});
+                std::sort(v.begin(), v.end());
+                std::vector<uint32_t> e(keys.begin() + size_t(t) * TOPK, keys.begin() + size_t(t) * TOPK + std::min<uint32_t>(eq[h][t], TOPK)); std::sort(e.begin(), e.end());
+                // both kernels against the dense scores: the set is every valid position above the threshold, the ties are equal to it
+                const int n = c.start + t + 1; std::vector<Pair> want; uint32_t equal = 0;
+                if (n > TOPK) for (int j = 0; j < n; j++) { const float x = all[size_t(t) * stride + j]; uint32_t u; std::memcpy(&u, &x, 4); if (x > tau[t]) want.push_back({u, uint32_t(j)}); equal += x == tau[t]; }
+                std::sort(want.begin(), want.end());
+                odd += v != want; odd += std::min<uint32_t>(equal, TOPK) != std::min<uint32_t>(eq[h][t], TOPK);
+                for (size_t i = 0; i < e.size(); i++) odd += e[i] >= uint32_t(n) || all[size_t(t) * stride + e[i]] != tau[t] || (i && e[i] == e[i - 1]);
+                if (e.size() == TOPK) e.clear();                  // more ties than places: which ones get in depends on the order of the blocks
+                eq[h][t] = std::min<uint32_t>(eq[h][t], TOPK);    // and the counter stops somewhere behind the last place
+                set[h].push_back(std::move(v)); ties[h].push_back(std::move(e));
+            }
+        }
+        size_t bad = 0; for (int t = 0; t < c.T; t++) bad += (gt[0][t] != gt[1][t]) + (eq[0][t] != eq[1][t]) + (set[0][t] != set[1][t]) + (ties[0][t] != ties[1][t]);
+        const std::string s = "compact" + label(K, c.start, c.T);
+        check(s + " against the dense scores", odd); check(s, bad);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+int32_t* g_list = nullptr;
+// Rows whose list is not made of different valid positions with the 2048 largest scores
+size_t wrong_rows(const std::vector<int32_t>& list, const std::vector<float>& all, int start, int T, int stride) {
+    size_t bad = 0;
+    for (int t = 0; t < T; t++) {
+        const int n = start + t + 1; const int32_t* l = &list[size_t(t) * TOPK];
+        if (n <= TOPK) { for (int i = 0; i < TOPK; i++) if (l[i] != (i < n ? i : -1)) { bad++; break; } continue; }
+        const float* row = &all[size_t(t) * stride];
+        std::vector<char> seen(n, 0); std::vector<float> got, best(row, row + n); bool ok = true;
+        for (int i = 0; i < TOPK && ok; i++) { ok = l[i] >= 0 && l[i] < n && !seen[l[i]]; if (ok) { seen[l[i]] = 1; got.push_back(row[l[i]]); } }
+        std::partial_sort(best.begin(), best.begin() + TOPK, best.end(), std::greater<float>()); best.resize(TOPK);
+        std::sort(got.begin(), got.end(), std::greater<float>());
+        bad += !ok || got != best;
+    }
+    return bad;
+}
+void launcher_case(const Keys& K, int start, int T, bool native, bool dense_path) {
+    nc_copy::set_smqa_fitq2_r13_opt(dense_path);
+    std::vector<int32_t> l[4]; unsigned long long sched[4] = {};
+    for (int i = 0; i < 4; i++) {
+        nc::af_set(nc::AfKnob::AF_DSA_KHOIST, i & 1);
+        clear(g_list, 0x5A, size_t(T) * TOPK * 4);
+        if (gpuemu_schedule) gpuemu_schedule();
+        nc_copy::launch_dsa_indexer_score_topk_prefill(K.q, K.w, K.k, g_scratch, SCRATCH, g_list, T, start, TOPK, g_s, native, 0, K.table, K.heads);
+        if (gpuemu_schedule) sched[i] = gpuemu_schedule();
+        sync(); l[i] = down(g_list, size_t(T) * TOPK);
+    }
+    nc::af_set(nc::AfKnob::AF_DSA_KHOIST, 0);
+    const bool uses = K.heads == 8 && native;
+    const std::string n = "launcher" + label(K, start, T) + (dense_path ? "" : " compact") + " heads=" + std::to_string(K.heads) + (native ? "" : " fp16");
+    if (uses) {
+        const auto all = dense(K, start, T, false);
+        for (int i = 0; i < 4; i++) check(n + (i & 1 ? " on" : " off"), wrong_rows(l[i], all, start, T, (start + T + 31) & ~31));
+    }
+    if (gpuemu_schedule) check(n + (uses ? " knob picks the kernel" : " knob changes nothing"), (sched[0] != sched[2]) + (sched[1] != sched[3]) + ((sched[0] == sched[1]) == uses));
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string w = argc > 1 ? argv[1] : "all";
+    const auto on = [&](const char* s) { return w == "all" || w == s; };
+    if (w != "all" && w != "dense" && w != "pilot" && w != "compact" && w != "launcher") { std::printf("unknown section %s\n", w.c_str()); return 2; }
+    CK(cudaStreamCreateWithFlags(&g_s, cudaStreamNonBlocking));
+    nc_copy::ensure_dsa_prefill_arena();
+    g_dense = dev<float>(size_t(MAX_T + 1) * MAX_POS); g_scratch = dev<float>(SCRATCH); g_list = dev<int32_t>(size_t(MAX_T) * TOPK);
+    const Keys all(8, MAX_POS, 1), some(8, 64, 2), two(8, 2, 3);
+    if (on("dense")) dense_cases(all);
+    if (on("pilot")) pilot_cases(all);
+    if (on("compact")) { compact_cases(all); compact_cases(some); compact_cases(two); }
+    if (on("launcher")) {
+        for (const Keys* k : {&all, &some}) {
+            launcher_case(*k, 2040, 40, true, true); launcher_case(*k, 4096, 33, true, true); launcher_case(*k, 12200, 88, true, true);   // dense path
+            launcher_case(*k, 12288, 16, true, true); launcher_case(*k, 13000, 47, true, true);                                          // past 12288: pilot and compact
+            launcher_case(*k, 6000, 40, true, false);                                                                                    // compact without a pilot
+        }
+        launcher_case(all, 11700, MACRO + 40, true, true);                                                                               // two macros, dense and then compact
+        const Keys four(4, 64, 4);
+        launcher_case(some, 4096, 20, false, true); launcher_case(some, 12290, 20, false, true);
+        launcher_case(four, 4096, 20, true, true); launcher_case(four, 12290, 20, true, true);
+    }
+    std::printf("dsa_hoist: %d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}
