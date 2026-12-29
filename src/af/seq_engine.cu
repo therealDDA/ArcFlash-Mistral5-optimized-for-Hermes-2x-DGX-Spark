@@ -99,6 +99,8 @@ bool NemoChonkEngine::seq_attach() {
                 SEQ_MIN_ROWS, b.max_batch, seq_wire_.stripe_pairs * SEQ_PAIR_ROWS, seq_wire_.unit_stripes);
     if (ahead > 0) std::printf("[seq-trunk] AF_SEQ_FFN_AHEAD=%d: up to %d shared FFN units run before the expert latents are waited for.\n", ahead, ahead + 1);
     if (af(AF_PREFILL_YIELD) > 0) std::printf("[seq-trunk] AF_PREFILL_YIELD has no effect: this trunk runs every idle chunk whole (idle_chunk_path in include/af_sched_policy.h).\n");
+    if (af(AF_WIN3_PIPE) > 0 || af(AF_FFN_PIPE) > 0)
+        std::printf("[seq-trunk] AF_WIN3_PIPE and AF_FFN_PIPE have no effect on whole idle chunks of %d rows and more: this trunk runs them and has no such pipeline.\n", SEQ_MIN_ROWS);
     std::fflush(stdout);
     return true;
 }

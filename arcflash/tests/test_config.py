@@ -143,6 +143,13 @@ AF_RULE("AF_SESSION_DISK!=0 AF_KV_TXN=0", "AF_SESSION_DISK=1 needs the fixes")
         said = lambda **c: any("AF_PREFILL_YIELD has no effect" in w for w in plan(reg=reg, cli=c)["warnings"])
         self.assertEqual((said(AF_PREFILL_YIELD="4"), said(AF_TP2_SEQ_TRUNK="1"), said(AF_PREFILL_YIELD="4", AF_TP2_SEQ_TRUNK="1")), (False, False, True))
 
+    def test_the_trunk_does_not_use_the_pipelines(self):
+        reg = C.parse_registry(KNOBS + "".join(f'\nAF_KNOB({n}, RUNTIME, SAME_BITS, 0, 0, 0, 96, "x")' for n in ("AF_TP2_SEQ_TRUNK", "AF_WIN3_PIPE", "AF_FFN_PIPE")))
+        said = lambda **c: [w.rpartition(": ")[2] for w in plan(reg=reg, cli=c)["warnings"] if "no such pipeline" in w]
+        self.assertEqual((said(AF_WIN3_PIPE="12"), said(AF_TP2_SEQ_TRUNK="1")), ([], []))
+        self.assertEqual(said(AF_WIN3_PIPE="12", AF_TP2_SEQ_TRUNK="1"), ["AF_WIN3_PIPE"])
+        self.assertEqual(said(AF_WIN3_PIPE="12", AF_FFN_PIPE="16", AF_TP2_SEQ_TRUNK="1"), ["AF_WIN3_PIPE, AF_FFN_PIPE"])
+
     def test_graph_knobs_without_graphs(self):
         reg = C.parse_registry(KNOBS + 'AF_KNOB(AF_GRAPH_PREWARM, RUNTIME, SAME_BITS, 0, 0, 0, 1, "x")')
         idle = [w for w in plan(reg=reg, cli={"AF_GRAPH_PREWARM": "1", "AF_KV_SPLIT_DECODE": "0"})["warnings"] if "without graphs" in w]

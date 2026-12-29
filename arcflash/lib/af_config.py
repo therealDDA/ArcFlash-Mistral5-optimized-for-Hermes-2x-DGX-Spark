@@ -704,6 +704,8 @@ def _validate(plan, preset, registry, need_pair):
         warn("AF_KV_SPLIT_DECODE=0 decodes without graphs, so these have no effect: " + ", ".join(idle))
     if knob_on(plan, "AF_TP2_SEQ_TRUNK") and knob_on(plan, "AF_PREFILL_YIELD"):     # idle_chunk_path in include/af_sched_policy.h
         warn("AF_PREFILL_YIELD has no effect with AF_TP2_SEQ_TRUNK=1, which runs every idle chunk whole")
+    if knob_on(plan, "AF_TP2_SEQ_TRUNK") and (idle := [n for n in ("AF_WIN3_PIPE", "AF_FFN_PIPE") if knob_on(plan, n)]):     # seq_takes_chunk in src/af/seq_engine.cu
+        warn("no effect on whole idle chunks of 2,048 rows and more with AF_TP2_SEQ_TRUNK=1, whose trunk has no such pipeline: " + ", ".join(idle))
     if "AF_MULTI_K4_ROWFIX" in registry and not knob_on(plan, "AF_MULTI_K4_ROWFIX") and int(val(plan, "AF_SLOTS")) > 1 and val(plan, "AF_MTP") != "0":
         warn("AF_MULTI_K4_ROWFIX=0 with several slots: replies that run together can contain wrong text (upstream's issue 49, where upstream's "
              "own engine crashes). Set AF_MULTI_K4_ROWFIX=1, also with --neutral, or AF_SLOTS=1")
