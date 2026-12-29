@@ -1,0 +1,12 @@
+{
+ "name": "greedy",
+ "about": "several clients at temperature 0, whose lanes can stop drafting for good with the prices of max",
+ "profile": "max",
+ "suites": ["decode c4+greedyx2 c8+greedyx2 c8x1", "agree 4 8"],
+ "arms": {
+  "retry": {"env": {"AF_ALLOC_RETRY": 7}, "touches": ["decode/c8+greedy"], "about": "a lane tries again after 7 steps without a draft. Up to four lanes always have one"},
+  "retry-3": {"env": {"AF_ALLOC_RETRY": 3}, "touches": ["decode/c8+greedy"], "about": "after 3 steps"},
+  "graph": {"env": {"AF_MULTI_MIXED": 7}, "touches": ["decode/c4+greedy", "decode/c8+greedy"], "about": "greedy lanes stay in the graph for several clients, where they cannot stop drafting. Also changes how their tokens are checked"},
+  "old-prices": {"env": {"AF_ALLOC_TP2_CAL": 0}, "touches": ["decode/c4+greedy", "decode/c8+greedy"], "about": "upstream's prices, with which sprint kept drafting"}
+ }
+}

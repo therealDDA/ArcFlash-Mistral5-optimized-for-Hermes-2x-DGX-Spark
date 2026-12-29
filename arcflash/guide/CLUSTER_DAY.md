@@ -412,6 +412,7 @@ usable is left of a case that the arm can change, the result is `OPEN`.
 | `decode/c8+short` | the same with questions of 200 tokens, 128 tokens |
 | `decode/c8+system` | a system prompt of about 600 tokens in front, behind which `AF_TURN_CKPT` cuts the prompt, 256 tokens |
 | `decode/c1+program`, `decode/c4+program` | each client writes a small program, 512 tokens. Not in the default list, ask for it by name |
+| `decode/c4+greedy`, `decode/c8+greedy` | the questions of `decode/c4` and `decode/c8` at temperature 0, 256 tokens. Only in the matrix `greedy`, which compares cures for replies that stop drafting, see `AF_ALLOC_RETRY` in `include/af_knobs.def` |
 | `burst/5` | three replies are running, five short questions arrive together: the last first token (`last_ttft_ms`) and the longest pause of the running replies (`pause_ms`) |
 
 | Result | Meaning | Do |

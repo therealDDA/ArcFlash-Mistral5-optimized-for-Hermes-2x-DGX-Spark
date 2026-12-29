@@ -196,8 +196,9 @@ class Samples(unittest.TestCase):
 # ----------------------------------------------------------------------------------------------------------------------
 class Suites(unittest.TestCase):
     def test_kinds_of_decode(self):
-        c = suites.expand(["decode c4+directx2 c8+short c8+system c8"])
-        self.assertEqual([(x.name, x.reps, ab.width(x)) for x in c], [("decode/c4+direct", 2, 4), ("decode/c8+short", 1, 8), ("decode/c8+system", 1, 8), ("decode/c8", 1, 8)])
+        c = suites.expand(["decode c4+directx2 c8+short c8+system c8 c8+greedy"])
+        self.assertEqual([(x.name, x.reps, ab.width(x)) for x in c],
+                         [("decode/c4+direct", 2, 4), ("decode/c8+short", 1, 8), ("decode/c8+system", 1, 8), ("decode/c8", 1, 8), ("decode/c8+greedy", 1, 8)])
         self.assertEqual(ab.width(suites.expand(["burst 5"])[0]), 8)
         for bad in ("decode c4+", "decode c4+other", "decode c4@8192+direct", "decode c4+directx0", "prefill 8+direct", "burst c5"):
             with self.assertRaises(ValueError, msg=bad):
@@ -921,11 +922,11 @@ class Runs(Bench):
             real(stream, *a, **kw)
             sent.append(stream.body)
         self.swap(ec.Stream, "__init__", keep)
-        res = self.go("--suites", "mixed 20000", "late 40000", "burst 5", "fanout 2 4", "sessions 2", "decode c2@6000 c4+direct c8+short c2+system",
+        res = self.go("--suites", "mixed 20000", "late 40000", "burst 5", "fanout 2 4", "sessions 2", "decode c2@6000 c4+direct c8+short c2+system c3+greedy",
                       arms={"nothing": {"env": {"AF_NOTHING": 1}, "touches": ["*"]}})
         rec = next(r for r in res.visits.values() if r["arm"] == "nothing")
         self.assertEqual([r["case"] for r in rec["runs"]],
-                         ["mixed/20000", "late/40000", "burst/5", "fanout/2", "fanout/4", "sessions/2", "decode/c2@6000", "decode/c4+direct", "decode/c8+short", "decode/c2+system"])
+                         ["mixed/20000", "late/40000", "burst/5", "fanout/2", "fanout/4", "sessions/2", "decode/c2@6000", "decode/c4+direct", "decode/c8+short", "decode/c2+system", "decode/c3+greedy"])
         self.assertEqual((rec["problems"], rec["disturbed"]), ([], []))
         by = {r["case"]: r for r in rec["runs"]}
         self.assertEqual(by["fanout/4"]["cached_tokens"], 3 * 4096)
@@ -938,6 +939,8 @@ class Runs(Bench):
         self.assertGreater(m["pause_ms"], 1000 * 100 / 2877, "the running replies stand still while a prompt is read")
         self.assertEqual({len(b["prompt_ids"]) > 1400: b.get("cache_before_suffix") for b in sent if b["max_tokens"] == 256 and b["temperature"]}, {False: 2, True: None},
                          "a direct request carries the hint of the HTTP server, one with a system prompt does not")
+        greedy = {tuple(b["prompt_ids"]) for b in sent if b["max_tokens"] == 256 and b["temperature"] == 0}
+        self.assertEqual([len(p) > 900 for p in greedy], [True] * 3, "the three clients of the greedy case, and nobody else, ask at temperature 0")
         self.assertEqual({b.get("cache_before_suffix") for b in sent if b["max_tokens"] in (128, 64) and b["temperature"] and b["seed"] < 1000 and len(b["prompt_ids"]) < 250}, {2})
         self.assertEqual({k: v for k, v in res.verdicts("nothing").items() if v != "FLAT"}, {}, self.text)
         self.assertEqual(res.skipped("nothing"), {}, "every number of every case can be judged")
