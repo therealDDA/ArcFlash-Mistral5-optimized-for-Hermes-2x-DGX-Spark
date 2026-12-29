@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import af_config as C  # noqa: E402
 
 BASE = "8300e537c9aa4bb173a377a2aa1d9ed9573b34b1"
-TAKEN = ("925c24e",)      # pull request 42 of upstream, see CREDITS.md
+TAKEN = ("925c24e", "ebc654c", "59cbf15")      # pull requests 42, 56 and 57 of upstream, see CREDITS.md
 MARK = "Modified for ArcFlash"
 CODE = (".cu", ".cuh", ".cpp", ".c", ".h", ".py", ".sh", ".def")
 NEVER = re.compile(r"^(README\.md|CHANGELOG\.md|LICENSE|start.*\.sh|stop.*\.sh|start\.bat|scripts/.*|docker/.*|assets/.*|tests/.*\.py)$")

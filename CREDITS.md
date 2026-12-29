@@ -29,6 +29,9 @@ Not merged upstream when they were taken over (December 28, 2026).
 |---|---|---|
 | [#42](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/42) | MiaDash Agent | taken over: earlier reasoning stays in the prompt, so that a follow-up finds its stored prefix. `NC_DROP_OLD_REASONING=1` drops it as upstream does |
 | [#51](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/51) | Alexbob0 | taken over: router scores that are not numbers cannot name an expert outside the table. Its row count is not used, because `AF_MULTI_K0` allows lanes with a single row |
+| [#55](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/55) | csillag | only its idea for the server: `/v1/completions` reports an error of the engine as an error. Ours also covers an engine that disappears. What the pull request changes in the engine is covered by `AF_KV_TXN` and `AF_ADMIT_PAGES` |
+| [#56](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/56) | csillag | taken over: the body of a request with a wrong key is read away, so that the prompt is not taken for the next request and logged. Other refused requests close the connection here |
+| [#57](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/57) | csillag | taken over: only PNG, JPEG, WEBP and GIF pictures are opened |
 
 `AF_MULTI_K4_ROWFIX`, `AF_STOP_CATCHUP` and `AF_ORDERED_UPLOAD` were written here before we saw the pull requests that correct the same faults: #46, #47 and #43.
 
