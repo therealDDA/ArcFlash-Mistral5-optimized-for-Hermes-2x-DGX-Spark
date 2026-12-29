@@ -1,5 +1,6 @@
 // Modified for ArcFlash (2026), see NOTICE.
 #include "nc_kernels.cuh"
+#include "af_gdp_wy3.cuh" // [AF]
 #include "af_knobs.h" // [AF]
 
 #include <cmath>
@@ -3148,6 +3149,14 @@ void launch_gdp_fused_conv_wy(
 {
     if (T <= 0) return;
     g_wy_v4.ensure();
+    // [AF:AF_GDP_WY3]
+    if (af(AF_GDP_WY3) != 0 && af_gdp_wy3(qkv_in, in_row_stride, conv_w, conv_state, decay_beta, A_log, dt_bias, ssm_state, out, T, stream,
+                                          n_heads, decay_lower_bound, g_wy_v4.slab, g_wy_v4.slab_bytes)) {
+        const int dims = n_heads * (128 + 3 * 128 + 3 * 64);
+        gdp_update_conv_state_epilogue_kernel<<<(dims + 255) / 256, 256, 0, stream>>>(qkv_in, in_row_stride, conv_state, T, dims);
+        return;
+    }
+    // [/AF]
 
     static const int env_macro_chunks = []() {
         const char* e = std::getenv("NC_GDP_WY_MACRO");
@@ -3305,7 +3314,9 @@ void launch_gdp_fused_conv_wy(
                 continue;
             }
             // [/AF]
-            if (env_prep_v2) {
+            const int af_part = gdp_wy_part_for_bench(); // [AF] 0 outside of tests/af/bench_layers.cu
+            if (af_part == 2) {
+            } else if (env_prep_v2) {
                 if (use_prep_v2_opt) {
                     gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
                         qkv_in, in_row_stride, conv_w, conv_state, t_off,
@@ -3320,6 +3331,7 @@ void launch_gdp_fused_conv_wy(
                     qkv_in, in_row_stride, conv_w, conv_state, t_off,
                     db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
             }
+            if (af_part == 1) continue;
             // [AF:AF_GDP_SCAN_V32]
             if (af_scan_v32) {
                 gdp_wy_scan_chunk16_v32_8w_kernel<1, 20><<<dim3(20, 2), 256, sizeof(GdpScanV32Smem), stream>>>(

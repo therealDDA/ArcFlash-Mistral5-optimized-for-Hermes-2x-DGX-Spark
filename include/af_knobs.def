@@ -196,6 +196,11 @@ AF_KNOB(AF_PF_PACK, BOOT, PREFILL_NUM, 0, 0, 0, 8192, "TP=2 FITQ2: under AF_PF_B
 // --- prefill kernels (GB10-proven SAME_BITS) ---
 AF_KNOB(AF_DSA_KHOIST, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill DSA 8-head FP8 indexer: hoist shared MQA key tile s_K out of head loop (8x fewer s_K SMEM loads)")
 AF_KNOB(AF_GDP_SCAN_V32, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill GDP WY scan: 32-column V tile per CTA (40 CTAs, 59.9 KiB SMEM, 1.91x fewer FP32 slab reads)")
+AF_KNOB(AF_GDP_WY3, RUNTIME, SAME_BITS, 0, 0, 0, 3, "prefill GDP on two ranks: second generation of the prep and scan kernels. 1 = one launch after the other, 2 = prep of the next macro in the launch that scans this one, 3 = one launch per AF_GDP_WY3_SEG rows in which prep blocks feed scan blocks")
+AF_KNOB(AF_GDP_WY3_V32, RUNTIME, SAME_BITS, 0, 0, 0, 1, "with AF_GDP_WY3: two scan blocks per head with 32 value columns each instead of one with 64")
+AF_KNOB(AF_GDP_WY3_RING, RUNTIME, SAME_BITS, 0, 0, 0, 9, "with AF_GDP_WY3: chunks of 16 rows per launch (1 and 2, automatic 4 and 3) or prepared ahead per head (3, automatic 6), 0 = automatic")
+AF_KNOB(AF_GDP_WY3_SEG, RUNTIME, SAME_BITS, 0, 0, 0, 32768, "with AF_GDP_WY3=3: rows per launch, 0 = the whole chunk. Kernels of other streams start between two launches")
+AF_KNOB(AF_GDP_WY3_FREE, RUNTIME, SAME_BITS, 0, 0, 0, 48, "with AF_GDP_WY3=2 and 3: half SMs that stay free for kernels of other streams")
 
 #undef AF_KNOB
 #undef AF_SKNOB
