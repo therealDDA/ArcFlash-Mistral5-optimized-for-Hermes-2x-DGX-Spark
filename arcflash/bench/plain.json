@@ -22,6 +22,7 @@
   "AF_ENGINE": "Another build of the engine.",
   "AF_EVICT_POLICY": "Correction: outdated intermediate copies are forgotten before useful ones.",
   "AF_FFN_PIPE": "Reading: the feed forward layers prepare the next rows while the current ones are computed.",
+  "AF_FITQ_SK2": "Generation: split some matrix products into two pieces instead of three for groups above eight rows.",
   "AF_FITQ_WS_LAZY": "Allocates only the work memory that is used, about 0.2 GiB less.",
   "AF_GDP_PIPE2": "Reading: prepares the next block while the current one is still running.",
   "AF_GDP_SCAN_BF16": "Reading: uses 16-bit recurrent slab matrices and tensor cores while keeping 32-bit state.",
