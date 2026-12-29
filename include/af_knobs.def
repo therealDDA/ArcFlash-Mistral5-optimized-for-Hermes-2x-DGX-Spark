@@ -50,6 +50,7 @@ AF_KNOB(AF_MULTI_B8_C2_US, RUNTIME, DECODE_NUM, 2600, 2600, 0, 100000, "AF_MULTI
 AF_KNOB(AF_MULTI_B8_C3_US, RUNTIME, DECODE_NUM, 2650, 2650, 0, 100000, "AF_MULTI_B8_TP2: cost of the third draft token of a lane in us")
 AF_KNOB(AF_MULTI_B8_CLIFF_US, RUNTIME, DECODE_NUM, 6500, 6500, 0, 100000, "AF_MULTI_B8_TP2: extra cost of a step above 16 rows in us (about 1500 with AF_LMHEAD_M32 and AF_MOE_CHUNK_BOUND)")
 AF_KNOB(AF_MULTI_CONF_CAP, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: confidence multiplier up to 1.32 (upstream 1.15) for the second and third draft token in the multi lane graph")
+AF_KNOB(AF_MULTI_COPY6, BOOT, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: verify up to six copied tokens in the multi-lane graph. Run the draft model only on GPU proposal lanes")
 AF_KNOB(AF_MULTI_EVEN2, BOOT, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: rank 0 screens second proposals for four short sampled MTP lanes and prefers even trunk row counts")
 AF_KNOB(AF_MULTI_MIXED, RUNTIME, DECODE_NUM, 0, 0, 0, 7, "TP=2 FITQ2: keep the multi lane graph with mixed lanes. Bits: 1 short and long context, 2 copy drafts up to 3 tokens, 4 greedy")
 AF_KNOB(AF_MULTI_K0, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: lanes of the multi lane graph may verify no draft token when the first one is unlikely to pay for its row")

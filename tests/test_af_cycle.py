@@ -39,6 +39,25 @@ class TestReader(unittest.TestCase):
         args.skip = 1
         self.assertNotIn("mode2/B2", af_cycle.report(bs, args)["groups"])
 
+    def test_copy_only(self):
+        # The extra ten experts are first needed by depth 6 of lane 1 (code 6*7).
+        raw = ("[af-cycle] id=17 i=0 b=2 r=14 graph=7 valid=1 emit=2 catch=2 host_us=80000,52,-1 "
+               "lanes=c/11/6/0/12/0,c/12/6/0/12/0 draft_mask=0 "
+               "ns=4000000,4010000,76000000,79000000,79900000 waves=- "
+               "bytes=3440640,3440640,1720320,139712 added=1720320,0,0,0,0,0,1720320 "
+               "first=42/1720320 routes=20/20 stats=- overlap_ns=18000000/0/0/0,53000000/16000000/3000000/1000000\n")
+        def parse(row):
+            return list(af_cycle.read(io.StringIO(HEADER + row + FALLBACK)))[0]["steps"][0]
+        x = parse(raw)
+        self.assertEqual(x["waves"], [])
+        self.assertEqual(x["mtp_ms"], 0)
+        self.assertEqual(af_cycle.prefix_bytes(x, [6, 5]), 1720320)
+        self.assertEqual(af_cycle.prefix_bytes(x, [5, 6]), 3440640)
+        for bad in (raw.replace("draft_mask=0", "draft_mask=1"), raw.replace("draft_mask=0 ", ""),
+                    raw.replace("first=42/", "first=49/"), raw.replace("waves=-", "waves=2/0/1/2")):
+            with self.assertRaises(ValueError):
+                parse(bad)
+
     def test_join_busy_interval(self):
         x = {"slot": 2, "pos": 982}
         step = dict(i=0, b=1, emit=2, lanes=[x])

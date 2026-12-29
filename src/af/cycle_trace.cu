@@ -66,9 +66,9 @@ void wave_end(Frame* frame, int depth, int width, const DraftLaneDesc* desc, con
 } // namespace nc::afcycle
 
 namespace nc {
-void NemoChonkEngine::af_cycle_peer(int batch, int graph) {
+void NemoChonkEngine::af_cycle_peer(int batch, int graph, int draft_mask) {
     // Submitted behind this replay and before the next command can overwrite the frame.
-    if (auto* slot = af_cycle_.peer_slot(batch, graph)) {
+    if (auto* slot = af_cycle_.peer_slot(batch, graph, draft_mask)) {
         const auto* times = static_cast<const afcycle::Timing*>(af_cycle_.gpu);
         NC_CUDA_CHECK(cudaMemcpyAsync(slot, times, sizeof(*slot), cudaMemcpyDeviceToHost, main_stream_));
     }
