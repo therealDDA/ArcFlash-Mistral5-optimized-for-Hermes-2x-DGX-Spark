@@ -25,26 +25,38 @@ void launch(const Args& a) {
     static std::once_flag once;
     std::call_once(once, [] {
         NC_CUDA_CHECK(cudaFuncSetAttribute(af_optc_bf16_kernel<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Smem))));
-        NC_CUDA_CHECK(cudaFuncSetAttribute(af_optc_relu2_kernel<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Smem))));
+        if constexpr ((F & FULL) == 0)
+            NC_CUDA_CHECK(cudaFuncSetAttribute(af_optc_relu2_kernel<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Smem))));
     });
     const int grid = ((a.M + 255) >> 8) * (a.N >> 7);
     if (a.out_scale == nullptr)
         af_optc_bf16_kernel<F><<<grid, 256, sizeof(Smem), a.stream>>>(a.aq, a.asc, a.asum, a.w, a.s_row, a.sign_out, static_cast<__nv_bfloat16*>(a.out),
                                                                      a.M, a.N, a.K, a.group, a.accum);
-    else
+    else if constexpr ((F & FULL) == 0)
         af_optc_relu2_kernel<F><<<grid, 256, sizeof(Smem), a.stream>>>(a.aq, a.asc, a.asum, a.w, a.s_row, a.sign_out, a.sign_in2, static_cast<uint32_t*>(a.out),
                                                                       a.out_scale, a.out_sum, a.M, a.N, a.K, a.clamp, a.group);
 }
 
 bool dispatch(Args a, const LinearWeight& W) {
     const int knob = static_cast<int>(af(AF_OPTC_TILE));
-    if (knob == 0 || static_cast<int>(W.fitq_code) != 2 || a.asum == nullptr || (W.N & 127) != 0 || (W.K & 127) != 0) return false;
+    // [AF:AF_DENSE_PF_TURBO] Only the BF16 projection. Keep the original schedule for
+    // the entire launch on a partial tile, including the last stripe of an odd prompt.
+    const bool aligned = (W.K & 511) == 0 && (reinterpret_cast<uintptr_t>(a.asc) & 15) == 0;
+    const bool full = a.out_scale == nullptr && (a.M & 255) == 0 && aligned &&
+                      (W.K == 5632 || W.K == 3584) && af(AF_DENSE_PF_TURBO);
+    if ((!full && knob == 0) || static_cast<int>(W.fitq_code) != 2 || a.asum == nullptr || (W.N & 127) != 0 || (W.K & 127) != 0) return false;
     if (a.accum && W.fitq_sign_out == nullptr) return false;       // upstream's compiler may fuse the last product and the sum there
     a.w = a.w ? a.w : W.fitq_optc_shadow; a.s_row = W.fitq_s_row; a.sign_out = W.fitq_sign_out; a.N = W.N; a.K = W.K;
     a.group = (knob & GROUP8) ? 8 : 4;
+    if (full) {
+        if (W.K == 5632) launch<FULL_D | SPREAD | SCREG | EPI2>(a);
+        else             launch<FULL_H | SPREAD | SCREG | EPI2>(a);
+        return true;
+    }
+    // [/AF]
     int f = knob & (GROUP8 - 1);
     // four scales per load: rows of the scale table have to start on 16 bytes
-    if (((W.K >> 7) & 3) != 0 || (reinterpret_cast<uintptr_t>(a.asc) & 15) != 0) f &= ~SCREG;
+    if (!aligned) f &= ~SCREG;
     switch (f) {
         #define AF_OPTC_CASE(F) case F: launch<F>(a); return true;
         AF_OPTC_CASE(STAGGER)

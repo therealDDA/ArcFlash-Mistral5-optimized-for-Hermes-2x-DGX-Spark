@@ -13,6 +13,10 @@
 //   PIPE     instead of STAGGER, only with SPREAD: products in batches of 32 rows x 32 columns, the sums of a batch are converted between the
 //            products of the next one. Costs a third more smem loads
 //
+//   FULL     AF_DENSE_PF_TURBO: complete 256-row tiles only. No clamped copies or conditional half tiles in the K loop.
+//            Fix the activation stride at compile time, spread the copies between products, and fetch four scales per load.
+//            Only the D=5632 and H=3584 specializations are launched. Both use the same EPI2 epilogue as max.
+//
 // Every product is an exact int32, every value accumulates its K128 blocks in ascending order with one fma each, and the epilogue
 // repeats upstream's roundings, so the output is bit identical.
 
@@ -22,6 +26,7 @@ namespace nc {
 namespace afo {
 
 enum : int { STAGGER = 1, SPREAD = 2, SCREG = 4, EPI2 = 8, PIPE = 16,
+             FULL_D = 64, FULL_H = 128, FULL = FULL_D | FULL_H,   // internal only, outside the AF_OPTC_TILE mask
              PROBE_LOAD = 256,       // bench only: copies and barriers without tensor core work
              PROBE_MMA = 512,        // bench only: copies of the first two blocks only, everything else as usual
              PROBE_SMEM = 1024 };    // bench only: with PROBE_MMA, loads from smem without the products
@@ -76,15 +81,16 @@ struct Source {
         a_row = static_cast<uint32_t>(K >> 4);
         a     = reinterpret_cast<const uint4*>(A_q) + static_cast<int64_t>(m_block) * a_row + (tid & 7);
         row0  = tid >> 3;
-        last  = min(256, M - m_block) - 1;       // rows behind the end copy the last row, their products are never stored
+        last  = (F & FULL) ? 255 : min(256, M - m_block) - 1;       // rows behind the end copy the last row, their products are never stored
         sc    = A_scale + static_cast<int64_t>(m_block + min(tid, last)) * n_kb;
     }
     __device__ __forceinline__ void piece_w(Smem& s, int st, int kb, int i) const {
         afm::cp16(&s.pipe.w[st][i][threadIdx.x >> 5][threadIdx.x & 31], w + (kb << 10) + (i << 8));
     }
     __device__ __forceinline__ void piece_a(Smem& s, int st, int kb, int p) const {
-        const int r0 = per_block(row0, kb);
-        const uint32_t off = static_cast<uint32_t>(min(r0 + (p << 5), last)) * a_row + static_cast<uint32_t>(kb << 3);
+        const int r0 = (F & FULL) ? row0 : per_block(row0, kb);
+        const int row = r0 + (p << 5);
+        const uint32_t off = static_cast<uint32_t>((F & FULL) ? row : min(row, last)) * a_row + static_cast<uint32_t>(kb << 3);
         afm::cp16(&s.pipe.a[st][r0 + (p << 5)][(threadIdx.x & 7) ^ (r0 & 7)], a + off);
     }
     // SCREG: the load for four blocks starts with the block before it is needed, the store follows at the end of that block
@@ -246,7 +252,8 @@ __device__ __forceinline__ void k_loop(Acc& acc, Smem& s, const Ctx& x, Source<F
         #pragma unroll
         for (int nm = 0; nm < 8; ++nm) acc[nn][nm][0] = acc[nn][nm][1] = acc[nn][nm][2] = acc[nn][nm][3] = 0.0f;
     const int n_kb = src.n_kb, kb_copy = (F & PROBE_MMA) != 0 ? min(n_kb, 2) : n_kb;
-    const bool real0 = x.m_off <= src.last, real1 = x.m_off + 32 <= src.last;        // rows of the two halves exist
+    const bool real0 = (F & FULL) || x.m_off <= src.last;
+    const bool real1 = (F & FULL) || x.m_off + 32 <= src.last;
     src.all(s, 0, 0);
     src.scales_end(s, 0);
     afm::cp_wait<0>();
@@ -444,7 +451,8 @@ __global__ void __launch_bounds__(256, 1) af_optc_bf16_kernel(
     Acc acc;
     {
         Source<F> src;
-        src.init(A_q, A_scale, W_optc, bm, bn, M, K);
+        const int depth = (F & FULL_D) ? 5632 : (F & FULL_H) ? 3584 : K;
+        src.init(A_q, A_scale, W_optc, bm, bn, M, depth);
         k_loop<F>(acc, s, x, src);
     }
     finish(acc, x, A_sum, s_row, bm << 8, bn << 7, M);

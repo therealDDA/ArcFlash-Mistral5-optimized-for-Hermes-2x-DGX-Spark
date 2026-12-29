@@ -265,6 +265,8 @@ AF_KNOB(AF_MTP_TRACE_MAX, BOOT, SAME_BITS, 100000, 100000, 1, 1000000, "with AF_
 AF_KNOB(AF_OWNER_FFN, BOOT, SAME_BITS, 0, 0, 0, 1, "TP2 sequence trunk: keep the other half of the shared expert too, +867.6 MiB/rank, and compute both halves on the owned rows, so that the FFN output of a block with experts needs no reduce-scatter. Needs AF_CHUNK of 3072 or more")
 AF_RULE("AF_OWNER_FFN!=0 AF_TP2_SEQ_TRUNK=0", "AF_OWNER_FFN=1 needs AF_TP2_SEQ_TRUNK=1")
 
+AF_KNOB(AF_DENSE_PF_TURBO, RUNTIME, SAME_BITS, 0, 0, 0, 1, "FQ5 prefill projections to BF16: specialize complete 256-row tiles at K=5632 or 3584 with four aligned scales per load. Overrides AF_OPTC_TILE only for eligible projections")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

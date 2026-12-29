@@ -1,7 +1,9 @@
 // AF_OPTC_TILE, AF_WIN3_PIPE and AF_FFN_PIPE against upstream, bit by bit, on small shapes with tails. For the CPU emulator:
-//   EMU_FADD=exact tools/gpuemu/run.sh -t tests/af/optc_tiles.cu -- [tile] [pair] [odd] [pipe] [ffnpipe] [engine] [small]
+//   EMU_FADD=exact tools/gpuemu/run.sh -t tests/af/optc_tiles.cu -- [dense] [tile] [pair] [odd] [pipe] [ffnpipe] [engine] [small]
+// dense long also runs one or two output tiles at production chunk lengths with normal dispatch.
 // small leaves out the windows with 5,632 columns. odd: few rows, NaN, infinity, no signs. engine: window 3 on two calling streams, where the
-// engine itself chooses between the 256x128 and the 128x128 kernel. All other parts force the 256x128 kernel.
+// engine itself chooses between the 256x128 and the 128x128 kernel. dense checks full tiles and fallbacks, including one
+// production dispatch without an override. The other projection tests force the 256x128 kernel.
 // EMU_FADD=exact because upstream adds the row sums of the second matrix with atomicAdd over the column tiles, in the order of arrival.
 // The program sets EMU_GEMM=shape itself: a cuBLAS GEMM may give a row other bits when it gets another number of rows, on hardware it does.
 // With AF_STRICT_SUMS=1 part pair counts the row sums that no order of the additions gives, as matrix strict does on hardware.
@@ -106,6 +108,58 @@ void part_tile() {
         }
         release();
     }
+    af_set(AfKnob::AF_OPTC_TILE, 0);
+}
+
+// AF_DENSE_PF_TURBO vs the original projection. Check the kernel selection too, so a
+// passing comparison cannot silently exercise the fallback on both sides in gpuemu.
+void part_dense(bool large) {
+    struct Case { int M, N, K, tile; bool add, offset, turbo; };
+    const Case cases[] = {
+        {256, 128, 5632, 0, false, false, true},     // standalone
+        {512, 256, 5632, 8, false, false, true},     // D, multiple tiles in both dimensions
+        {256, 128, 3584, 8, true, false, true},      // shared width, residual
+        {256, 128, 1536, 8, false, false, false},    // latent width
+        {257, 128, 3584, 8, false, false, false},    // last stripe
+        {511, 128, 5632, 0, true, false, false},
+        {256, 128, 768, 8, true, false, false},      // half latent, two scales left
+        {256, 128, 5632, 8, false, true, false},     // unaligned scale table
+        {512, 5632, 3584, 8, false, false, true},    // production dispatcher and output width
+        {26624, 256, 3584, 8, false, false, true},
+        {32768, 128, 5632, 8, false, false, true},
+        {32767, 128, 5632, 8, false, false, false},
+    };
+    for (const auto& c : cases) {
+        if ((g_small && c.N == 5632) || (!large && c.M > 512)) continue;
+        const auto w = fitq(c.N, c.K, true);
+        const auto* aq = words(size_t(c.M) * c.K / 4);
+        const auto* asc = floats(size_t(c.M) * (c.K / 128) + c.offset, 0.01f, 0.02f) + c.offset;
+        const auto* sum = floats(c.M, -3.0f, 3.0f);
+        const auto initial = noise(size_t(c.M + 1) * c.N, 0.4f);   // guard row
+        auto* y = dev<bf16>(initial.size());
+        set_fitq_optc_256x128_override(c.N == 5632 || c.M > 512 ? -1 : 1);
+        af_set(AfKnob::AF_OPTC_TILE, c.tile);
+        auto run = [&](int on, unsigned long long& order) {
+            NC_CUDA_CHECK(cudaMemcpy(y, initial.data(), initial.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+            af_set(AfKnob::AF_DENSE_PF_TURBO, on);
+            schedule();
+            launch_fitq_linear_prequant(aq, asc, sum, w, nullptr, y, c.M, c.add, g_s);
+            NC_CUDA_CHECK(cudaStreamSynchronize(g_s));
+            order = schedule();
+            return down(reinterpret_cast<uint16_t*>(y), initial.size());
+        };
+        unsigned long long o0, o1;
+        const auto ref = run(0, o0);
+        const auto got = run(1, o1);
+        char label[128];
+        std::snprintf(label, sizeof label, "dense %dx%dx%d%s, tile %d, %s", c.M, c.N, c.K, c.add ? " add" : "", c.tile, c.turbo ? "full" : "fallback");
+        const int fail = g_fail;
+        check(label, ref, got, !gpuemu_schedule || (o0 != o1) == c.turbo);
+        if (fail == g_fail) std::printf("  [PASS] %s\n", label);
+        release();
+    }
+    set_fitq_optc_256x128_override(1);
+    af_set(AfKnob::AF_DENSE_PF_TURBO, 0);
     af_set(AfKnob::AF_OPTC_TILE, 0);
 }
 
@@ -420,6 +474,7 @@ int main(int argc, char** argv) {
     auto given = [&](const char* p) { for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], p)) return true; return false; };
     g_small = given("small");
     auto wanted = [&](const char* p) { return argc < 2 + g_small || given(p); };
+    if (wanted("dense")) part_dense(given("long"));
     if (wanted("tile")) part_tile();
     if (wanted("pair")) part_pair();
     if (wanted("odd")) part_odd();

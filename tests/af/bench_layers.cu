@@ -934,6 +934,7 @@ void part_trunk() {
 
 // ---- (c2) the projections with 5 bit weights, part by part ------------------------------------------------------------
 void part_optc() {
+    const Variant full{"TILE 8 + DENSE_PF_TURBO", {{AfKnob::AF_OPTC_TILE, 8}, {AfKnob::AF_DENSE_PF_TURBO, 1}}, {}};
     const auto pre = prefill_rows();
     if (pre.empty()) return;
     Pool m;
@@ -984,6 +985,7 @@ void part_optc() {
             k.run  = [=] { launch_fitq_linear_prequant(aq, asc, asum, v, qkvg.fitq_optc_shadow, y, M, false, g_s); };
             k.outs = {{"out", y, static_cast<size_t>(M) * v.N * 2, 'h'}};
             k.vars = tiles({8, 11, 26});
+            if (v.K == 5632 && M >= 512 && (M & 255) == 0) k.vars.push_back(full);
             measure("optc", k);
         }
         // What a tile costs without a part of its work. No output is compared, the numbers are bounds. `upstream` is the complete kernel.
@@ -1037,6 +1039,7 @@ void part_optc() {
             k.run  = [=] { launch_fitq_ffn_pair_a8_prefill(q, sc, sum, f1, f2, na, M, CLAMP, g_s); };
             k.outs = {{"out", na, static_cast<size_t>(M) * D * 2, 'h'}};
             k.vars = tiles({1, 2, 3, 4, 8, 11, 15, 18, 26, 30, 43});
+            if (H == 3584 && M >= 512 && (M & 255) == 0) k.vars.push_back(full);
             measure("optc", k);
         }
     }
