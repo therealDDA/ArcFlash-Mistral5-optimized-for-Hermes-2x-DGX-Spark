@@ -40,9 +40,10 @@ plan that a start prints adds the weights and work buffers, and one estimated ro
 
 **Free memory.** The rule of this project is that 3 GiB have to stay free on both machines at the lowest moment. Rank 0 is the first Spark, rank 1 the second.
 
-- **`max` keeps the rule, but only with `AF_VISION_RESIDENCY=stream`**, as the preset sets it. With chunks of 16,384 rows the lowest value was 3.34 GiB on
-  rank 0, in the quality checks of an earlier build with a reserve of 5 GiB. With chunks of 32,768 rows it once was 2.79 GiB. The final package has run once: 3.69 GiB on rank 0 and 4.33 GiB on rank 1. An
-  earlier `max` that held the picture layers in memory fell to 2.18 GiB on rank 1.
+- **`max` keeps the rule, but only just, and only with `AF_VISION_RESIDENCY=stream`**, as the preset sets it. The lowest values of the final package were
+  3.01 GiB on rank 0 and 4.07 GiB on rank 1, in its quality checks. In speed tests they were 3.69 and 4.33 GiB. With chunks of 32,768 rows an older build
+  once fell to 2.79 GiB. An earlier `max` that held the picture layers in memory fell to 2.18 GiB on rank 1. So watch the free memory of rank 0.
+- **PENDING: row fill-a** (a run that has not ended yet: the lowest free memory of `max` while much more of the pool is in use)
 - **`turbo` does not keep it, on either machine.** As it is, it fell to 2.48 GiB on rank 0 and to 2.74 GiB on rank 1. With other settings for short prompts it
   went down to 2.02 and 2.16 GiB. On rank 1 it holds the picture layers, about 3 GiB, and `AF_VISION_RESIDENCY=stream` freed 2.25 GiB there on top of `max`.
   Rank 0 holds no picture layers, so that does not help it. The memory switches of `max` raised rank 0 from 3.32 to 5.06 GiB. Nobody has tried both
@@ -124,19 +125,23 @@ A comparison of your own is a small file like those in `arcflash/bench/matrix`. 
 
 | Against upstream's settings, both on our build | Change |
 |---|---:|
-| reading a prompt of 32,768 / 131,072 tokens | +17.7% / +18.4% |
-| writing for one client | no difference that can be shown |
-| writing for four clients, while all write | +5.1% |
-| four clients, from the first request to the last token | +28.0% |
-| eight clients, the same, upstream's settings raised from 4 to 8 slots | +45.1% |
+| reading a prompt of 32,768 / 131,072 tokens | +19.4% / +20.2% |
+| writing for one client | no gain is shown: +11.0%, only more than 17.2% counts |
+| writing for four clients, while all write | no gain is shown: +4.6%, only more than 12.8% counts |
+| four clients, from the first request to the last token | +26.2% |
+| eight clients, the same, upstream's settings raised from 4 to 8 slots, an older build | +45.1% |
 
-The benchmark marks both runs behind this table as `OPEN`, because the number of optional weight copies was not the same in every start. The row with eight
-clients comes from the second run. [RESULTS.md](RESULTS.md#preset-max-against-upstreams-settings) has the details.
+The first four rows are the main comparison: the final package, engine `2bc2a5b75db3`, two visits on each side, all optional weight copies in memory on both
+sides. Its gain for four clients is the shorter wait for the first word, 1.6 s instead of 9.0 s for the last client. The row with eight clients comes from
+another run, with engine `12e4613f1ef4`. The benchmark marks that one as `OPEN`, because the control lacked four of its copies in one visit.
+[RESULTS.md](RESULTS.md#preset-max-against-upstreams-settings) has the details, and an older run of the main comparison.
 
 **What it costs.**
 
-- Replies can differ from those of `turbo` and `upstream` in rounding, see the table above. The quality checks of an earlier build passed, those of the final
-  package have not ended yet.
+- Replies can differ from those of `turbo` and `upstream` in rounding, see the table above. The quality checks of the final package passed,
+  with one visit of `max` against two of its control.
+- Less memory stays free: 4.30 instead of 7.71 GiB on rank 0 and 4.97 instead of 5.53 GiB on rank 1 in the main comparison, and 3.01 GiB on rank 0 in the
+  quality checks.
 - When eight clients ask at once, all of them get their first word much sooner, and each single reply is then written more slowly: 18.8 instead of
   21.3 tok/s, with a system prompt 17.2 instead of 24.5.
 - Five short questions at once stopped replies that already ran for up to 0.46 s, without these switches it was 0.38 s. Together these replies got 14.4
@@ -145,8 +150,9 @@ clients comes from the second run. [RESULTS.md](RESULTS.md#preset-max-against-up
   memory while pictures come, and needs about 3 GiB on rank 1 for that. It was measured with the optional copies off. With the copies of `max` it has not
   been tried and may leave less than 3 GiB free (estimate).
 
-**What is not known.** The set as it stands in the file has one speed run without a control. Many of its switches were only measured together, so some of
-them may do nothing. An hour of mixed load has not been run. [RESULTS.md](RESULTS.md) has every number with its conditions, and the open points.
+**What is not known.** Many switches of the set were only measured together, so some of them may do nothing. Most of its faster kernels have no proof on the
+path of long prompts that their numbers are the same, only `AF_OPTC_TILE` has one. No test has filled the pool (**PENDING: row fill-a**, which uses more of it
+than any test before). An hour of mixed load has not been run. [RESULTS.md](RESULTS.md) has every number with its conditions, and the open points.
 
 A start of `max` warns that `AF_SCRATCH_ARENA` and `AF_TP2_SEQ_TRUNK` have never run together on hardware. That sentence is out of date. They ran together
 in every measurement of `max`, and once with the guards that the warning asks for, without an alarm (engine `1518d8a21958`).

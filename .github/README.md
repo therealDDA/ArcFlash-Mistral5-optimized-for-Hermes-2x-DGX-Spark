@@ -6,32 +6,40 @@ conversation memory, eight sessions, a context window of 1,048,576 tokens, image
 ArcFlash is an edition of [NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) by MiaAI-Lab, which did the hard part.
 Their documentation is in [README.md](../README.md) and describes the engine, its kernels and its settings.
 
-> **Status: measured on one pair of Sparks, on December 28 and 29, 2026.** The preset `max` reads long prompts about 18% faster than the
-> same engine with upstream's settings. No gain could be shown for writing to one client. Some checks of the final build are still open, and
-> there has been no long test under load. [RESULTS.md](../arcflash/guide/RESULTS.md) has every number, how it was measured, and what is not
-> known.
+> **Status: measured on one pair of Sparks, on December 28 and 29, 2026.** The preset `max` reads long prompts 19 to 20% faster than the
+> same engine with upstream's settings. No gain is shown for the writing rate, neither with one client nor with four. The quality checks of the
+> final build passed. There has been no long test under load. [RESULTS.md](../arcflash/guide/RESULTS.md) has every number, how it was measured,
+> and what is not known.
 
 ## What was measured
 
-Preset `max` against upstream's settings (preset `upstream`). Both ran on our build, on the same two machines, in the order upstream, `max`, `max`, upstream.
+Preset `max` against upstream's settings (preset `upstream`). Both ran on our final build, on the same two machines, in the order upstream, `max`, `max`,
+upstream.
 
 | Test | Upstream's settings | `max` | Change |
 |---|---:|---:|---:|
-| Read a prompt of 32,768 tokens | 3,174 tok/s | 3,737 tok/s | +17.7% |
-| Read a prompt of 131,072 tokens | 3,048 tok/s | 3,612 tok/s | +18.4% |
-| Write for one client | 46.4 tok/s | 46.8 tok/s | too small to tell from chance |
-| Write for four clients at once, total | 102.4 tok/s | 107.3 tok/s | +5.1% |
+| Read a prompt of 32,768 tokens | 3,175 tok/s | 3,791 tok/s | +19.4% |
+| Read a prompt of 131,072 tokens | 3,049 tok/s | 3,665 tok/s | +20.2% |
+| Write for one client | 43.5 tok/s | 48.3 tok/s | not shown, too close to chance |
+| Write for four clients at once, total | 103.5 tok/s | 108.2 tok/s | not shown, too close to chance |
 | Four clients: the last one gets its first word after | 9.0 s | 1.6 s | |
-| Eight clients, all tokens from the first request to the last token, upstream's settings raised from 4 to 8 sessions | 93.4 tok/s | 135.6 tok/s | +45.1% |
-| Lowest free memory on the first / second Spark, speed tests with one and four clients | 7.39 / 5.33 GiB | 4.08 / 5.00 GiB | |
+| Four clients, all tokens from the first request to the last token | 77.1 tok/s | 97.3 tok/s | +26.2% |
+| Eight clients, the same, upstream's settings raised from 4 to 8 sessions | 93.4 tok/s | 135.6 tok/s | +45.1% |
+| Lowest free memory on the first / second Spark, speed tests with one and four clients | 7.71 / 5.53 GiB | 4.30 / 4.97 GiB | |
 
-tok/s means tokens per second, and a token is a short word or a piece of one. The row with eight clients comes from a second run.
+tok/s means tokens per second, and a token is a short word or a piece of one.
 
-**The benchmark marks both runs as `OPEN`: it gives no final verdict.** The engine keeps optional copies of some weights in memory, and their number was not
-the same in every start. [RESULTS.md](../arcflash/guide/RESULTS.md#preset-max-against-upstreams-settings) has the details.
+"Not shown" means: runs with the same settings differ so much that this difference can be chance. For one client only a change above 17.2% would count, for
+four clients above 12.8%.
 
-The final build has run once without a comparison and was in the same range: 3,789 and 3,661 tok/s for the two prompts. The large pool starts and serves,
-but no test has filled it yet.
+The row with eight clients comes from another run, with an older build. The benchmark gives that run no final verdict (`OPEN`), because upstream's side lacked
+a few optional copies of weights in one visit. [RESULTS.md](../arcflash/guide/RESULTS.md#preset-max-against-upstreams-settings) has the details.
+
+**Memory is tight.** In the quality checks `max` had only 3.01 GiB of free memory left on the first Spark at the lowest moment. We want to keep 3 GiB free.
+
+The large pool starts and serves, but no test has filled it yet.
+
+**PENDING: row fill-a** (a run that has not ended yet: a prompt of 600,000 tokens, then eight clients with 300,000 tokens each)
 
 The default preset `turbo` has the large pool without the speed switches. In a run with an earlier build and an earlier `turbo` it read and wrote about as
 fast as upstream's settings. Its lowest free memory was below the 3 GiB that we want to keep free, on both machines, see

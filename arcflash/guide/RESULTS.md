@@ -4,20 +4,21 @@ What was measured on two DGX Sparks on December 28 and 29, 2026. Every measured 
 file of the benchmark `arcflash/bench/ab.py`, or in the log of a test on the GPU. The logs and result folders are not part of this repository, so each table
 names its folder or its engine.
 
-A line that begins with **PENDING** marks a run that has not ended yet. Its place is kept free and nothing is guessed.
+The word **PENDING** marks a run that has not ended yet. Its place is kept free and nothing is guessed.
 
 ## In short
 
-- **Reading long prompts:** the preset `max` is 17.7% faster at 32,768 tokens and 18.4% faster at 131,072 tokens than the same engine with upstream's
+- **Reading long prompts:** the preset `max` is 19.4% faster at 32,768 tokens and 20.2% faster at 131,072 tokens than the same engine with upstream's
   settings.
-- **Writing for one client:** no difference that this measurement can show. Runs with the same settings gave 42.9 to 54.2 tok/s for upstream's settings and
-  44.6 to 51.0 for `max`, so only a change above 22% would count.
-- **Writing for several clients:** the writing rate for four clients is 5.1% higher. The larger gain is the wait. With four clients the last one gets its
-  first word after 1.6 s instead of 9.0 s.
+- **Writing for one client:** no gain is shown. `max` came out 11.0% higher, but the runs vary so much that only a change above 17.2% counts.
+- **Writing for four clients:** no gain in the writing rate is shown either. It came out 4.6% higher, and only a change above 12.8% counts. The gain is the
+  wait. The last of four clients gets its first word after 1.6 s instead of 9.0 s. So four clients together get 26.2% more tokens per second from the
+  first request to the last token.
 - **Conversation memory:** the pool of 4,194,304 tokens starts and serves. That is 2.56 times upstream's 1,638,400. No test has filled it: the largest case
   read about 528,000 tokens.
-- **Price:** less free memory, and replies that can differ from upstream's in rounding. The quality checks of an earlier build passed. One token in run J is
-  unexplained, see [Quality of the whole set](#quality-of-the-whole-set).
+- **PENDING: row fill-a** (a prompt of 600,000 tokens with four hidden codes, then eight clients with 300,000 tokens each)
+- **Price:** less free memory, and replies that can differ from upstream's in rounding. The quality checks of the final package passed. During these checks the
+  first Spark had only 3.01 GiB of free memory left at the lowest moment, and 3 GiB is the limit of this project, see [Memory](#memory).
 - **Not reached:** the goals for writing with one, four and eight clients.
 
 ## Words used here
@@ -42,8 +43,8 @@ A line that begins with **PENDING** marks a run that has not ended yet. Its plac
 | Single run | one run without a control. It shows what came out once and says nothing about a gain |
 | Start, visit | a start loads the engine anew. A visit is one pass through the tests with one setting. Several visits can share a start |
 | Engine | twelve characters that name one build exactly |
-| Final package | the last build that has a speed run, engine `840f3ea47c2f` |
-| Copies | the engine keeps some weights a second time in a form that is faster to read, as many as fit. All of them take about 2.0 GiB per machine. 47 of them are of one kind (1.17 GiB), and the number of these differs from start to start |
+| Final package | the last build, engine `2bc2a5b75db3`. The build before it, `840f3ea47c2f`, differs only in a check inside `AF_STRICT_SUMS`, a switch for tests that no preset turns on. So its runs count for the final package too, and the text names the engine |
+| Copies | the engine keeps some weights a second time in a form that is faster to read, as many as fit. All of them take about 2.0 GiB per machine. 47 of them are of one kind (1.17 GiB), and in some starts not all of these fitted |
 | Reserve | the memory that the engine leaves free when it loads copies, `AF_RESERVE_GIB` |
 | Step trace | a log of how long every step of writing takes |
 | Matrix | a file in `arcflash/bench/matrix` that says which settings are compared and with which tests |
@@ -54,59 +55,99 @@ A line that begins with **PENDING** marks a run that has not ended yet. Its plac
 
 ## Preset max against upstream's settings
 
-Both sides ran on **our** build, engine `12e4613f1ef4`. The control is the preset `upstream`: a pool of 1,638,400 tokens and every engine switch of ours
-off, except the correction `AF_MULTI_K4_ROWFIX`. `max` had its pool of 4,194,304 tokens and 8 slots. Both read prompts in chunks of 16,384 tokens.
+In all runs of this part both sides used **our** build. The control is the preset `upstream`: a pool of 1,638,400 tokens and every engine switch of ours off,
+except the correction `AF_MULTI_K4_ROWFIX`. `max` had its pool of 4,194,304 tokens and 8 slots. Both read prompts in chunks of 16,384 tokens.
 
-The control has 4 slots in the first six rows, which is the author's setting for two Sparks. It has **8 slots in the last two rows, which is not the
-author's setting**. With 4 slots, four of eight clients would only wait in line.
+### The main comparison
 
-| Test | Slots of the control | Upstream's settings | `max` | Change | Counts above | Verdict | Final package, single run |
-|---|---:|---:|---:|---:|---:|---|---:|
-| 32K | 4 | 3,173.8 | 3,737.0 | +17.7% | 1.4% | `WIN` | 3,789.3 |
-| 128K | 4 | 3,048.4 | 3,611.8 | +18.4% | 1.0% | `WIN` | 3,660.6 |
-| C1, writing rate | 4 | 46.4 | 46.8 | +1.9% | 22.3% | `NOISY` | 47.2 |
-| C1, whole time | 4 | 44.3 | 44.7 | +1.9% | 21.0% | `NOISY` | 45.1 |
-| C4, writing rate | 4 | 102.4 | 107.3 | +5.1% | 4.5% | `WIN` | 106.3 |
-| C4, whole time | 4 | 75.2 | 96.2 | +28.0% | 1.7% | `WIN` | 94.5 |
-| C8, whole time | 8 | 93.4 | 135.6 | +45.1% | 4.1% | `WIN` | 136.7 |
-| C8 with a system prompt of about 600 tokens, whole time | 8 | 56.2 | 105.9 | +88.4% | 5.8% | `WIN` | 105.6 |
+This is the final package, engine `2bc2a5b75db3`, with the preset `max` as it is in this repository. The control has 4 slots, which is the author's setting for
+two Sparks. Each side had two visits, in the order upstream, `max`, `max`, upstream. Every visit had a new start and ran every test twice. All copies were in
+memory on both machines in all four starts.
 
-The change is computed visit by visit against the control at that moment. It can differ a little from the two columns before it.
+| Test | Upstream's settings | `max` | Change | Counts above | Verdict |
+|---|---:|---:|---:|---:|---|
+| 32K | 3,175.0 | 3,790.8 | +19.4% | 1.0% | `WIN` |
+| 128K | 3,049.3 | 3,665.0 | +20.2% | 1.0% | `WIN` |
+| C1, writing rate | 43.5 | 48.3 | +11.0% | 17.2% | `NOISY` |
+| C1, whole time | 41.6 | 46.1 | +10.6% | 16.3% | `NOISY` |
+| C4, writing rate | 103.5 | 108.2 | +4.6% | 12.8% | `NOISY` |
+| C4, whole time | 77.1 | 97.3 | +26.2% | 16.7% | `WIN` |
+
+The change is computed visit by visit against the control at that moment. It can differ a little from the two columns before it. `NOISY` means that the change
+is smaller than what counts.
+
+**What this run does not show:**
+
+- **A gain for one client.** The four runs with upstream's settings gave 42.6 to 44.3 tok/s, and the four of `max` 46.1 to 51.7. That looks like a gain. But
+  in the [older run](#an-older-run-of-the-same-comparison) upstream's settings gave 42.9 to 54.2 tok/s. So nothing is claimed here.
+- **A gain in the writing rate of four clients.** It was 99.6 to 107.4 tok/s with upstream's settings and 104.9 to 114.3 with `max`. The two ranges overlap.
+  What is shown for four clients is the shorter wait, which is part of the whole time.
+
+The formal result is `MIXED`, because one thing got worse, the free memory. Its lowest value was 4.30 instead of 7.71 GiB on rank 0 and 4.97 instead of
+5.53 GiB on rank 1. Nothing disturbed the run. It had speed tests only, the quality checks ran [on their own](#quality-of-the-whole-set).
+
+Folder: `h2h-20261229-103054`.
+
+### Eight clients
+
+This comparison was made with an older build, engine `12e4613f1ef4`. Its `max` did not have `AF_OPTC_TILE=8` yet. Here the control has **8 slots, which is not
+the author's setting**. With 4 slots, four of eight clients would only wait in line. The last column is the final package, engine `840f3ea47c2f`. It ran once
+and had no control.
+
+| Test | Upstream's settings, 8 slots | `max` | Change | Counts above | Verdict | Final package, single run |
+|---|---:|---:|---:|---:|---|---:|
+| C8, whole time | 93.4 | 135.6 | +45.1% | 4.1% | `WIN` | 136.7 |
+| C8 with a system prompt of about 600 tokens, whole time | 56.2 | 105.9 | +88.4% | 5.8% | `WIN` | 105.6 |
 
 The C8 writing rate has no comparison. With upstream's settings the first reply ends before the last one begins, so there is almost no moment in which all
 eight write. `max` alone wrote 151.8 to 157.8 tok/s there, and 153.6 tok/s in the final package.
 
-**The last column is another build.** It is the final package, engine `840f3ea47c2f`, preset `max` as it is in this repository, all copies in memory. It
-ran once and had no control. Compared with the `max` of the other columns it has one more switch, `AF_OPTC_TILE=8`, and keeps 4 GiB of memory in reserve
-instead of 5 GiB (the C8 rows of `max` were measured with 4 GiB already). A comparison of the final package with upstream's settings is still to come:
+The formal result is `OPEN`: in one of its two visits the control had only 43 of the 47 copies on rank 1. The copies are there to save time, so that was a
+disadvantage for the control. In its other visit it had all of them and was about as fast, 93.7 against 93.2 tok/s for C8.
 
-**PENDING: row h2h-f** (the final sources against upstream's settings, the same tests)
+Folders: `h2h8-20261229-081019`, `solo-max-20261229-090925`.
 
-Both comparisons have the formal result `OPEN`, although their rows are clear. The number of copies was not the same in every start: 6 or 35 of one kind
-instead of 47 on one machine for `max` in the first comparison, and 43 instead of 47 for the control in one visit of the second. The copies are there to
-save time, so the side with fewer of them had the disadvantage.
+### An older run of the same comparison
 
-Folders: `h2h-20261229-074008`, `h2h8-20261229-081019`, `solo-max-20261229-090925`.
+The main comparison had run once before, with engine `12e4613f1ef4`. That `max` did not have `AF_OPTC_TILE=8`, and it kept 5 GiB of memory in reserve instead of
+4 GiB.
+
+| Test | Upstream's settings | `max` | Change | Counts above | Verdict |
+|---|---:|---:|---:|---:|---|
+| 32K | 3,173.8 | 3,737.0 | +17.7% | 1.4% | `WIN` |
+| 128K | 3,048.4 | 3,611.8 | +18.4% | 1.0% | `WIN` |
+| C1, writing rate | 46.4 | 46.8 | +1.9% | 22.3% | `NOISY` |
+| C1, whole time | 44.3 | 44.7 | +1.9% | 21.0% | `NOISY` |
+| C4, writing rate | 102.4 | 107.3 | +5.1% | 4.5% | `WIN` |
+| C4, whole time | 75.2 | 96.2 | +28.0% | 1.7% | `WIN` |
+
+The formal result is `OPEN`, because `max` did not have the same number of copies in its two visits: 6 of 47 on rank 1 in the first one, 35 of 47 on rank 0 in
+the second one. That was a disadvantage for `max`. The writing rate of four clients counted as a gain in this run. The main comparison had almost the same
+change and more noise, so it does not confirm it.
+
+Folder: `h2h-20261229-074008`. A single run of the final package without a control (`solo-max-20261229-090925`, engine `840f3ea47c2f`) gave 3,789.3 tok/s for
+32K, 3,660.6 for 128K, 47.2 for C1 and 106.3 for C4.
 
 ### How long a client waits for the first word
 
-From the same runs. Typical is the client in the middle, last is the one that waits longest.
+One to four clients are from the main comparison, eight clients from the run with eight clients. Typical is the client in the middle, last is the one that
+waits longest.
 
-| Test | Slots of the control | Upstream's settings | `max` | Final package, single run |
-|---|---:|---:|---:|---:|
-| 32K | 4 | 10.33 s | 8.77 s | 8.65 s |
-| 128K | 4 | 43.01 s | 36.30 s | 35.81 s |
-| C1 | 4 | 0.54 s | 0.54 s | 0.54 s |
-| C4, typical / last | 4 | 4.36 / 8.98 s | 1.57 / 1.58 s | 1.59 / 1.60 s |
-| C8, typical / last | 8 | 10.61 / 24.20 s | 1.79 / 2.81 s | 1.80 / 2.82 s |
-| C8 with a system prompt, typical / last | 8 | 19.49 / 27.37 s | 3.08 / 6.12 s | 3.07 / 6.14 s |
+| Test | Slots of the control | Upstream's settings | `max` |
+|---|---:|---:|---:|
+| 32K | 4 | 10.32 s | 8.65 s |
+| 128K | 4 | 42.99 s | 35.77 s |
+| C1 | 4 | 0.55 s | 0.54 s |
+| C4, typical / last | 4 | 4.40 / 9.03 s | 1.54 / 1.55 s |
+| C8, typical / last | 8 | 10.61 / 24.20 s | 1.79 / 2.81 s |
+| C8 with a system prompt, typical / last | 8 | 19.49 / 27.37 s | 3.08 / 6.12 s |
 
-**The other side of it:** the replies start together, so they share the machines from the start, and each one is written more slowly. One of eight clients
-gets 18.8 tok/s instead of 21.3, and 17.2 instead of 24.5 with a system prompt. With four clients it is 26.9 instead of 27.4.
+**The other side of it:** with eight clients the replies start together, so they share the machines from the start, and each one is written more slowly. One of
+eight clients gets 18.8 tok/s instead of 21.3, and 17.2 instead of 24.5 with a system prompt. With four clients it is about the same, 27.2 and 27.3.
 
 ### The author's own engine
 
-The table above compares settings, not engines. The author's engine without any change of ours (`c9baa146403b`) ran on the same two machines on December
+The tables above compare settings, not engines. The author's engine without any change of ours (`c9baa146403b`) ran on the same two machines on December
 28, with 8 slots, in single runs: 32K 3,108 to 3,191 tok/s, 128K 3,002 to 3,066, C1 40.1 to 49.5, C4 101.7 to 119.3. That is close to our build with
 upstream's settings, but it is no comparison. The run that compares both, matrix `neutral`, has not been made. The author's engine crashed in one of the
 two runs, with four clients. That is its issue 49, which `AF_MULTI_K4_ROWFIX` corrects.
@@ -120,8 +161,8 @@ How to read a cell:
 - `whole` is the whole time, otherwise the writing rate is meant for C1, C4 and C8.
 - `(?)` is a change below the limit that counts, so it is no result.
 - An empty cell was not measured, or the switch cannot act there.
-- `proven on sprint` means: equal bit by bit with the preset `sprint`. Long prompts in `max` take another path that this proof did not cover, see
-  [Same numbers, bit by bit](#same-numbers-bit-by-bit).
+- `proven on sprint` means: equal bit by bit with the preset `sprint`. Long prompts in `max` take another path. Only `AF_OPTC_TILE=8` has been proven on that
+  path too, see [Same numbers, bit by bit](#same-numbers-bit-by-bit).
 
 The last column refers to the list of runs below the table.
 
@@ -137,7 +178,7 @@ The last column refers to the list of runs below the table.
 | `AF_GDP_WY3=3` alone | the same with automatic buffer size | +0.4% (?) | +0.8% (?) | | | | `NO GAIN`, so the buffer size is set by hand | not by design, proven on `sprint` in three other forms | D |
 | `AF_SMQA_V3=2` with `AF_SMQA_SEG=16` | the attention layers read the places they need up front, in groups | +1.4% | +1.1% | | | | `OPEN`: faster, its replies could not be compared in this run | no, proven on `sprint` | E |
 | The same with `AF_DSA_PIPE=3` and `AF_SMQA_SEG=-1` | in addition a faster search for the places that matter | +1.6% | +1.1% | | | | `OPEN`, same reason | no, proven on `sprint` with `AF_SMQA_SEG=16` | E |
-| `AF_OPTC_TILE=8` (tested with `AF_WIN3_PIPE=12`) | layers with 5 bit weights finish two rows at once | +1.3% | +1.6% | | | | `OPEN`: faster, its replies were not compared in this run | not by design, proven on `sprint` with a gap, see below | F |
+| `AF_OPTC_TILE=8` (tested with `AF_WIN3_PIPE=12`) | layers with 5 bit weights finish two rows at once | +1.3% | +1.6% | | | | `OPEN`: faster, its replies were not compared in this run | no, proven on `sprint`, also on the path of long prompts | F |
 | `AF_MULTI_B8_TP2=1` | one fixed work plan for five to eight clients, upstream has it for two to four | | | | | without: -9.9%, whole -8.3% | `NEEDED` | yes, rounding while writing | G |
 | `AF_DRAFT_CAL_ALL=1` | better estimates for the guessed next tokens (drafts) | | | without: -3.0% (?) | without: +2.1% (?) | without: +1.3% (?) | `OPEN` | yes, other drafts | H |
 | `AF_ALLOC_TP2_CAL=1` | measured costs decide how many tokens are guessed | | | without: -2.6% (?) | without: +0.1% (?) | without: -0.3% (?) | `OPEN` | yes, other drafts | H |
@@ -200,31 +241,43 @@ well?
 `ab.py run strict` puts all sums into a fixed order, so that two runs of the same settings give the same bits. Then a switch is turned on and every
 likelihood that is read and every token that is written has to be equal. It covers a few prompts, one request at a time.
 
-**What these runs did not cover.** Both of them used the preset `sprint`: a small pool of 1,638,400 tokens, no split pool, and `AF_TP2_SEQ_TRUNK` off. The
-switches of one row were on, and the other speed switches of `max` were off. Long prompts in `max` take another path: `AF_TP2_SEQ_TRUNK=1` works on every chunk
-of 2,048 tokens and more. So `PROVEN` in this table means proven on `sprint`, and not proven for long prompts in `max`.
+**What these runs did not cover.** All of them used the preset `sprint`: a small pool of 1,638,400 tokens and no split pool. The switches of one row were on,
+and the other speed switches of `max` were off. `AF_TP2_SEQ_TRUNK` was off too, with one exception. Long prompts in `max` take that path: `AF_TP2_SEQ_TRUNK=1`
+works on every chunk of 2,048 tokens and more. The exception is `AF_OPTC_TILE=8`, which has a run of its own on that path. So `PROVEN` in this table means
+proven on `sprint`. For the other switches it is not proven for long prompts in `max`.
 
 | Switches | Result | Engine |
 |---|---|---|
 | `AF_DSA_LDSM` | `PROVEN` | `12e4613f1ef4` |
 | `AF_DSA_KHOIST` with `AF_DSA_PIPE=3` | `PROVEN` | `12e4613f1ef4` |
-| `AF_SMQA_V3=2` with `AF_SMQA_SEG=16`, alone and with the three above | `PROVEN` | `12e4613f1ef4` |
-| `AF_GDP_WY3=3` with `AF_GDP_WY3_RING=4`, and two other forms of it | `PROVEN` | `12e4613f1ef4` |
-| `AF_A8_SUM16` | `PROVEN` | `12e4613f1ef4` |
+| `AF_SMQA_V3=2` with `AF_SMQA_SEG=16` and `AF_SMQA_PF=3`, which `max` does not set | `PROVEN` | `12e4613f1ef4` |
+| All index and attention switches together, as in `max` | `PROVEN` | `12e4613f1ef4`, again with `2bc2a5b75db3` |
+| `AF_GDP_WY3=3` with `AF_GDP_WY3_RING=4` | `PROVEN` | `12e4613f1ef4`, again with `2bc2a5b75db3` |
+| `AF_GDP_WY3` in two other forms | `PROVEN` | `12e4613f1ef4` |
+| `AF_A8_SUM16` | `PROVEN` | `12e4613f1ef4`, again with `2bc2a5b75db3` |
+| `AF_OPTC_TILE=8` with `AF_WIN3_PIPE=12` | `PROVEN`, now with the corrected check, see below | `2bc2a5b75db3` |
+| `AF_OPTC_TILE=8` with `AF_TP2_SEQ_TRUNK=1`, the path of long prompts in `max` | `PROVEN` | `2bc2a5b75db3` |
 | `AF_PCA_B8_ONEPASS`, `AF_NODE_PRIO_TP2=2` | `NOT COMPARED`: they act only when several requests run together, and such runs do not repeat themselves. 97 of 99 replies were equal, 98 of 99 for the control against itself | `12e4613f1ef4` |
-| `AF_OPTC_TILE=8` with `AF_WIN3_PIPE=12` | `PROVEN` with a gap, see below | `1717793a237e` |
 
-**The gap.** `AF_OPTC_TILE` has two parts: the products, and the sums of each row. For one pair of matrices, those of the feed forward layers, the fixed
-order replaced the row sums of the new kernel with its own. A wrong row sum would not have been seen there. So `AF_OPTC_TILE` counts as proven for that
-pair only after a repeat with a corrected check:
+Folders: `strict-20261229-071443` for engine `12e4613f1ef4`, `strict-20261229-100604` for the final package `2bc2a5b75db3`. The run of the final package had
+five parts and ended with 5 `PROVEN` and 0 `DIFFERENT`. In the part with `AF_TP2_SEQ_TRUNK=1` both sides had that switch on. There the new side also worked
+through one stripe per pass (`AF_TP2_SEQ_UNIT_STRIPES=1`), and `max` takes two.
 
-**PENDING: row strict-f** (the proof again with the final sources, in five parts: `proj` is `AF_OPTC_TILE` with the corrected check, `wave3` the index and attention
-switches, `wy3` is `AF_GDP_WY3`, `a8-sum16` is `AF_A8_SUM16`. The new one is `unit`: `AF_OPTC_TILE=8` together with `AF_TP2_SEQ_TRUNK=1`, the path of long
-prompts in `max`. The other kernels are not in `unit`, so on that path they will still have no proof)
+**The corrected check.** `AF_OPTC_TILE` has two parts: the products, and the sums of each row. In its first proof (engine `1717793a237e`) the fixed order
+replaced the row sums of the new kernel in the feed forward layers with its own. A wrong row sum would not have been seen there. Now a sum that no order of
+the additions can give stays as it is, and the engine writes a line about it into its log. With this check all numbers were equal again. The logs of both
+machines have no such line in any of the five starts. The engine does not print how many sums it checked, only wrong ones.
 
-A test of the same kernel on one GPU, without the model, ended with 9 of 318 comparisons different. All 9 are in one shape (515 rows, 384 x 128), with 1 to
-3 of 65,920 values each. The value 8 that `max` uses is not among them. One of the 9 runs upstream's own kernel in that shape, so the likely reason is a
-sum in order of arrival and not a wrong kernel. The repaired test has not run yet.
+#### Tests on one GPU, without the model
+
+- **`AF_OPTC_TILE`:** 513 comparisons with upstream's kernel, 0 failed. Twelve values of the switch are in it, also the 8 that `max` uses. An earlier version
+  of this test ended with 9 of 318 comparisons different. All 9 were in one shape (515 rows, 384 x 128). There each row sum has three parts, and a GPU adds
+  them in the order in which they arrive, so upstream's own kernel does not repeat itself either. The test now leaves out the shapes of that kind and says
+  nothing about them.
+- **`AF_GDP_WY3`:** its program has parts that wait for each other, so it could hang if other programs kept it from getting enough of the GPU. Beside other
+  programs, with 16,384 and 32,768 rows, every launch ended and gave the same bits. Then the test blocked 38 of the 48 processor groups of the GPU for 15 s,
+  so that one part too few could run. The launch ended after 10.8 s with an error and did not hang. That is what the limit of 10 s for every wait is for. This
+  was not tried inside the engine with the real model.
 
 #### The run that failed
 
@@ -236,11 +289,36 @@ and `AF_NODE_PRIO_TP2` have no such proof with the real model.
 
 ### Quality of the whole set
 
-These checks compare `max` with `sprint`, which has upstream's arithmetic. They ran on December 28 and 29, both times with engine `1518d8a21958`, an **earlier**
-build. The `max` that they checked was not the `max` of today:
+These checks compare `max` with `sprint`, which has upstream's arithmetic. `sprint` was measured twice and `max` once. This is the final package, engine
+`840f3ea47c2f`, preset `max` as it is in this repository, with its full pool and all copies. Folder `checks-20261229-091654`.
 
-- It did not have the later kernels: `AF_GDP_WY3`, `AF_GDP_SCAN_V32`, `AF_DSA_KHOIST`, `AF_DSA_LDSM`, `AF_DSA_PIPE`, `AF_SMQA_V3`, `AF_OPTC_TILE`, `AF_A8_SUM16`,
-  `AF_PCA_B8_ONEPASS`, and `AF_NODE_PRIO_TP2` stood at 1 instead of 2.
+| Check | What it asks | `max` | Control, two visits |
+|---|---|---|---|
+| Code words | are eight codes found that were hidden in long prompts? | 8 of 8 | 8 of 8 in both |
+| Mixed prompts | does every client get the answer to its own prompt? | all 236 | all 236 in both |
+| Likelihood, one text of 65,536 tokens | how well does the model predict a text? In nats per token, smaller is better | 0.608486 | 0.608798 and 0.608570 |
+| Likelihood, one text of 16,384 tokens while three other replies are written | the same | 1.246395 | 1.247440 and 1.247143 |
+| Interrupted reading, 32,768 tokens | is a prompt that others interrupt read as well as one in one go? The difference, in nats per token | +0.000973 | +0.000166 and -0.000293 |
+| Interrupted reading, 131,072 tokens | the same | -0.000150 | +0.000141 and -0.000061 |
+| Own first choice, one client and eight clients | how often is a written token also the first choice of the reading path? | 97.66 and 96.83% | 97.27 and 96.78% |
+| Impossible tokens, one, four and eight clients | how many written tokens cannot come from the model's own distribution? | 0 of 1,024, 0 of 4,096 and 0 of 6,144 | 0 of 2,048, 0 of 8,192 and 0 of 12,288 |
+
+The result is `PASSED`. The benchmark lets the likelihood be 0.002 nats per token worse and the first choice one point lower, or more where chance alone
+moves it more. In the rows about the first choice and impossible tokens, the control is both of its visits together.
+
+**How to read it.** In both likelihood rows `max` is a little better than both visits of the control, by 0.00008 to 0.0010 nats per token. In the earlier
+checks below it was mostly a little worse. So this is chance and no gain. One row speaks against `max`: the interrupted prompt of 32,768 tokens lost more than
+in both visits of the control. It is inside the limit, and an earlier control lost almost as much, 0.000724.
+
+A comparison token by token says little here. Of nine prompts at temperature 0, two gave the same tokens as the control. In the other seven the two visits of
+the control already differ from each other.
+
+#### Earlier checks
+
+Two earlier runs, on December 28 and 29, used engine `1518d8a21958`. The `max` that they checked was not the `max` of today:
+
+- It did not have the later kernels: `AF_GDP_WY3`, `AF_GDP_SCAN_V32`, `AF_DSA_KHOIST`, `AF_DSA_LDSM`, `AF_DSA_PIPE`, `AF_SMQA_V3`, `AF_OPTC_TILE`,
+  `AF_A8_SUM16`, `AF_PCA_B8_ONEPASS`, and `AF_NODE_PRIO_TP2` stood at 1 instead of 2.
 - It did not have `AF_PF_PACK`, which reads several short prompts in one pass.
 - It had `AF_GDP_PIPE2` and `AF_MOE_EARLY` on, which were dropped later, and upstream's value for `NC_FITQ2_OVERLAP_RED_SH`.
 - It kept the picture layers in memory, and its free memory fell below 3 GiB, see [Memory](#memory).
@@ -260,11 +338,10 @@ The first run is `checks-20261228-221735`, the second one `checks-20261229-01113
 | Own first choice, five, six, seven and eight clients | second | the same | 96.64, 97.14, 96.65, 97.07% | 95.51, 96.71, 97.38, 96.78% |
 | Impossible tokens, one client and eight clients | second | how many written tokens cannot come from the model's own distribution? | 0 of 1,536 and 0 of 12,288 | 0 of 3,072 and 0 of 24,576 |
 
-Both runs ended as `PASSED`. The benchmark lets the likelihood be 0.002 nats per token worse and the first choice one point lower, or more where chance alone
-moves it more. In the rows about the first choice and impossible tokens, the control is both of its visits together.
+Both runs ended as `PASSED`, with the same limits as above.
 
-**What speaks against `max`:** in three of the four likelihood rows it is a little worse than both visits of the control, by 0.00006 to 0.0011 nats per token.
-In the first run its first choice was also lower than the control's, with one client and with eight. In the second run that did not happen again with
+**What spoke against `max` there:** in three of the four likelihood rows it is a little worse than both visits of the control, by 0.00006 to 0.0011 nats per
+token. In the first run its first choice was also lower than the control's, with one client and with eight. In the second run that did not happen again with
 eight clients. All of this is inside the limits, and with one visit of `max` in each run it cannot be told from chance.
 
 The log of the first run prints -0.000777 for both likelihood checks. That was an error of the benchmark, which has been corrected: it stored two texts under
@@ -282,13 +359,11 @@ Two later runs also had quality checks, and each covers only a part of today's `
 
 **One token in run J is unexplained.** With `AF_PF_PACK=4096`, 1 of 2,048 written tokens was impossible by the rule in the table. The two visits of its
 control had 0 of 2,048 each. The token lay 1.10 nats below the point where the sampler cuts, and the check tolerates 1.0 because writing and reading round
-differently. One token is too few to judge. `AF_PF_PACK` is on in `max`, so the next run has to look at this case.
+differently. One token is too few to judge. `AF_PF_PACK` is on in the final package, which had 0 of 6,144 with eight clients and 0 of 11,264 in all. At one in
+2,048, about three would be expected in 6,144. So it did not come back, but nobody has found its cause.
 
-The code words and mixed prompts of the comparison with upstream's settings were all right as well: 4 of 4 codes at 32K and at 128K, and 12 of 12 replies with
+The code words and mixed prompts of the older run against upstream's settings were all right as well: 4 of 4 codes at 32K and at 128K, and 12 of 12 replies with
 and 12 of 12 without pictures.
-
-**PENDING: row checks-f** (the same quality checks for the final package. To look at: impossible tokens with `AF_PF_PACK=4096`, the likelihood against both
-visits of the control, and the lowest free memory)
 
 ## Memory
 
@@ -297,15 +372,19 @@ speed tests, so the kind of test is named. All runs used chunks of 16,384 tokens
 
 | Preset | Run | Lowest free memory | Fits the rule |
 |---|---|---|---|
-| `max`, final package | single run, speed tests, all copies, reserve of 4 GiB | 3.69 / 4.33 GiB | yes |
-| `max` | comparison with upstream's settings, C1 and C4, reserve of 5 GiB | 4.08 / 5.00 GiB | yes |
-| `max` | the same run, checks with pictures, 6 of 47 copies on rank 1 | 3.41 / 5.61 GiB | yes |
-| `max` | comparison for C8, all copies, reserve of 4 GiB | 4.23 / 4.92 GiB | yes |
-| `max` without the group of run C | run C, quality checks, all copies, reserve of 5 GiB | 3.34 / 4.13 GiB | yes, the lowest one with pictures from disk |
+| `max`, final package | quality checks, all copies, reserve of 4 GiB | 3.01 / 4.07 GiB | **yes, but with no room to spare** |
+| `max`, final package | main comparison, C1 and C4, all copies, reserve of 4 GiB | 4.30 / 4.97 GiB | yes |
+| `max`, final package | single run, C1, C4 and C8, all copies, reserve of 4 GiB | 3.69 / 4.33 GiB | yes |
+| `max`, older build | older run of the comparison, C1 and C4, reserve of 5 GiB | 4.08 / 5.00 GiB | yes |
+| `max`, older build | the same run, checks with pictures, 6 of 47 copies on rank 1 | 3.41 / 5.61 GiB | yes |
+| `max`, older build | comparison for C8, all copies, reserve of 4 GiB | 4.23 / 4.92 GiB | yes |
+| `max` without the group of run C | run C, quality checks, all copies, reserve of 5 GiB | 3.34 / 4.13 GiB | yes |
 | `max` of December 28, pictures from disk | run K, checks with pictures, all copies, reserve of 4 GiB | 3.40 / 4.41 GiB | yes |
 | `max` of December 28, picture layers in memory | first quality run, reserve of 4 GiB | 4.84 / 2.93 GiB | **no** |
 | the same | second quality run | 3.60 / 2.18 GiB | **no** |
-| `upstream`, 4 slots | comparison, C1 and C4 | 7.39 / 5.33 GiB | yes |
+| `upstream`, 4 slots | main comparison, C1 and C4 | 7.71 / 5.53 GiB | yes |
+| `upstream`, 4 slots | older run of the comparison, C1 and C4 | 7.39 / 5.33 GiB | yes |
+| `sprint` | control of the quality checks of the final package | 6.62 / 4.53 GiB | yes |
 | `turbo` as it is, the default preset | first quality run, engine `1518d8a21958` | 2.48 / 2.87 GiB | **no** |
 | `turbo` as it is | run L, engine `1518d8a21958` | 3.32 / 2.74 GiB | **no** |
 | `turbo` with the seven memory switches | run L | 5.06 / 2.75 GiB | **no** |
@@ -313,9 +392,13 @@ speed tests, so the kind of test is named. All runs used chunks of 16,384 tokens
 | `turbo` without these two | control of run I, engine `1518d8a21958` | 2.48 / 2.16 GiB | **no** |
 | the same with `AF_PF_BURST_HOLD_MS=4000` | run I | 2.02 / 2.28 GiB | **no** |
 
-**`max`** fits the rule only because it reads the picture layers from disk (`AF_VISION_RESIDENCY=stream`). The `max` that passed the quality checks still held
-them in memory, and broke the rule in both runs. The final package has only had speed tests so far, so its 3.69 GiB may not be its lowest value. The row
-`checks-f` will show that.
+**`max`** fits the rule only because it reads the picture layers from disk (`AF_VISION_RESIDENCY=stream`), and only just. In the quality checks of the final
+package rank 0 had 3.01 GiB left at its lowest moment. The log of that run does not print this number. It stands in the result file of the visit
+(`checks-20261229-091654/visit-003.json`, field `mem_avail_min_gib`). These checks send pictures, up to 24 requests at once and prompts of 131,072 tokens that
+are interrupted. The file does not say which of them took the most. Watch the free memory of rank 0 when you serve with `max`. The two earlier runs with the
+picture layers in memory broke the rule.
+
+**PENDING: row fill-a** (the lowest free memory of the final package while much more of the pool is in use)
 
 **`turbo`** is short on both ranks, and that is not solved. On rank 1 it holds the picture layers, about 3 GiB. Reading them from disk raised the lowest free
 memory of rank 1 from 2.40 to 4.64 GiB in run K, on top of `max`. Rank 0 holds no picture layers, so that does not help there. What helped rank 0 are the
@@ -338,8 +421,8 @@ Every client got the answer to its own picture. The benchmark's own verdicts are
 because rank 0 had 0.19 GiB less free memory than its control.
 
 `stream` leaves room for all copies of weights. If you send many small pictures, `cached` answers sooner, but it needs about 3 GiB on rank 1 while pictures
-come. **It was measured with the copies off. With the copies of `max` it has not been tried and may leave less than 3 GiB free** (estimate: the final package had
-4.33 GiB on rank 1). Look at the free memory before you serve with it.
+come. **It was measured with the copies off. With the copies of `max` it has not been tried and may leave less than 3 GiB free** (estimate: in
+the quality checks the final package had 4.07 GiB on rank 1). Look at the free memory before you serve with it.
 
 ## Tried and dropped
 
@@ -369,16 +452,21 @@ A kernel bench runs one GPU program alone, on one machine, with made-up weights.
 
 - One pair of machines, two days. Other machines, clocks and room temperatures will give other numbers.
 - The control is our build with upstream's settings, not the author's engine.
-- The final package has one speed run without a control. All comparisons were made with builds before it.
-- Both main comparisons are formally `OPEN`, because the number of copies was not the same in every start.
-- The quality checks were made with a `max` that lacked today's kernels and `AF_PF_PACK`.
+- The main comparison has two visits on each side. The comparison for eight clients and those of single switches were made with older builds, and the final
+  package wrote for eight clients only in a single run without a control.
+- The comparison for eight clients is formally `OPEN`, because the control lacked four copies in one visit.
+- The quality checks of the final package had one visit of `max` against two of the control.
+- No gain in the writing rate is shown for one client or for four.
 - The gains of single switches do not add up to the gain of the set.
-- C1 varies too much to show anything below about 20% in the main comparison. Smaller claims for one client are not possible yet.
+- C1 varies too much to show anything below about 17% in the main comparison and 22% in the older run. Smaller claims for one client are not possible yet.
 - Speed was measured with prompts of about 1,000 tokens for writing, and of 32,768 and 131,072 tokens for reading. A prompt of 1,000,000 tokens has not
   been measured.
 - There was no hour of mixed load, no test of session files (`AF_SESSION_DISK`) and no test that kills one rank under load in these logs.
 - No test has filled the pool of 4,194,304 tokens. The largest case, `paused/131072`, read 528,110 tokens, less than upstream's pool holds.
-- The bit by bit proof ran on the preset `sprint`: small pool, no split pool, `AF_TP2_SEQ_TRUNK` off. Long prompts in `max` take another path.
+- **PENDING: row fill-a** (its eight clients have 2,400,000 tokens together. That is more than upstream's whole pool, but it does not fill ours either)
+- In the quality checks `max` came down to 3.01 GiB of free memory on rank 0. What a heavier load takes has not been measured.
+- The bit by bit proof ran on the preset `sprint`: small pool, no split pool. Long prompts in `max` take the path of `AF_TP2_SEQ_TRUNK=1`, and there only
+  `AF_OPTC_TILE=8` is proven.
 - The bit by bit proof covers a few prompts, one request at a time. While tokens are written it compares only the tokens, not the numbers behind them.
 - There is no log of a start of the presets `agents` and `quality` on hardware. `quality` has the engine settings of `turbo`.
 - One run with the guards for memory and network order on (`AF_SCRATCH_CANARY=1`, `AF_RDMA_ORDER=2`) ended without an alarm, engine `1518d8a21958`. The
@@ -386,18 +474,19 @@ A kernel bench runs one GPU program alone, on one machine, with made-up weights.
 
 ## Goals
 
-The goals were set before the first run. The last column is the final package, a single run without a control.
+The goals were set before the first run. The measured values are the final package: the main comparison for the first four rows, and a single run without a
+control for eight clients.
 
 | Test | Upstream, published in its README | Goal | Measured | |
 |---|---:|---:|---:|---|
-| Shared KV pool | 1,638,400 tokens | 4,194,304 tokens | 4,194,304 tokens | starts and serves, never filled in a test |
-| Cold prefill, 131,105 tokens | 2,877.0 tok/s | 3,500 tok/s | 3,660.6 tok/s, with 131,072 tokens | reached |
-| Decode, one client, prose | 50.2 tok/s | 58 tok/s | 47.2 tok/s | **not reached** |
-| Decode, four clients, prose, total | 111.7 tok/s | 140 tok/s | 106.3 tok/s | **not reached** |
+| Shared KV pool | 1,638,400 tokens | 4,194,304 tokens | 4,194,304 tokens | starts and serves, never filled in a test. **PENDING: row fill-a** |
+| Cold prefill, 131,105 tokens | 2,877.0 tok/s | 3,500 tok/s | 3,665.0 tok/s, with 131,072 tokens | reached |
+| Decode, one client, prose | 50.2 tok/s | 58 tok/s | 48.3 tok/s | **not reached** |
+| Decode, four clients, prose, total | 111.7 tok/s | 140 tok/s | 108.2 tok/s | **not reached** |
 | Decode, eight clients, prose, total | not published | 160 tok/s | 153.6 tok/s | **not reached** |
 
-Cold prefill means reading a prompt of which nothing is stored yet. Upstream's published numbers for writing are higher than what our
-runs of upstream's settings gave on these machines (46.4 and 102.4 tok/s). The prompts are not the same, so the two do not compare directly.
+Cold prefill means reading a prompt of which nothing is stored yet. Upstream's published numbers for writing are higher than what our runs of upstream's
+settings gave on these machines (43.5 and 103.5 tok/s in the main comparison). The prompts are not the same, so the two do not compare directly.
 
 ## Rules
 
