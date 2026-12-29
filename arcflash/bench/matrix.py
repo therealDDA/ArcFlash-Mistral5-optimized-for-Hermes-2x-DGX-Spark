@@ -178,8 +178,10 @@ def load(name: str, registry: dict) -> Matrix:
     m = Matrix(d.get("name") or label[:-5], d.get("about", ""), d.get("profile", ""), text_env(d.get("env", {}), label), [], int(d.get("blocks", 1)),
                bool(d.get("allow_memory_change")), list(d.get("companions", [])), d.get("covers", ""), strict=bool(d.get("strict")), leaves_out=dict(d.get("leaves_out", {})),
                any_copies=d.get("any_copies", ""))
-    if not m.profile or m.profile not in af_config.preset_names(os.path.join(ARCFLASH, "presets")):
-        raise MatrixError(f"{label}: profile {m.profile!r} does not exist")
+    try:
+        af_config.load_preset(os.path.join(ARCFLASH, "presets"), m.profile)
+    except af_config.ConfigError:
+        raise MatrixError(f"{label}: profile {m.profile!r} does not exist") from None
     m.missing = check_env(m.env, registry, label)
     raw = d.get("arms") or {}
     if not raw or BASE in raw:

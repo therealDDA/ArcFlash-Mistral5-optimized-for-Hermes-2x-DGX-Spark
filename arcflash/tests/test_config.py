@@ -165,10 +165,11 @@ class Presets(unittest.TestCase):
         return dict(zip(a[::2], a[1::2]))
 
     def test_shipped_presets(self):
-        want = {"upstream": ("6400", "4", "5", "16", None), "sprint": ("6400", "8", "5", "16", "0"), "turbo": ("16384", "8", "4", "16", "2"),
+        want = {"sprint": ("6400", "8", "5", "16", "0"), "turbo": ("16384", "8", "4", "16", "2"),
                 "agents": ("16384", "8", "4", "24", "2"), "quality": ("16384", "8", "4", "16", "2"), "max": ("16384", "8", "4", "16", "2")}
         self.assertEqual(set(C.preset_names(PRESETS)), set(want))
-        for name, (pages, slots, reserve, entries, split) in want.items():
+        all_check = {**want, "upstream": ("6400", "4", "5", "16", None)}
+        for name, (pages, slots, reserve, entries, split) in all_check.items():
             with self.subTest(name):
                 p = plan(cli={"AF_PROFILE": name})
                 self.assertEqual(p["errors"], [])

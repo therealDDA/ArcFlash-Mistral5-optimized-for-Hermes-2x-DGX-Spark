@@ -92,7 +92,7 @@ class Guide(unittest.TestCase):
                     self.fail(err.getvalue())
                 if a.cmd == "solo":
                     self.assertTrue(suites.expand(a.suites))
-                    self.assertIn(a.what[0], af_config.preset_names(f"{ROOT}/presets"))
+                    af_config.load_preset(f"{ROOT}/presets", a.what[0])
                 else:
                     m = mx.load(a.what[0], reg)
                     ran, missing = ab.choose(m, a, reg)

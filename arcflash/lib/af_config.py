@@ -340,12 +340,17 @@ def load_preset(folder: str, name: str, _seen: tuple = ()) -> Preset:
         ?NAME=value      used when the engine knows the name, otherwise reported as skipped
         @include NAME    @about TEXT    @unmeasured    @forbid PREFILL_NUM DECODE_NUM    @allow NAME (exempt from @forbid)
     """
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or not os.path.isfile(os.path.join(folder, name + ".conf")):
+    path = os.path.join(folder, name + ".conf")
+    if not os.path.isfile(path) and name == "upstream":
+        bench_path = os.path.join(os.path.dirname(os.path.abspath(folder)), "bench", "presets", "upstream.conf")
+        if os.path.isfile(bench_path):
+            path = bench_path
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or not os.path.isfile(path):
         raise ConfigError(f"unknown preset {name!r}, available: {', '.join(preset_names(folder))}")
     if name in _seen:
         raise ConfigError(f"preset {name} includes itself")
     p = Preset(name)
-    with open(os.path.join(folder, name + ".conf"), encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         for n, raw in enumerate(f, 1):
             line = re.sub(r"(^|\s)#.*$", "", raw).strip()
             if not line:
