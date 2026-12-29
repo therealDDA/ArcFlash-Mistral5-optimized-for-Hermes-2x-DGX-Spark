@@ -3,6 +3,7 @@
 #include "af_knobs.h"
 #include "af_moe.cuh"
 #include "af_decode_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
+#include "af_decode_split.h" // [AF:AF_FITQ_SK2] [/AF]
 #include "af_optc.cuh" // [AF:AF_OPTC_TILE] [/AF]
 #include "af_win3.cuh" // [AF:AF_FFN_PIPE] [/AF]
 #include "af_strict_sums.cuh"
@@ -8035,29 +8036,11 @@ void dispatch_a8_imma_linear(
     }
 }
 
+// [AF:AF_FITQ_SK2] Use the original table outside dedicated TP2 decode graphs.
 int choose_decode_n128_split_k(int N, int K, int M) {
-    const int n_blk = N >> 7;
-    const int n_kb  = K >> 7;
-    if (n_blk <= 0 || n_blk > 512 || n_kb < 4) return 1;
-    // Empirically swept on cold-L2 GB10 (48 SMs):
-    // - M <= 8 (NM=1): split_k=1 avoids atomic/partial overhead on n_blk >= 20; sk=4 shines on routed_down/2 (6 blks).
-    // - M > 8  (NM=2): higher per-CTA reg/MMA pressure benefits from sk=2..6 on n_blk <= 48.
-    int target_sk = 1;
-    if (M <= 8) {
-        if (n_blk <= 8)        target_sk = 4; // routed_down/2 (6 blks -> 24 CTAs, 0.033ms vs 0.045ms)
-        else if (n_blk <= 16)  target_sk = 2; // routed_down (12 blks)
-        else if (n_blk >= 64 && n_blk <= 96) target_sk = 2; // dense.w1 (84 blks -> 168 CTAs, 0.163ms vs 0.179ms)
-        else                   target_sk = 1; // gdp.wqkv_gate (247 GB/s!), gdp.wo, shared.w1/w2, routed_up, smqa
-    } else {
-        if (n_blk <= 8)        target_sk = 6; // routed_down/2 (0.035ms vs 0.075ms)
-        else if (n_blk <= 16)  target_sk = 4;
-        else if (n_blk <= 32)  target_sk = 3; // shared.w1 / smqa.wqkv (0.076/0.074ms vs 0.086/0.084ms)
-        else if (n_blk <= 48)  target_sk = 2; // gdp.wo / shared.w2
-        else                   target_sk = 1;
-    }
-    int max_sk = std::max(1, n_kb / 2);
-    return std::min(target_sk, max_sk);
+    return af_decode_n128_splits(N, K, M, AfDecodeDispatch::active() && af(AF_FITQ_SK2));
 }
+// [/AF]
 
 template <int CODE, bool ACCUM_Y>
 void dispatch_a8_imma_decode_n128(
