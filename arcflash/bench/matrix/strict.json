@@ -26,6 +26,8 @@
   "dsa-pipe": {"env": {"AF_DSA_KHOIST": 1, "AF_DSA_PIPE": 3}, "group": "kernels", "about": "index: candidate places one tile ahead, top-k from registers"},
   "smqa-seg16": {"env": {"AF_SMQA_V3": 2, "AF_SMQA_SEG": 16, "AF_SMQA_SEG_ROWS": 384, "AF_SMQA_PF": 3}, "group": "kernels", "about": "always 16 tiles of 32 keys per segment, keys and values fetched into the L2 first"},
   "wave3": {"env": {"AF_DSA_KHOIST": 1, "AF_DSA_LDSM": 1, "AF_DSA_PIPE": 3, "AF_SMQA_V3": 2, "AF_SMQA_SEG": 16, "AF_SMQA_SEG_ROWS": 384}, "group": "kernels", "about": "index and attention together, as in max"},
+  "proj": {"env": {"AF_OPTC_TILE": 8, "AF_WIN3_PIPE": 12}, "group": "kernels", "about": "projections of the recurrent and feed forward layers: another epilogue, and the next rows prepared side by side"},
+  "proj-ffn": {"env": {"AF_OPTC_TILE": 11, "AF_WIN3_PIPE": 16, "AF_WIN3_ROWS": 2048, "AF_FFN_PIPE": 16}, "group": "kernels", "about": "the same with other sizes, also for the feed forward layers"},
   "wy3": {"env": {"AF_GDP_WY3": 3, "AF_GDP_WY3_RING": 4}, "group": "kernels", "about": "GDP: one launch in which preparation and scan work side by side"},
   "wy3-seg": {"env": {"AF_GDP_WY3": 3, "AF_GDP_WY3_V32": 1, "AF_GDP_WY3_SEG": 4096, "AF_GDP_WY3_FREE": 8}, "group": "kernels", "about": "the same in pieces of 4,096 rows, with room for other work"},
   "wy2": {"env": {"AF_GDP_WY3": 2, "AF_GDP_WY3_V32": 1}, "group": "kernels", "about": "GDP: preparation of the next part beside the scan of this one"},
