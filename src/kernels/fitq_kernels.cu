@@ -5,6 +5,7 @@
 #include "af_moe_thin.h" // [AF:AF_MOE_THIN] [/AF]
 #include "af_decode_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
 #include "af_decode_split.h" // [AF:AF_FITQ_SK2] [/AF]
+#include "af_gdp_fuse.cuh" // [AF:AF_GDP_DECODE_FUSE] [/AF]
 #include "af_optc.cuh" // [AF:AF_OPTC_TILE] [/AF]
 #include "af_shared16.cuh" // [AF:AF_SHARED16_COMBINE] [/AF]
 #include "af_win3.cuh" // [AF:AF_FFN_PIPE] [/AF]
@@ -9226,6 +9227,29 @@ void launch_fitq_gdp_gated_rmsnorm_linear(
         dispatch_fitq_prequant_prefill_bf16(pf_aq, pf_asc, pf_asum, W, ym, mb, false, stream, optc_use);
     }
 }
+
+// [AF:AF_GDP_DECODE_FUSE] The rows go to the same int8 buffers as in launch_fitq_gdp_gated_rmsnorm_linear, and the output projection stays
+// as it is. The counters and the partial buffer of its split are idle until it runs behind this launch on the same stream.
+bool launch_fitq_gdp_decode_fused(
+    const __nv_bfloat16* qkvg, int stride, const __nv_bfloat16* conv_w, const __nv_bfloat16* beta,
+    const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_w, float eps,
+    const GdpRingLaneBatch* batch, int lanes, int layer, int heads, int conv_dim,
+    __nv_bfloat16* attn_out, const LinearWeight& wo, __nv_bfloat16* out, int rows, cudaStream_t stream)
+{
+    if (!af(AF_GDP_DECODE_FUSE) || wo.mode != WeightQuantMode::FITQ2 || wo.K != heads * 64 ||
+        !af_gdp_fuse_fits(lanes, rows, fitq_decode_max_m(), heads, conv_dim)) return false;
+    FitqStreamWorkspace& ws = get_fitq_ws(stream);
+    AfGdpFuse a{};
+    a.qkvg = qkvg; a.conv_w = conv_w; a.beta = beta; a.A_log = A_log; a.dt_bias = dt_bias; a.norm_w = norm_w;
+    a.sign_in = wo.fitq_sign_in; a.batch = batch; a.out = attn_out;
+    a.aq = ws.a8_q; a.asc = ws.a8_scale; a.asum = wo.fitq_code == FitqCode::FQ5 ? ws.a8_sum : nullptr;
+    a.part = reinterpret_cast<float*>(ws.ztmp_bf16) + 16384; a.arrive = ws.d_sk_arrive;
+    a.stride = stride; a.heads = heads; a.layer = layer; a.eps = eps;
+    af_gdp_fuse_launch(a, lanes, stream);
+    dispatch_fitq_prequant_decode_bf16(ws.a8_q, ws.a8_scale, ws.a8_sum, wo, out, ws, rows, false, stream);
+    return true;
+}
+// [/AF]
 
 void launch_fitq_rmsnorm_linear(
     const __nv_bfloat16* x,

@@ -53,6 +53,7 @@
   "debt": {"env": {"AF_MEM_DEBT": 1, "AF_MEM_DEBT_MIB": 64, "AF_MEM_ADMIT": 1}, "group": "start-a", "about": "memory that is counted"},
   "pca8": {"env": {"AF_PCA_B8_ONEPASS": 1}, "group": "start-b", "touches": ["crosstalk/8*"], "about": "draft shortlist of 5 to 8 lanes in one pass"},
   "prio32": {"env": {"AF_NODE_PRIO_TP2": 2}, "group": "start-b", "touches": ["crosstalk/8*"], "about": "node priorities up to 32 rows"},
+  "gdp-fuse": {"env": {"AF_GDP_DECODE_FUSE": 1}, "group": "start-b", "about": "convolution, reflections and norm of the recurrent layers in one launch while writing"},
   "min-t": {"env": {"AF_MOE_M128": 2, "AF_MOE_M128_MIN_T": 17}, "group": "start-b", "about": "large tiles from 17 rows on"},
   "arena": {"env": {"AF_SCRATCH_ARENA": 1}, "group": "start-b", "about": "shared scratch"},
   "vision": {"env": {"AF_VISION_COMPACT": 1, "AF_SCRATCH_ARENA": 1, "AF_VISION_ARENA_ALIAS": 1}, "group": "start-b", "touches": ["crosstalk/alone+image"], "about": "vision buffers"},

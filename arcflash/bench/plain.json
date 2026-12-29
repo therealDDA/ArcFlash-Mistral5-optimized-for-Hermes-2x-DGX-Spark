@@ -24,6 +24,7 @@
   "AF_EVICT_POLICY": "Correction: outdated intermediate copies are forgotten before useful ones.",
   "AF_FFN_PIPE": "Reading: the feed forward layers prepare the next rows while the current ones are computed.",
   "AF_DENSE_PDL": "Let small groups start reading weights while the previous calculation finishes.",
+  "AF_GDP_DECODE_FUSE": "Writing: three small steps of the recurrent layers run as one, without waiting in between.",
   "AF_FITQ_SK2": "Generation: split some matrix products into two pieces instead of three for groups above eight rows.",
   "AF_FITQ_WS_LAZY": "Allocates only the work memory that is used, about 0.2 GiB less.",
   "AF_GDP_PIPE2": "Reading: prepares the next block while the current one is still running.",

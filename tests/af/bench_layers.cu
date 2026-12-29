@@ -27,6 +27,7 @@
 // What this is not: weights, activations and routing are random, so top-k positions are spread over the whole history and expert skew is
 // an assumption (lognormal, sigma 1). The engine overlaps some of these layers on two streams and with RDMA, here each one runs alone.
 #include "af_dsa_wide8.cuh"
+#include "af_gdp_fuse.cuh"
 #include "af_gdp_wy3.cuh"
 #include "af_knobs.h"
 #include "af_moe.cuh"
@@ -1132,7 +1133,8 @@ void part_gdp() {
     SequenceState st; st.n_gdp_layers = 1; st.n_gdp_heads = GDP_H; st.conv_dim = CONV;
     bf16 *x = normal(m, 32ULL * D), *q2 = m.get<bf16>(32ULL * QKVG), *d2 = m.get<bf16>(32ULL * DB), *conv_o = m.get<bf16>(32ULL * CONV);
     const size_t replay_n = 2 * st.ssm_replay_bank_floats();
-    bf16* ring = normal(m, 8 * 5 * st.conv_layer_elems(), 0.3f);
+    const size_t ring_n = 8 * 8 * st.conv_layer_elems();
+    bf16 *ring0 = normal(m, ring_n, 0.3f), *ring = m.get<bf16>(ring_n);
     float *anchor = m.zero<float>(8 * ssm_n), *replay = m.zero<float>(8 * replay_n);
     auto* d_batch = m.get<GdpRingLaneBatch>(1);
     for (int T : dr) {
@@ -1140,17 +1142,20 @@ void part_gdp() {
         b.num_lanes = (T + 3) / 4; b.n_gdp_layers = 1; b.n_gdp_heads = GDP_H; b.conv_dim = CONV; b.decay_lower_bound = DECAY_LB;
         for (int l = 0; l < b.num_lanes; ++l) {
             b.row0[l] = 4 * l; b.rows[l] = std::min(4, T - 4 * l); b.write_ring[l] = b.rows[l] > 1;
-            b.conv_ring[l] = ring + l * 5 * st.conv_layer_elems(); b.ssm_anchor[l] = anchor + l * ssm_n; b.ssm_replay[l] = replay + l * replay_n;
+            b.conv_ring[l] = ring + l * 8 * st.conv_layer_elems(); b.ssm_anchor[l] = anchor + l * ssm_n; b.ssm_replay[l] = replay + l * replay_n;
         }
         NC_CUDA_CHECK(cudaMemcpy(d_batch, &b, sizeof b, cudaMemcpyHostToDevice));
         Case c;
         c.name = "GDP mixer, decode graph"; c.rows = T; c.graph = true;
         c.bytes = static_cast<double>(qkvg.data_bytes() + db.data_bytes() + wo.data_bytes()) + 2.0 * b.num_lanes * ssm_n * 4;
         const int lanes = b.num_lanes;
-        c.prep = [=] { NC_CUDA_CHECK(cudaMemsetAsync(anchor, 0, lanes * ssm_n * 4, g_s)); };
+        // One row updates the convolution history in place, so it starts from the same values too
+        c.prep = [=] { NC_CUDA_CHECK(cudaMemsetAsync(anchor, 0, lanes * ssm_n * 4, g_s)); NC_CUDA_CHECK(cudaMemcpyAsync(ring, ring0, ring_n * 2, cudaMemcpyDeviceToDevice, g_s)); };
+        c.vars = {{"GDP_DECODE_FUSE", {{AfKnob::AF_GDP_DECODE_FUSE, 1}}}};
         c.run = [=] {
             launch_linear(g_lt, x, qkvg, q2, wdq, g_dim.w_dequant, T, false, g_s);
             launch_linear(g_lt, x, db, d2, wdq, g_dim.w_dequant, T, false, g_s);
+            if (launch_fitq_gdp_decode_fused(q2, QKVG, conv, d2, A_log, dt, onorm, EPS, d_batch, lanes, 0, GDP_H, CONV, attn, wo, out, T, g_s)) return;
             launch_gdp_causal_conv1d_silu_lanes_dev(q2, QKVG, conv, d_batch, lanes, 0, conv_o, CONV, g_s);
             launch_gdp_householder3_recurrent_lanes_dev(conv_o, d2, A_log, dt, d_batch, lanes, 0, attn, g_s, GDP_H);
             launch_fitq_gdp_gated_rmsnorm_linear(attn, q2 + CONV, QKVG, onorm, GDP_H, 64, EPS, wo, out, T, g_s);

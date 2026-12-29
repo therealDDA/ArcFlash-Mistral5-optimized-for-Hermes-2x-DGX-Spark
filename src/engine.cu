@@ -3,6 +3,7 @@
 #include "af_catchup.cuh"
 #include "af_cycle_trace.cuh" // [AF:AF_CYCLE_TRACE] [/AF]
 #include "af_fq3p5_dispatch.h" // [AF:DECODE_DISPATCH] [/AF]
+#include "af_gdp_fuse.cuh" // [AF:AF_GDP_DECODE_FUSE] [/AF]
 #include "af_knobs.h"
 #include "af_sha256.h"
 #include "af_stream_prio.h" // [AF:AF_RDMA_PRIO] [/AF]
@@ -6856,6 +6857,12 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.w_decay_beta, scratch_.gdp_dec_beta,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            // [AF:AF_GDP_DECODE_FUSE] one launch for the three behind the projections
+            if (!launch_fitq_gdp_decode_fused(
+                    scratch_.gdp_qkv_gate, qkvg_dim_loc, blk.gdp.conv_weight, scratch_.gdp_dec_beta,
+                    blk.gdp.A_log, blk.gdp.dt_bias, blk.gdp.o_norm, cfg.norm_eps,
+                    scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx, gdp_h_loc, conv_dim_loc,
+                    scratch_.gdp_attn_out, blk.gdp.wo, scratch_.mixer_out, total_rows, main_stream_)) { // [/AF]
             launch_gdp_causal_conv1d_silu_lanes_dev(
                 scratch_.gdp_qkv_gate, qkvg_dim_loc, blk.gdp.conv_weight,
                 scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
@@ -6878,6 +6885,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 launch_linear(lt_handle_, scratch_.gdp_norm_out, blk.gdp.wo, scratch_.mixer_out,
                               scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             }
+            } // [AF:AF_GDP_DECODE_FUSE] [/AF]
         } else {
             const auto& smqa = blk.smqa;
             if (long_ctx) {
