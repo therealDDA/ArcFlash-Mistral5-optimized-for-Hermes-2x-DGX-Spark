@@ -15,6 +15,11 @@
 //     main  per stripe: [n_] next projection; decay/beta of owned rows before the last stripe -> db_ -> rdma -> db_all_
 //     moe   [last n_] router, top-k, routed_down for the next block -> short_ -> rdma -> short_all_
 //   block without FFN: the reduction of mixer_out feeds the next mixer directly.
+//
+// AF_RDMA_PRIO=2 gives a fourth stream, one priority level below main and rdma, and takes the projections away from main:
+//     main        expand the next projection -> expanded_; [last n_] decay/beta -> db_
+//     proj | moe  [expanded_] per stripe: [n_] next projection -> projected_            (GDP on proj, SMQA on moe)
+//     main        [projected_] next mixer
 #include "af_seq_trunk.h"
 #include "nc_kernels.cuh"
 
@@ -73,7 +78,7 @@ int reduce_grid() {
 
 SeqTrunk::~SeqTrunk() {
     for (auto* v : {&a_, &y_, &n_}) for (cudaEvent_t e : *v) cudaEventDestroy(e);
-    for (cudaEvent_t e : {mixed_, experts_, latent_, db_, db_all_, short_, short_all_, done_}) if (e != nullptr) cudaEventDestroy(e);
+    for (cudaEvent_t e : {mixed_, experts_, latent_, db_, db_all_, short_, short_all_, done_, expanded_, projected_}) if (e != nullptr) cudaEventDestroy(e);
 }
 
 std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int world) {
@@ -159,6 +164,8 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
     float*    asum = asc + static_cast<size_t>(b_.max_batch) * (d >> 7);
     uint8_t*  dq   = reinterpret_cast<uint8_t*>(b_.w_dequant);
     auto slot = [&](size_t off) { return reinterpret_cast<uint4*>(dq + off); };
+    const bool apart = st.proj != nullptr;   // [AF:AF_RDMA_PRIO] 2: projections off the main stream
+    if (apart && projected_ == nullptr) for (cudaEvent_t* e : {&expanded_, &projected_}) make_event(*e);
 
     // Copy of W with a transient expansion attached. Unchanged when W has a resident one or cannot be expanded.
     auto expanded = [&](const LinearWeight& W, uint4* dst, cudaStream_t s) {
@@ -246,6 +253,7 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         const LinearWeight* proj = nb == nullptr ? nullptr : (nb->spec.mixer == MixerType::GDP ? &nb->gdp.wqkv_gate : &nb->smqa.wqkv);
         LinearWeight next_proj;
         if (proj != nullptr) next_proj = expanded(*proj, slot(slots_.next), st.main);
+        if (proj != nullptr && apart) record(expanded_, st.main);
 
         wait(st.rdma, mixed_);
         if (is_none) {
@@ -303,12 +311,16 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         }
         if (nb == nullptr) break;
 
+        // [AF:AF_RDMA_PRIO] stream of the projections, main unless they run apart
+        const cudaStream_t ps = !apart ? st.main : nb->spec.mixer == MixerType::GDP ? st.proj : st.moe;
+        if (apart) wait(ps, expanded_);
         if (nb->spec.mixer == MixerType::GDP) {
             const GdpLayerWeights& g = nb->gdp;
             for (int s = 0; s <= last_stripe; ++s) {
                 const size_t r = static_cast<size_t>(sp.stripe_base(s));
-                wait(st.main, n_[static_cast<size_t>(s)]);
+                wait(ps, n_[static_cast<size_t>(s)]);
                 if (s == last_stripe) {   // all owned rows are there; the all-gather then hides behind the last projection
+                    if (apart) wait(st.main, n_[static_cast<size_t>(s)]);
                     launch_linear(lt, own_a_, g.w_decay_beta_full, own_db_, nullptr, 0, n_owned, false, st.main);
                     record(db_, st.main);
                     wait(st.rdma, db_);
@@ -316,19 +328,23 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
                     record(db_all_, st.rdma);
                 }
                 launch_fitq_linear_prequant(aq + r * (d >> 2), asc + r * (d >> 7), asum + r, next_proj, next_proj.fitq_optc_shadow,
-                                            b_.gdp_qkv_gate + r * static_cast<size_t>(g.wqkv_gate.N), sp.stripe_rows(s), false, st.main);
+                                            b_.gdp_qkv_gate + r * static_cast<size_t>(g.wqkv_gate.N), sp.stripe_rows(s), false, ps);
             }
             wait(st.main, db_all_);
         } else {
             const SparseMqaLayerWeights& q = nb->smqa;
             for (int s = 0; s <= last_stripe; ++s) {
                 const size_t r = static_cast<size_t>(sp.stripe_base(s));
-                wait(st.main, n_[static_cast<size_t>(s)]);
+                wait(ps, n_[static_cast<size_t>(s)]);
                 launch_fitq_linear_preexpanded(b_.normed_a + r * d, next_proj, next_proj.fitq_optc_shadow,
-                                               b_.smqa_qkv + r * static_cast<size_t>(q.wqkv.N), sp.stripe_rows(s), false, st.main);
+                                               b_.smqa_qkv + r * static_cast<size_t>(q.wqkv.N), sp.stripe_rows(s), false, ps);
                 launch_linear(lt, b_.normed_a + r * d, q.idx_wk_wproj, b_.idx_kw_raw + r * static_cast<size_t>(q.idx_wk_wproj.N),
-                              nullptr, 0, sp.stripe_rows(s), false, st.main);
+                              nullptr, 0, sp.stripe_rows(s), false, ps);
             }
+        }
+        if (apart) {   // before the shortcut joins moe, which the mixer does not need
+            record(projected_, ps);
+            wait(st.main, projected_);
         }
         precomputed = true;
         if (nb->spec.ffn == FfnType::MOE) {

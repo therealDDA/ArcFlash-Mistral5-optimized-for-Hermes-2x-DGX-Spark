@@ -59,6 +59,7 @@
   "AF_PREFILL_YIELD": "A long prompt makes short pauses, so that short requests do not have to wait for it.",
   "AF_PROFILE": "A whole preset instead of one switch.",
   "AF_RDMA_CPU_FENCE": "Keeps one processor core free for the network.",
+  "AF_RDMA_PRIO": "Reading: what arrives from the other machine is handled first. 1 also changes writing, 2 only long prompts.",
   "AF_RESERVE_GIB": "How much memory stays free.",
   "AF_SCRATCH_ARENA": "Steps that never run together share their work memory.",
   "AF_SESSION_DISK": "Keeps conversations on disk too, so that they survive a restart.",

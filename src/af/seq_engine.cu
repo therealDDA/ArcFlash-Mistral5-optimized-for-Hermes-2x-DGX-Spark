@@ -109,7 +109,7 @@ bool NemoChonkEngine::seq_takes_chunk(int T, bool whole_model, bool spec_snapsho
 void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat16* out_final_hidden, int slot_idx) {
     auto& st = slots_[slot_idx];
     seq_trunk_.run(
-        weights_, tp_.rdma_dev(), SeqTrunkStreams{main_stream_, moe_stream_, rdma_stream_}, lt_handle_, T, wide_buf, out_final_hidden,
+        weights_, tp_.rdma_dev(), SeqTrunkStreams{main_stream_, moe_stream_, rdma_stream_, proj_stream_}, lt_handle_, T, wide_buf, out_final_hidden,
         [&](int bi, const __nv_bfloat16* normed, int rows, __nv_bfloat16* out, bool precomputed) {
             const auto& blk = weights_.blocks[bi];
             // [AF:AF_KV_SPLIT_PRELAUNCH] The history of the next block, gathered on the RDMA stream while this mixer runs. A block without

@@ -51,7 +51,9 @@ struct SeqTrunkBufs {
     size_t         w_dequant_bytes  = 0;
 };
 
-struct SeqTrunkStreams { cudaStream_t main = nullptr, moe = nullptr, rdma = nullptr; };
+// proj (AF_RDMA_PRIO=2, nullptr = off): the projections of the next mixer leave main. Those of a GDP mixer run on proj, which needs no FITQ2
+// workspace and no cuBLAS handle, those of an SMQA mixer need both and run on moe.
+struct SeqTrunkStreams { cudaStream_t main = nullptr, moe = nullptr, rdma = nullptr, proj = nullptr; };
 
 class SeqTrunk {
 public:
@@ -93,6 +95,7 @@ private:
     std::vector<cudaEvent_t> a_, y_, n_;
     cudaEvent_t mixed_ = nullptr, experts_ = nullptr, latent_ = nullptr, db_ = nullptr, db_all_ = nullptr;
     cudaEvent_t short_ = nullptr, short_all_ = nullptr, done_ = nullptr;
+    cudaEvent_t expanded_ = nullptr, projected_ = nullptr;   // only with SeqTrunkStreams::proj: weights of the next projection, last stripe done
 };
 
 } // namespace nc

@@ -683,6 +683,7 @@ private:
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;
     cudaStream_t rdma_stream_ = nullptr;
+    cudaStream_t proj_stream_ = nullptr; // [AF:AF_RDMA_PRIO] only with 2: projections of the next GDP mixer in the prefill trunk [/AF]
     cudaEvent_t shortcut_ready_ev_    = nullptr;
     cudaEvent_t moe_done_ev_          = nullptr;
     cudaEvent_t ffn_local_ready_ev_   = nullptr;

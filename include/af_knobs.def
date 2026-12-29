@@ -73,6 +73,7 @@ AF_KNOB(AF_RDMA_SELFTEST_MS, BOOT, FIX, 0, 20000, 0, 3600000, "longest wait for 
 AF_KNOB(AF_RDMA_SELFTEST_DSA2, BOOT, FIX, 0, 1, 0, 1, "run the DSA top-k all-gather self test at TP=2 as well (upstream: TP=4 only)")
 AF_KNOB(AF_RDMA_MLOCK, BOOT, FIX, 0, 1, 0, 1, "lock the code and data pages that the RDMA proxy thread runs on")
 AF_KNOB(AF_RDMA_CPU_FENCE, BOOT, SAME_BITS, 0, 0, 0, 1, "keep all other engine threads off the CPU of the RDMA proxy (NC_RDMA_PROXY_CPU)")
+AF_KNOB(AF_RDMA_PRIO, BOOT, SAME_BITS, 0, 0, 0, 2, "TP=2: let the RDMA stream run before the main stream. 1 = main stream one priority level lower, decoding included, 2 = with AF_TP2_SEQ_TRUNK only the projections of the next mixer one level lower, 0 = same level as upstream")
 // --- short prompt diagnostics ---
 AF_KNOB(AF_MOE_CENSUS, BOOT, SAME_BITS, 0, 0, 0, 1, "test only, synchronize to count active experts and tiles in K128 prefill above 32 rows")
 // --- moe ---

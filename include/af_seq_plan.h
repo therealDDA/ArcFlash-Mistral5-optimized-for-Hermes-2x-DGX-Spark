@@ -38,7 +38,8 @@ struct SeqStripes {
 //   mixer   gdp.wo, smqa.wo and idx_wq_b of the running mixer, always expanded at offset 0 by upstream code (main stream)
 //   ffn     shared_w2 and the K slice of routed_up (moe stream, written only after the mixer of the block is done)
 //   down    routed_down of the next block (moe stream, may overlap the next mixer)
-//   next    wqkv_gate or wqkv of the next mixer (main stream, overlaps ffn and down)
+//   next    wqkv_gate or wqkv of the next mixer (main stream, overlaps ffn and down). With AF_RDMA_PRIO=2 other streams read it, and main
+//           waits for them before it expands the next one
 // so ffn may share bytes with mixer, and down and next need ranges of their own.
 struct SeqSlots {
     size_t w2 = 0, up = 0, down = 0, next = 0, end = 0;
