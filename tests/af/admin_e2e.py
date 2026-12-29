@@ -92,13 +92,13 @@ def fnv(b, h=1469598103934665603):          # as in src/af/af_tap.cpp
     return h
 
 
-def scored(r, ids, top=False):
+def scored(r, ids, top=False, gap=False):
     """Clears the prefixes and scores. Returns the reply and the hidden states behind it, {number of tokens: tap row}."""
     old = {k: len(v) for k, v in e2e.read_tap(r.tap).items()}
     c = line(r, {"af": "clear_prefixes"})
     if not c["ok"]:
         raise SystemExit(f"clear_prefixes failed: {c}")
-    s = line(r, {"af": "score", "ids": ids, **({"top": True} if top else {})})
+    s = line(r, {"af": "score", "ids": ids, **({"top": True} if top else {}), **({"gap": True} if gap else {})})
     tap, h, rows = e2e.read_tap(r.tap), fnv(b""), {}
     for n, t in enumerate(ids, 1):
         h = fnv(int(t).to_bytes(4, "little"), h)
@@ -125,32 +125,39 @@ class Head:
         self.w = decode_fq6(read_tensor(f, "output.weight.streams"), read_tensor(f, "output.weight.s_row"))
         self.sign = sign_vec(read_tensor(f, "HEAD.in.lm_head.signs"))
 
-    def nll(self, raw, target):
+    def score(self, raw, target):
         x = wht128((e2e.f32(raw) * self.sign)[None])[0].reshape(-1, 128)
         scale = np.maximum(np.abs(x).max(1, keepdims=True), 1e-8) / 127
         z = (self.w @ (np.rint(x / scale) * scale).reshape(-1).astype(np.float32)).astype(np.float64)
-        return np.log(np.exp(z - z.max()).sum()) + z.max() - z[target]
+        return np.log(np.exp(z - z.max()).sum()) + z.max() - z[target], z.max() - z[target]
 
 
 def score_checks(a, r, p, P, G):
     # score: against the greedy run and against the output layer computed by numpy from the hidden states
-    ids = P + G
-    s = line(r, {"af": "score", "ids": ids, "top": True})
+    ids = P + G + [P[1], P[1]]                              # the tokens of a greedy reply have no gap, these two do
+    s = line(r, {"af": "score", "ids": ids, "top": True, "gap": True})
     check("a stored prefix is reported, not guessed", not s["ok"] and "stored prefix" in s["error"], s.get("error"))
     c = line(r, {"af": "clear_prefixes"})
     check("clear_prefixes", c["ok"] and c["cleared"] > 0, c)
-    first = s, seen = scored(r, ids, True)
+    first = s, seen = scored(r, ids, True, True)
     check("score", s["ok"] and s["scored"] == len(ids) - 1 and len(s["nll"]) == len(ids) - 1 and all(math.isfinite(x) for x in s["nll"]), s.get("mean_nll"))
+    check("one gap per target", len(s["gap"]) == len(ids) - 1 and all(math.isfinite(x) and 0 <= x <= y + 1e-5 for x, y in zip(s["gap"], s["nll"])))
+    check("first choices have zero gap", all(t != a or d == 0 for t, a, d in zip(ids[1:], s["top"], s["gap"])))
     same = sum(x == y for x, y in zip(s["top"][len(P) - 1:], G))
     check("most likely tokens are the greedy ones", same >= len(G) - 1, f"{same} of {len(G)}")
     # The tap has the last row of a prefill completely. A score of the first n tokens gives row n, a longer one its likelihood.
-    head, err = Head(a.model), []
+    head, err, gaps = Head(a.model), [], []
     for n in range(len(ids) - 1, len(ids) - 5, -1):
         rec = scored(r, ids[:n])[1].get(n)
         if rec is not None and len(rec.raw) == e2e.D and n in seen and rec.hash == seen[n].hash:
-            err.append(abs(head.nll(rec.raw, ids[n]) - s["nll"][n - 1]))
+            nll, gap = head.score(rec.raw, ids[n])
+            err.append(abs(nll - s["nll"][n - 1]))
+            gaps.append((abs(gap - s["gap"][n - 1]), gap))
     check("same likelihood as numpy from the hidden state", len(err) >= 2 and max(err) < 1e-3, f"{len(err)} rows of 4 comparable, largest difference {max(err or [9]):.3g}")
-    n, of, d = same_rows(first, scored(r, ids, True))
+    check("same gaps as numpy from the hidden state", max(g for _, g in gaps or [(9, 0)]) > 1 and max(gaps)[0] < 1e-3, [f"{g:.4f} +- {e:.2g}" for e, g in gaps])
+    again = scored(r, ids, True)
+    check("no gaps unless asked for", list(again[0]) == ["ok", "digits", "scored", "mean_nll", "prefill_ms", "nll", "top"], list(again[0]))
+    n, of, d = same_rows(first, again)
     check("same bits twice", n > 0 and d == 0, f"{n} of {of} hidden states repeated, largest difference there {d:.3g}")
 
 
@@ -159,7 +166,8 @@ def long_scores(a, p):
     r = start(a, "long", ON)
     r.wait_ready(1800)
     long = p.make(14, 2 * a.max_batch + 400)
-    s = line(r, {"af": "score", "ids": long})
+    s = line(r, {"af": "score", "ids": long, "gap": True})
+    check("gaps cross chunk boundaries without top", s["ok"] and "top" not in s and len(s["gap"]) == len(long) - 1 and all(x >= 0 for x in s["gap"]))
     chain = [x for x, (u, v) in zip(s.get("nll", []), zip(long, long[1:])) if p.next[u] == v]
     jump = [x for x, (u, v) in zip(s.get("nll", []), zip(long, long[1:])) if p.next[u] != v]
     check("three chunks", s["ok"] and s["scored"] == len(long) - 1 and np.mean(chain) + 1 < np.mean(jump), f"expected next token {np.mean(chain):.2f}, random jump {np.mean(jump):.2f} nats" if s["ok"] else s)
@@ -190,6 +198,7 @@ def neutral(a, bodies):
     check("health has no new fields", not [k for k in h if k.startswith("af_")])
     check("changes are refused", "AF_ALLOW_RUNTIME_KNOBS" in line(r, {"af": "clear_prefixes"})["error"])
     check("score is refused", "AF_SCORE" in line(r, {"af": "score", "ids": [1, 2]})["error"])
+    check("gap also needs AF_SCORE", "AF_SCORE" in line(r, {"af": "score", "ids": [1, 2], "gap": True})["error"])
     check("no line about the pair or changes in the logs", not [k for k in (0, 1) if "same engine with the same" in text(r, k) or "[af-ring]" in text(r, k)])
     r.stop()
     return ref
@@ -252,6 +261,7 @@ def main():
         check("same tokens as the neutral engine", [o["tokens"] for o in out] == ref)
     ref = ref or [o["tokens"] for o in out]
     h0 = line(r, {"health": True})
+    check("score gaps advertised", h0.get("af_score_gap") == 1)
     check("health fields", h0.get("af_admin") == 1 and h0["af_progress"] > 0 and h0["af_idle_ms"] >= 0 and h0["af_epoch"] == 0 and len(h0["af_digest"]) == 16, h0)
 
     if a.only in (None, "score"):
@@ -294,7 +304,9 @@ def main():
     cold = ask(r, dict(bodies[1]))
     check("prefixes are gone, tokens stay", cold["done"]["cached_tokens"] == 0 and cold["tokens"] == ref[1])
 
-    # the ring
+    # the ring. The last request still flushes and stores its prefix after its reply, a change of a knob is answered by both ranks behind that
+    line(r, {"af": "knobs", "set": {fast: 1 - val}})
+    time.sleep(0.5)
     for q_ in r.p:
         os.kill(q_.pid, signal.SIGUSR2)
     t0 = time.time()

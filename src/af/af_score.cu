@@ -8,7 +8,7 @@ namespace {
 // One block per row: -log softmax(logits)[target] and the first index of the largest logit. The sum runs in a fixed order over fixed
 // parts, so equal logits give equal bits.
 __global__ void af_score_kernel(const float* __restrict__ logits, int vocab, const int32_t* __restrict__ target, float* __restrict__ nll,
-                                int32_t* __restrict__ top)
+                                int32_t* __restrict__ top, float* __restrict__ gap)
 {
     __shared__ float  s_max[256];
     __shared__ int    s_arg[256];
@@ -41,14 +41,16 @@ __global__ void af_score_kernel(const float* __restrict__ logits, int vocab, con
     if (t == 0) {
         nll[row] = static_cast<float>(log(s_sum[0]) + static_cast<double>(best) - static_cast<double>(x[target[row]]));
         top[row] = s_arg[0];
+        if (gap) gap[row] = best - x[target[row]];
     }
 }
 
 } // namespace
 
-void af_launch_score(const float* logits, int vocab, int rows, const int32_t* target, float* nll, int32_t* top, cudaStream_t stream) {
+void af_launch_score(const float* logits, int vocab, int rows, const int32_t* target, float* nll, int32_t* top,
+                     cudaStream_t stream, float* gap) {
     if (rows <= 0) return;
-    af_score_kernel<<<rows, 256, 0, stream>>>(logits, vocab, target, nll, top);
+    af_score_kernel<<<rows, 256, 0, stream>>>(logits, vocab, target, nll, top, gap);
     NC_CUDA_CHECK(cudaGetLastError());
 }
 

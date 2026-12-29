@@ -443,6 +443,8 @@ In the tables:
 - `sampled`: replies written at temperature 0.6, as the speed cases do, and read again by the prefill path. Greedy requests of several clients do not use the
   fused graphs of the engine unless `AF_MULTI_MIXED` has bit 4, so `agree` does not judge those. Counted are tokens that sampling with this `min_p` can never give
   (more than one nat below the cut) and the likelihood of the replies. The replies are other ones in every run, so the second number is coarse.
+  With `af_score_gap=1` in health, `score` gives the difference in nats from the first choice on the same row for every token. Older engines
+  need a separate read per first choice, limited to the 80 least likely candidates. Both checks allow one nat for differences between decode and prefill.
 - `crosstalk`: many requests at the same moment. Only a wrong code word is a failure, see step 3. The same with `alone` is every prompt sent on its own.
 - `paused`: a cold prompt of 32K and 128K tokens that short requests interrupt, against the same prompt undisturbed. The likelihood of the text has the limit
   of `score`. A reply that differs is reported and proves nothing. Without a short request that was answered meanwhile, the arm stays `OPEN`.

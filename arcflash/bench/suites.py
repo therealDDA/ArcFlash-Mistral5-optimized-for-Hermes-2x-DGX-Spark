@@ -460,7 +460,7 @@ def agree(n: int, _reps=1, context=0, tokens=256) -> Case:
 HEAT, MIN_P = 0.6, 0.005                                        # of every request of the speed cases
 FLOOR = -HEAT * math.log(MIN_P)                                 # nats below the first choice where the engine cuts: min_p counts after the temperature
 LOOSE = 1.0                                                     # nats that the decode path and the prefill path may differ in one row
-LOOKED = 80                                                     # unlikely tokens that are looked at more closely, each costs a prompt
+LOOKED = 80                                                     # engines without af_score_gap: unlikely tokens that are looked at more closely, each costs a prompt
 
 
 def sampled(n: int, rounds=1, tokens=256) -> Case:
@@ -473,22 +473,39 @@ def sampled(n: int, rounds=1, tokens=256) -> Case:
         ss = [s for group in ss for s in group]
         r = result(name, ss, cold=False, may_end=True)
 
+        direct = (ec.health(c.sock) or {}).get("af_score_gap") == 1
+
         def read(ids):
             ec.command(c.sock, "clear_prefixes", 200)               # the score needs every row computed
             r["prompt_tokens"] += len(ids)
-            return ec.command(c.sock, "score", case.limit, ids=ids, top=True, seconds=case.limit)
-        means, unlikely = [], []
+            fields = {"gap": True} if direct else {"top": True}
+            return ec.command(c.sock, "score", case.limit, ids=ids, seconds=case.limit, **fields)
+        means, unlikely, gaps = [], [], []
         for s in ss:
             ids, first = s.body["prompt_ids"] + s.tokens, len(s.body["prompt_ids"])
             got = read(ids)
-            nll, top = got["nll"][first - 1:], got["top"][first - 1:]
+            nll = got["nll"][first - 1:]
             means.append(sum(nll) / len(nll))
-            # The first choice cannot be less likely than any other token, so only these can be below the cut
-            unlikely += [(x, ids[:first + i] + [top[i]]) for i, x in enumerate(nll) if x > FLOOR + LOOSE and top[i] != s.tokens[i]]
-        unlikely.sort(key=lambda x: -x[0])
-        below = [x - read(ids)["nll"][-1] - FLOOR for x, ids in unlikely[:LOOKED]]
-        r.update(rows=sum(len(s.tokens) for s in ss), reply_nll=means, unlikely=len(unlikely), looked=len(below), impossible=sum(x > LOOSE for x in below),
-                 furthest=max(below, default=None))
+            if direct:
+                # Use the very same row for the top and the sampled token. The prompt rows do not count.
+                gap = got.get("gap")
+                if (not isinstance(gap, list) or len(gap) != len(ids) - 1 or
+                        any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in gap)):
+                    raise ec.Refused("score: missing or invalid gaps")
+                gaps += gap[first - 1:]
+            else:
+                # Older engines return the first choice but not its likelihood. Re-read the least likely targets.
+                top = got["top"][first - 1:]
+                unlikely += [(x, ids[:first + i] + [top[i]]) for i, x in enumerate(nll) if x > FLOOR + LOOSE and top[i] != s.tokens[i]]
+        if direct:
+            count = looked = sum(x > FLOOR for x in gaps)
+            impossible, furthest = sum(x > FLOOR + LOOSE for x in gaps), max(gaps) - FLOOR
+        else:
+            unlikely.sort(key=lambda x: -x[0])
+            below = [x - read(ids)["nll"][-1] - FLOOR for x, ids in unlikely[:LOOKED]]
+            count, looked = len(unlikely), len(below)
+            impossible, furthest = sum(x > LOOSE for x in below), max(below, default=None)
+        r.update(rows=sum(len(s.tokens) for s in ss), reply_nll=means, unlikely=count, looked=looked, impossible=impossible, furthest=furthest)
         return [r]
     wants = {f"{name}/{k}/{i}": {"kind": "chat", "tokens": 700, "seed": f"{name}/{k}/{i}", "topic": 8 * k + i} for k in range(rounds) for i in range(n)}
     case = Case("sampled", name, 1, rounds * decode_seconds(n, tokens) + (rounds * n + LOOKED / 2) * 1000 / PREFILL_TOK_S + 1, run, wants)
