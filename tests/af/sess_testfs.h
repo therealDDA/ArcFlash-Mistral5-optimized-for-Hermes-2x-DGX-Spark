@@ -62,6 +62,16 @@ public:
         n->durable_ = n->names_;
         return n;
     }
+    // Changes a file, also while a tier uses the file system. False if the file is not there, or not any more.
+    bool edit(const std::string& path, const std::function<void(std::vector<uint8_t>&)>& change) {
+        if (before_edit) before_edit(path);
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = names_.find(path);
+        if (it == names_.end() || it->second->dir) return false;
+        change(it->second->data);
+        return true;
+    }
+    std::function<void(const std::string& path)> before_edit;  // without the lock, for a test that lets something else come first
     std::vector<uint8_t>* contents(const std::string& path) {  // for use while nothing runs
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = names_.find(path);
@@ -73,7 +83,12 @@ public:
         for (const auto& kv : names_) if (!kv.second->dir) v.push_back(kv.first);
         return v;
     }
-    void remove(const std::string& path) { std::lock_guard<std::mutex> lk(mu_); names_.erase(path); durable_.erase(path); }
+    bool remove(const std::string& path) {
+        if (before_edit) before_edit(path);
+        std::lock_guard<std::mutex> lk(mu_);
+        durable_.erase(path);
+        return names_.erase(path) > 0;
+    }
     uint64_t used() const { std::lock_guard<std::mutex> lk(mu_); uint64_t n = 0; for (const auto& kv : names_) n += kv.second->data.size(); return n; }
 
     // --- SessFs ---

@@ -36,6 +36,8 @@ using namespace sesstest;
 
 static int fails = 0;
 #define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL %s:%d %s  ", __FILE__, __LINE__, #c); std::printf(" " __VA_ARGS__); std::printf("\n"); std::fflush(stdout); if (++fails > 20) std::_Exit(1); } } while (0)
+// What the rest of a test cannot do without, for example an entry: a failure must not end in a crash that hides it
+#define NEED(c) do { CHECK(c); if (!(c)) return; } while (0)
 
 static int listen_local(int& port) {
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -145,6 +147,7 @@ public:
     }
     uint64_t seed_of(const Key16& k) { return k.a ^ (exact ? ++next_uid * 0x1000193 : 0); }
     void check(int i) {
+        if (i < 0) return;
         Cmd c;
         c.op = Cmd::CHECK; c.entry = i; c.phys = entries[i].pages; c.seeds = entries[i].seeds; c.seed = entries[i].state;
         both(c);
@@ -161,6 +164,7 @@ public:
     }
     // Pages without a user get other contents at once, on both ranks
     void clear(int i, bool trash) {
+        if (i < 0) return;
         Entry& x = entries[i];
         Cmd c;
         c.op = Cmd::TRASH; c.entry = i;
@@ -169,6 +173,7 @@ public:
         x = Entry{};
     }
     void abandon(int i) {
+        if (i < 0) return;
         Entry& x = entries[i];
         if (x.job == 0) return;
         Cmd c;
@@ -206,6 +211,7 @@ public:
         return e;
     }
     bool persist(int i, int kind = 5) {
+        if (i < 0) return false;
         Entry& x = entries[i];
         SessionTier::Persist p;
         p.entry = i; p.tokens = x.t; p.kind = static_cast<uint8_t>(kind); p.mtp_valid = 1; p.phys = x.pages;
@@ -442,6 +448,7 @@ static void late_rank() {
         g.lane[TierGpu::WRITE].delay_us = 20000;
         const auto a = prompt(1, 100);
         const int e = p.d->compute(a);
+        NEED(e >= 0);
         CHECK(p.d->persist(e));
         CHECK(p.d->wait([&] { return p.d->entries[e].job == 0; }));
         p.d->clear(e, true);
@@ -462,6 +469,7 @@ static void recomputed() {
     p.d->clear(0, true);
     p.d->clear(p.d->compute(prompt(2, 100)), true);  // the free list is a stack
     const int e = p.d->compute(b);
+    NEED(e >= 0);
     CHECK(p.d->entries[e].pages == where);
     CHECK(p.d->persist(e) && p.d->settle());
     CHECK(p.d->me->tier.stats().segments == 2);
@@ -494,29 +502,36 @@ static void one_long_session(int turns, uint64_t budget) {
     p.verify();
 }
 
-static bool damage(MemFs& fs, const std::string& kind, int how, std::mt19937& rng) {
-    std::vector<std::string> v;
-    for (const auto& f : fs.files()) if (f.find(kind) != std::string::npos) v.push_back(f);
-    if (v.empty()) return false;
-    const std::string f = v[rng() % v.size()];
-    auto& d = *fs.contents(f);
-    if (how == 0) fs.remove(f);
-    else if (how == 1) d.resize(d.size() / 2);
-    else {
-        // One bit of the header, or of the data. Padding does not count.
-        size_t at = rng() % SESS_BLOCK;
-        if (how == 3 && f.find("/seg/") != std::string::npos) {
-            at = SESS_BLOCK + rng() % 5000;
-        } else if (how == 3) {
-            CkptHeader h;
-            std::memcpy(&h, d.data(), sizeof(h));
-            const auto sec = h.sec[SEC_REFS + rng() % 5];
-            if (sec.len == 0) return false;
-            at = sec.off + rng() % sec.len;
-        }
-        d[at] ^= static_cast<uint8_t>(1u << (rng() % 8));
+// Damages the contents of a file. It may have been damaged before: then it can be too short, and its header can say anything.
+static bool damage(std::vector<uint8_t>& d, bool seg, int how, std::mt19937& rng) {
+    if (how == 1) { d.resize(d.size() / 2); return true; }
+    // One bit of the header, or of the data. Padding does not count.
+    uint64_t at = rng() % SESS_BLOCK;
+    if (how == 3 && seg) {
+        at = SESS_BLOCK + rng() % 5000;
+    } else if (how == 3) {
+        CkptHeader h;
+        if (d.size() < sizeof(h)) return false;
+        std::memcpy(&h, d.data(), sizeof(h));
+        const auto sec = h.sec[SEC_REFS + rng() % 5];
+        if (sec.len == 0) return false;
+        at = sec.off + rng() % sec.len;
     }
+    if (at >= d.size()) return false;
+    d[at] ^= static_cast<uint8_t>(1u << (rng() % 8));
     return true;
+}
+// Rank 0 has settled when it has told rank 1 what to delete, and rank 1 does that on a thread of its own. So a file that was listed can be
+// gone a moment later. Then it is another one's turn.
+static bool damage(MemFs& fs, const std::string& kind, int how, std::mt19937& rng) {
+    for (;;) {
+        std::vector<std::string> v;
+        for (const auto& f : fs.files()) if (f.find(kind) != std::string::npos) v.push_back(f);
+        if (v.empty()) return false;
+        const std::string f = v[rng() % v.size()];
+        bool done = true;
+        if (how == 0 ? fs.remove(f) : fs.edit(f, [&](std::vector<uint8_t>& d) { done = damage(d, f.find("/seg/") != std::string::npos, how, rng); })) return done;
+    }
 }
 
 // One rank cannot read its part. The answer has to be the same on both, whichever rank it is.
@@ -652,7 +667,7 @@ static void cancels() {
         CHECK(p.d->persist(p.d->compute(a)) && p.d->settle());
         for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
         const int e = p.d->restore(a);
-        CHECK(e >= 0);
+        NEED(e >= 0);
         std::this_thread::sleep_for(std::chrono::microseconds(rng() % 9000));
         p.d->events();
         p.d->abandon(e);
@@ -890,9 +905,13 @@ static void strangers() {
     }
 }
 
-// Holds the files of one kind back at their last step, without the lock of the file system
+// Holds the files of one kind back at their last step, or keeps files from being deleted, without the lock of the file system
 struct GateFs : MemFs {
-    std::atomic<bool> hold{false}, waits{false};
+    std::atomic<bool> hold{false}, waits{false}, keep{false};
+    int unlink(const std::string& path) override {
+        while (keep && (path.find("/seg/") != std::string::npos || path.find("/ckpt/") != std::string::npos)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return MemFs::unlink(path);
+    }
     int rename(const std::string& a, const std::string& b) override {
         while (hold && b.find("/ckpt/") != std::string::npos) { waits = true; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
         return MemFs::rename(a, b);
@@ -911,8 +930,9 @@ static void damaged_meanwhile() {
         const auto a = prompt(1, 100), b = plus(a, 2, 60);
         const int ea = p.d->compute(a);
         CHECK(p.d->persist(ea) && p.d->settle() && p.tidy(2));
-        for (const auto& n : p.fs[rank]->files()) if (n.find("/seg/") != std::string::npos) (*p.fs[rank]->contents(n))[SESS_BLOCK + 77] ^= 1;
+        for (const auto& n : p.fs[rank]->files()) if (n.find("/seg/") != std::string::npos) CHECK(p.fs[rank]->edit(n, [](std::vector<uint8_t>& d) { d[SESS_BLOCK + 77] ^= 1; }));
         const int eb = p.d->compute(b, ea);
+        NEED(eb >= 0);
         gate->hold = true;
         CHECK(p.d->persist(eb));
         CHECK(p.d->wait([&] { return p.d->entries[eb].job == 0 && gate->waits; }));  // copied, and not yet stored
@@ -952,6 +972,7 @@ static void forgotten() {
             CHECK(p.d->persist(ea) && p.d->settle());
             CHECK(p.d->persist(p.d->compute(c, eh)) && p.d->settle() && p.tidy(6));
             const int eb = p.d->compute(b, ea);
+            NEED(eb >= 0);
             gate->hold = true;
             CHECK(p.d->persist(eb));
             CHECK(p.d->wait([&] { return p.d->entries[eb].job == 0 && gate->waits; }));  // copied, and not yet stored
@@ -977,6 +998,67 @@ static void forgotten() {
             p.restart();
             CHECK(p.d->restore(a) == -1 && p.d->restore(c) >= 0 && p.d->settle() && p.tidy(3));
             p.verify();
+        }
+    }
+}
+
+// What the soak does to the files, in the two orders that a run by the clock seldom meets
+static void damaging() {
+    // Rank 1 deletes the file after damage() has listed it and before it changes it
+    std::mt19937 rng(7);
+    int gone = 0;
+    for (const char* kind : {"/seg/", "/ckpt/"}) {
+        for (int how = 0; how < 4; ++how) {
+            for (int others = 0; others < 2; ++others) {
+                Pair p;
+                auto* gate = new GateFs;
+                gate->mkdir("/s");
+                p.fs[1].reset(gate);
+                p.start();
+                CHECK(p.d->wait_ready());
+                const auto a = prompt(1, 100), b = prompt(2, 100);
+                CHECK(p.d->persist(p.d->compute(a)) && p.d->settle());
+                if (others) CHECK(p.d->persist(p.d->compute(b)) && p.d->settle());
+                CHECK(p.tidy(2 + 2 * others));
+                gate->keep = true;
+                CHECK(p.d->me->tier.forget(a, {}).size() == 1);
+                CHECK(p.d->settle() && p.files(0) == 2 * others && p.files(1) == 2 + 2 * others);  // rank 0 is through, rank 1 is not
+                gate->before_edit = [&](const std::string& f) {
+                    gate->keep = false;
+                    CHECK(p.d->wait([&] { return p.files(1) == 2 * others; }));
+                    gone += gate->size(f) < 0;
+                };
+                CHECK(damage(*gate, kind, how, rng) == (others > 0));
+                gate->before_edit = nullptr;
+                for (int i = 0; i < ENTRIES; ++i) p.d->clear(i, true);
+                CHECK(p.d->restore(a) == -1);
+                if (others) CHECK(p.d->restore(b) >= 0 && p.d->settle() && p.d->n_failed == 1 && p.d->n_restored == 0);  // it did hit the other one
+                CHECK(p.tidy(0));
+                p.verify();
+            }
+        }
+    }
+    CHECK(gone >= 8, "%d", gone);
+    // A file that is cut again and again, and one whose damaged header says where to damage it next
+    for (int rank = 0; rank < 2; ++rank) {
+        Pair p;
+        p.start();
+        CHECK(p.d->wait_ready());
+        CHECK(p.d->persist(p.d->compute(prompt(1, 100))) && p.d->settle());
+        p.stop();
+        MemFs& fs = *p.fs[rank];
+        for (const std::string kind : {"/seg/", "/ckpt/"}) {
+            std::string name;
+            for (const auto& f : fs.files()) if (f.find(kind) != std::string::npos) name = f;
+            NEED(!name.empty());
+            const std::vector<uint8_t> whole = *fs.contents(name);
+            for (unsigned seed = 0; seed < 1500; ++seed) {
+                rng.seed(seed);
+                CHECK(fs.edit(name, [&](std::vector<uint8_t>& d) { d = whole; }));
+                CHECK(damage(fs, kind, 1 + static_cast<int>(seed % 3), rng) && *fs.contents(name) != whole);
+                for (int n = 0; n < 4; ++n) damage(fs, kind, 1 + static_cast<int>(rng() % 3), rng);
+                CHECK(fs.contents(name)->size() <= whole.size());
+            }
         }
     }
 }
@@ -1031,7 +1113,7 @@ static void soak(int seconds, unsigned seed) {
             } else if (act < 18) {
                 std::this_thread::sleep_for(std::chrono::microseconds(rng() % 5000));
             } else if (act == 18 && rng() % 3 == 0) {
-                p.d->settle();  // MemFs hands out its contents without a lock
+                p.d->settle();  // no file is being written, but rank 1 may still delete some
                 damage(*p.fs[p.world > 1 ? rng() % 2 : 0], rng() % 2 ? "/seg/" : "/ckpt/", rng() % 4, rng);
             } else if (act == 19 && rng() % 5 == 0) {
                 CHECK(p.d->settle());
@@ -1264,6 +1346,7 @@ int main(int argc, char** argv) {
     part("strangers", strangers);
     part("damaged meanwhile", damaged_meanwhile);
     part("forgotten", forgotten);
+    part("damaging", damaging);
     part("power loss", [&] { power_loss(scale > 1 ? 1 : 5); });
     part("soak", [&] { for (unsigned s = 1; s <= 3; ++s) soak(2 * scale, s); });
     std::printf(fails ? "test_af_session_tier: %d FAILED\n" : "test_af_session_tier: ok\n", fails);
