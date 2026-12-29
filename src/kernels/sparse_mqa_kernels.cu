@@ -4,6 +4,7 @@
 #include "af_kvs_decode.cuh"
 #include "af_knobs.h"
 #include "af_strict_sums.cuh"
+#include "af_smqa_prefill.cuh"
 
 #include <cmath>
 #include <cuda_bf16.h>
@@ -6771,6 +6772,13 @@ void launch_dsa_indexer_score_topk_prefill(
         if (k_parts > total_k_tiles) k_parts = total_k_tiles;
         if (k_parts < 1) k_parts = 1;
         dim3 bgrid(n_qtiles, k_parts);
+        // [AF:AF_DSA_PIPE]
+        const int af_pipe = is_8h && use_native_fp8 ? static_cast<int>(af(AF_DSA_PIPE)) : 0;
+        const AfDsaCands af_cands{g_dsa_pf.tau, g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, DSA_CAND_CAP};
+        if (af_pipe & 1) {
+            launch_af_dsa_pipe(q_sub, w_sub, idx_k_cache, af_cands, tb, sp, topk, n_qtiles, k_parts, page_table, stream);
+        } else
+        // [/AF]
         if (is_8h) {
             if (use_native_fp8) {
                 // [AF:AF_DSA_LDSM]
@@ -6814,6 +6822,11 @@ void launch_dsa_indexer_score_topk_prefill(
         }
 
         // Stage C: Certified Compact Top-2048 + Zero-Sync Exact Repair
+        // [AF:AF_DSA_PIPE]
+        if (af_pipe & 2) {
+            launch_af_dsa_certify(af_cands, topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk, stream);
+        } else
+        // [/AF]
         dsa_prefill_certify_topk_kernel<<<tb, 256, 0, stream>>>(
             g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
             topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk);
@@ -6972,6 +6985,13 @@ void launch_sparse_mqa_fp8_attn(
         }();
         const int h16_mode = (env_smqa_h16_v2 >= 0) ? env_smqa_h16_v2 : (g_smqa_fitq2_r13_opt ? 2 : 0);
         if (h16_mode == 2) {
+            // [AF:AF_SMQA_V3] The list of candidates is free here: the scorer of this layer is done, and the next one runs on the same stream
+            if (af(AF_SMQA_V3) != 0) {
+                if (af(AF_SMQA_SEG) != 0) ensure_dsa_prefill_arena();
+                if (launch_af_smqa_prefill(qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk, page_table, g_dsa_pf.cand_buf,
+                                           g_dsa_pf.cand_buf ? static_cast<size_t>(DSA_MACRO_ROWS) * DSA_CAND_CAP * sizeof(DsaCand) : 0, stream)) return;
+            }
+            // [/AF]
             sparse_mqa_fp8_attn_tc_v2_kernel<16, true><<<T_rem, 128, 0, stream>>>(
                 qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk, page_table);
         } else if (h16_mode == 1) {
