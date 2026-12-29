@@ -118,6 +118,7 @@ static void every_launcher_has_the_owner() {
             ++users;
             if (owned || has(head, "launch_test_rdma_pipe_reduce_wide(")) continue;    // the second one runs in tests/test_kernels.cu only
             if (has(head, "dsa_ag_round(")) continue;                                  // part of launch_rdma_dsa_topk_allgather_packed
+            if (has(head, "struct ReduceWideA8 {")) continue;                          // helper of launch_rdma_reduce_scatter_wide_residual / allgather_wide_residual_a8 (both hold RdmaUse)
             std::printf("FAIL %s launches a kernel with the RDMA channel and has no RdmaUse (include/af_rdma_order.h): %s\n", f.path().c_str(), head.c_str());
             ++fails;
         }
