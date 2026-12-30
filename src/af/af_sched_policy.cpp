@@ -15,8 +15,8 @@ int admit_need_pages(const AdmitAsk& ask, const AdmitLimits& lim) {
 
 Admit admit_request(const AdmitAsk& ask, const AdmitState& st, const AdmitLimits& lim, std::string* why) {
     auto say = [&](const std::string& s) { if (why != nullptr) *why = s; };
-    // Prefill reserves two rows past the prompt, so a longer prompt could never start
-    if (lim.max_seq_len > 0 && static_cast<int64_t>(ask.prompt_len) + 2 > lim.max_seq_len) {
+    // A prompt of max_seq_len - 1 tokens plus its 1st sampled token fills max_seq_len exactly.
+    if (lim.max_seq_len > 0 && static_cast<int64_t>(ask.prompt_len) + 1 > lim.max_seq_len) {
         say("context_length_exceeded: the prompt is " + std::to_string(ask.prompt_len) + " tokens and the context window " +
             std::to_string(lim.max_seq_len));
         return Admit::REJECT;

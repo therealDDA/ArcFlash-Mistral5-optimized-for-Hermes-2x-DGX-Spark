@@ -100,8 +100,8 @@ static void limits() {
     AdmitState idle;
     idle.free_pages = 100;
     std::string why;
-    CHECK(admit_request({19998, 1, 0}, idle, lim, &why) == Admit::YES);
-    CHECK(admit_request({19999, 1, 0}, idle, lim, &why) == Admit::REJECT && why.find("context_length_exceeded") == 0);
+    CHECK(admit_request({19999, 1, 0}, idle, lim, &why) == Admit::YES);
+    CHECK(admit_request({20000, 1, 0}, idle, lim, &why) == Admit::REJECT && why.find("context_length_exceeded") == 0);
     lim.capacity_pages = 40;
     CHECK(admit_request({10232, 1, 0}, idle, lim, &why) == Admit::YES);
     CHECK(admit_request({10233, 1, 0}, idle, lim, &why) == Admit::REJECT && why.find("context_exceeds_pool") == 0);

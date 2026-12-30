@@ -13053,7 +13053,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     uint64_t af_newest_id = 0;   // number of the last request, read once per round
     const int af_n_blocks = static_cast<int>(weights_.blocks.size());
     // Whether a waiting prompt has the pages for all its rows, or gets them now
-    auto af_has_pages = [&](int s) { return ensure_slot_kv_pages(s, static_cast<int>(active[s]->req.prompt_ids.size()) + 2, main_stream_); };
+    auto af_has_pages = [&](int s) { return ensure_slot_kv_pages(s, std::min(static_cast<int>(active[s]->req.prompt_ids.size()) + 2, weights_.rt.max_seq_len), main_stream_); };
     auto af_rows_left = [&](int s) { return static_cast<int>(active[s]->req.prompt_ids.size()) - active[s]->prefill_pos; };
     // [AF:PF_SHORT_SHARE] A prompt that was short when it was admitted waits and has its pages. The last rows of a long prompt do not count
     auto af_short_waits = [&]() {
@@ -14053,7 +14053,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (!active[s] || active[s]->prefill_done || active[s]->vision_pending || s == af_wide.slot) continue;
                 const int plen = static_cast<int>(active[s]->req.prompt_ids.size());
                 if (plen - active[s]->prefill_pos > std::min(cursor_cap_max, weights_.rt.max_batch_tokens)) continue;
-                if (ensure_slot_kv_pages(s, plen + 2, main_stream_)) return s;
+                if (ensure_slot_kv_pages(s, std::min(plen + 2, weights_.rt.max_seq_len), main_stream_)) return s;
             }
             return -1;
         };
@@ -14302,7 +14302,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (packed_rows + rem > eff_packed_max_rows) continue;
                 int64_t lane_pairs = static_cast<int64_t>(rem) * pos + (static_cast<int64_t>(rem) * (rem + 1)) / 2;
                 if (causal_pairs + lane_pairs > env_packed_max_pairs) continue;
-                if (!ensure_slot_kv_pages(s, pos + rem + 2, main_stream_)) continue;
+                if (!ensure_slot_kv_pages(s, std::min(pos + rem + 2, weights_.rt.max_seq_len), main_stream_)) continue;
                 packed_slots.push_back(s);
                 packed_rows += rem;
                 causal_pairs += lane_pairs;
@@ -14806,13 +14806,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
             if (cur_len > 0) {
                 set_moe_prefill_allow_persist_l2((cnt_decoding == 0) && (!tp_.active() || ((prefill_numeric_mode_tag_ & 0x100u) != 0)));
-                if (!ensure_slot_kv_pages(pf_slot, pos + cur_len + 2, main_stream_)) {
+                if (!ensure_slot_kv_pages(pf_slot, std::min(pos + cur_len + 2, weights_.rt.max_seq_len), main_stream_)) {
                     // Round 28 Bet 1 (Guard 6): Under KV pressure, retry smaller page-aligned chunks before stalling
                     int fb_len = 0;
                     if (use_cursor_now && cur_len > 256) {
                         static constexpr int kFbLens[4] = {2048, 1024, 512, 256};
                         for (int fb : kFbLens) {
-                            if (fb < cur_len && ensure_slot_kv_pages(pf_slot, pos + fb + 2, main_stream_)) {
+                            if (fb < cur_len && ensure_slot_kv_pages(pf_slot, std::min(pos + fb + 2, weights_.rt.max_seq_len), main_stream_)) {
                                 fb_len = fb;
                                 break;
                             }
