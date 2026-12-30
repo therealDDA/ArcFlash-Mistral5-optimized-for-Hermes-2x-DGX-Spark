@@ -142,8 +142,8 @@ LAUNCH: dict[str, Setting] = dict([
     _s("AF_OTHER_TIMEOUT", "int", 1200, "seconds until it has to answer", 30, 86400),
 ])
 
-# Set by the launcher when the engine knows them. They compare the two ranks and report progress, they do not touch the model.
-SUPPORT_KNOBS = {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1"}
+# Set by the launcher when the engine knows them. They compare the two ranks, report progress, and allow prompt-NLL scoring; they do not touch the model.
+SUPPORT_KNOBS = {"AF_PAIR_CHECK": "1", "AF_HEALTH": "1", "AF_OP_RING": "1", "AF_SCORE": "1"}
 # Socket commands for arcflash/bench/ab.py. No preset sets them.
 BENCH_KNOBS = {"AF_ALLOW_RUNTIME_KNOBS": "1", "AF_SCORE": "1"}
 

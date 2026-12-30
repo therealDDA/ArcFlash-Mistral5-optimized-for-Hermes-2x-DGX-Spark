@@ -562,6 +562,34 @@ class EngineClient:
             data = s.recv(8192).decode("utf-8")
             return json.loads(data.strip())
 
+    def score(self, prompt_ids: list[int], with_top: bool = False, with_gap: bool = False) -> dict[str, Any]:
+        """Request per-token prompt NLL from the engine's af_score admin command."""
+        ipc_timeout = max(600.0, float(os.environ.get("NC_IPC_TIMEOUT", "600")))
+        cmd: dict[str, Any] = {"af": "score", "ids": prompt_ids}
+        if with_top:
+            cmd["top"] = True
+        if with_gap:
+            cmd["gap"] = True
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(ipc_timeout)
+            s.connect(self.sock_path)
+            s.sendall((json.dumps(cmd) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8").strip()
+        if not raw:
+            raise EngineError("the engine closed the score request before it finished")
+        reply = json.loads(raw)
+        if not reply.get("ok"):
+            raise EngineError(str(reply.get("error") or "score request failed"))
+        return reply
+
     def stream_tokens(self, payload: dict[str, Any], keepalive_s: float = 0.0) -> Iterator[dict[str, Any]]:
         ipc_timeout = float(os.environ.get("NC_IPC_TIMEOUT", "600"))
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -900,7 +928,7 @@ def make_handler(
             # [/AF]
             if path.startswith("/v1/") and not self._check_auth():
                 return
-            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
+            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/tokenize", "/v1/tokenize"):
                 # before the body is read: a caller probing an endpoint (POST /internal/persist with no body) gets
                 # 404, where the JSON check answered 400. The unread body would be the next request on this
                 # keep-alive connection, so it closes
@@ -948,6 +976,8 @@ def make_handler(
                 self._handle_chat(body)
             elif path == "/v1/messages":
                 self._handle_anthropic_messages(body)
+            elif path in ("/tokenize", "/v1/tokenize"):
+                self._handle_tokenize(body)
             else:
                 self._handle_completion(body)
 
@@ -2061,36 +2091,94 @@ def make_handler(
                     except OSError:
                         pass
 
-        def _handle_completion(self, body: dict[str, Any]) -> None:
+        def _handle_tokenize(self, body: dict[str, Any]) -> None:
             try:
-                prompt = body.get("prompt", "")
-                if not isinstance(prompt, str):
-                    self._send_json(400, {"error": "prompt must be a string"})
+                add_special = body.get("add_special_tokens", True)
+                if not isinstance(add_special, bool):
+                    self._send_json(400, {"error": "add_special_tokens must be a boolean"})
                     return
+                if "messages" in body and body["messages"] is not None:
+                    msgs = body["messages"]
+                    if not isinstance(msgs, list) or not msgs:
+                        self._send_json(400, {"error": "messages must be a non-empty list"})
+                        return
+                    ids, _ = tokenizer.encode_chat(msgs)
+                else:
+                    text = body.get("prompt") if "prompt" in body else body.get("text")
+                    if not isinstance(text, str):
+                        self._send_json(400, {"error": "prompt (or text) must be a string"})
+                        return
+                    ids = tokenizer.encode_text(text)
+                    if add_special:
+                        ids = [tokenizer.bos_id] + ids
+                try:
+                    max_seq = int(client.health().get("max_seq_len", 1048576))
+                except Exception:
+                    max_seq = 1048576
+                self._send_json(200, {"tokens": ids, "count": len(ids), "max_model_len": max_seq})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+        def _handle_completion(self, body: dict[str, Any]) -> None:
+            sse_open = False
+            try:
+                raw_prompt = body.get("prompt", "")
+                if isinstance(raw_prompt, list) and len(raw_prompt) == 1 and isinstance(raw_prompt[0], str):
+                    raw_prompt = raw_prompt[0]
+                raw_add_special = body.get("add_special_tokens")
+                if raw_add_special is not None and not isinstance(raw_add_special, bool):
+                    self._send_json(400, {"error": "add_special_tokens must be a boolean"})
+                    return
+
+                prompt_text: str | None = None
+                if isinstance(raw_prompt, str):
+                    prompt_text = raw_prompt
+                    add_special = True if raw_add_special is None else raw_add_special
+                    encoded = tokenizer.encode_text(raw_prompt)
+                    prompt_ids = ([tokenizer.bos_id] + encoded) if add_special else encoded
+                elif isinstance(raw_prompt, list) and all(type(t) is int and t >= 0 for t in raw_prompt):
+                    prompt_ids = list(raw_prompt)
+                    if raw_add_special is True and (not prompt_ids or prompt_ids[0] != tokenizer.bos_id):
+                        prompt_ids = [tokenizer.bos_id] + prompt_ids
+                else:
+                    self._send_json(400, {"error": "prompt must be a string or a list of non-negative token IDs"})
+                    return
+
+                if not prompt_ids:
+                    self._send_json(400, {"error": "prompt produced 0 tokens"})
+                    return
+
+                echo = bool(body.get("echo", False))
+                want_logprobs = body.get("logprobs") is not None and body.get("logprobs") is not False
+                want_prompt_logprobs = body.get("prompt_logprobs") is not None and body.get("prompt_logprobs") is not False
+                want_score = (echo and want_logprobs) or want_prompt_logprobs
+                stream = bool(body.get("stream", False))
+
                 raw_max = body.get("max_tokens")
                 if raw_max is not None:
-                    try:
-                        max_toks = _output_tokens(raw_max)
-                    except ValueError as exc:
-                        self._send_json(
-                            400,
-                            {
-                                "error": {
-                                    "message": f"Invalid max_tokens: {exc}",
-                                    "type": "invalid_request_error",
-                                    "param": "max_tokens",
-                                    "code": "invalid_value",
-                                }
-                            },
-                        )
-                        return
+                    if want_score and type(raw_max) is int and raw_max == 0:
+                        max_toks = 0
+                    else:
+                        try:
+                            max_toks = _output_tokens(raw_max)
+                        except ValueError as exc:
+                            self._send_json(
+                                400,
+                                {
+                                    "error": {
+                                        "message": f"Invalid max_tokens: {exc}",
+                                        "type": "invalid_request_error",
+                                        "param": "max_tokens",
+                                        "code": "invalid_value",
+                                    }
+                                },
+                            )
+                            return
                 else:
                     max_toks = self._resolve_default_output_limit(256)
-                prompt_ids = [tokenizer.bos_id] + tokenizer.encode_text(prompt)
-                try:
-                    max_seq = int(client.health()["max_seq_len"])
-                except Exception:
-                    max_seq = None
+
+                health = client.health()
+                max_seq = int(health["max_seq_len"]) if isinstance(health, dict) and "max_seq_len" in health else None
                 if max_seq is not None and len(prompt_ids) >= max_seq:
                     self._send_json(
                         400,
@@ -2104,6 +2192,43 @@ def make_handler(
                         },
                     )
                     return
+
+                stop_seqs = _normalize_stop_sequences(body.get("stop"))
+                ignore_eos = bool(body.get("ignore_eos", False))
+                stop_ids = [] if ignore_eos else [tokenizer.eos_id]
+
+                # Prompt NLL / logprobs path (OpenAI echo+logprobs and vLLM prompt_logprobs) backed by af_score.
+                score_reply: dict[str, Any] | None = None
+                if want_score:
+                    if len(prompt_ids) < 2:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "message": "Prompt logprobs require at least 2 prompt tokens.",
+                                    "type": "invalid_request_error",
+                                    "param": "prompt",
+                                    "code": "invalid_value",
+                                }
+                            },
+                        )
+                        return
+                    try:
+                        score_reply = client.score(prompt_ids)
+                    except EngineError as exc:
+                        if "AF_SCORE=1" in str(exc):
+                            self._send_json(
+                                501,
+                                {
+                                    "error": {
+                                        "message": "Prompt logprobs require AF_SCORE=1 at engine start.",
+                                        "type": "not_implemented_error",
+                                    }
+                                },
+                            )
+                            return
+                        raise
+
                 req = {
                     "prompt_ids": prompt_ids,
                     "temperature": _num(body, "temperature", 1.0),
@@ -2111,47 +2236,224 @@ def make_handler(
                     "min_p": _num(body, "min_p", 0.005),
                     "max_tokens": max_toks,
                     "seed": _seed(body),
-                    "stop_ids": [tokenizer.eos_id],
+                    "stop_ids": stop_ids,
                 }
-                gen_ids: list[int] = []
-                stats: dict[str, Any] = {}
-                last_token: int | None = None
-                for ev in client.stream_tokens(req):
-                    if "error" in ev:  # [AF:HTTP_ERRORS] [/AF]
-                        raise EngineError(str(ev["error"]))
-                    if "token" in ev:
-                        last_token = int(ev["token"])
-                        if last_token != tokenizer.eos_id:
-                            gen_ids.append(last_token)
-                    elif ev.get("done"):
-                        stats = ev
-                if not stats:  # [AF:HTTP_ERRORS] the tokens so far are no answer [/AF]
-                    raise EngineError("the engine closed the request before it finished")
-                text = tokenizer.decode_ids(gen_ids, skip_special=True)
-                p_toks = stats.get("prompt_tokens", len(prompt_ids))
-                g_toks = stats.get("generated_tokens", len(gen_ids))
-                # [AF:HTTP_ERRORS] the engine also ends a reply early when its KV pool is full: only a stop token says stop
-                reason = "stop" if last_token == 2 or last_token in req["stop_ids"] else "length"
-                # [/AF]
-                self._send_json(
-                    200,
-                    {
-                        "id": f"cmpl-{uuid.uuid4().hex[:16]}",
-                        "object": "text_completion",
-                        "created": int(time.time()),
-                        "model": model_name,
-                        "choices": [{"index": 0, "text": text, "finish_reason": reason}],
-                        "usage": {
+                cmpl_id = f"cmpl-{uuid.uuid4().hex[:16]}"
+                created = int(time.time())
+
+                if stream and not want_score:
+                    self.send_response(200)
+                    self._cors_headers()
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    sse_open = True
+
+                    stream_opts = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
+                    include_usage = bool(stream_opts.get("include_usage", True))
+                    max_stop_len = max((len(s) for s in stop_seqs), default=0)
+                    pending_text = ""
+                    gen_ids: list[int] = []
+                    stats: dict[str, Any] = {}
+                    last_token: int | None = None
+                    stopped_by_seq = False
+
+                    def _emit_chunk(chunk_text: str, finish_reason: str | None = None,
+                                    usage_obj: dict[str, Any] | None = None,
+                                    metrics_obj: dict[str, Any] | None = None) -> None:
+                        ev_obj: dict[str, Any] = {
+                            "id": cmpl_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "text": chunk_text, "logprobs": None, "finish_reason": finish_reason}],
+                        }
+                        if usage_obj is not None:
+                            ev_obj["usage"] = usage_obj
+                        if metrics_obj is not None:
+                            ev_obj["nemochonk_metrics"] = metrics_obj
+                        self.wfile.write(f"data: {json.dumps(ev_obj)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+
+                    events = client.stream_tokens(req, keepalive_s=5.0)
+                    try:
+                        for ev in events:
+                            if ev.get("keepalive"):
+                                if self._client_gone():
+                                    return
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                continue
+                            if "error" in ev:  # [AF:HTTP_ERRORS] [/AF]
+                                raise EngineError(str(ev["error"]))
+                            if "token" in ev:
+                                tok = int(ev["token"])
+                                last_token = tok
+                                if not ignore_eos and tok == tokenizer.eos_id:
+                                    continue
+                                gen_ids.append(tok)
+                                piece = tokenizer.decode_ids([tok], skip_special=True)
+                                if not stop_seqs:
+                                    if piece:
+                                        _emit_chunk(piece)
+                                else:
+                                    pending_text += piece
+                                    cut, matched = _find_stop_sequence(pending_text, stop_seqs)
+                                    if matched is not None:
+                                        if cut:
+                                            _emit_chunk(cut)
+                                        pending_text = ""
+                                        stopped_by_seq = True
+                                        break
+                                    if len(pending_text) >= max_stop_len:
+                                        emit_now = pending_text[: -(max_stop_len - 1)] if max_stop_len > 1 else pending_text
+                                        pending_text = pending_text[len(emit_now):]
+                                        if emit_now:
+                                            _emit_chunk(emit_now)
+                            elif ev.get("done"):
+                                stats = ev
+                                break
+                    finally:
+                        events.close()
+
+                    if not stats and not stopped_by_seq:  # [AF:HTTP_ERRORS] [/AF]
+                        raise EngineError("the engine closed the request before it finished")
+                    if pending_text and not stopped_by_seq:
+                        _emit_chunk(pending_text)
+                    p_toks = int(stats.get("prompt_tokens", len(prompt_ids)))
+                    g_toks = int(stats.get("generated_tokens", len(gen_ids)))
+                    cached_toks = int(stats.get("cached_tokens", 0))
+                    reason = (
+                        "stop"
+                        if (stopped_by_seq or (not ignore_eos and (last_token == 2 or last_token in stop_ids)))
+                        else "length"
+                    )
+                    usage_obj = (
+                        {
                             "prompt_tokens": p_toks,
                             "completion_tokens": g_toks,
                             "total_tokens": p_toks + g_toks,
-                        },
-                    },
+                            "prompt_tokens_details": {"cached_tokens": cached_toks},
+                        }
+                        if include_usage
+                        else None
+                    )
+                    metrics_obj = stats.get("metrics") if isinstance(stats.get("metrics"), dict) else None
+                    _emit_chunk("", finish_reason=reason, usage_obj=usage_obj, metrics_obj=metrics_obj)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                gen_ids = []
+                stats = {}
+                last_token = None
+                if max_toks > 0:
+                    for ev in client.stream_tokens(req):
+                        if "error" in ev:  # [AF:HTTP_ERRORS] [/AF]
+                            raise EngineError(str(ev["error"]))
+                        if "token" in ev:
+                            last_token = int(ev["token"])
+                            if ignore_eos or last_token != tokenizer.eos_id:
+                                gen_ids.append(last_token)
+                        elif ev.get("done"):
+                            stats = ev
+                    if not stats:  # [AF:HTTP_ERRORS] the tokens so far are no answer [/AF]
+                        raise EngineError("the engine closed the request before it finished")
+
+                gen_text = tokenizer.decode_ids(gen_ids, skip_special=True) if gen_ids else ""
+                stopped_by_seq = False
+                if stop_seqs and gen_text:
+                    gen_text, matched = _find_stop_sequence(gen_text, stop_seqs)
+                    stopped_by_seq = matched is not None
+
+                p_toks = int(stats.get("prompt_tokens", len(prompt_ids)))
+                g_toks = int(stats.get("generated_tokens", len(gen_ids)))
+                cached_toks = int(stats.get("cached_tokens", 0))
+                # [AF:HTTP_ERRORS] the engine also ends a reply early when its KV pool is full: only a stop token says stop
+                reason = (
+                    "stop"
+                    if (
+                        max_toks == 0
+                        or stopped_by_seq
+                        or (not ignore_eos and (last_token == 2 or last_token in stop_ids))
+                    )
+                    else "length"
                 )
+                # [/AF]
+
+                out_text = (prompt_text if prompt_text is not None else tokenizer.decode_ids(prompt_ids, skip_special=True)) + gen_text if echo else gen_text
+                choice_obj: dict[str, Any] = {"index": 0, "text": out_text, "finish_reason": reason}
+
+                if score_reply is not None:
+                    nll = [float(v) for v in score_reply.get("nll", [])]
+                    prompt_lps: list[float | None] = [None] + [-v for v in nll]
+                    prompt_tok_strs = [tokenizer.decode_ids([t], skip_special=False) for t in prompt_ids]
+                    if echo and want_logprobs:
+                        gen_tok_strs = [tokenizer.decode_ids([t], skip_special=False) for t in gen_ids]
+                        all_tok_strs = prompt_tok_strs + gen_tok_strs
+                        all_lps: list[float | None] = prompt_lps + [None] * len(gen_ids)
+                        offsets: list[int] = []
+                        cur_off = 0
+                        for s in all_tok_strs:
+                            offsets.append(cur_off)
+                            cur_off += len(s)
+                        top_lps: list[dict[str, float] | None] = [None] + [
+                            {prompt_tok_strs[i]: prompt_lps[i]} for i in range(1, len(prompt_ids))
+                        ] + [None] * len(gen_ids)
+                        choice_obj["logprobs"] = {
+                            "tokens": all_tok_strs,
+                            "token_logprobs": all_lps,
+                            "top_logprobs": top_lps,
+                            "text_offset": offsets,
+                        }
+                    if want_prompt_logprobs:
+                        choice_obj["prompt_logprobs"] = [None] + [
+                            {
+                                str(prompt_ids[i]): {
+                                    "logprob": prompt_lps[i],
+                                    "decoded_token": prompt_tok_strs[i],
+                                }
+                            }
+                            for i in range(1, len(prompt_ids))
+                        ]
+
+                resp_obj: dict[str, Any] = {
+                    "id": cmpl_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [choice_obj],
+                    "usage": {
+                        "prompt_tokens": p_toks,
+                        "completion_tokens": g_toks,
+                        "total_tokens": p_toks + g_toks,
+                        "prompt_tokens_details": {"cached_tokens": cached_toks},
+                    },
+                }
+                if want_prompt_logprobs and "prompt_logprobs" in choice_obj:
+                    resp_obj["prompt_logprobs"] = choice_obj["prompt_logprobs"]
+                if isinstance(stats.get("metrics"), dict):
+                    resp_obj["nemochonk_metrics"] = stats["metrics"]
+                self._send_json(200, resp_obj)
             except EngineError as exc:  # [AF:HTTP_ERRORS] [/AF]
-                self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})
+                if sse_open:
+                    try:
+                        self.wfile.write(_sse_error(str(exc), exc.kind()[1]))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                else:
+                    self._send_json(exc.kind()[0], {"error": {"message": str(exc), "type": exc.kind()[1]}})
             except Exception as exc:
-                self._send_json(500, {"error": str(exc)})
+                if sse_open:
+                    try:
+                        self.wfile.write(_sse_error(str(exc)))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                else:
+                    self._send_json(500, {"error": str(exc)})
 
     return Handler
 

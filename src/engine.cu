@@ -13237,21 +13237,23 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         }
                     }
                     const int req_plen = static_cast<int>(req.prompt_ids.size());
-                    for (int gi = 0; gi < static_cast<int>(global_prefixes_.size()); ++gi) {
-                        const auto& gp = global_prefixes_[gi];
-                        if (gp.numeric_mode_tag != prefill_numeric_mode_tag_ || gp.pages.empty()) continue;
-                        if (gp.len > best_len &&
-                            checkpoint_matches(gp, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_)) {
-                            best_len = gp.len;
-                            best_global_idx = gi;
-                        }
-                        // Round 18 P2: Track longest common token prefix across stored checkpoints
-                        // so balanced large-chunk prefill dynamically publishes a reusable shared-prefix boundary.
-                        const int lim = std::min(gp.len, req_plen);
-                        if (lim > best_lcp && static_cast<int>(gp.tokens.size()) == gp.len) {
-                            int lcp = 0;
-                            while (lcp < lim && gp.tokens[lcp] == req.prompt_ids[lcp]) ++lcp;
-                            if (lcp > best_lcp) best_lcp = lcp;
+                    if (!req.af_score) { // [AF:SCORE] score requests must compute every prompt row [/AF]
+                        for (int gi = 0; gi < static_cast<int>(global_prefixes_.size()); ++gi) {
+                            const auto& gp = global_prefixes_[gi];
+                            if (gp.numeric_mode_tag != prefill_numeric_mode_tag_ || gp.pages.empty()) continue;
+                            if (gp.len > best_len &&
+                                checkpoint_matches(gp, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_)) {
+                                best_len = gp.len;
+                                best_global_idx = gi;
+                            }
+                            // Round 18 P2: Track longest common token prefix across stored checkpoints
+                            // so balanced large-chunk prefill dynamically publishes a reusable shared-prefix boundary.
+                            const int lim = std::min(gp.len, req_plen);
+                            if (lim > best_lcp && static_cast<int>(gp.tokens.size()) == gp.len) {
+                                int lcp = 0;
+                                while (lcp < lim && gp.tokens[lcp] == req.prompt_ids[lcp]) ++lcp;
+                                if (lcp > best_lcp) best_lcp = lcp;
+                            }
                         }
                     }
                 } else {
@@ -13264,13 +13266,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             oldest_lru = st.last_used_seq;
                             lru_slot = s;
                         }
-                        if (checkpoint_matches(st.gen_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
+                        if (!req.af_score && checkpoint_matches(st.gen_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
                             st.gen_ckpt.len > best_len) {
                             best_len = st.gen_ckpt.len;
                             best_slot = s;
                             best_use_gen = true;
                         }
-                        if (checkpoint_matches(st.prompt_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
+                        if (!req.af_score && checkpoint_matches(st.prompt_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
                             st.prompt_ckpt.len > best_len) {
                             best_len = st.prompt_ckpt.len;
                             best_slot = s;

@@ -79,7 +79,7 @@ def post(engine, path, eos_id=EOS, **options):
 
 def outcome(path, stream, payload):
     """(finish reason or None, error or None) of a reply"""
-    if not stream or path == "/v1/completions":  # which knows no streams and answers with JSON
+    if not stream:
         d = json.loads(payload)
         return d.get("stop_reason") if path == "/v1/messages" else (d["choices"][0]["finish_reason"] if "choices" in d else None), d.get("error")
     events = [json.loads(line[6:]) for line in payload.splitlines() if line.startswith("data: {")]
@@ -98,7 +98,7 @@ class EngineErrors(unittest.TestCase):
         with self.subTest(way=way, end=end):
             got, payload = post(Engine(tokens, end), path, stream=stream)
             finish, err = outcome(path, stream, payload)
-            self.assertEqual((got, finish), (200 if stream and path != "/v1/completions" else status, None), payload)
+            self.assertEqual((got, finish), (200 if stream else status, None), payload)
             self.assertEqual(err if isinstance(err, str) else (err["type"], err["message"]), message if isinstance(err, str) else (kind, message))
 
     def test_an_error_of_the_engine_is_never_an_answer(self):
@@ -142,7 +142,7 @@ class EngineErrors(unittest.TestCase):
                         if finished:
                             self.assertEqual((status, finish, err), (200, "end_turn" if path == "/v1/messages" else "stop", None))
                         else:
-                            self.assertEqual((status, finish, err["message"]), (200 if stream and path != "/v1/completions" else 500, None, CLOSED))
+                            self.assertEqual((status, finish, err["message"]), (200 if stream else 500, None, CLOSED))
 
     def test_an_engine_that_is_not_there(self):
         for path in PATHS:
