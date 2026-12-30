@@ -2,11 +2,11 @@
 
 All notable changes to **`ArcFlash-Mistral5-4M-2x-Spark`** (and upstream **NemoChonk-Engine**) are documented in this file.
 
-## 2026-12-30 (`ArcFlash v0.9.0`)
+## 2026-12-30 (`ArcFlash v1.0.0`)
 
-Major Blackwell (`sm_121a`) prefill, decode, memory-arena, API-compatibility, and launcher release for **`NemoChonk-Flash-422B-A24B` (FITQ2 3.5 bpw)** on **2x NVIDIA DGX Spark (TP=2 RoCE v2)** (`736` commits, `72` custom `src/af/` CUDA/C++ modules, `187` registered `AF_*` knobs, `123` automated test suites, `40` benchmark matrices).
+First full `v1.0.0` Blackwell (`sm_121a`) serving release for **`NemoChonk-Flash-422B-A24B` (FITQ2 3.5 bpw)** on **2x NVIDIA DGX Spark (TP=2 RoCE v2)** (`737` commits, `72` custom `src/af/` CUDA/C++ modules, `187` registered `AF_*` knobs, `123` automated test suites, `40` benchmark matrices).
 
-### Final Locked `v0.9.0` Independent Benchmarks (`0f0e2fd008c2`, commit `ce29ec0`, `max` + `AF_KV_ATTIC=1` + `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1`, `152/160` `FQ3P5` + `47/47` Option-C, `4.19M` KV)
+### Final Locked `v1.0.0` Independent Benchmarks (`0f0e2fd008c2`, commit `ce29ec0`, `max` + `AF_KV_ATTIC=1` + `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1`, `152/160` `FQ3P5` + `47/47` Option-C, `4.19M` KV)
 - **SparkModelBench Protocol 6 (`SHA256SUMS` 100% OK, `3.07 / 3.79 GiB` free after 7 lanes + live 1M probe):**
   - **Capabilities:** **`6 / 6` PASS** (`text`, `chat`, `tools`, `reasoning`, **`context` 1M native**, `vision`).
   - **RigMark Quality:** **`12 / 12` (`100%`)** PASSED & FINISHED.
