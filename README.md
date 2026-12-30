@@ -60,7 +60,7 @@ ArcFlash ships **5 profiles** in [`arcflash/presets/`](arcflash/presets/). Full 
 | **`max`** *(flagship)* | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed | Prefill FQ5, decode `FQ3P5` shadow | **Maximum speed & concurrency** (`3,986` 32K, `3,843` 128K, `97.9` C4 whole, `136.3` C8 whole, `AF_RESERVE_GIB=5`, `checks` PASSED). |
 | **`turbo`** *(default)* | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed | **Exact FQ5** | Conservative 4M-pool daily driver with the safe streamed-vision + arena layout and none of `max`'s aggressive speed/FQ3P5 switches. |
 | **`agents`** | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed | **Exact FQ5** | Multi-agent coding fleets sharing long prefixes (`24` RAM prefix checkpoints vs `16`). |
-| **`quality`** | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed | **Strict exact FQ5** | Enforces `@forbid PREFILL_NUM DECODE_NUM` — refuses to start if any token-changing knob beyond split KV is set. |
+| **`quality`** | **`4,194,304`** (`AF_KV_SPLIT=2`) | `8` | Streamed | **Strict exact FQ5** | Enforces `@forbid PREFILL_NUM DECODE_NUM` and refuses to start if any token-changing knob beyond split KV is set. |
 | **`sprint`** | `1,638,400` (replicated) | `8` | Resident | **Bit-exact baseline** | No cross-rank KV exchange; matches upstream arithmetic bit-for-bit (`AF_STRICT_SUMS=1` reference). |
 
 ### Composable Modifiers (work with any profile)
@@ -114,7 +114,7 @@ arcflash/swap.sh status                          # share port 8888 with DeepSeek
 - **Crosstalk:** **`236 / 236` (100%)** across all 8 suites (`41/41` alone, `8/8` alone+image, `24/24` C8, `72/72` C24, `24/24` C8+prefix, `16/16` C8+quit, **`24/24` C8+image**, `27/27` C8+queued).
 - **Needles & Paused Prefill:** **`8/8`** needles (`32K`/`128K`); `paused/32768` `-0.000735` nats/tok and `paused/131072` `-0.000202` nats/tok (both returned the exact undisturbed reply while serving short requests during pauses).
 - **Likelihood & Agreement:** `score/65536` `+0.000255` nats/tok (control `0.6072`, control noise `0.000226`), `score/16384@3` `-0.001629` nats/tok (lower loss than `sprint`), `agree/1` `97.66%` / `agree/8` `96.73%`.
-- **Sampled Token Sanity:** `0/1,024` (C1), `0/4,096` (C4), `1/6,144` (C8) — all within 3 sigma.
+- **Sampled Token Sanity:** `0/1,024` (C1), `0/4,096` (C4), `1/6,144` (C8), all within 3 sigma.
 - **600K Long-Context Pool Proof (`fill-a`):** `long/600000` passed `4/4` codes (`600,125` prompt tokens, `2,408,448` active KV tokens across 8 clients, `3.59 / 4.64 GiB` lowest free RAM).
 - **Honest `DECODE_NUM` note:** `AF_DECODE_FQ3P5_SHADOW=1` and `AF_QP_SMQA=1` are non-bit-exact (`exact: 1/2` vs `sprint` in `checks`; in attic `fq3p5-clean`, `exact/2049` differed at output token 22 and `score/16384@3` differed at `139/16,383` positions where both controls agreed). Use `quality` or `turbo` if you want exact FQ5 weights everywhere.
 
@@ -127,7 +127,7 @@ arcflash/swap.sh status                          # share port 8888 with DeepSeek
 
 This section is the single place where ArcFlash `v0.9.0-beta` is compared directly against upstream `MiaAI-Lab/NemoChonk-Engine` and published 2x DGX Spark community stacks.
 
-- **Solid bars** below are **paired, same-hardware ABBA measurements** run on our exact 2x DGX Sparks (`h2h-20261229-231549` vs freshly compiled stock **`MiaAI-Lab/NemoChonk-Engine@0febf4b`** from Dec 29, 2026 — including Mia's PR `#72` M=128 MoE prefill, `#60`, `#63`, `#52`, and `#77` — and `h2h8-20261229-211650` at 8 slots).
+- **Solid bars** below are **paired, same-hardware ABBA measurements** run on our exact 2x DGX Sparks (`h2h-20261229-231549` vs freshly compiled stock **`MiaAI-Lab/NemoChonk-Engine@0febf4b`** from Dec 29, 2026, including Mia's PR `#72` M=128 MoE prefill, `#60`, `#63`, `#52`, and `#77`, plus `h2h8-20261229-211650` at 8 slots).
 - **Hatched bars** are **self-reported published 2x DGX Spark numbers** from sibling projects (different prompts, frameworks, and quant formats; explicitly noted so readers never confuse cross-harness numbers with paired runs).
 
 ![2x DGX Spark Ecosystem Comparison](images/competition_comparison.png)
@@ -148,9 +148,9 @@ This section is the single place where ArcFlash `v0.9.0-beta` is compared direct
 | **Shared FP8 KV Pool** | `1.64M` tok (`4` slots) | **`4.19M` tok (`8` slots)** | **`4.19M` tok (`8` slots)** | **`2.56x` capacity** |
 | **Lowest Free RAM (R0 / R1)** | `7.81 / 5.42 GiB` | **`3.93 / 4.71 GiB`** | `3.93 / 4.32`–`4.01 / 4.76 GiB` | `>= 3.93 GiB` free |
 
-### Cold Prefill Progression, Multi-Client Delivery, Smoothness & Roofline
+### Cold Prefill, Multi-Client Delivery, Smoothness & Roofline
 
-![Cold Prefill Throughput and 128K Climb](images/cold_prefill.png)
+![Cold Prefill Throughput and Prompt Time Saved](images/cold_prefill.png)
 
 ![Multi-Client Group Delivery and Last-Client TTFT](images/group_delivery_ttft.png)
 

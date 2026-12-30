@@ -19,40 +19,17 @@ Major Blackwell (`sm_121a`) prefill, decode, memory-arena, and launcher release 
 - **Opt-In `spark-attic` (`AF_KV_ATTIC=1`, `+1.67 GiB/rank` early RAM):**
   - **Double-4K Cold Prefill (`pf4k-owner`, `AF_OWNER_FFN=1 AF_QP_LOCAL_FFN=1 AF_CHUNK=26624`):** **`4,096.6 tok/s` (32K, peak `4,109.9`) / `4,002.5 tok/s` (128K, peak `4,013.0`)**, `4.01 / 4.76 GiB` free, `99.46%` agree.
   - **`FQ3P5` Decode (`v2-wave2` `fq3p5-clean`):** **`52.2 tok/s` C1 (`+9.7% WIN`, peak `54.6`–`58.0`)**, **`110.8` C4** (peak `115.0`–`121.7`), **`170.6` C8** (peak `177.5`, `138.5` whole), `3.93 / 4.32 GiB` free.
-- **Full Quality Gate (`checks-20261229-222628`, `dafb8c31d291`):** **`PASSED`** — `236/236` crosstalk (including `24/24` `8+image`), `8/8` needles, `score/65536 +0.000255`, `score/16384@3 -0.001629`, `agree/1 97.66%` / `agree/8 96.73%`, `0/1024` C1 / `0/4096` C4 / `1/6144` C8 sampled tokens, `paused/32768 -0.000735` / `paused/131072 -0.000202`, `0` OOMs.
+- **Full Quality Gate (`checks-20261229-222628`, `dafb8c31d291`):** **`PASSED`**, with `236/236` crosstalk (including `24/24` `8+image`), `8/8` needles, `score/65536 +0.000255`, `score/16384@3 -0.001629`, `agree/1 97.66%` / `agree/8 96.73%`, `0/1024` C1 / `0/4096` C4 / `1/6144` C8 sampled tokens, `paused/32768 -0.000735` / `paused/131072 -0.000202`, and `0` OOMs.
+- **600K Long-Context Pool Proof (`fill-a`):** `long/600000` passed `4/4` codes (`2.41M` active KV tokens across 8 clients, `3.59 / 4.64 GiB` lowest free RAM).
+- **Bit-Exact `SAME_BITS` Verification:** `15/15` `SAME_BITS` prefill/trunk arms proven bit-exact (`0` diffs) under `AF_STRICT_SUMS=1`.
 
 ### Added & Changed
-- **Prefill Kernels & Collectives:** `AF_QP_SMQA=1`, `AF_QP_DSA_BATCH=1`, `AF_QP_SMQA_TURBO=1` (L2-segmented 32-head flash prefill, `0 B` spills), `AF_MOE_PF_TURBO=15`, `AF_WY3_PF_TURBO=1` (spill-free 40L GDP WY3 scan), and opt-in `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1`.
-- **Decode & Memory:** `AF_ARENA_QB_SLIM=1` (4,096-row MoE chunk-wave slimmed QB arena), `AF_DECODE_FQ3P5_SHADOW=1` (budgeted 3.5-bit WHT dense decode-only shadows), `AF_FITQ_SK2=1`, `AF_MULTI_COPY6=1`, `AF_KV_ATTIC=1` (`spark-attic` v0.1.9 VMM loan), `AF_SHADOW_RECHECK=1`, `AF_RESERVE_GIB=5` in `max.conf`, and streamed-vision memory layout shared across `turbo`/`agents`/`quality`.
+- **4.19M Split FP8 KV Pool & Memory Architecture:** `AF_KV_SPLIT=2` (`4,194,304` tokens, `2.56x` upstream's `1.64M`, `8` slots), `AF_SCRATCH_ARENA=1`, `AF_ARENA_QB_SLIM=1` (4,096-row MoE chunk-wave slimmed QB arena), `AF_VISION_ARENA_ALIAS=1`, `AF_VISION_RESIDENCY=stream` (shared across `max`/`turbo`/`agents`/`quality`), `AF_MEM_DEBT=1`, `AF_SHADOW_RECHECK=1`, `AF_RESERVE_GIB=5` in `max.conf`, opt-in `AF_KV_ATTIC=1` (`spark-attic` VMM loan), and `tools/memplan.py`.
+- **Prefill Kernels & Collectives:** 2-rank sequence-parallel trunk (`AF_TP2_SEQ_TRUNK=1`), `AF_QP_SMQA=1`, `AF_QP_DSA_BATCH=1`, `AF_QP_SMQA_TURBO=1` (L2-segmented 32-head flash prefill, `0 B` spills), `AF_MOE_PF_TURBO=15`, `AF_GDP_WY3=3 AF_GDP_WY3_RING=4` + `AF_WY3_PF_TURBO=1` (spill-free 40L GDP WY3 scan), `AF_OPTC_TILE=8`, `AF_SMQA_V3=2 AF_SMQA_SEG=16`, `AF_DSA_KHOIST=1`, `AF_DSA_LDSM=1`, `AF_DSA_PIPE=3`, `AF_A8_SUM16=1`, and opt-in `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1`.
+- **Decode & Multi-Client Scheduler:** `AF_DECODE_FQ3P5_SHADOW=1` (budgeted 3.5-bit WHT dense decode-only shadows), `AF_FITQ_SK2=1`, `AF_MULTI_COPY6=1`, `AF_NODE_PRIO_TP2=2`, `AF_PCA_B8_ONEPASS=1`, `AF_DSA_WIDE8=1`, `AF_DSA_SHARED8=1`, `AF_MULTI_*` depth allocator, `AF_PF_BURST_HOLD_MS=4000`, `AF_PF_SHORT_SHARE=80`, `AF_PF_PACK=4096`, `AF_PREFILL_ORDER=1`, and `AF_TURN_CKPT_MIN=257`.
 - **Upstream Dec 29 Sync & Model Support:** Ported upstream PR/issue fixes `#39` (malformed forced tool-call HTTP 200), `#48` (`/health` vision), `#52` (zero-copy `--weight-overlay` safetensors loader), `#53` (quiet peer-reset close), `#61`–`#64`, `#67`–`#68`, `#71` (MTP draft-finalize WAR race barriers), and `cf68085` `#62`/`#67` fixups.
-- **Launcher & Profiles:** Added one-command `arcflash/download.sh [--derisk] [--sync-worker]` (auto-builds missing `nc_pca256.bin` with `tools/af_pca.py`), `./start-arcflash.sh --derisk [--download]` (`AF_DERISK=1`), `--weight-overlay` (`AF_WEIGHT_OVERLAY`), and cleaned user profiles to the 5 ArcFlash profiles (`max`, `turbo`, `agents`, `quality`, `sprint`).
-- **Release Visuals & Docs:** Standalone `README.md` with dedicated comparison section and 8 publication charts (`smoothness_stability.png`, `competition_comparison.png`).
-
----
-
-## 2026-12-29 (`ArcFlash v1.0.0-rc1`)
-
-First hardware-verified ArcFlash release for **`NemoChonk-Flash-422B-A24B-Preview` (FITQ2 3.5 bpw)** on **2x NVIDIA DGX Spark (GB10 `sm_121a`, TP=2)**, forked from `MiaAI-Lab/NemoChonk-Engine@8300e537` (`+77,842 / -1,000` lines across 611+ commits, with `98.7%` of upstream engine lines preserved untouched behind `AF_*` knobs).
-
-### Verified Head-to-Head Results vs Mia `upstream` (`2bc2a5b75db3` & `12e4613f1ef4`)
-- **Cold Prefill (`h2h-f`, clean paired ABBA, 47/47 symmetric `1.17 GiB` copies, 16K chunk, 4.19M pool):**
-  - **32K:** `3,175.0 -> 3,790.8 tok/s` (**`+19.4% WIN`**, `0.2%` spread).
-  - **128K:** `3,049.3 -> 3,665.0 tok/s` (**`+20.2% WIN`**, `0.3%` spread; peak `3,690.0` in `fin`).
-- **Multi-Client Group Delivery & Tail Wait (`h2h-f` & `h2h8`):**
-  - **C4 `whole_tok_s`:** `77.1 -> 97.3 tok/s` (**`+26.2% WIN`**), last-client TTFT `9.03 -> 1.55 s` (`5.8x` faster), 4-writer overlap `35.2% -> 84.1%`.
-  - **C8 `whole_tok_s` (`h2h8`, 8 slots):** `93.4 -> 135.6 tok/s` (**`+45.1% WIN`**), last-client TTFT `24.20 -> 2.81 s` (`8.6x` faster), simultaneous `154.0 tok/s`.
-  - **C8+system `whole_tok_s` (`h2h8`, 8 slots):** `56.2 -> 105.9 tok/s` (**`+88.4% WIN`**), last-client TTFT `27.37 -> 6.12 s` (`4.5x` faster), simultaneous `152.1 tok/s`.
-- **Quality, Bit-Exactness & Capacity:**
-  - `strict-k` / `strict-p` / `strict-f`: 15/15 `SAME_BITS` prefill/trunk arms **PROVEN bit-exact (0 diffs)** under `AF_STRICT_SUMS=1`.
-  - `checks-f` (`840f3ea47c2f`): `8/8` needles, `score/65536` `-0.000312` nats/tok, `score/16384@3` `-0.001045` nats/tok, `agree/1` `97.66%` / `agree/8` `96.83%`, `0/11,264` forbidden sampled tokens, `236/236` crosstalk, `paused/131072` `-0.000150` nats/tok.
-  - `fill-a` (`2bc2a5b75db3`): `long/600000` passed `4/4` codes (`2.41M` active KV tokens across 8 clients, `3.59 / 4.64 GiB` lowest free RAM).
-
-### Added
-- **4.19M Split FP8 KV Pool & Memory Architecture:** `AF_KV_SPLIT=2` (`4,194,304` tokens, `2.56x` upstream's `1.64M`, `8` slots), `AF_SCRATCH_ARENA=1`, `AF_VISION_ARENA_ALIAS=1`, `AF_VISION_RESIDENCY=stream` (`+2.25 GiB` freed on rank 1), `AF_MEM_DEBT=1`, and `tools/memplan.py`.
-- **PROVEN `SAME_BITS` Prefill Kernel Stack:** 2-rank sequence-parallel trunk (`AF_TP2_SEQ_TRUNK=1`), `AF_GDP_WY3=3 AF_GDP_WY3_RING=4` (replaces `AF_GDP_SCAN_BF16` with faster exact-bit GDP conv+scan), `AF_OPTC_TILE=8` (5-bit prefill projection epilogue), `AF_SMQA_V3=2 AF_SMQA_SEG=16`, `AF_DSA_KHOIST=1`, `AF_DSA_LDSM=1`, `AF_DSA_PIPE=3`, and `AF_A8_SUM16=1`.
-- **Decode & Burst Scheduler:** `AF_NODE_PRIO_TP2=2`, `AF_PCA_B8_ONEPASS=1`, `AF_DSA_WIDE8=1`, `AF_DSA_SHARED8=1`, `AF_MULTI_*` depth allocator, `AF_PF_BURST_HOLD_MS=4000`, `AF_PF_SHORT_SHARE=80`, `AF_PF_PACK=4096`, `AF_PREFILL_ORDER=1`, and `AF_TURN_CKPT_MIN=257`.
-- **Knob Registry, Tooling & Benchmark Suite:** `include/af_knobs.def` (every change off by default, `--neutral` restores upstream), 14-bit `af_mode_tag`, `tools/gpuemu/` PTX emulator, `tools/tinymodel/`, `tools/generate_charts.py`, and `arcflash/` launcher, presets, `ab.py` ABBA harness, `fleet-doctor.py`, and `swap.sh`.
-- **Documentation & Charts:** ArcFlash-standard `README.md`, `AGENTS.md`, `TODO.md`, 6 2x-retina PNG charts in `images/`, and preserved upstream docs in `docs/UPSTREAM_README.md`.
+- **Launcher, Profiles & Tooling:** `include/af_knobs.def` (`185` switches, `--neutral` restores upstream), 14-bit `af_mode_tag`, `tools/gpuemu/` PTX emulator, `tools/tinymodel/`, `tools/generate_charts.py`, `arcflash/download.sh [--derisk] [--sync-worker]` (auto-builds missing `nc_pca256.bin`), `./start-arcflash.sh --derisk [--download]` (`AF_DERISK=1`), `--weight-overlay` (`AF_WEIGHT_OVERLAY`), `ab.py` ABBA harness, `fleet-doctor.py`, `swap.sh`, and 5 user profiles (`max`, `turbo`, `agents`, `quality`, `sprint`).
+- **Release Visuals & Docs:** Standalone `README.md` with dedicated comparison section, 8 publication charts, `AGENTS.md`, `TODO.md`, and preserved upstream docs in `docs/UPSTREAM_README.md`.
 
 ---
 

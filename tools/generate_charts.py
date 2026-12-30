@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate 2x-retina publication charts and release card for ArcFlash-Mistral5-4M-2x-Spark v0.9.0-beta.
+"""Generate 2x-retina publication charts for ArcFlash-Mistral5-4M-2x-Spark v0.9.0-beta.
 
 Run with:
-    uv run --with matplotlib --with numpy --with pillow python3 tools/generate_charts.py
+    uv run --with matplotlib --with numpy python3 tools/generate_charts.py
 
 All paired numbers come directly from archived hardware runs on 2x NVIDIA DGX Spark (GB10, TP=2):
 - h2h-v2     (h2h-20261229-231549): ArcFlash v0.9.0-beta max (dafb8c31d291) vs Mia 0febf4b (0a1db92b7709)
@@ -15,12 +15,10 @@ All paired numbers come directly from archived hardware runs on 2x NVIDIA DGX Sp
 
 from pathlib import Path
 import numpy as np
-from PIL import Image
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
-from matplotlib.patches import FancyBboxPatch
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "images"
@@ -67,120 +65,7 @@ def style_ax(ax, grid_axis="y"):
 
 
 # ---------------------------------------------------------------------------
-# 0. Standalone Social / GitHub Release Card (images/release_card_v090.png)
-# ---------------------------------------------------------------------------
-def make_release_card():
-    fig = plt.figure(figsize=(10.5, 11.8), dpi=200, facecolor="#ffffff")
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_xlim(0, 100)
-    ax.set_ylim(0, 112)
-    ax.axis("off")
-
-    # Subtle outer rounded card border
-    card = FancyBboxPatch((2.2, 2.0), 95.6, 108.0, boxstyle="round,pad=0.6,rounding_size=2.4",
-                          facecolor="#ffffff", edgecolor="#e2e8f0", linewidth=1.6)
-    ax.add_patch(card)
-
-    # Top eyebrow bar
-    ax.add_patch(FancyBboxPatch((6.0, 104.2), 1.6, 1.6, boxstyle="round,pad=0.1,rounding_size=0.3",
-                                facecolor=C_AF, edgecolor="none"))
-    ax.text(8.8, 105.0, "ARCFLASH  //  2X NVIDIA DGX SPARK (GB10 TP=2 RoCE v2)",
-            fontsize=10.2, fontweight="bold", fontfamily="DejaVu Sans Mono", color=TXT_MID, va="center")
-    ax.add_patch(FancyBboxPatch((79.5, 103.5), 14.5, 3.0, boxstyle="round,pad=0.1,rounding_size=0.8",
-                                facecolor="#f0fdfa", edgecolor="#99f6e4", linewidth=1.0))
-    ax.text(86.75, 105.0, "v0.9.0-beta", fontsize=10.5, fontweight="bold",
-            fontfamily="DejaVu Sans Mono", color=C_AF, ha="center", va="center")
-
-    # Hero title & headline stat
-    ax.text(6.0, 99.3, "NemoChonk-Flash-422B (FITQ2 3.5 bpw)",
-            fontsize=22.5, fontweight="bold", color=TXT_DARK, va="center")
-    ax.text(6.0, 93.8, "4,097 tok/s Prefill  |  52.2 tok/s C1  |  4.19M FP8 KV",
-            fontsize=16.5, fontweight="bold", color=C_AF, va="center")
-
-    # Mascot illustration in center
-    mascot_path = OUT / "spark_mascot.jpg"
-    if mascot_path.exists():
-        img = Image.open(mascot_path).convert("RGB")
-        # Crop generous white margins cleanly
-        arr = np.asarray(img)
-        nonwhite = np.any(arr < 248, axis=2)
-        ys, xs = np.where(nonwhite)
-        if len(ys) > 0:
-            pad = 18
-            y0, y1 = max(0, ys.min() - pad), min(arr.shape[0], ys.max() + pad)
-            x0, x1 = max(0, xs.min() - pad), min(arr.shape[1], xs.max() + pad)
-            img = img.crop((x0, y0, x1, y1))
-        ax_img = fig.add_axes([0.15, 0.535, 0.70, 0.275])
-        ax_img.imshow(img)
-        ax_img.axis("off")
-
-    # Middle white sub-card: Live 2-Spark Performance Bars
-    sub1 = FancyBboxPatch((5.8, 22.8), 88.4, 35.8, boxstyle="round,pad=0.4,rounding_size=1.8",
-                          facecolor="#f8fafc", edgecolor="#e2e8f0", linewidth=1.1)
-    ax.add_patch(sub1)
-    ax.text(8.5, 56.2, "VERIFIED 2-SPARK PERFORMANCE  (4.19M SHARED FP8 KV  ·  8 SLOTS  ·  1M CONTEXT)",
-            fontsize=9.4, fontweight="bold", fontfamily="DejaVu Sans Mono", color=TXT_MID, va="center")
-
-    bar_rows = [
-        ("Cold Prefill (32K / 128K)", "3,986 / 3,843 portable", "4,097 / 4,003 attic 26K",
-         0.94, 1.00, C_AF, C_ATTIC, "4,003 tok/s @ 128K"),
-        ("Single-User Decode (C=1)", "46.6 tok/s portable", "52.2 tok/s (peak 58.0) attic",
-         0.78, 0.90, C_AF, C_ATTIC, "+9.7% FQ3P5 WIN"),
-        ("4-Client Serving (C=4)", "97.9 whole / 108.3 active", "110.8 active (peak 121.7)",
-         0.81, 0.92, C_BLUE, C_ATTIC, "7.3 ms lockstep"),
-        ("8-Client Serving (C=8)", "136.3 whole / 159.5 active", "170.6 active (peak 177.5)",
-         0.80, 0.95, C_BLUE, C_ATTIC, "2.77 s last TTFT"),
-    ]
-    y_top = 51.4
-    for title, sub_l, sub_r, frac1, frac2, col1, col2, pill in bar_rows:
-        ax.text(8.5, y_top, title, fontsize=10.8, fontweight="bold", color=TXT_DARK, va="center")
-        # Pill badge on right
-        ax.add_patch(FancyBboxPatch((73.0, y_top - 1.2), 18.8, 2.4, boxstyle="round,pad=0.1,rounding_size=0.7",
-                                    facecolor="#ecfdf5", edgecolor="#a7f3d0", linewidth=0.8))
-        ax.text(82.4, y_top, pill, fontsize=8.4, fontweight="bold", color=C_AF, ha="center", va="center")
-        # Portable bar
-        bar_w = 55.0
-        ax.add_patch(FancyBboxPatch((8.5, y_top - 2.9), bar_w, 1.3, boxstyle="round,pad=0.05,rounding_size=0.4",
-                                    facecolor="#e2e8f0", edgecolor="none"))
-        ax.add_patch(FancyBboxPatch((8.5, y_top - 2.9), bar_w * frac1, 1.3, boxstyle="round,pad=0.05,rounding_size=0.4",
-                                    facecolor=col1, edgecolor="none"))
-        ax.text(8.5 + bar_w + 1.5, y_top - 2.25, sub_l, fontsize=8.3, fontweight="bold", color=TXT_DARK, va="center")
-        # Attic bar
-        ax.add_patch(FancyBboxPatch((8.5, y_top - 4.7), bar_w, 1.3, boxstyle="round,pad=0.05,rounding_size=0.4",
-                                    facecolor="#e2e8f0", edgecolor="none"))
-        ax.add_patch(FancyBboxPatch((8.5, y_top - 4.7), bar_w * frac2, 1.3, boxstyle="round,pad=0.05,rounding_size=0.4",
-                                    facecolor=col2, edgecolor="none"))
-        ax.text(8.5 + bar_w + 1.5, y_top - 4.05, sub_r, fontsize=8.3, fontweight="bold", color=C_ATTIC, va="center")
-        y_top -= 7.45
-
-    # Two bottom highlight boxes
-    box_l = FancyBboxPatch((5.8, 9.6), 42.8, 11.2, boxstyle="round,pad=0.4,rounding_size=1.8",
-                           facecolor="#f8fafc", edgecolor="#e2e8f0", linewidth=1.1)
-    box_r = FancyBboxPatch((51.4, 9.6), 42.8, 11.2, boxstyle="round,pad=0.4,rounding_size=1.8",
-                           facecolor="#f8fafc", edgecolor="#e2e8f0", linewidth=1.1)
-    ax.add_patch(box_l)
-    ax.add_patch(box_r)
-
-    ax.text(8.5, 17.5, "4.19M FP8 KV · 8 Slots", fontsize=14.8, fontweight="bold", color=TXT_DARK, va="center")
-    ax.text(8.5, 13.7, "3.93 / 4.71 GiB Free UMA (portable max)\nNative Vision · --derisk · --weight-overlay",
-            fontsize=9.2, color=TXT_MID, va="center", linespacing=1.45)
-
-    ax.text(54.1, 17.5, "710 Commits · 72 CUDA Files", fontsize=14.8, fontweight="bold", color=TXT_DARK, va="center")
-    ax.text(54.1, 13.7, "185 AF_* Knobs · 123 Test Suites · 40 Matrices\nchecks PASSED: 236/236 crosstalk · 8/8 needles",
-            fontsize=9.2, color=TXT_MID, va="center", linespacing=1.45)
-
-    # Clean technical footer
-    ax.text(6.0, 5.4, "0 B Kernel Spills  ·  47/47 Option-C Shadows  ·  Full Checks PASSED  ·  github.com/wojo/ArcFlash-Mistral5-4M-2x-Spark",
-            fontsize=8.3, fontfamily="DejaVu Sans Mono", color=TXT_MID, va="center")
-    ax.text(94.0, 5.4, "@rwojo", fontsize=8.8, fontweight="bold", fontfamily="DejaVu Sans Mono",
-            color=C_AF, ha="right", va="center")
-
-    fig.savefig(OUT / "release_card_v090.png", dpi=200)
-    plt.close(fig)
-
-
-# ---------------------------------------------------------------------------
-# 1. Hero 4-panel Scorecard (images/scorecard.png) — Standalone ArcFlash v0.9.0-beta
+# 1. Hero 4-panel Scorecard (images/scorecard.png) - Standalone ArcFlash v0.9.0-beta
 # ---------------------------------------------------------------------------
 def make_scorecard():
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2))
@@ -231,9 +116,9 @@ def make_scorecard():
     ax.set_xticklabels(labels_b, fontsize=9.2, fontweight="bold")
     ax.set_ylim(0, 200)
     for rect, v in zip(b1, port_b):
-        ax.text(rect.get_x() + rect.get_width()/2, v + 2.5, f"{v:.1f}", ha="center", va="bottom", fontsize=8.4, color=C_BLUE, fontweight="bold")
+        ax.text(rect.get_x() + rect.get_width()/2 - 0.03, v + 2.8, f"{v:.1f}", ha="center", va="bottom", fontsize=8.0, color=C_BLUE, fontweight="bold")
     for rect, v in zip(b2, attic_b):
-        ax.text(rect.get_x() + rect.get_width()/2, v + 2.5, f"{v:.1f}", ha="center", va="bottom", fontsize=8.4, color=C_ATTIC, fontweight="bold")
+        ax.text(rect.get_x() + rect.get_width()/2 + 0.03, v + 2.8, f"{v:.1f}", ha="center", va="bottom", fontsize=8.0, color=C_ATTIC, fontweight="bold")
     ax.legend(loc="upper left", fontsize=8.3, framealpha=0.92, edgecolor=SPINE_C)
 
     # Panel C: Startup Lockstep & Tail TTFT (lower is better)
@@ -290,66 +175,66 @@ def make_scorecard():
 
 
 # ---------------------------------------------------------------------------
-# 2. Cold Prefill + 128K Engineering Climb (images/cold_prefill.png)
+# 2. Cold Prefill Throughput & Prompt Time Saved (images/cold_prefill.png)
 # ---------------------------------------------------------------------------
 def make_cold_prefill():
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.4), gridspec_kw={"width_ratios": [1.05, 1.55]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.4))
     fig.suptitle(
-        "Cold Prefill Throughput & 128K Engineering Climb on 2x DGX Spark (TP=2)",
-        fontsize=14, fontweight="bold", y=0.975,
+        "Cold Prefill Performance: Stock Mia 0febf4b vs ArcFlash v0.9.0-beta (2x DGX Spark TP=2)",
+        fontsize=13.8, fontweight="bold", y=0.975,
     )
     fig.text(
         0.5, 0.922,
         "4.19M shared FP8 KV pool | Paired ABBA against stock latest Mia 0febf4b (Dec 29) + opt-in double-4K spark-attic track",
-        ha="center", fontsize=9.6, color=TXT_MID,
+        ha="center", fontsize=9.5, color=TXT_MID,
     )
 
-    # Left: Paired 32K / 128K
+    # Left: Paired 32K / 128K Throughput (tok/s)
     style_ax(ax1, "y")
     x = np.arange(2)
     w = 0.26
     mia   = [3263.0, 3137.6]
     port  = [3985.6, 3842.6]
     attic = [4096.6, 4002.5]
-    b1 = ax1.bar(x - w, mia,   w, color=C_MIA,   label="Mia 0febf4b (Dec 29, 1.64M KV)")
-    b2 = ax1.bar(x,     port,  w, color=C_AF,    label="ArcFlash max (portable 16K)")
-    b3 = ax1.bar(x + w, attic, w, color=C_ATTIC, label="ArcFlash + attic (26K + OWNER)")
-    ax1.axhline(4000, color=C_GREEN, linestyle="--", linewidth=1.1, alpha=0.8)
-    ax1.set_title("Cold Prefill vs Stock Latest Mia (0febf4b)", fontsize=10.8, fontweight="bold", pad=8)
-    ax1.set_ylabel("Cold Prefill (tok/s, higher is better)", fontsize=9.5)
+    ax1.axhline(4000, color=C_GREEN, linestyle="--", linewidth=1.1, alpha=0.75, zorder=1)
+    b1 = ax1.bar(x - w, mia,   w, color=C_MIA,   label="Mia 0febf4b (Dec 29, 1.64M KV)", zorder=3)
+    b2 = ax1.bar(x,     port,  w, color=C_AF,    label="ArcFlash v0.9 max (portable 16K)", zorder=3)
+    b3 = ax1.bar(x + w, attic, w, color=C_ATTIC, label="ArcFlash v0.9 + attic (26K + OWNER)", zorder=3)
+    ax1.set_title("A. Cold Prefill Throughput (tok/s, higher is better)", fontsize=10.8, fontweight="bold", pad=8)
+    ax1.set_ylabel("Cold Prefill (tok/s)", fontsize=9.5)
     ax1.set_xticks(x)
-    ax1.set_xticklabels(["32,768 tok", "131,072 tok"], fontsize=10, fontweight="bold")
-    ax1.set_ylim(2600, 4480)
+    ax1.set_xticklabels(["32,768 tokens", "131,072 tokens"], fontsize=10, fontweight="bold")
+    ax1.set_ylim(2600, 4520)
     for r, v in zip(b1, mia):
-        ax1.text(r.get_x() + r.get_width()/2, v + 28, f"{v:,.0f}", ha="center", va="bottom", fontsize=8.5, color=TXT_MID, fontweight="bold")
+        ax1.text(r.get_x() + r.get_width()/2, v + 32, f"{v:,.0f}", ha="center", va="bottom", fontsize=8.7, color=TXT_MID, fontweight="bold")
     for r, v, p in zip(b2, port, ["+22.1%", "+22.5%"]):
-        ax1.text(r.get_x() + r.get_width()/2, v + 28, f"{v:,.0f}\n{p}", ha="center", va="bottom", fontsize=8.5, color=C_AF, fontweight="bold")
+        ax1.text(r.get_x() + r.get_width()/2, v + 32, f"{v:,.0f}\n{p}", ha="center", va="bottom", fontsize=8.6, color=C_AF, fontweight="bold",
+                 bbox=dict(facecolor=BG_AX, edgecolor="none", pad=0.6))
     for r, v, p in zip(b3, attic, ["+25.5%", "+27.6%"]):
-        ax1.text(r.get_x() + r.get_width()/2, v + 28, f"{v:,.0f}\n{p}", ha="center", va="bottom", fontsize=8.5, color=C_ATTIC, fontweight="bold")
-    ax1.legend(loc="lower right", fontsize=8.0, framealpha=0.92, edgecolor=SPINE_C)
+        ax1.text(r.get_x() + r.get_width()/2, v + 32, f"{v:,.0f}\n{p}", ha="center", va="bottom", fontsize=8.6, color=C_ATTIC, fontweight="bold",
+                 bbox=dict(facecolor=BG_AX, edgecolor="none", pad=0.6))
+    ax1.legend(loc="lower right", fontsize=8.1, framealpha=0.94, edgecolor=SPINE_C)
 
-    # Right: 128K Progression from Dec 28 Mia to Double-4K
-    style_ax(ax2, "both")
-    stages = ["Mia\nDec 28", "Mia\n0febf4b", "v1\nh2h-f", "QP+MoE\nTurbo", "Portable\nv0.9.0", "+WY3+\nQP32", "Double-4K\nAttic 26K"]
-    vals   = [3049.3, 3137.6, 3665.0, 3837.8, 3842.6, 3980.6, 4002.5]
-    xs = np.arange(len(stages))
-    ax2.axhline(4000, color=C_GREEN, linestyle="--", linewidth=1.3, label="4,000 tok/s milestone")
-    ax2.plot(xs, vals, color=C_BLUE, linewidth=2.5, marker="o", markersize=7.5, markerfacecolor="#ffffff", markeredgewidth=2.2, zorder=4)
-    ax2.fill_between(xs, 2950, vals, color=C_BLUE, alpha=0.08, zorder=2)
-    ax2.scatter([0, 1], [vals[0], vals[1]], color=C_MIA, s=70, zorder=5)
-    ax2.scatter([4], [vals[4]], color=C_AF, s=90, zorder=5)
-    ax2.scatter([6], [vals[6]], color=C_ATTIC, s=95, zorder=5)
-    ax2.set_title("128K Cold Prefill Climb (+953 tok/s from Base, +865 vs 0febf4b)", fontsize=10.8, fontweight="bold", pad=8)
-    ax2.set_ylabel("128K Cold Prefill (tok/s)", fontsize=9.5)
-    ax2.set_xticks(xs)
-    ax2.set_xticklabels(stages, fontsize=8.5, fontweight="bold")
-    ax2.set_ylim(2950, 4180)
-    offsets = [(0, 15), (0, -22), (0, 15), (0, -22), (0, 16), (0, -22), (-4, 15)]
-    for i, (xv, yv, (dx, dy)) in enumerate(zip(xs, vals, offsets)):
-        col = C_ATTIC if i == 6 else (C_AF if i == 4 else (TXT_MID if i <= 1 else TXT_DARK))
-        ax2.annotate(f"{yv:,.0f}", (xv, yv), xytext=(dx, dy), textcoords="offset points",
-                     ha="center", va="center", fontsize=8.9, fontweight="bold", color=col)
-    ax2.text(0.15, 4020, "4,000 tok/s milestone", ha="left", va="bottom", fontsize=8.5, fontweight="bold", color=C_GREEN)
+    # Right: Wall-Clock Prompt Read Time (seconds, lower is better)
+    style_ax(ax2, "y")
+    t_mia   = [32768.0 / 3263.0, 131072.0 / 3137.6]   # 10.04s, 41.77s
+    t_port  = [32768.0 / 3985.6, 131072.0 / 3842.6]   #  8.22s, 34.11s
+    t_attic = [32768.0 / 4096.6, 131072.0 / 4002.5]   #  8.00s, 32.75s
+    b1 = ax2.bar(x - w, t_mia,   w, color=C_MIA,   label="Mia 0febf4b (Dec 29)")
+    b2 = ax2.bar(x,     t_port,  w, color=C_AF,    label="ArcFlash v0.9 max (portable)")
+    b3 = ax2.bar(x + w, t_attic, w, color=C_ATTIC, label="ArcFlash v0.9 + attic (26K + OWNER)")
+    ax2.set_title("B. Cold Prompt Wall Time (seconds, lower is better)", fontsize=10.8, fontweight="bold", pad=8)
+    ax2.set_ylabel("Seconds to Read Full Prompt", fontsize=9.5)
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(["32,768 tokens", "131,072 tokens"], fontsize=10, fontweight="bold")
+    ax2.set_ylim(0, 49.5)
+    for r, v in zip(b1, t_mia):
+        ax2.text(r.get_x() + r.get_width()/2, v + 0.65, f"{v:.2f} s", ha="center", va="bottom", fontsize=8.7, color=TXT_MID, fontweight="bold")
+    for r, v, s in zip(b2, t_port, [t_port[0] - t_mia[0], t_port[1] - t_mia[1]]):
+        ax2.text(r.get_x() + r.get_width()/2, v + 0.65, f"{v:.2f} s\n({s:.1f} s)", ha="center", va="bottom", fontsize=8.5, color=C_AF, fontweight="bold")
+    for r, v, s in zip(b3, t_attic, [t_attic[0] - t_mia[0], t_attic[1] - t_mia[1]]):
+        ax2.text(r.get_x() + r.get_width()/2, v + 0.65, f"{v:.2f} s\n({s:.1f} s)", ha="center", va="bottom", fontsize=8.5, color=C_ATTIC, fontweight="bold")
+    ax2.legend(loc="upper left", fontsize=8.1, framealpha=0.94, edgecolor=SPINE_C)
 
     fig.text(
         0.5, 0.015,
@@ -391,7 +276,7 @@ def make_group_delivery():
     ax1.set_ylabel("Tokens / sec (request start to last token)", fontsize=9.5)
     ax1.set_xticks(x)
     ax1.set_xticklabels(cats, fontsize=9.5, fontweight="bold")
-    ax1.set_ylim(0, 168)
+    ax1.set_ylim(0, 188)
     for r, v in zip(b1, mia):
         ax1.text(r.get_x() + r.get_width()/2, v + 2.5, f"{v:.1f}", ha="center", va="bottom", fontsize=9, color=TXT_MID, fontweight="bold")
     for r, v, d, c in zip(b2, af, ["+5.0%\nnoisy", "+27.4%\nWIN", "+44.0%\nWIN", "+89.4%\nWIN"], [C_AMBER, C_AF, C_AF, C_AF]):
@@ -466,8 +351,10 @@ def make_smoothness_stability():
         ax_top.barh(y, tail, height=h, left=wait + ov, color="#94a3b8", alpha=0.75)
         if wait >= 6.0:
             ax_top.text(wait / 2, y, f"wait {wait:.1f}s", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff")
-        if ov >= 8.0:
+        if ov >= 12.0:
             ax_top.text(wait + ov / 2, y, f"all streaming together: {ov:.1f}s", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff")
+        elif ov >= 7.0:
+            ax_top.text(wait + ov / 2, y, f"streaming: {ov:.1f}s", ha="center", va="center", fontsize=8.3, fontweight="bold", color="#ffffff")
         col = C_AF if "ArcFlash" in lbl else TXT_MID
         ax_top.text(tot + 0.5, y, note, ha="left", va="center", fontsize=8.7, fontweight="bold", color=col)
 
@@ -495,7 +382,7 @@ def make_smoothness_stability():
         ax_bl.plot([m, l], [i, i], color=col, linewidth=4.0, solid_capstyle="round", zorder=3)
         ax_bl.scatter([m], [i], color=col, s=55, zorder=4)
         ax_bl.scatter([l], [i], color=C_AMBER if col == C_MIA else C_GREEN, s=60, zorder=5)
-        ax_bl.text(l + 0.6, i, txt, va="center", ha="left", fontsize=8.4,
+        ax_bl.text(l + 0.9, i, txt, va="center", ha="left", fontsize=8.4,
                    fontweight="bold" if col == C_AF else "normal", color=C_AF if col == C_AF else TXT_MID)
     ax_bl.set_yticks(range(len(db_rows)))
     ax_bl.set_yticklabels([r[0] for r in db_rows], fontsize=9.2, fontweight="bold")
@@ -562,38 +449,36 @@ def make_kv_memory():
     ax1.text(0, pools[0] + 0.12, "1.64M tok\n(13.09 GiB/rank)", ha="center", va="bottom", fontsize=9.3, color=TXT_MID, fontweight="bold")
     ax1.text(1, pools[1] + 0.12, "4.19M tok (2.56x)\n(16.76 GiB/rank)", ha="center", va="bottom", fontsize=9.3, color=C_AF, fontweight="bold")
 
-    # Right: Lowest observed free RAM across v0.9.0-beta runs
+    # Right: Lowest observed free RAM across measured v0.9.0-beta runs
     style_ax(ax2, "y")
-    runs = ["Mia\n0febf4b", "Portable max\nh2h (RES=5)", "Attic 26K\npf4k-owner", "Attic FQ3P5\nv2-wave2", "fill-a\n600K ctx", "turbo\n(v0.9 fixed*)"]
-    r0   = [7.81, 3.93, 4.01, 3.93, 3.59, 5.88]
-    r1   = [5.42, 4.71, 4.76, 4.32, 4.64, 6.91]
+    runs = ["Mia\n0febf4b", "Portable max\nh2h (RES=5)", "Attic 26K\npf4k-owner", "Attic FQ3P5\nv2-wave2", "600K Context\n(fill-a)"]
+    r0   = [7.81, 3.93, 4.01, 3.93, 3.59]
+    r1   = [5.42, 4.71, 4.76, 4.32, 4.64]
     x = np.arange(len(runs))
     w = 0.35
     b0 = ax2.bar(x - w/2, r0, w, color=C_BLUE, label="Rank 0 (primary, API head)")
     b1 = ax2.bar(x + w/2, r1, w, color=C_TEAL, label="Rank 1 (worker)")
     b0[0].set_color(C_MIA); b1[0].set_color("#cbd5e1")
-    b0[-1].set_hatch("///"); b0[-1].set_edgecolor("#ffffff")
-    b1[-1].set_hatch("///"); b1[-1].set_edgecolor("#ffffff")
     ax2.axhline(3.0, color=C_RED, linestyle="--", linewidth=1.3, label="3.0 GiB serving floor")
-    ax2.set_title("Lowest Observed Free RAM by Run (GiB)", fontsize=11, fontweight="bold", pad=8)
+    ax2.set_title("Lowest Observed Free RAM Across v0.9.0-beta Runs (GiB)", fontsize=11, fontweight="bold", pad=8)
     ax2.set_ylabel("Minimum MemAvailable (GiB)", fontsize=9.5)
     ax2.set_xticks(x)
-    ax2.set_xticklabels(runs, fontsize=8.8, fontweight="bold")
-    ax2.set_ylim(0, 8.9)
+    ax2.set_xticklabels(runs, fontsize=8.9, fontweight="bold")
+    ax2.set_ylim(0, 9.5)
     for r, v in zip(b0, r0):
-        ax2.text(r.get_x() + r.get_width()/2, v + 0.14, f"{v:.2f}", ha="center", va="bottom", fontsize=8.3, color=TXT_DARK, fontweight="bold")
+        ax2.text(r.get_x() + r.get_width()/2, v + 0.14, f"{v:.2f}", ha="center", va="bottom", fontsize=8.5, color=TXT_DARK, fontweight="bold")
     for r, v in zip(b1, r1):
-        ax2.text(r.get_x() + r.get_width()/2, v + 0.14, f"{v:.2f}", ha="center", va="bottom", fontsize=8.3, color=TXT_MID, fontweight="bold")
+        ax2.text(r.get_x() + r.get_width()/2, v + 0.14, f"{v:.2f}", ha="center", va="bottom", fontsize=8.5, color=TXT_MID, fontweight="bold")
     ax2.legend(handles=[
         mpatches.Patch(color=C_BLUE, label="ArcFlash Rank 0 (measured)"),
         mpatches.Patch(color=C_TEAL, label="ArcFlash Rank 1 (measured)"),
         mpatches.Patch(color=C_MIA,  label="Mia 0febf4b baseline (R0 / R1)"),
         plt.Line2D([0], [0], color=C_RED, linestyle="--", linewidth=1.3, label="3.0 GiB serving floor"),
-    ], loc="upper right", fontsize=8.0, framealpha=0.92, edgecolor=SPINE_C)
+    ], loc="upper right", fontsize=8.1, framealpha=0.94, edgecolor=SPINE_C)
 
     fig.text(
         0.5, 0.015,
-        "*turbo (v0.9 fixed) shows modeled post-fix free RAM during image processing after porting max's streamed-vision + arena layout (hardware confirmation pending). All other bars are measured live.",
+        "All bars show directly measured minimum Linux MemAvailable on 2x NVIDIA DGX Spark (128 GB UMA each). Portable max holds >= 3.93 GiB free on both ranks.",
         ha="center", fontsize=8.1, color=TXT_MID,
     )
     plt.tight_layout(rect=[0, 0.04, 1, 0.89])
@@ -699,16 +584,17 @@ def make_competition_comparison():
             b.set_edgecolor("#475569")
         else:
             b.set_edgecolor("none")
-    ax1.axvline(4000, color=C_GREEN, linestyle="--", linewidth=1.1, alpha=0.8)
+    ax1.axvline(4000, color=C_GREEN, linestyle="--", linewidth=1.1, alpha=0.75, zorder=1)
     ax1.set_yticks(y)
     ax1.set_yticklabels(pf_labels, fontsize=8.4, fontweight="bold")
-    ax1.set_xlim(0, 4780)
+    ax1.set_xlim(0, 4850)
     ax1.set_xlabel("Cold Prefill Throughput (tok/s, higher is better)", fontsize=9.3)
     ax1.set_title("A. Cold Prefill (32K & 128K Context)", fontsize=11, fontweight="bold", pad=8)
     for b, v, ht in zip(bars, pf_vals, pf_hatch):
         col = TXT_MID if ht else (C_ATTIC if v >= 4000 else (C_AF if v >= 3800 else TXT_DARK))
-        ax1.text(v + 45, b.get_y() + b.get_height()/2, f"{v:,.0f} tok/s", va="center", ha="left",
-                 fontsize=8.6, fontweight="bold", color=col)
+        ax1.text(v + 48, b.get_y() + b.get_height()/2, f"{v:,.0f} tok/s", va="center", ha="left",
+                 fontsize=8.6, fontweight="bold", color=col,
+                 bbox=dict(facecolor=BG_AX, edgecolor="none", pad=0.6))
 
     # Right: Decode Throughput (C1 & C4)
     style_ax(ax2, "x")
