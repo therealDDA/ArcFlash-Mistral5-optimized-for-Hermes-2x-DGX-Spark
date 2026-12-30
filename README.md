@@ -21,17 +21,17 @@
 
 Every number below was measured directly on 2x NVIDIA DGX Spark (`GB10`, 128 GB UMA each, dual-rail ConnectX-7 200 GbE RoCE v2) with `4,194,304` shared FP8 KV + DSA indexer tokens, `8` concurrent slots, `1M` max context, and active Pixtral vision (`AF_SESSION_DISK=0`).
 
-| Workload | Portable `max` *(out of the box)* | Opt-In `AF_KV_ATTIC=1` *(`spark-attic`)* | Key Behavior |
+| Workload | Default `max` *(out of the box)* | Opt-In `+ spark-attic` *(extended RAM)* | Key Behavior |
 |---|---:|---:|---|
-| **32K cold prefill** | **`3,985.6 tok/s`** *(peak `3,998.6`)* | **`4,096.6 tok/s`** *(26K + `OWNER`, peak `4,109.9`)* | `0.0%` control spread, `4/4` needles |
-| **128K cold prefill** | **`3,842.6 tok/s`** *(peak `3,858.3`)* | **`4,002.5 tok/s`** *(26K + `OWNER`, peak `4,013.0`)* | Double-4K mean across both 32K & 128K |
+| **32K cold prefill** | **`3,985.6 tok/s`** *(peak `3,998.6`)* | **`4,096.6 tok/s`** *(peak `4,109.9`)* | `0.0%` control spread, `4/4` needles |
+| **128K cold prefill** | **`3,842.6 tok/s`** *(peak `3,858.3`)* | **`4,002.5 tok/s`** *(peak `4,013.0`)* | `4,000+ tok/s` mean at both 32K and 128K |
 | **Single-user decode (`C=1`)** | **`46.6 tok/s`** *(peak `49.2`)* | **`52.2 tok/s`** *(peak `54.6`–`58.0`)* | `51.1 ms` p95 inter-token gap |
 | **4-client serving (`C=4`)** | **`108.3` active / `97.9` whole** | **`110.8` active** *(peak `121.7`)* / **`98.7` whole** | `1.53 s` last TTFT (**`7.3 ms` lockstep spread**) |
 | **8-client serving (`C=8`)** | **`159.5` active / `136.3` whole** | **`170.6` active** *(peak `177.5`)* / **`138.5` whole** | `2.77 s` last TTFT, all 8 clients overlap |
 | **8-client + system (`C=8+sys`)** | **`157.0` active / `107.4` whole** | — | `6.06 s` last TTFT |
 | **Shared FP8 KV Pool** | **`4,194,304` tokens** (`8` slots) | **`4,194,304` tokens** (`8` slots) | Verified `600K` prompt / `2.41M` active KV |
-| **Lowest Free RAM (R0 / R1)** | **`3.93 / 4.71 GiB`** (`h2h`, `AF_RESERVE_GIB=5`) | **`3.93 / 4.32 GiB`** (`FQ3P5`) / **`4.01 / 4.76 GiB`** (`26K`) | Safe headroom above `3.0 GiB` floor |
-| **Full Quality Gate (`checks`)** | **`PASSED`** (`dafb8c31d291`) | — | **`236/236` crosstalk**, `8/8` needles, `0` OOMs |
+| **Lowest Free RAM (R0 / R1)** | **`3.93 / 4.71 GiB`** | **`3.93 / 4.32` to `4.01 / 4.76 GiB`** | Safe headroom above `3.0 GiB` floor |
+| **Full Quality Gate** | **`PASSED`** | — | **`236/236` crosstalk**, `8/8` needles, `0` OOMs |
 
 ---
 
@@ -134,19 +134,19 @@ This section is the single place where ArcFlash `v0.9.0-beta` is compared direct
 
 ### Paired Same-Hardware Summary (`Mia 0febf4b` vs `ArcFlash v0.9.0-beta`)
 
-| Metric | Stock Mia `0febf4b` *(Dec 29, 1.64M KV)* | **ArcFlash `max` Portable** *(4.19M KV, `ATTIC=0`)* | **ArcFlash + `spark-attic`** *(`AF_KV_ATTIC=1`)* | Portable vs Mia `0febf4b` |
+| Metric | Stock Mia (Dec 29, 1.64M KV) | **ArcFlash Default `max`** *(4.19M KV)* | **ArcFlash `+ spark-attic`** *(extended RAM)* | Default vs Stock Mia |
 |---|---:|---:|---:|---:|
-| **32K cold prefill** (`h2h`) | `3,263.0 tok/s` | **`3,985.6 tok/s`** | **`4,096.6 tok/s`** *(26K + `OWNER`)* | **`+22.1% WIN`** (`0.0%` spread) |
-| **128K cold prefill** (`h2h`) | `3,137.6 tok/s` | **`3,842.6 tok/s`** | **`4,002.5 tok/s`** *(26K + `OWNER`)* | **`+22.5% WIN`** (`0.0%` spread) |
-| **C1 decode (`tok_s` / `whole`)** | `44.6` / `42.7` | `46.6` / `44.5` *(noisy)* | **`52.2` / `49.6`** *(peak `58.0`)* | `+5.1%` *(attic `+17.0%`)* |
-| **C4 active `tok_s`** (`h2h`) | `102.2 tok/s` | **`108.3 tok/s`** *(peak `112.5`)* | **`110.8 tok/s`** *(peak `121.7`)* | **`+5.9% WIN`** |
-| **C4 `whole_tok_s`** (`h2h`) | `76.7 tok/s` | **`97.9 tok/s`** *(peak `101.3`)* | **`98.7 tok/s`** | **`+27.4% WIN`** |
-| **C4 last-client TTFT** (`h2h`) | `9.09 s` *(4.71 s spread)* | **`1.53 s`** *(**`7.3 ms` lockstep!**)* | `~1.5 s` | **`5.9x` faster** |
-| **C8 `whole_tok_s`** (`h2h8`, 8 slots) | `94.6 tok/s` *(0 overlaps)* | **`136.3 tok/s`** *(active `159.5`)* | **`138.5 tok/s`** *(active `170.6`)* | **`+44.0% WIN`** |
-| **C8 last-client TTFT** (`h2h8`) | `23.94 s` | **`2.77 s`** | `~2.8 s` | **`8.7x` faster** |
-| **C8+system `whole_tok_s`** (`h2h8`) | `56.7 tok/s` *(0 overlaps)* | **`107.4 tok/s`** *(active `157.0`)* | — | **`+89.4% WIN`** |
+| **32K cold prefill** | `3,263.0 tok/s` | **`3,985.6 tok/s`** | **`4,096.6 tok/s`** | **`+22.1% WIN`** (`0.0%` spread) |
+| **128K cold prefill** | `3,137.6 tok/s` | **`3,842.6 tok/s`** | **`4,002.5 tok/s`** | **`+22.5% WIN`** (`0.0%` spread) |
+| **1-client decode (`tok_s` / `whole`)** | `44.6` / `42.7` | `46.6` / `44.5` *(noisy)* | **`52.2` / `49.6`** *(peak `58.0`)* | `+5.1%` *(attic `+17.0%`)* |
+| **4-client active `tok_s`** | `102.2 tok/s` | **`108.3 tok/s`** *(peak `112.5`)* | **`110.8 tok/s`** *(peak `121.7`)* | **`+5.9% WIN`** |
+| **4-client end-to-end `tok_s`** | `76.7 tok/s` | **`97.9 tok/s`** *(peak `101.3`)* | **`98.7 tok/s`** | **`+27.4% WIN`** |
+| **4-client last-client TTFT** | `9.09 s` *(4.71 s spread)* | **`1.53 s`** *(**`7.3 ms` lockstep!**)* | `~1.5 s` | **`5.9x` faster** |
+| **8-client end-to-end `tok_s`** *(8 slots)* | `94.6 tok/s` *(0 overlaps)* | **`136.3 tok/s`** *(active `159.5`)* | **`138.5 tok/s`** *(active `170.6`)* | **`+44.0% WIN`** |
+| **8-client last-client TTFT** | `23.94 s` | **`2.77 s`** | `~2.8 s` | **`8.7x` faster** |
+| **8-client + system end-to-end `tok_s`** | `56.7 tok/s` *(0 overlaps)* | **`107.4 tok/s`** *(active `157.0`)* | — | **`+89.4% WIN`** |
 | **Shared FP8 KV Pool** | `1.64M` tok (`4` slots) | **`4.19M` tok (`8` slots)** | **`4.19M` tok (`8` slots)** | **`2.56x` capacity** |
-| **Lowest Free RAM (R0 / R1)** | `7.81 / 5.42 GiB` | **`3.93 / 4.71 GiB`** | `3.93 / 4.32`–`4.01 / 4.76 GiB` | `>= 3.93 GiB` free |
+| **Lowest Free RAM (R0 / R1)** | `7.81 / 5.42 GiB` | **`3.93 / 4.71 GiB`** | `3.93 / 4.32` to `4.01 / 4.76 GiB` | `>= 3.93 GiB` free |
 
 ### Cold Prefill, Multi-Client Delivery, Smoothness & Roofline
 
