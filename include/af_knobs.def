@@ -299,6 +299,12 @@ AF_KNOB(AF_QP_LOCAL_FFN, BOOT, SAME_BITS, 0, 0, 0, 1, "TP2 prefill: keep quantiz
 AF_RULE("AF_QP_LOCAL_FFN!=0 AF_QP_SMQA=0", "AF_QP_LOCAL_FFN=1 needs AF_QP_SMQA=1")
 AF_RULE("AF_QP_LOCAL_FFN!=0 AF_OWNER_FFN=0", "AF_QP_LOCAL_FFN=1 needs AF_OWNER_FFN=1")
 
+// --- Wave-accumulated FP32 routed expert output (requires AF_ARENA_QB_SLIM) ---
+AF_KNOB(AF_MOE_WAVE_ACCUM, BOOT, PREFILL_NUM, 0, 0, 0, 1, "with AF_ARENA_QB_SLIM: accumulate W2 expert waves directly into FP32 moe_accum_f32 instead of og10 moe_o_grouped, cutting QB floor by 348 MiB at 26K / 428 MiB at 32K (267 / 291 MiB arena with attic)")
+AF_RULE("AF_MOE_WAVE_ACCUM!=0 AF_ARENA_QB_SLIM=0", "AF_MOE_WAVE_ACCUM=1 needs AF_ARENA_QB_SLIM=1")
+AF_RULE("AF_MOE_WAVE_ACCUM!=0 AF_STRICT_SUMS!=0", "AF_MOE_WAVE_ACCUM=1 uses atomic float sums and cannot combine with AF_STRICT_SUMS=1")
+AF_RULE("AF_MOE_WAVE_ACCUM!=0 AF_MOE_CHASE!=0", "AF_MOE_WAVE_ACCUM=1 replaces og10 output and cannot combine with AF_MOE_CHASE")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE

@@ -348,38 +348,47 @@ int main(int argc, char** argv) {
         CHECK(a.follows(AfPhase::MGN, AfPhase::W1) && !a.follows(AfPhase::MGN, AfPhase::W2) && a.follows(AfPhase::W3L, AfPhase::IDLE));
     }
     CHECK(af_arena_features(1, 0, false, false, false, false) == AF_AR_BASE);
-    CHECK(af_arena_features(1, 2, true, true, true, true) == (AF_AR_ALL & ~(AF_AR_SLIM | AF_AR_SEQSLIM)));
-    CHECK(af_arena_features(1, 2, true, true, true, true, true) == (AF_AR_ALL & ~AF_AR_SEQSLIM));
-    CHECK(af_arena_features(1, 2, true, true, true, true, true, true) == AF_AR_ALL);
-    CHECK(af_arena_features(1, 2, true, false, true, true, true, true) == (AF_AR_ALL & ~(AF_AR_SEQ | AF_AR_SEQSLIM)));
+    CHECK(af_arena_features(1, 2, true, true, true, true) == (AF_AR_ALL & ~(AF_AR_SLIM | AF_AR_SEQSLIM | AF_AR_WACC)));
+    CHECK(af_arena_features(1, 2, true, true, true, true, true) == (AF_AR_ALL & ~(AF_AR_SEQSLIM | AF_AR_WACC)));
+    CHECK(af_arena_features(1, 2, true, true, true, true, true, true) == (AF_AR_ALL & ~AF_AR_WACC));
+    CHECK(af_arena_features(1, 2, true, true, true, true, true, true, true) == AF_AR_ALL);
+    CHECK(af_arena_features(1, 2, true, false, true, true, true, true, false) == (AF_AR_ALL & ~(AF_AR_SEQ | AF_AR_SEQSLIM | AF_AR_WACC)));
+    CHECK(af_arena_features(1, 2, true, true, true, true, false, false, true) == (AF_AR_ALL & ~(AF_AR_SLIM | AF_AR_SEQSLIM | AF_AR_WACC)));
     CHECK(af_arena_features(2, 0, false, false, false, false) == (AF_AR_EARLY | AF_AR_PAUSE));
 
-    // AF_ARENA_QB_SLIM: caps moe_inter and gdp_norm_out at 4096 rows, seq moe_latent_n at B/2, and drops unused FFN/accum in Q* phases.
-    for (int B : {24576, 26624, 32768}) {
-        AfScratchArena base, slim, seq_slim;
+    // AF_ARENA_QB_SLIM + AF_ARENA_SEQ_SLIM + AF_MOE_WAVE_ACCUM: verify individual and combined arena compaction.
+    for (int B : {16384, 24576, 26624, 32768}) {
+        AfScratchArena base, slim, seq_slim, wacc, both;
         CHECK(fill(base, B, AF_AR_SEQ, 0, nullptr, err) && base.plan(err));
         CHECK(fill(slim, B, AF_AR_SEQ | AF_AR_SLIM, 0, nullptr, err) && slim.plan(err));
         CHECK(fill(seq_slim, B, AF_AR_SEQ | AF_AR_SLIM | AF_AR_SEQSLIM, 0, nullptr, err) && seq_slim.plan(err));
+        CHECK(fill(wacc, B, AF_AR_SEQ | AF_AR_SLIM | AF_AR_WACC, 0, nullptr, err) && wacc.plan(err));
+        CHECK(fill(both, B, AF_AR_SEQ | AF_AR_SLIM | AF_AR_SEQSLIM | AF_AR_WACC, 0, nullptr, err) && both.plan(err));
         CHECK(slim.bytes(AfBuf::moe_inter) == 4096ULL * 35840);
         CHECK(slim.bytes(AfBuf::gdp_norm_out) == 4096ULL * 2560);
         CHECK(slim.bytes(AfBuf::moe_latent_n) == static_cast<uint64_t>(B / 2) * 3072);
-        CHECK(base.total() > slim.total() + (B == 32768 ? (1100ULL << 20) : (800ULL << 20)));
-        // AF_ARENA_SEQ_SLIM: A8 normed_a, owned wide_streams/normed_b/routed_out/router_logits, 2-unit shared_out ring, split QB/QD/QM.
-        CHECK(seq_slim.bytes(AfBuf::normed_a) == static_cast<uint64_t>(B) * af_arena_a8_row_bytes(5632));
-        CHECK(seq_slim.bytes(AfBuf::wide_streams) == static_cast<uint64_t>(B / 2) * 33792);
-        CHECK(seq_slim.bytes(AfBuf::normed_b) == static_cast<uint64_t>(B / 2) * 11264);
-        CHECK(seq_slim.bytes(AfBuf::routed_out) == static_cast<uint64_t>(B / 2) * 11264);
-        CHECK(seq_slim.bytes(AfBuf::shared_out) == static_cast<uint64_t>(AF_ARENA_SHARED_ROWS) * 11264);
-        CHECK(seq_slim.bytes(AfBuf::moe_router_logits) == static_cast<uint64_t>(B / 2) * 2048);
-        CHECK(slim.total() >= seq_slim.total() + (B == 32768 ? (1050ULL << 20) : (800ULL << 20)));
-        // Dead ranges in QB2 must cover mixer_out and moe_o_grouped (unless overlapped by a live buffer).
-        uint8_t* const dummy = reinterpret_cast<uint8_t*>(uintptr_t(1) << 40);
-        seq_slim.bind(dummy);
-        const uint64_t qb2_live = seq_slim.result().live_in[seq_slim.stage_of(AfPhase::QB2)];
-        CHECK((qb2_live & (1ULL << seq_slim.item_of(AfBuf::mixer_out))) == 0);
-        CHECK((qb2_live & (1ULL << seq_slim.item_of(AfBuf::moe_o_grouped))) == 0);
-        CHECK((qb2_live & (1ULL << seq_slim.item_of(AfBuf::moe_latent_in))) == 0);
-        CHECK(!seq_slim.dead_ranges(AfPhase::QB2).empty());
+        CHECK(wacc.bytes(AfBuf::moe_o_grouped) == 983040ULL);
+        CHECK(wacc.bytes(AfBuf::moe_accum_f32) == static_cast<uint64_t>(B) * 6144ULL);
+        CHECK(slim.result().floor - wacc.result().floor == static_cast<uint64_t>(B) * (19840ULL - 6144ULL));
+        CHECK(wacc.total() + (200ULL << 20) <= slim.total());
+        CHECK(both.total() + (140ULL << 20) <= seq_slim.total());
+        if (B >= 24576) {
+            CHECK(base.total() > slim.total() + (B == 32768 ? (1100ULL << 20) : (800ULL << 20)));
+            CHECK(seq_slim.bytes(AfBuf::normed_a) == static_cast<uint64_t>(B) * af_arena_a8_row_bytes(5632));
+            CHECK(seq_slim.bytes(AfBuf::wide_streams) == static_cast<uint64_t>(B / 2) * 33792);
+            CHECK(seq_slim.bytes(AfBuf::normed_b) == static_cast<uint64_t>(B / 2) * 11264);
+            CHECK(seq_slim.bytes(AfBuf::routed_out) == static_cast<uint64_t>(B / 2) * 11264);
+            CHECK(seq_slim.bytes(AfBuf::shared_out) == static_cast<uint64_t>(AF_ARENA_SHARED_ROWS) * 11264);
+            CHECK(seq_slim.bytes(AfBuf::moe_router_logits) == static_cast<uint64_t>(B / 2) * 2048);
+            CHECK(slim.total() >= seq_slim.total() + (B == 32768 ? (1050ULL << 20) : (800ULL << 20)));
+            uint8_t* const dummy = reinterpret_cast<uint8_t*>(uintptr_t(1) << 40);
+            seq_slim.bind(dummy);
+            const uint64_t qb2_live = seq_slim.result().live_in[seq_slim.stage_of(AfPhase::QB2)];
+            CHECK((qb2_live & (1ULL << seq_slim.item_of(AfBuf::mixer_out))) == 0);
+            CHECK((qb2_live & (1ULL << seq_slim.item_of(AfBuf::moe_o_grouped))) == 0);
+            CHECK((qb2_live & (1ULL << seq_slim.item_of(AfBuf::moe_latent_in))) == 0);
+            CHECK(!seq_slim.dead_ranges(AfPhase::QB2).empty());
+        }
     }
 
     // Every block pattern the sequence trunk accepts walks through its phases, with and without a history that is gathered early.

@@ -43,12 +43,16 @@ constexpr bool ranges_ok() {
     return true;
 }
 static_assert(ranges_ok(), "af_knobs.def: off and default must lie inside [min, max]");
-constexpr int prefill_num_knobs() {
+constexpr bool prefill_num_tag_ok() {
     int n = 0;
-    for (const auto& i : kInfo) n += i.numerics == PREFILL_NUM;
-    return n;
+    for (const auto& i : kInfo) {
+        if (i.numerics != PREFILL_NUM) continue;
+        if (n >= AF_PREFILL_TAG_BITS && i.klass != BOOT) return false;
+        ++n;
+    }
+    return true;
 }
-static_assert(prefill_num_knobs() <= AF_PREFILL_TAG_BITS, "the numeric mode tag has no bit left for another PREFILL_NUM knob");
+static_assert(prefill_num_tag_ok(), "the numeric mode tag has no bit left for another non-BOOT PREFILL_NUM knob");
 
 std::atomic<int64_t> g_val[kCount];
 std::string          g_str[kStrCount + 1];
@@ -184,7 +188,9 @@ std::string af_rule_refusal(const AfValueOf& value) {
 uint32_t af_prefill_num_bits() {
     uint32_t bits = 0;
     for (int i = 0, n = 0; i < kCount; ++i) {
-        if (kInfo[i].numerics == PREFILL_NUM) bits |= (af_get(static_cast<AfKnob>(i)) != kInfo[i].off ? 1u : 0u) << n++;
+        if (kInfo[i].numerics != PREFILL_NUM) continue;
+        if (n < AF_PREFILL_TAG_BITS) bits |= (af_get(static_cast<AfKnob>(i)) != kInfo[i].off ? 1u : 0u) << n;
+        ++n;
     }
     return bits;
 }

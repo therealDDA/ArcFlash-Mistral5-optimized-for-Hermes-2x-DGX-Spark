@@ -17,6 +17,8 @@
 //             SEQFULL   MAX_BATCH rows with AF_TP2_SEQ_TRUNK (owned rows live in it), otherwise the row limit; half rows with AF_ARENA_QB_SLIM
 //             PAUSED    PERSIST while the feature PAUSE is on
 //             SLIM4K    capped at AF_ARENA_SLIM_ROWS (4096) rows while AF_ARENA_QB_SLIM is on
+//             WACCFULL  MAX_BATCH rows while AF_MOE_WAVE_ACCUM is on, otherwise the row limit
+//             WACC32    capped at AF_ARENA_WACC_OG_ROWS (32) rows while AF_MOE_WAVE_ACCUM is on
 // AF_APHASE(name, feature, "successors", "uses", "where")
 //   uses      r:NAME  reads content of an earlier phase
 //             w:NAME  rewrites every row that is read later, old content is not needed
@@ -81,11 +83,11 @@ AF_ABUF(moe_topk_ids,        40,    0,       0, BASE, PLAIN,   "expert ids")
 AF_ABUF(moe_topk_weights,    40,    0,       0, BASE, PLAIN,   "expert weights")
 AF_ABUF(moe_latent_in,     3072,    0,       0, BASE, PLAIN,   "routed experts input")
 AF_ABUF(moe_inter,        35840,    0, 2293760, BASE, SLIM4K,  "expert hidden, u8. At least 32 BF16 rows for the MTP experts")
-AF_ABUF(moe_accum_f32,     6144, 2048,       0, BASE, PLAIN,   "f32 accumulator of the paths without grouped output")
+AF_ABUF(moe_accum_f32,     6144, 2048,       0, BASE, WACCFULL, "f32 accumulator of the paths without grouped output or with AF_MOE_WAVE_ACCUM")
 AF_ABUF(moe_latent_o,      3072,    0,       0, BASE, PLAIN,   "routed experts output and its all-reduce")
 AF_ABUF(moe_latent_n,      3072, 2048,       0, BASE, SEQFULL, "normed latent, MTP experts only on FITQ2. Seq trunk: owned moe_latent_in")
 AF_ABUF(moe_x_grouped,       40,    0,  983040, BASE, PLAIN,   "token to slot map. At least 32 BF16 rows for the MTP experts")
-AF_ABUF(moe_o_grouped,    19840,    0,  983040, BASE, PLAIN,   "grouped expert output, 1984 B per slot")
+AF_ABUF(moe_o_grouped,    19840,    0,  983040, BASE, WACC32,  "grouped expert output, 1984 B per slot (32-row decode floor with AF_MOE_WAVE_ACCUM)")
 AF_ABUF(moe_gather_idx,      40,    0,       0, BASE, PLAIN,   "token grouping")
 AF_ABUF(moe_gather_wt,       40,    0,       0, BASE, PLAIN,   "token grouping")
 AF_ABUF(ffn_inter,        22528,  512,       0, BASE, PLAIN,   "FFN hidden on paths without the fused FFN pair")

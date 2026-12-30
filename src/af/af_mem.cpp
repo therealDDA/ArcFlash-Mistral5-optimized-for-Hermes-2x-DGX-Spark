@@ -113,6 +113,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     s.arena         = slow ? 0 : static_cast<int>(af(AF_SCRATCH_ARENA));
     s.arena_slim    = s.arena != 0 && af(AF_ARENA_QB_SLIM) != 0;
     s.arena_seq_slim = s.arena != 0 && af(AF_ARENA_SEQ_SLIM) != 0;
+    s.moe_wave_accum = s.arena_slim && af(AF_MOE_WAVE_ACCUM) != 0;
     s.canary        = s.arena != 0 && af(AF_SCRATCH_CANARY) != 0;
     s.moe_early     = af_opt("AF_MOE_EARLY", 0) != 0;
     s.seq_trunk     = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
@@ -128,7 +129,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     const std::string& residency = af_str(AF_VISION_RESIDENCY);  // the loader keeps the tower in memory for any other word
     s.vis_streamed  = (residency == "cached" || residency == "stream") && af(AF_VISION_STATUS) != 0;
     s.debt_mib      = af(AF_MEM_DEBT_MIB);
-    if (!af_arena_rows_ok(s.max_batch)) { s.arena = 0; s.arena_slim = false; s.arena_seq_slim = false; s.canary = false; }
+    if (!af_arena_rows_ok(s.max_batch)) { s.arena = 0; s.arena_slim = false; s.arena_seq_slim = false; s.moe_wave_accum = false; s.canary = false; }
     if (!s.seq_trunk || !s.qp_smqa) s.arena_seq_slim = false;
     if (s.arena == 0 || s.vision_rank != 1) s.vis_alias = false;
     s.session_mib   = af(AF_SESSION_DISK) != 0 ? af(AF_SESSION_STAGING_MIB) : 0;
@@ -169,13 +170,14 @@ AfMemItems af_mem_early(const AfMemSetup& s, std::string& err) {
     } else {
         AfScratchArena a;
         const uint64_t B = static_cast<uint64_t>(s.max_batch);
-        a.configure(s.max_batch, af_arena_features(s.arena, s.kv_attic ? 0 : s.kv_split, s.moe_early, s.seq_trunk, s.prefill_yield, s.vis_alias && s.vision_here(), s.arena_slim, s.arena_seq_slim && s.seq_trunk && s.qp_smqa),
+        a.configure(s.max_batch, af_arena_features(s.arena, s.kv_attic ? 0 : s.kv_split, s.moe_early, s.seq_trunk, s.prefill_yield, s.vis_alias && s.vision_here(), s.arena_slim, s.arena_seq_slim && s.seq_trunk && s.qp_smqa, s.moe_wave_accum),
                     s.canary ? AF_ARENA_GUARD : 0);
         for (int i = 0; i < AF_BUF_COUNT; ++i) {
             const AfArenaBufDef& d = af_arena_buf(i);
             if ((d.feature & ~a.features()) != 0) continue;
             const AfBuf b = static_cast<AfBuf>(i);
-            const bool all = d.rows == 0 || ((d.flags & AF_AR_SEQFULL) && (a.features() & AF_AR_SEQ));
+            const bool all = d.rows == 0 || ((d.flags & AF_AR_SEQFULL) && (a.features() & AF_AR_SEQ)) ||
+                             ((d.flags & AF_AR_WACCFULL) && (a.features() & AF_AR_WACC));
             uint64_t bytes = std::max(d.row_bytes * (all ? B : std::min<uint64_t>(B, static_cast<uint64_t>(d.rows))), d.fixed_bytes);
             if (b == AfBuf::idx_scores)  bytes = 32 * ctx * 4;
             if (b == AfBuf::kvs_hist)    bytes = hist;

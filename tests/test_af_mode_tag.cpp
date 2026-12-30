@@ -27,16 +27,22 @@ static_assert((AF_TAG_MASK & UPSTREAM) == 0 && (AF_TAG_MASK | UPSTREAM) == 0xFFF
 
 static void tag() {
     CHECK(af_prefill_num_bits() == 0);
-    std::vector<uint32_t> own;                          // the bit of every PREFILL_NUM knob, in registry order
+    std::vector<uint32_t> own;                          // the bit of each of the first AF_PREFILL_TAG_BITS PREFILL_NUM knobs, in registry order
+    int prefill_idx = 0;
     for (int i = 0; i < COUNT; ++i) {
         const AfKnob k = knob(i);
         CHECK(af_set(k, not_off(k)));
         const uint32_t bits = af_prefill_num_bits(), t = af_mode_tag(0, bits);
         af_set(k, af_info(k).off);
         if (af_info(k).numerics != AfNum::PREFILL_NUM) { CHECK(bits == 0 && t == 0); continue; }
-        CHECK(single(t) && (t & UPSTREAM) == 0);
-        for (uint32_t o : own) CHECK(o != t);
-        own.push_back(t);
+        if (prefill_idx < AF_PREFILL_TAG_BITS) {
+            CHECK(single(t) && (t & UPSTREAM) == 0);
+            for (uint32_t o : own) CHECK(o != t);
+            own.push_back(t);
+        } else {
+            CHECK(af_info(k).klass == AfClass::BOOT && bits == 0 && t == 0);
+        }
+        ++prefill_idx;
     }
     CHECK(!own.empty() && static_cast<int>(own.size()) <= AF_PREFILL_TAG_BITS);
     // Session files keep the tag, so the bits of these stay where they are. A new knob belongs behind the last one.

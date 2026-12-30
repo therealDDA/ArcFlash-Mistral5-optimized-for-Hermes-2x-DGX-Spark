@@ -39,6 +39,9 @@ int main() {
     const auto& qpt = af_info(AfKnob::AF_QP_SMQA_TURBO);
     CHECK(qpt.klass == AfClass::RUNTIME && qpt.numerics == AfNum::SAME_BITS);
     CHECK(qpt.def == 0 && qpt.off == 0 && qpt.lo == 0 && qpt.hi == 3);
+    const auto& wacc = af_info(AfKnob::AF_MOE_WAVE_ACCUM);
+    CHECK(wacc.klass == AfClass::BOOT && wacc.numerics == AfNum::PREFILL_NUM);
+    CHECK(wacc.def == 0 && wacc.off == 0 && wacc.lo == 0 && wacc.hi == 1);
     const uint64_t d0 = af_digest();
     setenv("AF_LOG_KNOBS", "0", 1);
     CHECK(af_load_env() == 0);
@@ -78,9 +81,11 @@ int main() {
     CHECK(!af_set(AfKnob::AF_LOG_KNOBS, 99));
     CHECK(af_set(AfKnob::AF_LOG_KNOBS, 1) && af(AF_LOG_KNOBS) == 1);
 
-    // Numeric mode tag: one bit per PREFILL_NUM knob, none in upstream's mode
+    // Numeric mode tag: one bit per PREFILL_NUM knob (first AF_PREFILL_TAG_BITS), none in upstream's mode;
+    // extra BOOT PREFILL_NUM knobs past the 14-bit budget leave the 32-bit mode tag untouched and isolate via af_session_numerics.
     CHECK(af_prefill_num_bits() == 0);
     uint32_t seen = 0;
+    int prefill_n = 0;
     for (int i = 0; i < static_cast<int>(AfKnob::COUNT_); ++i) {
         const auto k = static_cast<AfKnob>(i);
         const int64_t was = af_get(k);
@@ -88,9 +93,18 @@ int main() {
         const uint32_t bits = af_prefill_num_bits();
         if (k == AfKnob::AF_QP_SMQA) CHECK(bits == (1u << 12));
         if (k == AfKnob::AF_OWNER_FFN) CHECK(bits == 0);
-        const bool one = bits != 0 && (bits & (bits - 1)) == 0 && (bits & seen) == 0 && bits < (1u << AF_PREFILL_TAG_BITS);
-        CHECK(af_info(k).numerics == AfNum::PREFILL_NUM ? one : bits == 0);
-        seen |= bits;
+        if (af_info(k).numerics == AfNum::PREFILL_NUM) {
+            if (prefill_n < AF_PREFILL_TAG_BITS) {
+                const bool one = bits != 0 && (bits & (bits - 1)) == 0 && (bits & seen) == 0 && bits < (1u << AF_PREFILL_TAG_BITS);
+                CHECK(one);
+                seen |= bits;
+            } else {
+                CHECK(af_info(k).klass == AfClass::BOOT && bits == 0);
+            }
+            ++prefill_n;
+        } else {
+            CHECK(bits == 0);
+        }
         af_set(k, was);
     }
 

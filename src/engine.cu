@@ -656,7 +656,7 @@ void NemoChonkEngine::allocate_scratchpads() {
         ? std::max<size_t>(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t),
                            32ULL * cfg.moe_top_k * moe_L * 2)
         : (static_cast<size_t>(B) * cfg.moe_top_k * moe_L * 2);
-    const int moe_acc_rows  = (is_fitq2_tp24 && env_fitq2_moe_og_alloc) ? std::min(B, 2048) : B;
+    const int moe_acc_rows  = (is_fitq2_tp24 && env_fitq2_moe_og_alloc && !(af_sa_on_ && fitq_moe_wave_accum())) ? std::min(B, 2048) : B;
     size_t moe_inter_alloc_bytes = moe_inter_bytes;
     size_t tp2_off_ro = 0, tp2_off_fh = 0, tp2_off_sao = 0, tp2_off_iqn = 0, tp2_off_itk = 0, tp2_off_iqr = 0, tp2_off_iqf = 0;
     if (fitq2_tp2_alias) {

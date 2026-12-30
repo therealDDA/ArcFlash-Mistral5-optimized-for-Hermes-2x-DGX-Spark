@@ -134,7 +134,7 @@ std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int 
     }
     if (L % (SEQ_TRUNK_WORLD * 128) != 0) return "the latent dimension does not split into blocks of 128";
     if (b.normed_a == nullptr || b.normed_b == nullptr || b.gdp_norm_out == nullptr || b.latent_n == nullptr || b.moe_inter == nullptr ||
-        b.moe_x_grouped == nullptr || b.moe_o_grouped == nullptr || b.w_dequant == nullptr) return "engine scratch is missing";
+        b.moe_x_grouped == nullptr || b.moe_o_grouped == nullptr || (fitq_moe_wave_accum() && b.moe_accum_f32 == nullptr) || b.w_dequant == nullptr) return "engine scratch is missing";
     if (b.seq_slim && (!b.qp_smqa || b.routed_out == nullptr))
         return "AF_ARENA_SEQ_SLIM requires AF_QP_SMQA and routed_out scratch";
     for (int i = 0; i < n; ++i) {
@@ -282,7 +282,7 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         launch_moe_mxfp4_latent(
             b_.latent_in, b_.topk_ids, b_.topk_weights, m.experts, b_.moe_inter, b_.moe_accum_f32, b_.latent_o, T, cfg.clamp_scale, st.moe,
             b_.w_dequant, b_.w_dequant_bytes, b_.moe_x_grouped, b_.moe_o_grouped, b_.moe_gather_idx, b_.moe_gather_wt,
-            /*skip_f32_to_bf16=*/false, reduce_grid() > 0 ? &deferred : nullptr);
+            /*skip_f32_to_bf16=*/false, (reduce_grid() > 0 && !fitq_moe_wave_accum()) ? &deferred : nullptr);
         record(experts_, st.moe);
         return deferred;
     };

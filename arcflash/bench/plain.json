@@ -75,6 +75,7 @@
   "AF_MOE_PF_TURBO": "Reading: faster exact routed-expert kernels (bitmask: 1 K-loop, 2 epilogue, 4 reduce, 8 routing and LPT).",
   "AF_MOE_THIN": "Use smaller expert groups when writing 9 to 64 rows. Mode 1 adapts to each expert and mode 2 uses eight rows.",
   "AF_MOE_W2_NOATOMIC": "Generation: adds each token’s ten expert results in a fixed order.",
+  "AF_MOE_WAVE_ACCUM": "Reading with AF_ARENA_QB_SLIM: accumulates expert wave outputs directly in 32-bit floats instead of a grouped buffer, saving scratch memory and raising precision.",
   "AF_MTP_MXFP4": "Writing: smaller copies of five draft matrices save bandwidth. The main model still checks the proposals.",
   "AF_CATCHUP_GRAPH": "Writing: batches draft setup and combines cache repair with saving the next hidden state.",
   "AF_MTP_CATCHUP_NOBCAST": "Writing: drops two exchanges per step whose data both machines already have.",

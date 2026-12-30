@@ -1031,4 +1031,98 @@ void af_launch_moe_w2_og10_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flag
     else             launch_w2_turbo_wave<false, true>(a, ch0, stream);
 }
 
+namespace {
+
+template <bool KLOOP, bool EPI2>
+__global__ void __launch_bounds__(M128N128::NW * 32, M128N128::CTAS) af_moe_w2_f32accum_m128_turbo_wave_kernel(
+    const uint32_t* __restrict__ inter_q, const float* __restrict__ inter_sc,
+    const AfMoeChunk* __restrict__ chunks, const int32_t* __restrict__ num_chunks, int ch0,
+    const int32_t* __restrict__ gather_tok, const float* __restrict__ gather_wt,
+    const uint32_t* __restrict__ w2_streams, const float* __restrict__ w2_srow,
+    const uint32_t* __restrict__ w2_sign_out, float* __restrict__ accum_f32,
+    int H, int L, int l2_mode)
+{
+    const int bi = static_cast<int>(blockIdx.y);
+    if (ch0 + bi >= num_chunks[0]) return;
+    const AfMoeChunk cm = chunks[bi];
+    const bool evict_first = (l2_mode == 0) || ((cm.pad & (l2_mode == 2 ? 1 : 2)) != 0);
+    const int wave_start = bi * M128N128::M;
+    extern __shared__ uint8_t smem_raw[];
+    Acc<M128N128> acc;
+    if constexpr (KLOOP) {
+        if (cm.count == M128N128::M) {
+            run_k_loop_m128_turbo<Rows::SLOTS, true>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+                inter_q, inter_sc, nullptr, w2_streams, cm.expert_id, wave_start, cm.count, blockIdx.x, evict_first, L, H);
+        } else {
+            run_k_loop_m128_turbo<Rows::SLOTS, false>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+                inter_q, inter_sc, nullptr, w2_streams, cm.expert_id, wave_start, cm.count, blockIdx.x, evict_first, L, H);
+        }
+    } else {
+        run_k_loop<M128N128, Rows::SLOTS, false>(acc, *reinterpret_cast<Pipe<M128N128>*>(smem_raw),
+            inter_q, inter_sc, nullptr, w2_streams, cm.expert_id, wave_start, cm.count, blockIdx.x, evict_first, L, H);
+    }
+
+    float sg[5];
+    wht_signs(sg, threadIdx.x & 31);
+    const int2 es = reload_chunk(&chunks[blockIdx.y]);
+    auto mk_sign = [&](int nb, int lane) {
+        return w2_sign_out[es.x * (L >> 5) + (nb << 2) + (lane >> 3)];
+    };
+    auto one_row = [&](uint32_t sw, float (&v)[4], int row, int nb, int lane) {
+        const int64_t slot = static_cast<int64_t>(es.y) + row;
+        wht128(v, sg);
+        apply_signs4_xor(v, sw, (lane & 7) << 2);
+        const float sc = __fmul_rn(gather_wt[slot], INV_SQRT_128);
+        const int64_t tok = static_cast<int64_t>(gather_tok[slot]);
+        float* dst = accum_f32 + tok * L + (nb << 7) + (lane << 2);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) atomicAdd(dst + j, __fmul_rn(v[j], sc));
+    };
+    if constexpr (EPI2) {
+        run_epilogue_m128_epi2(acc, w2_srow, es.x, cm.count, blockIdx.x, L, mk_sign,
+            [&](uint32_t sw, float (&v)[2][4], int row0, int row1, int nb, int lane) {
+                wht128_rows2(v, sg);
+                const int bit0 = (lane & 7) << 2;
+                apply_signs4_xor(v[0], sw, bit0);
+                apply_signs4_xor(v[1], sw, bit0);
+                const int64_t s0 = static_cast<int64_t>(es.y) + row0;
+                const int64_t s1 = static_cast<int64_t>(es.y) + row1;
+                const float sc0 = __fmul_rn(gather_wt[s0], INV_SQRT_128);
+                const float sc1 = __fmul_rn(gather_wt[s1], INV_SQRT_128);
+                const int64_t tok0 = static_cast<int64_t>(gather_tok[s0]);
+                const int64_t tok1 = static_cast<int64_t>(gather_tok[s1]);
+                float* d0 = accum_f32 + tok0 * L + (nb << 7) + (lane << 2);
+                float* d1 = accum_f32 + tok1 * L + (nb << 7) + (lane << 2);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    atomicAdd(d0 + j, __fmul_rn(v[0][j], sc0));
+                    atomicAdd(d1 + j, __fmul_rn(v[1][j], sc1));
+                }
+            },
+            one_row);
+    } else {
+        run_epilogue<M128N128>(acc, w2_srow, es.x, cm.count, blockIdx.x, L, mk_sign, one_row);
+    }
+}
+
+template <bool KLOOP, bool EPI2>
+void launch_w2_f32accum_turbo_wave(const AfMoeArgs& a, int ch0, const uint32_t* w2_sign_out, float* accum_f32, cudaStream_t stream) {
+    static std::once_flag once;
+    std::call_once(once, [] { set_smem_turbo(af_moe_w2_f32accum_m128_turbo_wave_kernel<KLOOP, EPI2>, sizeof(Pipe<M128N128>)); });
+    const dim3 grid(a.L / (M128N128::NW * M128N128::NT * 16), a.grid_chunks);
+    af_moe_w2_f32accum_m128_turbo_wave_kernel<KLOOP, EPI2><<<grid, M128N128::NW * 32, sizeof(Pipe<M128N128>), stream>>>(
+        a.inter_q, a.inter_sc, a.chunks, a.num_chunks, ch0, a.gather_tok, a.gather_wt,
+        a.w2_streams, a.w2_srow, w2_sign_out, accum_f32, a.H, a.L, a.l2_mode);
+}
+
+} // namespace
+
+void af_launch_moe_w2_f32accum_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flags,
+                                               const uint32_t* w2_sign_out, float* accum_f32, cudaStream_t stream) {
+    const int f = flags & 3;
+    if (f == 3)      launch_w2_f32accum_turbo_wave<true, true>(a, ch0, w2_sign_out, accum_f32, stream);
+    else if (f == 1) launch_w2_f32accum_turbo_wave<true, false>(a, ch0, w2_sign_out, accum_f32, stream);
+    else             launch_w2_f32accum_turbo_wave<false, true>(a, ch0, w2_sign_out, accum_f32, stream);
+}
+
 } // namespace nc

@@ -411,6 +411,7 @@ constexpr int FITQ_MOE_MAX_SLOTS      = 4096 * 10; // 40,960 slots
 
 int  g_fitq_ws_max_rows      = 4096;  // Round 16: raised by set_fitq_ws_max_rows() before first use when MAX_BATCH > 4096
 bool g_fitq_moe_inter_slim   = false; // [AF:AF_ARENA_QB_SLIM] cap d_inter_scale and wave W1->W2 at FITQ_MOE_MAX_SLOTS (40,960)
+bool g_fitq_moe_wave_accum   = false; // [AF:AF_MOE_WAVE_ACCUM] accumulate W2 waves directly into FP32 out_accum_f32
 bool g_fitq_moe_m64          = false; // Round 16: 64-row / two-CTA-per-SM MoE prefill kernels (TP=4)
 int  g_fitq_moe_m64_l2_mode  = 0;     // Round 17: 0=always evict_first, 1=hybrid(W1 last / W2 multi), 2=both last, 3=both multi
 bool g_fitq_moe_og10         = false; // Round 24 Bet 3: planar pre-WHT 10-bit o_grouped (1984 B/slot @ L=1536)
@@ -9477,6 +9478,8 @@ void set_fitq_moe_og10(bool enable) { g_fitq_moe_og10 = enable; }
 void set_fitq_ws_max_rows(int max_rows) { g_fitq_ws_max_rows = std::max(4096, max_rows); }
 void set_fitq_moe_inter_slim(bool enable) { g_fitq_moe_inter_slim = enable; }
 bool fitq_moe_inter_slim() { return g_fitq_moe_inter_slim; }
+void set_fitq_moe_wave_accum(bool enable) { g_fitq_moe_wave_accum = enable; }
+bool fitq_moe_wave_accum() { return g_fitq_moe_wave_accum; }
 
 void set_fitq_optc_256x128_override(int mode) { g_fitq_optc_256x128_ovr = mode; }
 void set_fitq_optc_256x128_tail_override(int mode) { g_fitq_optc_256x128_tail_ovr = mode; }
@@ -9720,7 +9723,16 @@ void launch_moe_fitq2_latent(
                 af_moe_census(ws.d_exp_counts, ws.d_num_chunks128, T, experts.num_experts,
                               H, L, m64 && !af128 ? 64 : 128, stream);
             // [/AF]
-            int32_t* tok_to_slot = use_og ? reinterpret_cast<int32_t*>(x_grouped_scratch) : nullptr;
+            // [AF:AF_MOE_WAVE_ACCUM] wave-accumulated FP32 W2 into out_accum_f32 (skips og10 / moe_o_grouped for all T > 32)
+            const bool af_wave_accum = g_fitq_moe_wave_accum && T > 32 && m64 && use_og && g_fitq_moe_og10 && ((L & 127) == 0);
+            if (g_fitq_moe_wave_accum && T > 32 && !af_wave_accum) {
+                throw std::runtime_error("AF_MOE_WAVE_ACCUM requires M64+OG10 prefill MoE");
+            }
+            if (af_wave_accum && af_strict()) {
+                throw std::runtime_error("AF_MOE_WAVE_ACCUM uses atomic float sums and cannot combine with AF_STRICT_SUMS=1");
+            }
+            int32_t* tok_to_slot = (use_og && !af_wave_accum) ? reinterpret_cast<int32_t*>(x_grouped_scratch) : nullptr;
+            // [/AF]
             if ((pf_turbo & 8) != 0) { // [AF:AF_MOE_PF_TURBO]
                 af_launch_moe_scatter_inv_turbo(
                     topk_ids, topk_weights, ws.d_exp_cursor,
@@ -9754,15 +9766,20 @@ void launch_moe_fitq2_latent(
                 experts.fitq_w2_streams, experts.fitq_w2_srow, inter_i8, ws.d_inter_scale,
                 reinterpret_cast<uint8_t*>(o_grouped_scratch), H, L, clamp_scale, g_fitq_moe_m64_l2_mode, max_c128};
             // d_chunks serves T <= 16 only, so it is free here
-            const AfMoeChase af_chase = af_moe_chase_plan(af128, total_slots, max_c128, ws.d_chunks, FITQ_MOE_MAX_CHUNKS * sizeof(FitqChunkMeta));
+            const AfMoeChase af_chase = af_wave_accum ? AfMoeChase{} : af_moe_chase_plan(af128, total_slots, max_c128, ws.d_chunks, FITQ_MOE_MAX_CHUNKS * sizeof(FitqChunkMeta));
             const bool af_epi = m64 && !af128 && use_m64_w1_ldsm && af(AF_MOE_EPI_FAST) != 0;
-            const bool af_inter_wave = g_fitq_moe_inter_slim && total_slots > FITQ_MOE_MAX_SLOTS && !af_chase &&
+            const bool af_inter_wave = !af_wave_accum && g_fitq_moe_inter_slim && total_slots > FITQ_MOE_MAX_SLOTS && !af_chase &&
                                        m64 && use_og && g_fitq_moe_og10 && ((L & 127) == 0);
-            if (g_fitq_moe_inter_slim && total_slots > FITQ_MOE_MAX_SLOTS && !af_chase && !af_inter_wave) {
+            if (!af_wave_accum && g_fitq_moe_inter_slim && total_slots > FITQ_MOE_MAX_SLOTS && !af_chase && !af_inter_wave) {
                 throw std::runtime_error("AF_ARENA_QB_SLIM requires M64+OG10 prefill MoE");
             }
             af_moe_note_path(T, af128, af_chase, af_epi, m64 && use_og && g_fitq_moe_og10);
-            if (af_inter_wave) {
+            if (af_wave_accum) {
+                NC_CUDA_CHECK(cudaMemsetAsync(out_accum_f32, 0, static_cast<size_t>(T) * L * sizeof(float), stream));
+                af_launch_moe_inter_wave_accum(af_args, af128, pf_turbo, FITQ_MOE_MAX_SLOTS,
+                                               experts.fitq_w2_sign_out, out_accum_f32, out_latent, T, stream);
+                return;
+            } else if (af_inter_wave) {
                 af_launch_moe_inter_wave(af_args, af128, pf_turbo, FITQ_MOE_MAX_SLOTS, stream); // W1 and W2 in waves
             } else if (af_chase) {
                 af_launch_moe_chase(af_args, af_chase, stream); // W1 and W2

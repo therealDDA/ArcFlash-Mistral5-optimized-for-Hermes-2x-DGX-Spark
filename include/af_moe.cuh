@@ -131,4 +131,11 @@ void af_launch_moe_w1_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flags, cu
 void af_launch_moe_w2_og10_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flags, cudaStream_t stream);
 void af_launch_moe_inter_wave(const AfMoeArgs& a, const AfMoeM128Plan& af128, int pf_turbo, int max_wave_slots, cudaStream_t stream);
 
+// AF_MOE_WAVE_ACCUM: chunk-wave W1 -> W2 accumulating directly in FP32 into accum_f32, then f32 -> bf16 into out_latent.
+void af_launch_moe_w2_f32accum_m128_turbo_wave(const AfMoeArgs& a, int ch0, int flags,
+                                               const uint32_t* w2_sign_out, float* accum_f32, cudaStream_t stream);
+void af_launch_moe_inter_wave_accum(const AfMoeArgs& a, const AfMoeM128Plan& af128, int pf_turbo, int max_wave_slots,
+                                    const uint32_t* w2_sign_out, float* accum_f32, __nv_bfloat16* out_latent,
+                                    int T, cudaStream_t stream);
+
 } // namespace nc

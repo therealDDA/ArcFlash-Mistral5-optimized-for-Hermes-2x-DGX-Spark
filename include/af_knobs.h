@@ -59,10 +59,11 @@ int af_load_env(std::string* report = nullptr);
 std::string af_dump(bool only_changed = false);
 uint64_t    af_digest();
 
-// One bit per PREFILL_NUM knob in the order of the registry, set while it differs from its off value. The engine puts them into the numeric
-// mode tag of every stored prefix. A prompt may still mix the paths that one setting allows (a chunk of an idle engine and one beside
-// running replies), so the tag names the setting and not a path. A new PREFILL_NUM knob belongs behind the last one in the registry: the bits
-// of those after it would move, and session files keep the tag.
+// One bit per PREFILL_NUM knob in the order of the registry, set while it differs from its off value, for the first AF_PREFILL_TAG_BITS
+// knobs. The engine puts them into the numeric mode tag of every stored prefix. A prompt may still mix the paths that one setting allows
+// (a chunk of an idle engine and one beside running replies), so the tag names the setting and not a path. A new PREFILL_NUM knob belongs
+// behind the last one in the registry: the bits of those after it would move, and session files keep the tag. Later BOOT PREFILL_NUM knobs
+// past the 14 free bits of the 32-bit tag cannot change within a process and are isolated across restarts by af_session_knob / af_session_numerics.
 constexpr int AF_PREFILL_TAG_BITS = 14;
 uint32_t af_prefill_num_bits();
 
