@@ -3261,33 +3261,59 @@ void NemoChonkEngine::forward_trunk_range(
         }
     }
 
+    const bool use_seq_slim = use_seq_tp2 && seq_wire_.seq_slim(); // [AF:AF_ARENA_SEQ_SLIM] [/AF]
     // [AF:MEM] phase marks of the scratch arena's debug modes, see include/af_arena.def. A chunk in wide_streams that does not start at
     // block 0 goes on after a pause (AF_PREFILL_YIELD)
     af_phase(use_seq_tp2 ? AfPhase::QE : (start_block > 0 && wide_buf == scratch_.wide_streams) ? AfPhase::RES : AfPhase::EMB, T);
     // [/AF]
-    if (start_block == 0) {
+    const auto& b_start = weights_.blocks[start_block];
+    if (use_seq_slim && start_block == 0) {
+        // [AF:AF_ARENA_SEQ_SLIM] Owned-only wide_streams init + block-0 BF16 input in out_final_hidden (normed_a is A8-sized).
         if (has_mm) {
             launch_embed_wide_init_mm(d_token_ids, d_img_embed_idx, weights_.tok_embeddings,
-                                      d_image_embeds, wide_buf,
-                                      T, cfg.dim, cfg.num_residual_streams, main_stream_);
+                                      d_image_embeds, out_final_hidden,
+                                      T, cfg.dim, 1, main_stream_);
             if (tp_.active() && tp_.is_master()) {
-                tp_.broadcast_bf16(wide_buf, static_cast<size_t>(T) * cfg.num_residual_streams * cfg.dim, main_stream_);
+                tp_.broadcast_bf16(out_final_hidden, static_cast<size_t>(T) * cfg.dim, main_stream_);
             }
+            launch_single_to_owned_wide(out_final_hidden, wide_buf, T, cfg.dim, cfg.num_residual_streams, tp_.rank(), main_stream_);
+            launch_wide_read_rmsnorm_from_single(out_final_hidden, b_start.attn_res.read_logit, b_start.attn_norm,
+                                                 out_final_hidden, T, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
         } else if (d_token_ids != nullptr) {
-            launch_embed_wide_init(d_token_ids, weights_.tok_embeddings, wide_buf,
-                                   T, cfg.dim, cfg.num_residual_streams, main_stream_);
+            launch_embed_wide_init_owned(d_token_ids, weights_.tok_embeddings, wide_buf,
+                                         T, cfg.dim, cfg.num_residual_streams, tp_.rank(), main_stream_);
+            launch_embed_wide_read_rmsnorm(d_token_ids, weights_.tok_embeddings, b_start.attn_res.read_logit, b_start.attn_norm,
+                                           out_final_hidden, T, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
+        } else {
+            // Worker rank in multimodal mode: master already broadcast [T, D] embeddings into out_final_hidden.
+            launch_single_to_owned_wide(out_final_hidden, wide_buf, T, cfg.dim, cfg.num_residual_streams, tp_.rank(), main_stream_);
+            launch_wide_read_rmsnorm_from_single(out_final_hidden, b_start.attn_res.read_logit, b_start.attn_norm,
+                                                 out_final_hidden, T, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
         }
-    }
+    } else {
+        if (start_block == 0) {
+            if (has_mm) {
+                launch_embed_wide_init_mm(d_token_ids, d_img_embed_idx, weights_.tok_embeddings,
+                                          d_image_embeds, wide_buf,
+                                          T, cfg.dim, cfg.num_residual_streams, main_stream_);
+                if (tp_.active() && tp_.is_master()) {
+                    tp_.broadcast_bf16(wide_buf, static_cast<size_t>(T) * cfg.num_residual_streams * cfg.dim, main_stream_);
+                }
+            } else if (d_token_ids != nullptr) {
+                launch_embed_wide_init(d_token_ids, weights_.tok_embeddings, wide_buf,
+                                       T, cfg.dim, cfg.num_residual_streams, main_stream_);
+            }
+        }
 
-    const auto& b_start = weights_.blocks[start_block];
-    if (!(use_seq_prefill && start_block > 0)) {
-        launch_wide_read_rmsnorm(wide_buf, b_start.attn_res.read_logit, b_start.attn_norm,
-                                 scratch_.normed_a, T, cfg.dim, cfg.num_residual_streams,
-                                 cfg.norm_eps, main_stream_);
-        if (b_start.spec.ffn == FfnType::MOE) {
-            launch_wide_read_rmsnorm(wide_buf, b_start.moe.shortcut_read_logit, b_start.moe.shortcut_norm,
-                                     scratch_.normed_b, T, cfg.dim, cfg.num_residual_streams,
+        if (!(use_seq_prefill && start_block > 0)) {
+            launch_wide_read_rmsnorm(wide_buf, b_start.attn_res.read_logit, b_start.attn_norm,
+                                     scratch_.normed_a, T, cfg.dim, cfg.num_residual_streams,
                                      cfg.norm_eps, main_stream_);
+            if (b_start.spec.ffn == FfnType::MOE) {
+                launch_wide_read_rmsnorm(wide_buf, b_start.moe.shortcut_read_logit, b_start.moe.shortcut_norm,
+                                         scratch_.normed_b, T, cfg.dim, cfg.num_residual_streams,
+                                         cfg.norm_eps, main_stream_);
+            }
         }
     }
 
@@ -17409,7 +17435,11 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 const int* tok_ptr = nullptr;
                 if (start_blk == 0) {
                     if (has_mm) {
-                        tp_.broadcast_bf16(wide_buf, static_cast<size_t>(T) * cfg.num_residual_streams * cfg.dim, main_stream_);
+                        if ((v5_seq_ov & 2) != 0 && seq_wire_.seq_slim()) {
+                            tp_.broadcast_bf16(scratch_.final_hidden, static_cast<size_t>(T) * cfg.dim, main_stream_);
+                        } else {
+                            tp_.broadcast_bf16(wide_buf, static_cast<size_t>(T) * cfg.num_residual_streams * cfg.dim, main_stream_);
+                        }
                     } else {
                         tp_.broadcast_i32(scratch_.d_tokens, static_cast<size_t>(T), main_stream_);
                         tok_ptr = scratch_.d_tokens;

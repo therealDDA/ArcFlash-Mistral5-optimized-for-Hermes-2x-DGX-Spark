@@ -187,7 +187,8 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     __nv_bfloat16* out1_owned = nullptr,    // Round 20 Bet 2a: optional compact owner copy of out1_normed
     int train_pairs = 0,                    // [AF:SEQ_PART] event i of train_evs[0..n_train) fires when rows
     cudaEvent_t* train_evs = nullptr,       //   [0, min(T, (i + 1) * train_pairs * 256 * world)) of all outputs are done;
-    int n_train = 0);                       //   all n_train events are always recorded
+    int n_train = 0,                        //   all n_train events are always recorded
+    bool owned_wide = false);               // [AF:AF_ARENA_SEQ_SLIM] wide_streams indexed by compact owned row [/AF]
 
 // Round 20 Bet 1: Fused RS + WideResidual + Dual RMSNorm + bit-exact FITQ2 A8 rot-quant + A8 Row AG
 //   - Cuts AG wire by 48.3% (5,824 B/row vs 11,264 B/row BF16) and eliminates receiver fitq_rot_quant_a8_decode!
@@ -216,7 +217,8 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     cudaEvent_t split_event = nullptr,
     int train_pairs = 0,                    // [AF:SEQ_PART] see launch_rdma_allreduce_bf16_rs_ag_wide
     cudaEvent_t* train_evs = nullptr,
-    int n_train = 0);
+    int n_train = 0,
+    bool owned_wide = false);               // [AF:AF_ARENA_SEQ_SLIM] wide_streams indexed by compact owned row [/AF]
 
 // Round 20 Bet 1: Tiny AllGather of owner-computed rank-grouped `w_decay_beta_full` ([N_owned_padded, 4*db_local])
 //   scatters each rank's `[rank*db_local .. (rank+1)*db_local)` slice directly into `db_out[global_t, db_local]`!
@@ -252,7 +254,8 @@ void launch_qp_local_ffn_stripe(
     int rank, __nv_bfloat16* wide, const __nv_bfloat16* p0, const __nv_bfloat16* p1,
     const __nv_bfloat16* write, const __nv_bfloat16* retention, float forget,
     const __nv_bfloat16* read, const __nv_bfloat16* norm, const uint32_t* signs,
-    uint32_t* codes, float* scales, float* sums, int rows, int D, int streams, float eps, cudaStream_t stream);
+    uint32_t* codes, float* scales, float* sums, int rows, int D, int streams, float eps, cudaStream_t stream,
+    bool owned_wide = false); // [AF:AF_ARENA_SEQ_SLIM] [/AF]
 // [/AF]
 
 // Round 20 Bet 2b/3: RS-Only + WideResidual + Read1 (optional Read2) RMSNorm -> compact owner rows (drops AG!)
@@ -272,7 +275,8 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     const __nv_bfloat16* norm2_weight = nullptr,
     __nv_bfloat16* out2_owned = nullptr,
     int stripe_step_macros = 0, cudaEvent_t* stripe_events = nullptr, int max_stripe_events = 0, // [AF:AF_QP_SMQA] [/AF]
-    const RdmaA8Owned* a8 = nullptr); // [AF:AF_OWNER_FFN] read 1 as A8, out1_owned and read 2 stay optional [/AF]
+    const RdmaA8Owned* a8 = nullptr, // [AF:AF_OWNER_FFN] read 1 as A8, out1_owned and read 2 stay optional [/AF]
+    bool owned_wide = false);        // [AF:AF_ARENA_SEQ_SLIM] wide_streams indexed by compact owned row [/AF]
 
 // [AF:AF_QP_SMQA] Split history may place KV and index rows on different physical pages.
 void launch_rdma_smqa_kv_idx_allgather(
@@ -403,7 +407,8 @@ void launch_rdma_wide_local_ag_a8(
     bool round_pair = false, // [AF:AF_QP_SMQA] round the local WO sum as in TP2 reduce-scatter [/AF]
     // [AF:AF_OWNER_FFN] two ranks: in_owned and in_owned_b are the partial results of rank 0 and rank 1 for the owned rows. The
     // kernel of launch_rdma_allreduce_bf16_rs_ag_wide_a8 adds them, so every output has the bits of the distributed sum.
-    bool pair_as_reduce = false); // [/AF]
+    bool pair_as_reduce = false,
+    bool owned_wide = false); // [AF:AF_ARENA_SEQ_SLIM] wide_streams indexed by compact owned row [/AF]
 
 // Round 20 Bet 2: Owner-FFN Local WideResidual + Pure BF16 Row AG (non-GDP next block / final block)
 void launch_rdma_wide_local_ag_bf16(

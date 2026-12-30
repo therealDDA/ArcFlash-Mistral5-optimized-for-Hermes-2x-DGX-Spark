@@ -6,6 +6,7 @@
   "AF_ALLOC_TP2_CAL": "Decides with costs meant for two machines how many words are guessed ahead.",
   "AF_AR_A8_EXACT": "Generation: uses the same order of additions as the separate operation that prepares the FFN input.",
   "AF_ARENA_QB_SLIM": "Reading: runs expert waves in 4,096-row slices to cut peak scratch arena memory by 0.85 to 1.17 GiB.",
+  "AF_ARENA_SEQ_SLIM": "Reading with sequence-parallel prefill and query-parallel attention: compacts sequence-trunk buffers and splits block phases to cut arena memory by 0.51 to 1.07 GiB.",
   "AF_AR_TRAIN": "Reading: the two machines exchange results in small pieces, so the next step starts sooner.",
   "AF_BALANCED_CHUNKS": "Reading: cuts a prompt into equal pieces instead of full ones and a tiny last one.",
   "AF_ALLOW_BIG_CHUNK": "Allows pieces of more than 16,384 tokens while a prompt is read.",

@@ -32,7 +32,9 @@ struct SeqTrunkBufs {
     __nv_bfloat16* normed_a         = nullptr;   // [B, D]  A8 set of the running stage, or BF16 rows for an SMQA mixer
     __nv_bfloat16* normed_b         = nullptr;   // [B, D]  first half: owned rows of the MoE input, second half: owned rows of the mixer input
     __nv_bfloat16* mixer_out        = nullptr;   // [B, D]
-    __nv_bfloat16* shared_out       = nullptr;   // [B, D]
+    __nv_bfloat16* routed_out       = nullptr;   // [B/2, D] when seq_slim: owned rows of the mixer input (own_a_)
+    __nv_bfloat16* shared_out       = nullptr;   // [B, D], or [shared_out_rows, D] ring buffer when seq_slim
+    size_t         shared_out_rows  = 0;         // 0 = max_batch
     __nv_bfloat16* gdp_qkv_gate     = nullptr;   // [B, wqkv_gate.N]
     __nv_bfloat16* gdp_dec_beta     = nullptr;   // [B, w_decay_beta.N]
     __nv_bfloat16* gdp_norm_out     = nullptr;   // [B, gdp_out]  owned decay/beta, top-k ids and weights
@@ -57,6 +59,7 @@ struct SeqTrunkBufs {
     bool           qp_smqa          = false;
     bool           owner_ffn        = false;
     bool           qp_local_ffn     = false;
+    bool           seq_slim         = false;     // AF_ARENA_SEQ_SLIM: owned wide_streams, A8 normed_a, own_a_ in routed_out, block 0 in out_final
 };
 
 // proj (AF_RDMA_PRIO=2, nullptr = off): the projections of the next mixer leave main. Those of a GDP mixer run on proj, which needs no FITQ2
@@ -67,7 +70,7 @@ struct SeqTrunkStreams { cudaStream_t main = nullptr, moe = nullptr, rdma = null
 // The caller records the final event as on the gathered path.
 void launch_qp_local_ffn(const SeqStripes& sp, int rank, const DecoderBlockWeights& blk, int D, int S, float forget, float eps,
                          __nv_bfloat16* wide, const __nv_bfloat16* partials, uint32_t* aq, float* asc, float* asum,
-                         cudaEvent_t* ready, cudaStream_t stream);
+                         cudaEvent_t* ready, cudaStream_t stream, bool owned_wide = false);
 
 class SeqTrunk {
 public:
@@ -77,8 +80,8 @@ public:
     using Mixer = std::function<void(int bi, const __nv_bfloat16* normed, int T, __nv_bfloat16* out, bool precomputed)>;
     // Sums a BF16 buffer over both ranks in place.
     using AllReduce = std::function<void(__nv_bfloat16* buf, size_t count, cudaStream_t stream)>;
-    // Debug marks: in front of all work of block bi, and right behind the launch of its mixer.
-    using Mark = std::function<void(int bi, bool mixer_launched)>;
+    // Debug marks: step 0 before all work of block bi, 1 behind the launch of its mixer, 2 after latent_/a_last (QB2/QD2 when seq_slim).
+    using Mark = std::function<void(int bi, int step)>;
 
     SeqTrunk() = default;
     ~SeqTrunk();

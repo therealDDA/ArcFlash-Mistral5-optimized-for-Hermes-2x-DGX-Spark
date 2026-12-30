@@ -40,7 +40,7 @@ extern "C" __attribute__((weak)) unsigned long long gpuemu_schedule();
 extern "C" __attribute__((weak)) void gpuemu_mark(const char* text);
 
 static int g_rank = 0, g_ctl = -1;
-static bool g_a8_ab = false, g_owner = false, g_vec4 = false;
+static bool g_a8_ab = false, g_owner = false, g_vec4 = false, g_ring = false;
 static FitqCode g_w2 = FitqCode::FQ6; static bool g_quick = false, g_gather = false;
 
 static std::string swap_str(uint64_t mine, uint64_t& peer) {   // both sides write, then read: 8 bytes always fit
@@ -304,7 +304,17 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
             auto fresh = [&] { CK(cudaMemset(tap.wide, 0x7f, tap.wide.n * 2)); tap.wide.put(h0); };
             unsigned long long schedule = 0;   // of the last trunk run: streams and kernels in the order of their launches
             auto trunk = [&](int stripe, int unit, const Variant& var) {
-                SeqTrunk tr; tr.init(m.w, bufs(), stripe, unit, var.ahead); fresh();
+                SeqTrunkBufs tb = bufs();
+                std::unique_ptr<Buf<bf16>> ring_shared;
+                if (g_ring) {
+                    const int sr = 2 * seq_shared_slot_rows(B, stripe, unit);
+                    if (sr < B) {
+                        ring_shared = std::make_unique<Buf<bf16>>(static_cast<size_t>(sr) * D, 0x55);
+                        tb.shared_out = *ring_shared;
+                        tb.shared_out_rows = static_cast<size_t>(sr);
+                    }
+                }
+                SeqTrunk tr; tr.init(m.w, tb, stripe, unit, var.ahead); fresh();
                 launch_wide_read_rmsnorm(tap.wide, m.w.blocks[0].attn_res.read_logit, m.w.blocks[0].attn_norm, sc.normed_a, T, D, 3, m.w.cfg.norm_eps, st[0]);
                 size_t mb = 0;   // the latent reduction runs once per MoE block, on the stream that also delivered its routing
                 if (gpuemu_mark) gpuemu_mark((tag + " stripes " + std::to_string(stripe) + "," + std::to_string(unit) + var.text()).c_str());
@@ -315,12 +325,13 @@ static void run_rank(RdmaMesh& mesh, const std::vector<int>& Ts, int D, int B, b
                            while (m.w.blocks[mb].spec.ffn != FfnType::MOE) ++mb;
                            CK(cudaMemcpyAsync(tap.ids[mb++], sc.ids, size_t(T) * 40, cudaMemcpyDeviceToDevice, s)); rig.allreduce(b, n, s);
                        },
-                       [&](int bi, bool launched) {   // the owner path has no all-reduce of the latents: the ids of a block are complete on the RDMA stream here
-                           if (owner && launched && m.w.blocks[bi].spec.ffn == FfnType::MOE) CK(cudaMemcpyAsync(tap.ids[bi], sc.ids, size_t(T) * 40, cudaMemcpyDeviceToDevice, st[2]));
+                       [&](int bi, int step) {   // the owner path has no all-reduce of the latents: the ids of a block are complete on the RDMA stream here
+                           if (owner && step == 1 && m.w.blocks[bi].spec.ffn == FfnType::MOE) CK(cudaMemcpyAsync(tap.ids[bi], sc.ids, size_t(T) * 40, cudaMemcpyDeviceToDevice, st[2]));
                        });
                 if (gpuemu_schedule) schedule = gpuemu_schedule();
                 CK(cudaMemcpyAsync(tap.fin, sc.final_hidden(), size_t(T) * D * 2, cudaMemcpyDeviceToDevice, st[0]));
                 CK(cudaStreamSynchronize(st[0]));                                   // must be enough: the trunk joins its streams
+                if (ring_shared) check(g_rank, tag + " ring shared_out guard", ring_shared->guard());
                 return shoot(tap, T, D, m.w);
             };
             int pairs = 4, unit = 2; if (const char* s = std::getenv("SEQ_TEST_STRIPES")) if (std::sscanf(s, "%d,%d", &pairs, &unit) != 2) { std::printf("--stripes takes two numbers\n"); std::exit(2); }
@@ -415,6 +426,7 @@ int main(int argc, char** argv) {
         if (a == "--a8-ab") g_a8_ab = true;
         if (a == "--owner") g_owner = true;
         if (a == "--vec4") g_vec4 = true;
+        if (a == "--ring") g_ring = true;
         if (a == "--T") { for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) Ts.push_back(std::atoi(t)); }
         else if (a == "--D") D = std::atoi(argv[++i]); else if (a == "--B") B = std::atoi(argv[++i]); else if (a == "--sweep") sweep = true; else if (a == "--w2-fq5") g_w2 = FitqCode::FQ5; else if (a == "--quick") g_quick = true; else if (a == "--gather") g_gather = true;
     }
@@ -437,6 +449,7 @@ int main(int argc, char** argv) {
             if (g_a8_ab) v.push_back("--a8-ab");
             if (g_owner) v.push_back("--owner");
             if (g_vec4) v.push_back("--vec4");
+            if (g_ring) v.push_back("--ring");
             std::vector<char*> p; for (auto& s : v) p.push_back(s.data()); p.push_back(nullptr);
             execv("/proc/self/exe", p.data()); std::perror("execv"); _exit(1);
         }

@@ -1,3 +1,4 @@
+#include "af_seq_part.h"
 #include "nc_kernels.cuh"
 
 #include <cmath>
@@ -946,5 +947,163 @@ void launch_wide_write_read_rmsnorm_to_mxfp8_lt(
     }
     #undef LAUNCH_WWR_MX8
 }
+
+// [AF:AF_ARENA_SEQ_SLIM] Owned-only TP=2 wide stream initialization and block-0 read+RMSNorm.
+// Matches embed_wide_init_kernel + wide_write_dual_read_rmsnorm_kernel<256, false, false, true, false> bit for bit.
+namespace {
+
+__global__ void embed_wide_init_owned_kernel(
+    const int* __restrict__ token_ids,
+    const __nv_bfloat16* __restrict__ tok_embeddings,
+    __nv_bfloat16* __restrict__ wide_owned,
+    int T, int D, int num_streams, int rank, int n_full, int q_tail)
+{
+    const int oi = static_cast<int>(blockIdx.x);
+    const int t  = seq_owned_to_global_row(oi, rank, 2, n_full, q_tail);
+    if (t >= T) return;
+    const int tok = token_ids[t];
+    const uint4* src_v = reinterpret_cast<const uint4*>(tok_embeddings + static_cast<int64_t>(tok) * D);
+    __nv_bfloat16* dst_base = wide_owned + static_cast<int64_t>(oi) * num_streams * D;
+    const int d_vec = D / 8;
+    for (int i = threadIdx.x; i < d_vec; i += blockDim.x) {
+        const uint4 v = src_v[i];
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s < num_streams) {
+                reinterpret_cast<uint4*>(dst_base + static_cast<int64_t>(s) * D)[i] = v;
+            }
+        }
+    }
+}
+
+__global__ void single_to_owned_wide_kernel(
+    const __nv_bfloat16* __restrict__ single_in,
+    __nv_bfloat16* __restrict__ wide_owned,
+    int T, int D, int num_streams, int rank, int n_full, int q_tail)
+{
+    const int oi = static_cast<int>(blockIdx.x);
+    const int t  = seq_owned_to_global_row(oi, rank, 2, n_full, q_tail);
+    if (t >= T) return;
+    const uint4* src_v = reinterpret_cast<const uint4*>(single_in + static_cast<int64_t>(t) * D);
+    __nv_bfloat16* dst_base = wide_owned + static_cast<int64_t>(oi) * num_streams * D;
+    const int d_vec = D / 8;
+    for (int i = threadIdx.x; i < d_vec; i += blockDim.x) {
+        const uint4 v = src_v[i];
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s < num_streams) {
+                reinterpret_cast<uint4*>(dst_base + static_cast<int64_t>(s) * D)[i] = v;
+            }
+        }
+    }
+}
+
+template <bool FROM_EMBED>
+__global__ void wide_read_rmsnorm_uniform_kernel(
+    const int* __restrict__ token_ids,
+    const __nv_bfloat16* __restrict__ src_table,
+    const __nv_bfloat16* __restrict__ read_logit,
+    const __nv_bfloat16* __restrict__ norm_weight,
+    __nv_bfloat16* __restrict__ out_normed,
+    int T, int D, int num_streams, float eps)
+{
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T) return;
+
+    __shared__ float smem[256 / 32];
+    __shared__ float s_r1[4];
+    __shared__ __nv_bfloat16 s_mix1[6144];
+
+    if (threadIdx.x < num_streams) {
+        const float f1 = sigmoidf_fast(__bfloat162float(read_logit[threadIdx.x]));
+        s_r1[threadIdx.x] = __bfloat162float(__float2bfloat16(f1));
+    }
+    __syncthreads();
+
+    const int64_t row_idx = FROM_EMBED ? static_cast<int64_t>(token_ids[t]) : static_cast<int64_t>(t);
+    const __nv_bfloat16* src_row = src_table + row_idx * D;
+
+    float ss1 = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) {
+        const float xv = __bfloat162float(src_row[d]);
+        float m1 = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s < num_streams) {
+                m1 = fmaf(s_r1[s], xv, m1);
+            }
+        }
+        const __nv_bfloat16 b1 = __float2bfloat16(m1);
+        const float x1 = __bfloat162float(b1);
+        if (d < 6144) s_mix1[d] = b1;
+        ss1 += x1 * x1;
+    }
+
+    const float total1 = block_reduce_sum<256>(ss1, smem);
+    const float inv_rms1 = rsqrtf(total1 / static_cast<float>(D) + eps);
+    __nv_bfloat16* out_row = out_normed + static_cast<int64_t>(t) * D;
+    for (int d = threadIdx.x; d < D; d += 256) {
+        const float w1 = __bfloat162float(norm_weight[d]);
+        const float x1 = __bfloat162float(s_mix1[d]);
+        out_row[d] = __float2bfloat16(x1 * inv_rms1 * w1);
+    }
+}
+
+} // namespace
+
+void launch_embed_wide_init_owned(
+    const int* token_ids,
+    const __nv_bfloat16* tok_embeddings,
+    __nv_bfloat16* wide_owned,
+    int T, int D, int num_streams, int rank,
+    cudaStream_t stream)
+{
+    if (T <= 0) return;
+    const SeqPart sp(T, 2);
+    if (sp.n_owned <= 0) return;
+    embed_wide_init_owned_kernel<<<sp.n_owned, 256, 0, stream>>>(
+        token_ids, tok_embeddings, wide_owned, T, D, num_streams, rank, sp.n_full, sp.q_tail);
+}
+
+void launch_embed_wide_read_rmsnorm(
+    const int* token_ids,
+    const __nv_bfloat16* tok_embeddings,
+    const __nv_bfloat16* read_logit,
+    const __nv_bfloat16* norm_weight,
+    __nv_bfloat16* out_normed,
+    int T, int D, int num_streams, float eps,
+    cudaStream_t stream)
+{
+    if (T <= 0) return;
+    wide_read_rmsnorm_uniform_kernel<true><<<T, 256, 0, stream>>>(
+        token_ids, tok_embeddings, read_logit, norm_weight, out_normed, T, D, num_streams, eps);
+}
+
+void launch_single_to_owned_wide(
+    const __nv_bfloat16* single_in,
+    __nv_bfloat16* wide_owned,
+    int T, int D, int num_streams, int rank,
+    cudaStream_t stream)
+{
+    if (T <= 0) return;
+    const SeqPart sp(T, 2);
+    if (sp.n_owned <= 0) return;
+    single_to_owned_wide_kernel<<<sp.n_owned, 256, 0, stream>>>(
+        single_in, wide_owned, T, D, num_streams, rank, sp.n_full, sp.q_tail);
+}
+
+void launch_wide_read_rmsnorm_from_single(
+    const __nv_bfloat16* single_in,
+    const __nv_bfloat16* read_logit,
+    const __nv_bfloat16* norm_weight,
+    __nv_bfloat16* out_normed,
+    int T, int D, int num_streams, float eps,
+    cudaStream_t stream)
+{
+    if (T <= 0) return;
+    wide_read_rmsnorm_uniform_kernel<false><<<T, 256, 0, stream>>>(
+        nullptr, single_in, read_logit, norm_weight, out_normed, T, D, num_streams, eps);
+}
+// [/AF]
 
 } // namespace nc

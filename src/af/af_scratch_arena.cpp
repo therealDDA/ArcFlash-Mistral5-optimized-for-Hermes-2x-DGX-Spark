@@ -7,10 +7,10 @@ namespace nc {
 namespace {
 
 constexpr uint32_t BASE = AF_AR_BASE, KVS = AF_AR_KVS, EARLY = AF_AR_EARLY, SEQ = AF_AR_SEQ, VIS = AF_AR_VIS, PAUSE = AF_AR_PAUSE,
-                   SLIM = AF_AR_SLIM;
+                   SLIM = AF_AR_SLIM, SEQSLIM = AF_AR_SEQSLIM;
 constexpr uint32_t PLAIN = AF_AR_PLAIN, PERSIST = AF_AR_PERSIST, EXT = AF_AR_EXT, EXCL = AF_AR_EXCL, SEQFULL = AF_AR_SEQFULL,
                    PAUSED = AF_AR_PAUSED, SLIM4K = AF_AR_SLIM4K;
-static_assert((BASE | KVS | EARLY | SEQ | VIS | PAUSE | SLIM) == AF_AR_ALL && PLAIN == 0, "arena features");
+static_assert((BASE | KVS | EARLY | SEQ | VIS | PAUSE | SLIM | SEQSLIM) == AF_AR_ALL && PLAIN == 0, "arena features");
 
 constexpr AfArenaBufDef kBufs[] = {
 #define AF_ABUF(name, row_bytes, rows, fixed_bytes, feature, flags, help) {#name, row_bytes, rows, fixed_bytes, feature, flags, help},
@@ -225,9 +225,9 @@ bool af_arena_verify(const AfArenaProblem& p, const AfArenaPlan& plan, std::stri
     return true;
 }
 
-uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision, bool slim) {
+uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision, bool slim, bool seq_slim) {
     return (kv_split == 2 ? KVS : 0) | (moe_early || mode == 2 ? EARLY : 0) | (seq_trunk ? SEQ : 0) | (prefill_yield || mode == 2 ? PAUSE : 0) |
-           (vision ? VIS : 0) | (slim ? SLIM : 0);
+           (vision ? VIS : 0) | (slim ? SLIM : 0) | (seq_slim && seq_trunk ? SEQSLIM : 0);
 }
 
 AfPhase af_arena_seq_phase(bool gdp, AfBlockFfn ffn, bool last_block, bool mixer_launched, bool hist_early) {
@@ -240,13 +240,30 @@ AfPhase af_arena_seq_phase(bool gdp, AfBlockFfn ffn, bool last_block, bool mixer
     return ffn == AfBlockFfn::DENSE ? AfPhase::QD : gdp ? AfPhase::QB : AfPhase::QBS;
 }
 
+AfPhase af_arena_seq_phase(bool gdp, AfBlockFfn ffn, bool first_block, bool last_block, int step, bool hist_early, bool seq_slim) {
+    if (!seq_slim) return af_arena_seq_phase(gdp, ffn, last_block, step > 0, hist_early);
+    if (step == 0) {
+        if (!gdp) return hist_early ? AfPhase::QSH : AfPhase::QSA;
+        if (hist_early && ffn == AfBlockFfn::NONE) return AfPhase::QMH;
+        return first_block ? AfPhase::QM0 : AfPhase::QM;
+    }
+    if (last_block) return AfPhase::QL;
+    if (ffn == AfBlockFfn::NONE) return hist_early ? AfPhase::QNH : AfPhase::QN;
+    if (step == 2) return ffn == AfBlockFfn::DENSE ? AfPhase::QD2 : AfPhase::QB2;
+    return ffn == AfBlockFfn::DENSE ? AfPhase::QD1 : gdp ? AfPhase::QB1 : AfPhase::QBS1;
+}
+
 // ---- AfScratchArena ----
 
 void AfScratchArena::number() {
+    const bool seq_slim = (feat_ & (AF_AR_SEQ | AF_AR_SEQSLIM)) == (AF_AR_SEQ | AF_AR_SEQSLIM);
     int k = 0;
     for (int i = 0; i < AF_BUF_COUNT; ++i) item_[i] = (kBufs[i].feature & ~feat_) == 0 ? k++ : -1;
     k = 0;
-    for (int i = 0; i < AF_PHASE_COUNT; ++i) stage_[i] = (kPhases[i].feature & ~feat_) == 0 ? k++ : -1;
+    for (int i = 0; i < AF_PHASE_COUNT; ++i) {
+        const bool replaced = seq_slim && (i == static_cast<int>(AfPhase::QB) || i == static_cast<int>(AfPhase::QBS) || i == static_cast<int>(AfPhase::QD));
+        stage_[i] = (!replaced && (kPhases[i].feature & ~feat_) == 0) ? k++ : -1;
+    }
 }
 
 void AfScratchArena::configure(int max_batch, uint32_t features, uint64_t guard) {
@@ -269,17 +286,31 @@ bool AfScratchArena::add(AfBuf b, void** dst, uint64_t row_bytes, uint64_t bytes
     if (d.flags & AF_AR_EXT) {
         e.full = e.small = bytes;
     } else {
-        int rows = 0;
-        if ((d.flags & AF_AR_SLIM4K) && (feat_ & AF_AR_SLIM)) {
-            rows = std::min(AF_ARENA_SLIM_ROWS, batch_);
-        } else if ((d.flags & AF_AR_SEQFULL) && (feat_ & AF_AR_SEQ)) {
-            rows = (feat_ & AF_AR_SLIM) ? std::max(batch_ / 2, std::min(d.rows, batch_)) : batch_;
+        const bool seq_slim = (feat_ & (AF_AR_SEQ | AF_AR_SEQSLIM)) == (AF_AR_SEQ | AF_AR_SEQSLIM);
+        if (seq_slim && b == AfBuf::normed_a) {
+            const uint64_t a8_row = af_arena_a8_row_bytes(row_bytes / 2);
+            e.row   = row_bytes;
+            e.full  = std::max<uint64_t>(a8_row * static_cast<uint64_t>(batch_), row_bytes * static_cast<uint64_t>(std::min(batch_, AF_ARENA_SLIM_ROWS)));
+            e.small = row_bytes * static_cast<uint64_t>(std::min(batch_, small_rows()));
         } else {
-            rows = d.rows == 0 ? batch_ : std::min(d.rows, batch_);
+            int rows = 0;
+            if (seq_slim && b == AfBuf::wide_streams) {
+                rows = std::max(batch_ / 2, std::min(batch_, 2048));
+            } else if (seq_slim && (b == AfBuf::normed_b || b == AfBuf::routed_out || b == AfBuf::moe_router_logits)) {
+                rows = std::max(batch_ / 2, std::min(batch_, AF_ARENA_SLIM_ROWS));
+            } else if (seq_slim && b == AfBuf::shared_out) {
+                rows = std::min(batch_, AF_ARENA_SHARED_ROWS);
+            } else if ((d.flags & AF_AR_SLIM4K) && (feat_ & AF_AR_SLIM)) {
+                rows = std::min(AF_ARENA_SLIM_ROWS, batch_);
+            } else if ((d.flags & AF_AR_SEQFULL) && (feat_ & AF_AR_SEQ)) {
+                rows = (feat_ & AF_AR_SLIM) ? std::max(batch_ / 2, std::min(d.rows, batch_)) : batch_;
+            } else {
+                rows = d.rows == 0 ? batch_ : std::min(d.rows, batch_);
+            }
+            e.row   = row_bytes;
+            e.full  = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(rows), d.fixed_bytes);
+            e.small = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(std::min(rows, small_rows())), d.fixed_bytes);
         }
-        e.row   = row_bytes;
-        e.full  = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(rows), d.fixed_bytes);
-        e.small = std::max<uint64_t>(row_bytes * static_cast<uint64_t>(std::min(rows, small_rows())), d.fixed_bytes);
         if (row_bytes == 0 || e.full > std::max<uint64_t>(bytes, d.fixed_bytes)) {
             err = std::string(d.name) + ": the table needs " + std::to_string(e.full) + " bytes, upstream allocates " + std::to_string(bytes);
             return false;
@@ -307,6 +338,7 @@ bool AfScratchArena::build(AfArenaProblem& p, std::string& err) const {
         if ((kBufs[i].flags & AF_AR_PAUSED) && (feat_ & AF_AR_PAUSE)) it.flags |= AF_AR_PERSIST;
         p.items.push_back(it);
     }
+    const bool seq_slim = (feat_ & (AF_AR_SEQ | AF_AR_SEQSLIM)) == (AF_AR_SEQ | AF_AR_SEQSLIM);
     for (int i = 0; i < AF_PHASE_COUNT; ++i) {
         if (stage_[i] < 0) continue;
         AfArenaStage st;
@@ -314,25 +346,44 @@ bool AfScratchArena::build(AfArenaProblem& p, std::string& err) const {
         st.boundary = i == static_cast<int>(AfPhase::IDLE) || i == static_cast<int>(AfPhase::YIELD) ||
                       i == static_cast<int>(AfPhase::HOLD);
         for (const auto& t : split(kPhases[i].next)) {
-            const int q = af_arena_find_phase(t);
+            int q = af_arena_find_phase(t);
             if (q < 0) { err = st.name + ": unknown successor " + t; return false; }
+            if (seq_slim && i == static_cast<int>(AfPhase::QE) && q == static_cast<int>(AfPhase::QM)) q = static_cast<int>(AfPhase::QM0);
             if (stage_[q] >= 0) st.next.push_back(stage_[q]);
         }
-        for (const auto& t : split(kPhases[i].uses)) {
-            const int b = t.size() > 2 && t[1] == ':' ? af_arena_find_buf(t.substr(2)) : -1;
-            if (b < 0) { err = st.name + ": bad use " + t; return false; }
-            if (item_[b] < 0) continue;
+        auto add_use = [&](int b, char mode, const std::string& tok) -> bool {
+            if (item_[b] < 0) return true;
             if ((feat_ & AF_AR_SLIM) && (kPhases[i].feature & AF_AR_SEQ) &&
                 (b == static_cast<int>(AfBuf::normed_ffn) || b == static_cast<int>(AfBuf::ffn_inter) || b == static_cast<int>(AfBuf::moe_accum_f32))) {
-                continue;
+                return true;
+            }
+            if (seq_slim && ((i == static_cast<int>(AfPhase::QM) && (b == static_cast<int>(AfBuf::normed_a) || b == static_cast<int>(AfBuf::gdp_qkv_conv))) ||
+                             (i == static_cast<int>(AfPhase::QMH) && b == static_cast<int>(AfBuf::gdp_qkv_conv)))) {
+                return true;
             }
             const uint64_t m = bit(item_[b]);
-            if ((st.reads | st.writes | st.scratch) & m) { err = st.name + ": " + t + " is listed twice"; return false; }
-            switch (t[0]) {
+            if ((st.reads | st.writes | st.scratch) & m) { err = st.name + ": " + tok + " is listed twice"; return false; }
+            switch (mode) {
                 case 'r': case 't': st.reads |= m; break;
                 case 'w': st.writes |= m; break;
                 case 's': st.scratch |= m; break;
-                default: err = st.name + ": bad use " + t; return false;
+                default: err = st.name + ": bad use " + tok; return false;
+            }
+            return true;
+        };
+        for (const auto& t : split(kPhases[i].uses)) {
+            const int b = t.size() > 2 && t[1] == ':' ? af_arena_find_buf(t.substr(2)) : -1;
+            if (b < 0) { err = st.name + ": bad use " + t; return false; }
+            if (!add_use(b, t[0], t)) return false;
+        }
+        if (seq_slim) {
+            if (i == static_cast<int>(AfPhase::QE)) {
+                if (!add_use(static_cast<int>(AfBuf::final_hidden), 'w', "w:final_hidden")) return false;
+                if (!add_use(static_cast<int>(AfBuf::routed_out), 'w', "w:routed_out")) return false;
+            } else if (i == static_cast<int>(AfPhase::QR) || i == static_cast<int>(AfPhase::QN) || i == static_cast<int>(AfPhase::QNH)) {
+                if (!add_use(static_cast<int>(AfBuf::routed_out), 'w', "w:routed_out")) return false;
+            } else if (i == static_cast<int>(AfPhase::QSA) || i == static_cast<int>(AfPhase::QSH)) {
+                if (!add_use(static_cast<int>(AfBuf::routed_out), 'r', "r:routed_out")) return false;
             }
         }
         p.stages.push_back(st);

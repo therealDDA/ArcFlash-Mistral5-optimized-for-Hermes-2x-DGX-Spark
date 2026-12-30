@@ -63,6 +63,7 @@ struct AfMemSetup {
     bool     pca = true;              // PCA draft head file present
     int      arena = 0;               // AF_SCRATCH_ARENA
     bool     arena_slim = false;      // AF_ARENA_QB_SLIM: 4096-row moe_inter wave + d_inter_scale + gdp_norm_out + seq half moe_latent_n
+    bool     arena_seq_slim = false;  // AF_ARENA_SEQ_SLIM: A8 normed_a, owned wide_streams/router, 2-unit shared_out ring, split own_a/b and QB/QD/QM
     bool     canary = false, moe_early = false, seq_trunk = false, prefill_yield = false;
     bool     qp_smqa = false;
     bool     owner_ffn = false;       // AF_OWNER_FFN: the other half of every shared expert of the trunk

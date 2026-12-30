@@ -658,7 +658,7 @@ __global__ void __launch_bounds__(256) rdma_pipe_pack_rs_rows_nospin_kernel(
     rdma_post_grid(ch, s, q_bytes, RDMA_OP_RS | (signal_tx ? RDMA_FLAG_SIGNAL_TX : 0u));
 }
 
-template <bool DO_READ2>
+template <bool DO_READ2, bool OWNED_WIDE = false>
 __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -760,7 +760,8 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_kernel(
         __syncthreads();
 
         // Step 2: Bit-exact WideResidual write + dual read + RMS sum-of-squares in d = tid + 256*j order!
-        __nv_bfloat16* row_streams = wide_streams + static_cast<int64_t>(global_t) * num_streams * D;
+        const int wide_t = OWNED_WIDE ? (owned_base + r_local) : global_t;
+        __nv_bfloat16* row_streams = wide_streams + static_cast<int64_t>(wide_t) * num_streams * D;
         float ss1 = 0.0f;
         float ss2 = 0.0f;
         for (int d = tid; d < D; d += 256) {
@@ -890,7 +891,7 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_kernel(
 
 // Round 26 Prefill Bet 2 (FITQ2 TP=4): uint4 (8-BF16) register-resident fused RS-reduce + WideResidual + Dual-RMSNorm!
 // Eliminates 24 KiB SMEM (s_mix1/s_mix2) + mid-kernel barrier + 8x scalar wide_streams/norm/output traffic.
-template <bool DO_READ2>
+template <bool DO_READ2, bool OWNED_WIDE = false>
 __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_vec4_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -951,7 +952,8 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_vec4_kernel
         __syncthreads();
 
         const uint4* own_in_v = reinterpret_cast<const uint4*>(in_partial + static_cast<size_t>(global_t) * D);
-        uint4* ws_base        = reinterpret_cast<uint4*>(wide_streams + static_cast<int64_t>(global_t) * num_streams * D);
+        const int wide_t      = OWNED_WIDE ? (owned_base + r_local) : global_t;
+        uint4* ws_base        = reinterpret_cast<uint4*>(wide_streams + static_cast<int64_t>(wide_t) * num_streams * D);
         uint4 r_mix1[3];
         uint4 r_mix2[3];
         float ss1 = 0.0f, ss2 = 0.0f;
@@ -2293,7 +2295,7 @@ __global__ void __launch_bounds__(32) rdma_pipe_wait_tx_and_finish_1warp_kernel(
     }
 }
 
-template <bool DO_READ2>
+template <bool DO_READ2, bool OWNED_WIDE = false>
 __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -2396,7 +2398,8 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_kernel(
         }
         __syncthreads();
 
-        __nv_bfloat16* row_streams = wide_streams + static_cast<int64_t>(global_t) * num_streams * D;
+        const int wide_t = OWNED_WIDE ? (owned_base + r_local) : global_t;
+        __nv_bfloat16* row_streams = wide_streams + static_cast<int64_t>(wide_t) * num_streams * D;
         float ss1 = 0.0f, ss2 = 0.0f;
         for (int d = tid; d < D; d += 256) {
             float upd_val = __bfloat162float(s_mix1[d]);
@@ -2554,7 +2557,7 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_kernel(
 
 // Round 26 Prefill Bet 2 (FITQ2 TP=4): uint4 fused RS-reduce + WideResidual + Dual-RMSNorm + A8 rot-quant!
 // Cuts SMEM in half (24.6 -> 12.4 KiB: drops s_mix2 completely) and fuses RS + wide + norm in uint4 registers.
-template <bool DO_READ2, bool SUM16>  // [AF:AF_A8_SUM16] [/AF]
+template <bool DO_READ2, bool SUM16, bool OWNED_WIDE = false>  // [AF:AF_A8_SUM16] [/AF]
 __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -2624,7 +2627,8 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_vec4_ker
         __syncthreads();
 
         const uint4* own_in_v = reinterpret_cast<const uint4*>(in_partial + static_cast<size_t>(global_t) * D);
-        uint4* ws_base        = reinterpret_cast<uint4*>(wide_streams + static_cast<int64_t>(global_t) * num_streams * D);
+        const int wide_t      = OWNED_WIDE ? (owned_base + r_local) : global_t;
+        uint4* ws_base        = reinterpret_cast<uint4*>(wide_streams + static_cast<int64_t>(wide_t) * num_streams * D);
         uint4 r_mix1[3];
         uint4 r_mix2[3];
         float ss1 = 0.0f, ss2 = 0.0f;
@@ -3072,7 +3076,7 @@ __global__ void __launch_bounds__(256) rdma_rs_rows_reduce_kernel(
     }
 }
 
-template <bool DO_READ1, bool DO_READ2>
+template <bool DO_READ1, bool DO_READ2, bool OWNED_WIDE = false>
 __global__ void __launch_bounds__(256) rdma_rs_wide_owned_reduce_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -3166,7 +3170,8 @@ __global__ void __launch_bounds__(256) rdma_rs_wide_owned_reduce_kernel(
         }
         __syncthreads();
 
-        __nv_bfloat16* row_streams = wide_streams + static_cast<int64_t>(global_t) * num_streams * D;
+        const int wide_t = OWNED_WIDE ? (owned_base + r_local) : global_t;
+        __nv_bfloat16* row_streams = wide_streams + static_cast<int64_t>(wide_t) * num_streams * D;
         float ss1 = 0.0f, ss2 = 0.0f;
         for (int d = tid; d < D; d += 256) {
             float upd_val = __bfloat162float(s_mix1[d]);
@@ -3265,7 +3270,7 @@ __global__ void __launch_bounds__(256) rdma_rs_wide_owned_reduce_kernel(
 }
 
 // Round 26 Prefill Bet 2 (FITQ2 TP=4): uint4 register-resident RS-reduce + owned WideResidual (0 SMEM buffers!)
-template <bool DO_READ1, bool DO_READ2>
+template <bool DO_READ1, bool DO_READ2, bool OWNED_WIDE = false>
 __global__ void __launch_bounds__(256) rdma_rs_wide_owned_reduce_vec4_kernel(
     RdmaDevChannel ch,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -3320,7 +3325,8 @@ __global__ void __launch_bounds__(256) rdma_rs_wide_owned_reduce_vec4_kernel(
         __syncthreads();
 
         const uint4* own_in_v = reinterpret_cast<const uint4*>(in_partial + static_cast<size_t>(global_t) * D);
-        uint4* ws_base        = reinterpret_cast<uint4*>(wide_streams + static_cast<int64_t>(global_t) * num_streams * D);
+        const int wide_t      = OWNED_WIDE ? (owned_base + r_local) : global_t;
+        uint4* ws_base        = reinterpret_cast<uint4*>(wide_streams + static_cast<int64_t>(wide_t) * num_streams * D);
         uint4 r_mix1[3];
         uint4 r_mix2[3];
         float ss1 = 0.0f, ss2 = 0.0f;
@@ -4165,7 +4171,7 @@ __global__ void __launch_bounds__(256) rdma_gdp_owner_wo_a8_unpack_kernel(
 // [AF:AF_QP_LOCAL_FFN] The local specialization accepts only a rank, never an RDMA channel.
 struct QpLocalRows { int rank; };
 // [/AF]
-template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false, class Rows = RdmaDevChannel> // [AF:AF_QP_LOCAL_FFN] [/AF]
+template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false, bool OWNED_WIDE = false, class Rows = RdmaDevChannel> // [AF:AF_QP_LOCAL_FFN] [/AF]
 __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
     Rows ch, // [AF:AF_QP_LOCAL_FFN] [/AF]
     __nv_bfloat16* __restrict__ wide_streams,
@@ -4250,7 +4256,8 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
         const __nv_bfloat16* in_row_b = (do_write && in_owned_b != nullptr)
                                             ? (in_owned_b + static_cast<size_t>(owned_base + r_local) * D)
                                             : nullptr;
-        __nv_bfloat16* row_streams  = wide_streams + static_cast<int64_t>(global_t) * num_streams * D;
+        const int wide_t            = OWNED_WIDE ? (owned_base + r_local) : global_t;
+        __nv_bfloat16* row_streams  = wide_streams + static_cast<int64_t>(wide_t) * num_streams * D;
         float ss1 = 0.0f, ss2 = 0.0f;
         for (int d = tid; d < D; d += 256) {
             float upd_val = 0.0f;
@@ -4428,7 +4435,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
 }
 
 // Round 26 Prefill Bet 2 (FITQ2 TP=4): uint4 register-resident local wide + dual read + AG (BF16: 128 B SMEM, A8: 12.4 KiB SMEM!)
-template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false, class Rows = RdmaDevChannel> // [AF:AF_QP_LOCAL_FFN] [/AF]
+template <bool DO_READ2, bool DO_A8, bool ROUND_PAIR = false, bool OWNED_WIDE = false, class Rows = RdmaDevChannel> // [AF:AF_QP_LOCAL_FFN] [/AF]
 __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
     Rows ch, // [AF:AF_QP_LOCAL_FFN] [/AF]
     __nv_bfloat16* __restrict__ wide_streams,
@@ -4508,7 +4515,8 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
         const uint4* in_b_v = (do_write && in_owned_b != nullptr)
                                   ? reinterpret_cast<const uint4*>(in_owned_b + static_cast<size_t>(owned_base + r_local) * D)
                                   : nullptr;
-        uint4* ws_base      = reinterpret_cast<uint4*>(wide_streams + static_cast<int64_t>(global_t) * num_streams * D);
+        const int wide_t    = OWNED_WIDE ? (owned_base + r_local) : global_t;
+        uint4* ws_base      = reinterpret_cast<uint4*>(wide_streams + static_cast<int64_t>(wide_t) * num_streams * D);
 
         uint4 r_mix1[3];
         uint4 r_mix2[3];
@@ -5832,7 +5840,8 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     size_t split_after_pairs,
     cudaEvent_t split_event,
     __nv_bfloat16* out1_owned,
-    int train_pairs, cudaEvent_t* train_evs, int n_train)
+    int train_pairs, cudaEvent_t* train_evs, int n_train,
+    bool owned_wide)
 {
     RdmaUse use(ch, "allreduce_bf16_rs_ag_wide", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
@@ -5859,39 +5868,44 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     const bool vec4_wide = use_rdma_wide_vec4(D);
     auto launch_reduce_wide = [&](int row_base, int owned_base, int q_rows,
                                   uint32_t rs_off, uint32_t ag_off, int post_ag_now) {
-        if (vec4_wide) {
+        auto dispatch = [&](auto own_tag) {
+            constexpr bool OW = decltype(own_tag)::value;
+            if (vec4_wide) {
+                if (do_read2) {
+                    rdma_pipe_reduce_wide_post_ag_vec4_kernel<true, OW><<<q_rows, 256, 0, stream>>>(
+                        ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, out1_normed,
+                        read2_logit, norm2_weight, out2_owned,
+                        row_base, owned_base, q_rows, T, D, num_streams, eps,
+                        rs_off, ag_off, post_ag_now, out1_owned);
+                } else {
+                    rdma_pipe_reduce_wide_post_ag_vec4_kernel<false, OW><<<q_rows, 256, 0, stream>>>(
+                        ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, out1_normed,
+                        nullptr, nullptr, nullptr,
+                        row_base, owned_base, q_rows, T, D, num_streams, eps,
+                        rs_off, ag_off, post_ag_now, out1_owned);
+                }
+                return;
+            }
             if (do_read2) {
-                rdma_pipe_reduce_wide_post_ag_vec4_kernel<true><<<q_rows, 256, 0, stream>>>(
+                rdma_pipe_reduce_wide_post_ag_kernel<true, OW><<<q_rows, 256, 0, stream>>>(
                     ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
                     read1_logit, norm1_weight, out1_normed,
                     read2_logit, norm2_weight, out2_owned,
                     row_base, owned_base, q_rows, T, D, num_streams, eps,
                     rs_off, ag_off, post_ag_now, out1_owned);
             } else {
-                rdma_pipe_reduce_wide_post_ag_vec4_kernel<false><<<q_rows, 256, 0, stream>>>(
+                rdma_pipe_reduce_wide_post_ag_kernel<false, OW><<<q_rows, 256, 0, stream>>>(
                     ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
                     read1_logit, norm1_weight, out1_normed,
                     nullptr, nullptr, nullptr,
                     row_base, owned_base, q_rows, T, D, num_streams, eps,
                     rs_off, ag_off, post_ag_now, out1_owned);
             }
-            return;
-        }
-        if (do_read2) {
-            rdma_pipe_reduce_wide_post_ag_kernel<true><<<q_rows, 256, 0, stream>>>(
-                ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                read1_logit, norm1_weight, out1_normed,
-                read2_logit, norm2_weight, out2_owned,
-                row_base, owned_base, q_rows, T, D, num_streams, eps,
-                rs_off, ag_off, post_ag_now, out1_owned);
-        } else {
-            rdma_pipe_reduce_wide_post_ag_kernel<false><<<q_rows, 256, 0, stream>>>(
-                ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                read1_logit, norm1_weight, out1_normed,
-                nullptr, nullptr, nullptr,
-                row_base, owned_base, q_rows, T, D, num_streams, eps,
-                rs_off, ag_off, post_ag_now, out1_owned);
-        }
+        };
+        if (owned_wide) dispatch(std::true_type{});
+        else            dispatch(std::false_type{});
     };
 
     bool recorded_split = false;
@@ -6012,7 +6026,8 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     cudaStream_t stream,
     size_t split_after_pairs,
     cudaEvent_t split_event,
-    int train_pairs, cudaEvent_t* train_evs, int n_train)
+    int train_pairs, cudaEvent_t* train_evs, int n_train,
+    bool owned_wide)
 {
     RdmaUse use(ch, "allreduce_bf16_rs_ag_wide_a8", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
@@ -6041,42 +6056,47 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     const bool sum16 = vec4_wide && ch.world == 2 && num_streams == 3 && af(AF_A8_SUM16); // [AF:AF_A8_SUM16] [/AF]
     auto launch_reduce_wide_a8 = [&](int row_base, int owned_base, int q_rows,
                                      uint32_t rs_off, uint32_t ag_off, int post_ag_now) {
-        if (vec4_wide) {
-            // [AF:AF_A8_SUM16] One dispatch for paired macros, an odd macro and the final partial macro.
-            auto launch = [&](auto read_tag, auto sum_tag) {
-                constexpr bool two = decltype(read_tag)::value, fast = decltype(sum_tag)::value;
-                rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel<two, fast><<<q_rows, 256, 0, stream>>>(
+        auto dispatch = [&](auto own_tag) {
+            constexpr bool OW = decltype(own_tag)::value;
+            if (vec4_wide) {
+                // [AF:AF_A8_SUM16] One dispatch for paired macros, an odd macro and the final partial macro.
+                auto launch = [&](auto read_tag, auto sum_tag) {
+                    constexpr bool two = decltype(read_tag)::value, fast = decltype(sum_tag)::value;
+                    rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel<two, fast, OW><<<q_rows, 256, 0, stream>>>(
+                        ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum, out1_bf16_owned,
+                        two ? read2_logit : nullptr, two ? norm2_weight : nullptr, two ? out2_owned : nullptr,
+                        row_base, owned_base, q_rows, T, D, num_streams, eps,
+                        rs_off, ag_off, post_ag_now);
+                };
+                if (do_read2) {
+                    if (sum16) launch(std::true_type{}, std::true_type{});
+                    else       launch(std::true_type{}, std::false_type{});
+                } else {
+                    if (sum16) launch(std::false_type{}, std::true_type{});
+                    else       launch(std::false_type{}, std::false_type{});
+                }
+                // [/AF]
+                return;
+            }
+            if (do_read2) {
+                rdma_pipe_reduce_wide_post_ag_a8_kernel<true, OW><<<q_rows, 256, 0, stream>>>(
                     ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
                     read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum, out1_bf16_owned,
-                    two ? read2_logit : nullptr, two ? norm2_weight : nullptr, two ? out2_owned : nullptr,
+                    read2_logit, norm2_weight, out2_owned,
                     row_base, owned_base, q_rows, T, D, num_streams, eps,
                     rs_off, ag_off, post_ag_now);
-            };
-            if (do_read2) {
-                if (sum16) launch(std::true_type{}, std::true_type{});
-                else       launch(std::true_type{}, std::false_type{});
             } else {
-                if (sum16) launch(std::false_type{}, std::true_type{});
-                else       launch(std::false_type{}, std::false_type{});
+                rdma_pipe_reduce_wide_post_ag_a8_kernel<false, OW><<<q_rows, 256, 0, stream>>>(
+                    ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
+                    read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum, out1_bf16_owned,
+                    nullptr, nullptr, nullptr,
+                    row_base, owned_base, q_rows, T, D, num_streams, eps,
+                    rs_off, ag_off, post_ag_now);
             }
-            // [/AF]
-            return;
-        }
-        if (do_read2) {
-            rdma_pipe_reduce_wide_post_ag_a8_kernel<true><<<q_rows, 256, 0, stream>>>(
-                ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum, out1_bf16_owned,
-                read2_logit, norm2_weight, out2_owned,
-                row_base, owned_base, q_rows, T, D, num_streams, eps,
-                rs_off, ag_off, post_ag_now);
-        } else {
-            rdma_pipe_reduce_wide_post_ag_a8_kernel<false><<<q_rows, 256, 0, stream>>>(
-                ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum, out1_bf16_owned,
-                nullptr, nullptr, nullptr,
-                row_base, owned_base, q_rows, T, D, num_streams, eps,
-                rs_off, ag_off, post_ag_now);
-        }
+        };
+        if (owned_wide) dispatch(std::true_type{});
+        else            dispatch(std::false_type{});
     };
 
     bool recorded_split = false;
@@ -6187,6 +6207,7 @@ struct ReduceWideA8 {
     const __nv_bfloat16 *read1, *norm1; const uint32_t* sign_in; uint32_t* aq; float *asc, *asum; __nv_bfloat16* out1;
     const __nv_bfloat16 *read2, *norm2; __nv_bfloat16* out2;
     int T, D, S; float eps; cudaStream_t stream;
+    bool owned_wide = false;
 
     void operator()(const RdmaDevChannel& ch, const __nv_bfloat16* own, int a8_row, int row_base, int own_base, int q_rows, uint32_t off, int post) const {
         const int first = row_base + ch.rank * q_rows;   // global row of the first owned row
@@ -6195,24 +6216,28 @@ struct ReduceWideA8 {
         float*    sc = rows_before(asc, first - a8_row, D >> 7);
         float*    su = rows_before(asum, first - a8_row, 1);
         const bool vec4 = use_rdma_wide_vec4(D), sum16 = vec4 && ch.world == 2 && S == 3 && af(AF_A8_SUM16);
-        auto launch = [&](auto read_tag, auto vec_tag, auto sum_tag) {
-            constexpr bool two = decltype(read_tag)::value;
+        auto launch = [&](auto read_tag, auto vec_tag, auto sum_tag, auto own_tag) {
+            constexpr bool two = decltype(read_tag)::value, OW = decltype(own_tag)::value;
             const __nv_bfloat16 *r2 = two ? read2 : nullptr, *n2 = two ? norm2 : nullptr;
             __nv_bfloat16* o2 = two ? out2 : nullptr;
             if constexpr (decltype(vec_tag)::value) {
-                rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel<two, decltype(sum_tag)::value><<<q_rows, 256, 0, stream>>>(
+                rdma_pipe_reduce_wide_post_ag_a8_vec4_kernel<two, decltype(sum_tag)::value, OW><<<q_rows, 256, 0, stream>>>(
                     ch, wide, in, write, retention, max_forget, read1, norm1, sign_in, q, sc, su, out1, r2, n2, o2,
                     row_base, own_base, q_rows, T, D, S, eps, off, off, post);
             } else {
-                rdma_pipe_reduce_wide_post_ag_a8_kernel<two><<<q_rows, 256, 0, stream>>>(
+                rdma_pipe_reduce_wide_post_ag_a8_kernel<two, OW><<<q_rows, 256, 0, stream>>>(
                     ch, wide, in, write, retention, max_forget, read1, norm1, sign_in, q, sc, su, out1, r2, n2, o2,
                     row_base, own_base, q_rows, T, D, S, eps, off, off, post);
             }
         };
+        auto pick_own = [&](auto read_tag, auto vec_tag, auto sum_tag) {
+            if (owned_wide) launch(read_tag, vec_tag, sum_tag, std::true_type{});
+            else            launch(read_tag, vec_tag, sum_tag, std::false_type{});
+        };
         auto pick = [&](auto read_tag) {
-            if (!vec4)      launch(read_tag, std::false_type{}, std::false_type{});
-            else if (sum16) launch(read_tag, std::true_type{}, std::true_type{});
-            else            launch(read_tag, std::true_type{}, std::false_type{});
+            if (!vec4)      pick_own(read_tag, std::false_type{}, std::false_type{});
+            else if (sum16) pick_own(read_tag, std::true_type{}, std::true_type{});
+            else            pick_own(read_tag, std::true_type{}, std::false_type{});
         };
         if (read2 != nullptr && norm2 != nullptr && out2 != nullptr) pick(std::true_type{});
         else                                                        pick(std::false_type{});
@@ -6354,7 +6379,8 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     const __nv_bfloat16* norm2_weight,
     __nv_bfloat16* out2_owned,
     int stripe_step_macros, cudaEvent_t* stripe_events, int max_stripe_events, // [AF:AF_QP_SMQA] [/AF]
-    const RdmaA8Owned* a8) // [AF:AF_OWNER_FFN] [/AF]
+    const RdmaA8Owned* a8, // [AF:AF_OWNER_FFN] [/AF]
+    bool owned_wide) // [AF:AF_ARENA_SEQ_SLIM] [/AF]
 {
     if (T <= 0) return;
     RdmaUse use(ch, "reducescatter_bf16_wide_owned", stream); // [AF:RDMA_ORDER] [/AF]
@@ -6384,48 +6410,53 @@ void launch_rdma_reducescatter_bf16_wide_owned(
     // buffer of the slot. Nobody reads that: the peer's message m arrived, so the peer is done with everything sent before.
     auto reduce_a8 = [&](int m) {
         const ReduceWideA8 reduce{wide_streams, write_logit, retention_logit, max_forget, read1_logit, norm1_weight, a8->sign_in, a8->aq, a8->asc, a8->asum,
-                                  out1_owned, read2_logit, norm2_weight, out2_owned, T, D, num_streams, eps, stream};
+                                  out1_owned, read2_logit, norm2_weight, out2_owned, T, D, num_streams, eps, stream, owned_wide};
         const int first = m_row_base(m) + ch.rank * m_q_rows(m);
         reduce(ch, in_partial + static_cast<size_t>(first) * D, OwnerFfn::a8_row(m, a8->unit_rows, a8->n_units),
                m_row_base(m), m_own_base(m), m_q_rows(m), static_cast<uint32_t>(m), 0);
     };   // [/AF]
     auto do_reduce = [&](int m) {
         if (a8 != nullptr) return reduce_a8(m);   // [AF:AF_OWNER_FFN] [/AF]
-        if (vec4_wide) {
+        auto dispatch = [&](auto own_tag) {
+            constexpr bool OW = decltype(own_tag)::value;
+            if (vec4_wide) {
+                if (do_read1 && do_read2) {
+                    rdma_rs_wide_owned_reduce_vec4_kernel<true, true, OW><<<m_q_rows(m), 256, 0, stream>>>(
+                        ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, out1_owned, read2_logit, norm2_weight, out2_owned,
+                        m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+                } else if (do_read1) {
+                    rdma_rs_wide_owned_reduce_vec4_kernel<true, false, OW><<<m_q_rows(m), 256, 0, stream>>>(
+                        ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, out1_owned, nullptr, nullptr, nullptr,
+                        m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+                } else {
+                    rdma_rs_wide_owned_reduce_vec4_kernel<false, false, OW><<<m_q_rows(m), 256, 0, stream>>>(
+                        ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+                }
+                return;
+            }
             if (do_read1 && do_read2) {
-                rdma_rs_wide_owned_reduce_vec4_kernel<true, true><<<m_q_rows(m), 256, 0, stream>>>(
+                rdma_rs_wide_owned_reduce_kernel<true, true, OW><<<m_q_rows(m), 256, 0, stream>>>(
                     ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
                     read1_logit, norm1_weight, out1_owned, read2_logit, norm2_weight, out2_owned,
                     m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
             } else if (do_read1) {
-                rdma_rs_wide_owned_reduce_vec4_kernel<true, false><<<m_q_rows(m), 256, 0, stream>>>(
+                rdma_rs_wide_owned_reduce_kernel<true, false, OW><<<m_q_rows(m), 256, 0, stream>>>(
                     ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
                     read1_logit, norm1_weight, out1_owned, nullptr, nullptr, nullptr,
                     m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
             } else {
-                rdma_rs_wide_owned_reduce_vec4_kernel<false, false><<<m_q_rows(m), 256, 0, stream>>>(
+                rdma_rs_wide_owned_reduce_kernel<false, false, OW><<<m_q_rows(m), 256, 0, stream>>>(
                     ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
             }
-            return;
-        }
-        if (do_read1 && do_read2) {
-            rdma_rs_wide_owned_reduce_kernel<true, true><<<m_q_rows(m), 256, 0, stream>>>(
-                ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                read1_logit, norm1_weight, out1_owned, read2_logit, norm2_weight, out2_owned,
-                m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
-        } else if (do_read1) {
-            rdma_rs_wide_owned_reduce_kernel<true, false><<<m_q_rows(m), 256, 0, stream>>>(
-                ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                read1_logit, norm1_weight, out1_owned, nullptr, nullptr, nullptr,
-                m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
-        } else {
-            rdma_rs_wide_owned_reduce_kernel<false, false><<<m_q_rows(m), 256, 0, stream>>>(
-                ch, wide_streams, in_partial, write_logit, retention_logit, max_forget,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
-        }
+        };
+        if (owned_wide) dispatch(std::true_type{});
+        else            dispatch(std::false_type{});
     };
 
     if (n_macros == 1) {
@@ -6750,21 +6781,27 @@ void launch_qp_local_ffn_stripe(
     int rank, __nv_bfloat16* wide, const __nv_bfloat16* p0, const __nv_bfloat16* p1,
     const __nv_bfloat16* write, const __nv_bfloat16* retention, float forget,
     const __nv_bfloat16* read, const __nv_bfloat16* norm, const uint32_t* signs,
-    uint32_t* codes, float* scales, float* sums, int rows, int D, int streams, float eps, cudaStream_t stream)
+    uint32_t* codes, float* scales, float* sums, int rows, int D, int streams, float eps, cudaStream_t stream,
+    bool owned_wide)
 {
     const SeqPart part(rows, SEQ_TRUNK_WORLD);
     const int owned = part.n_valid(rank);
     if (!owned) return;
     const QpLocalRows local{rank};
-    if (use_rdma_wide_vec4(D)) {
-        rdma_wide_local_post_ag_vec4_kernel<false, true, true><<<owned, 256, 0, stream>>>(
-            local, wide, p0, p1, write, retention, forget, read, norm, nullptr, signs, codes, scales, sums,
-            nullptr, nullptr, nullptr, 0, 0, part.q_tail, rows, D, streams, eps, 0u);
-    } else {
-        rdma_wide_local_post_ag_kernel<false, true, true><<<owned, 256, 0, stream>>>(
-            local, wide, p0, p1, write, retention, forget, read, norm, nullptr, signs, codes, scales, sums,
-            nullptr, nullptr, nullptr, 0, 0, part.q_tail, rows, D, streams, eps, 0u);
-    }
+    auto dispatch = [&](auto own_tag) {
+        constexpr bool OW = decltype(own_tag)::value;
+        if (use_rdma_wide_vec4(D)) {
+            rdma_wide_local_post_ag_vec4_kernel<false, true, true, OW><<<owned, 256, 0, stream>>>(
+                local, wide, p0, p1, write, retention, forget, read, norm, nullptr, signs, codes, scales, sums,
+                nullptr, nullptr, nullptr, 0, 0, part.q_tail, rows, D, streams, eps, 0u);
+        } else {
+            rdma_wide_local_post_ag_kernel<false, true, true, OW><<<owned, 256, 0, stream>>>(
+                local, wide, p0, p1, write, retention, forget, read, norm, nullptr, signs, codes, scales, sums,
+                nullptr, nullptr, nullptr, 0, 0, part.q_tail, rows, D, streams, eps, 0u);
+        }
+    };
+    if (owned_wide) dispatch(std::true_type{});
+    else            dispatch(std::false_type{});
 }
 // [/AF]
 
@@ -6795,7 +6832,8 @@ void launch_rdma_wide_local_ag_a8(
     cudaEvent_t last_pack_event,
     const __nv_bfloat16* in_owned_b,
     bool round_pair, // [AF:AF_QP_SMQA] [/AF]
-    bool pair_as_reduce) // [AF:AF_OWNER_FFN] [/AF]
+    bool pair_as_reduce, // [AF:AF_OWNER_FFN] [/AF]
+    bool owned_wide) // [AF:AF_ARENA_SEQ_SLIM] [/AF]
 {
     RdmaUse use(ch, "wide_local_ag_a8", stream); // [AF:RDMA_ORDER] [/AF]
     if (T <= 0) {
@@ -6825,53 +6863,58 @@ void launch_rdma_wide_local_ag_a8(
         RdmaDevChannel local = ch;
         for (int s = 0; s < RDMA_SLOTS; ++s) local.src[s][1 - ch.rank] = reinterpret_cast<uint8_t*>(const_cast<__nv_bfloat16*>(part[1 - ch.rank]));
         const ReduceWideA8 reduce{wide_streams, write_logit, retention_logit, max_forget, read1_logit, norm1_weight, sign_in_a8, out1_aq, out1_asc, out1_asum,
-                                  out1_bf16_owned, read2_logit, norm2_weight, out2_owned, T, D, num_streams, eps, stream};
+                                  out1_bf16_owned, read2_logit, norm2_weight, out2_owned, T, D, num_streams, eps, stream, owned_wide};
         reduce(local, part[ch.rank], m_row_base(m) + ch.rank * m_q_rows(m), m_row_base(m), m_own_base(m), m_q_rows(m), static_cast<uint32_t>(m), 1);
     };   // [/AF]
     auto do_pack = [&](int m) {
-        if (as_reduce) reduce_pair(m); else   // [AF:AF_OWNER_FFN] [/AF]
-        // [AF:AF_QP_SMQA] Two WO partials in logical rank order. Only the FFN read is needed.
-        if (round_pair && !do_read2 && in_owned_b) {
-            if (vec4_wide) {
-                rdma_wide_local_post_ag_vec4_kernel<false, true, true><<<m_q_rows(m), 256, 0, stream>>>(
-                    ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
-                    read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
-                    nullptr, nullptr, nullptr,
-                    m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
-            } else {
-                rdma_wide_local_post_ag_kernel<false, true, true><<<m_q_rows(m), 256, 0, stream>>>(
-                    ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
-                    read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
-                    nullptr, nullptr, nullptr,
-                    m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
-            }
-        } else if (vec4_wide) { // [/AF]
-            if (do_read2) {
-                rdma_wide_local_post_ag_vec4_kernel<true, true><<<m_q_rows(m), 256, 0, stream>>>(
+        auto dispatch = [&](auto own_tag) {
+            constexpr bool OW = decltype(own_tag)::value;
+            // [AF:AF_QP_SMQA] Two WO partials in logical rank order. Only the FFN read is needed.
+            if (round_pair && !do_read2 && in_owned_b) {
+                if (vec4_wide) {
+                    rdma_wide_local_post_ag_vec4_kernel<false, true, true, OW><<<m_q_rows(m), 256, 0, stream>>>(
+                        ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
+                        nullptr, nullptr, nullptr,
+                        m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+                } else {
+                    rdma_wide_local_post_ag_kernel<false, true, true, OW><<<m_q_rows(m), 256, 0, stream>>>(
+                        ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
+                        nullptr, nullptr, nullptr,
+                        m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+                }
+            } else if (vec4_wide) { // [/AF]
+                if (do_read2) {
+                    rdma_wide_local_post_ag_vec4_kernel<true, true, false, OW><<<m_q_rows(m), 256, 0, stream>>>(
+                        ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
+                        read2_logit, norm2_weight, out2_owned,
+                        m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+                } else {
+                    rdma_wide_local_post_ag_vec4_kernel<false, true, false, OW><<<m_q_rows(m), 256, 0, stream>>>(
+                        ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
+                        read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
+                        nullptr, nullptr, nullptr,
+                        m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
+                }
+            } else if (do_read2) {
+                rdma_wide_local_post_ag_kernel<true, true, false, OW><<<m_q_rows(m), 256, 0, stream>>>(
                     ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
                     read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
                     read2_logit, norm2_weight, out2_owned,
                     m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
             } else {
-                rdma_wide_local_post_ag_vec4_kernel<false, true><<<m_q_rows(m), 256, 0, stream>>>(
+                rdma_wide_local_post_ag_kernel<false, true, false, OW><<<m_q_rows(m), 256, 0, stream>>>(
                     ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
                     read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
                     nullptr, nullptr, nullptr,
                     m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
             }
-        } else if (do_read2) {
-            rdma_wide_local_post_ag_kernel<true, true><<<m_q_rows(m), 256, 0, stream>>>(
-                ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
-                read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
-                read2_logit, norm2_weight, out2_owned,
-                m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
-        } else {
-            rdma_wide_local_post_ag_kernel<false, true><<<m_q_rows(m), 256, 0, stream>>>(
-                ch, wide_streams, in_owned, in_owned_b, write_logit, retention_logit, max_forget,
-                read1_logit, norm1_weight, out1_bf16_owned, sign_in_a8, out1_aq, out1_asc, out1_asum,
-                nullptr, nullptr, nullptr,
-                m_row_base(m), m_own_base(m), m_q_rows(m), T, D, num_streams, eps, static_cast<uint32_t>(m));
-        }
+        };
+        if (as_reduce) reduce_pair(m);   // [AF:AF_OWNER_FFN] [/AF]
+        else if (owned_wide) dispatch(std::true_type{});
+        else                 dispatch(std::false_type{});
         if (last_pack_event != nullptr && m == n_macros - 1) {
             cudaEventRecord(last_pack_event, stream);
         }

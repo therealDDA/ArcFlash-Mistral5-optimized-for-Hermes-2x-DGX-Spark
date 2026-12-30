@@ -31,6 +31,7 @@ bool NemoChonkEngine::seq_configure(const RuntimeConfig& rt) {
     if (af(AF_QP_SMQA)) seq_wire_.enabled |= 2;
     if (af(AF_OWNER_FFN)) seq_wire_.enabled |= 4;
     if (af(AF_QP_LOCAL_FFN)) seq_wire_.enabled |= 8;
+    if (af(AF_ARENA_SEQ_SLIM)) seq_wire_.enabled |= 16;
     seq_wire_.stripe_pairs = static_cast<int32_t>(af(AF_TP2_SEQ_STRIPE_PAIRS));
     seq_wire_.unit_stripes = static_cast<int32_t>(af(AF_TP2_SEQ_UNIT_STRIPES));
     seq_wire_.max_batch    = rt.max_batch_tokens;
@@ -42,7 +43,13 @@ bool NemoChonkEngine::seq_configure(const RuntimeConfig& rt) {
     if (const std::string diff = seq_first_difference(seq_wire_, peer); !diff.empty()) return refuse(diff + " differs between the two ranks");
     if (seq_wire_.qp_local_ffn() && !(seq_wire_.qp_smqa() && seq_wire_.owner_ffn()))
         return refuse("AF_QP_LOCAL_FFN=1 needs AF_QP_SMQA=1 and AF_OWNER_FFN=1");
-    if ((seq_wire_.enabled & 1) == 0 && seq_wire_.enabled != 0) return refuse(std::string(seq_wire_.qp_smqa() ? "AF_QP_SMQA" : "AF_OWNER_FFN") + "=1 needs AF_TP2_SEQ_TRUNK=1");
+    if ((seq_wire_.enabled & 1) == 0 && seq_wire_.enabled != 0) {
+        const char* which = seq_wire_.qp_smqa() ? "AF_QP_SMQA"
+                          : seq_wire_.owner_ffn() ? "AF_OWNER_FFN"
+                          : seq_wire_.qp_local_ffn() ? "AF_QP_LOCAL_FFN"
+                          : "AF_ARENA_SEQ_SLIM";
+        return refuse(std::string(which) + "=1 needs AF_TP2_SEQ_TRUNK=1");
+    }
     if (const std::string why = seq_batch_refusal(rt.max_batch_tokens, seq_wire_.enabled != 0); !why.empty()) {
         if (seq_wire_.enabled != 0) return refuse(why);
         std::fprintf(stderr, "[seq-trunk] Warning: %s.\n", why.c_str());   // upstream starts with any MAX_BATCH, so the off setting does too
@@ -57,15 +64,21 @@ bool NemoChonkEngine::seq_attach() {
     const int   tp  = tp_.world();
     const size_t B  = static_cast<size_t>(weights_.rt.max_batch_tokens);
 
+    const bool seq_slim_on = af_sa_on_ && (af_sa_.features() & AF_AR_SEQSLIM) != 0;
+    if (seq_slim_on) seq_wire_.enabled |= 16; else seq_wire_.enabled &= ~16;
+
     SeqTrunkBufs b;
     b.qp_smqa            = seq_wire_.qp_smqa();
     b.owner_ffn          = seq_wire_.owner_ffn();
     b.qp_local_ffn       = seq_wire_.qp_local_ffn();
+    b.seq_slim           = seq_slim_on;
     b.max_batch          = weights_.rt.max_batch_tokens;
     b.normed_a           = scratch_.normed_a;
     b.normed_b           = scratch_.normed_b;
     b.mixer_out          = scratch_.mixer_out;
+    b.routed_out         = scratch_.routed_out;
     b.shared_out         = scratch_.shared_out;
+    b.shared_out_rows    = af_sa_on_ ? af_sa_.bytes(AfBuf::shared_out) / (static_cast<size_t>(cfg.dim) * sizeof(__nv_bfloat16)) : B;
     b.gdp_qkv_gate       = scratch_.gdp_qkv_gate;
     b.gdp_dec_beta       = scratch_.gdp_dec_beta;
     b.gdp_norm_out       = scratch_.gdp_norm_out;
@@ -166,12 +179,12 @@ void NemoChonkEngine::run_seq_trunk(int T, __nv_bfloat16* wide_buf, __nv_bfloat1
         },
         [&](__nv_bfloat16* buf, size_t count, cudaStream_t stream) { tp_.allreduce_bf16_inplace(buf, count, stream, /*profile_ar=*/false); },
         // [AF:MEM] the history of a block behind one without FFN is gathered ahead
-        [&](int bi, bool mixer_launched) {
+        [&](int bi, int step) {
             const auto& bl    = weights_.blocks;
             const int   none  = bl[bi].spec.mixer == MixerType::SPARSE_MQA ? bi - 1 : bi;
             const bool  early = (af_sa_.features() & AF_AR_KVS) != 0 && none >= 0 && none + 1 < static_cast<int>(bl.size()) &&
                                 bl[none].spec.ffn == FfnType::NONE && bl[none + 1].spec.mixer == MixerType::SPARSE_MQA;
-            af_phase_seq(bi, mixer_launched, T, early);
+            af_phase_seq(bi, step, T, early);
         });
         // [/AF]
 }

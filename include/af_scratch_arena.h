@@ -14,14 +14,16 @@ namespace nc {
 // packed prefill (up to 512) and every prefill chunk below 1024 rows, which use other stream orders than the phase table.
 constexpr int      AF_ARENA_SMALL_ROWS = 1024;
 constexpr int      AF_ARENA_PAUSE_ROWS = 2048;         // the same window with AF_AR_PAUSE. Longer chunks beside a held one: clear_of_held()
-constexpr int      AF_ARENA_SLIM_ROWS  = 4096;         // AF_ARENA_QB_SLIM: moe_inter wave cap (40,960 slots = 140 MiB) and gdp_norm_out cap (10 MiB)
-constexpr uint64_t AF_ARENA_ALIGN      = 1ULL << 20;
-constexpr uint64_t AF_ARENA_GUARD      = 64ULL << 10;  // AF_SCRATCH_CANARY: guard bytes behind every buffer
-constexpr int      AF_ARENA_ITERS      = 3000;
+constexpr int      AF_ARENA_SLIM_ROWS   = 4096;         // AF_ARENA_QB_SLIM: moe_inter wave cap (40,960 slots = 140 MiB) and gdp_norm_out cap (10 MiB)
+constexpr int      AF_ARENA_SHARED_ROWS = 9216;         // AF_ARENA_SEQ_SLIM: 2-unit ring cap for shared_out (2 x 4608 rows = 99 MiB)
+constexpr uint64_t af_arena_a8_row_bytes(uint64_t dim) { return dim + (dim >> 7) * 4 + 4; }
+constexpr uint64_t AF_ARENA_ALIGN       = 1ULL << 20;
+constexpr uint64_t AF_ARENA_GUARD       = 64ULL << 10;  // AF_SCRATCH_CANARY: guard bytes behind every buffer
+constexpr int      AF_ARENA_ITERS       = 3000;
 // The chunk sizes the phase table covers. With any other MAX_BATCH the engine keeps upstream's buffers, and so must the memory plan.
 constexpr bool     af_arena_rows_ok(int max_batch) { return max_batch >= 2048 && max_batch <= 32768 && max_batch % 256 == 0; }
 
-enum AfArenaFeature : uint32_t { AF_AR_BASE = 0, AF_AR_KVS = 1, AF_AR_EARLY = 2, AF_AR_SEQ = 4, AF_AR_VIS = 8, AF_AR_PAUSE = 16, AF_AR_SLIM = 32, AF_AR_ALL = 63 };
+enum AfArenaFeature : uint32_t { AF_AR_BASE = 0, AF_AR_KVS = 1, AF_AR_EARLY = 2, AF_AR_SEQ = 4, AF_AR_VIS = 8, AF_AR_PAUSE = 16, AF_AR_SLIM = 32, AF_AR_SEQSLIM = 64, AF_AR_ALL = 127 };
 enum AfArenaFlag : uint32_t { AF_AR_PLAIN = 0, AF_AR_PERSIST = 1, AF_AR_EXT = 2, AF_AR_EXCL = 4, AF_AR_SEQFULL = 8, AF_AR_PAUSED = 16, AF_AR_SLIM4K = 32 };
 
 enum class AfBuf : int {
@@ -93,12 +95,14 @@ bool af_arena_verify(const AfArenaProblem& p, const AfArenaPlan& plan, std::stri
 
 // Feature bits for the given settings. mode = AF_SCRATCH_ARENA: 1 = what is on at startup, 2 = also what may be switched on later
 // (AF_MOE_EARLY and AF_PREFILL_YIELD are RUNTIME knobs, but the placement is fixed at startup).
-uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision, bool slim = false);
+uint32_t af_arena_features(int mode, int64_t kv_split, bool moe_early, bool seq_trunk, bool prefill_yield, bool vision, bool slim = false, bool seq_slim = false);
 
 // Phase of a block of the two-rank sequence trunk (AF_TP2_SEQ_TRUNK). mixer_launched = false: before the block starts any work,
 // true: right behind the launch of its mixer. hist_early: the history of the next SMQA block is gathered beside this GDP mixer.
 enum class AfBlockFfn { NONE, DENSE, MOE };
 AfPhase af_arena_seq_phase(bool gdp, AfBlockFfn ffn, bool last_block, bool mixer_launched, bool hist_early);
+// Extended phase selector for AF_ARENA_SEQ_SLIM: step 0 = before mixer, 1 = after mixer (before latent_/a_last), 2 = after latent_/a_last (QB2/QD2).
+AfPhase af_arena_seq_phase(bool gdp, AfBlockFfn ffn, bool first_block, bool last_block, int step, bool hist_early, bool seq_slim);
 
 struct AfRange {
     uint8_t* p = nullptr;

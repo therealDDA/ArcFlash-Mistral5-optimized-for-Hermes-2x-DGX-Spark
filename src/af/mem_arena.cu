@@ -67,6 +67,19 @@ std::string NemoChonkEngine::af_arena_refusal() const {
     const auto rotated = [](const LinearWeight& w) { return w.mode == WeightQuantMode::FITQ2 && w.fitq_rot_out > 1 && (w.N >> 7) >= 22; };
     const bool seq = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
     const bool slim = af(AF_ARENA_QB_SLIM) != 0;
+    const bool seq_slim = af(AF_ARENA_SEQ_SLIM) != 0;
+    if (seq_slim) {
+        if (!seq || af(AF_QP_SMQA) == 0) return "AF_ARENA_SEQ_SLIM requires AF_TP2_SEQ_TRUNK=1 and AF_QP_SMQA=1";
+        if (weights_.blocks.empty() || weights_.blocks[0].spec.mixer != MixerType::GDP || weights_.blocks[0].spec.ffn == FfnType::MOE)
+            return "AF_ARENA_SEQ_SLIM requires block 0 to be a non-MoE GDP block";
+        const int min_cap = std::min(std::max(B / 2, std::min(B, 2048)), std::min(B, AF_ARENA_SHARED_ROWS));
+        if (af(AF_PF_PACK) > 0 && std::min<int>(static_cast<int>(af(AF_PF_PACK)), B) > min_cap)
+            return "AF_ARENA_SEQ_SLIM requires AF_PF_PACK <= " + std::to_string(min_cap);
+        const int slot_rows = seq_shared_slot_rows(B, static_cast<int>(af(AF_TP2_SEQ_STRIPE_PAIRS)), static_cast<int>(af(AF_TP2_SEQ_UNIT_STRIPES)));
+        const int ahead = static_cast<int>(af(AF_SEQ_FFN_AHEAD));
+        if (B > AF_ARENA_SHARED_ROWS && (ahead + 1) * slot_rows > AF_ARENA_SHARED_ROWS)
+            return "AF_ARENA_SEQ_SLIM shared_out ring (" + std::to_string(AF_ARENA_SHARED_ROWS) + " rows) is too small for stripe/unit/ahead settings";
+    }
     for (size_t i = 0; i < weights_.blocks.size(); ++i) {
         const auto& k  = weights_.blocks[i];
         const std::string at = " (block " + std::to_string(i) + ")";
@@ -106,14 +119,15 @@ bool NemoChonkEngine::af_arena_begin() {
     af_dbg_ = (poison ? DBG_POISON : 0) | (canary && mode != 0 ? DBG_CANARY : 0) | (af(AF_SCRATCH_POISON) == 2 ? DBG_WATCH : 0);
     if (canary && mode == 0) std::printf("[af-arena] AF_SCRATCH_CANARY needs AF_SCRATCH_ARENA, ignored.\n");
     af_sa_on_ = mode != 0;
-    const bool     slim   = mode != 0 && af(AF_ARENA_QB_SLIM) != 0;
+    const bool     slim     = mode != 0 && af(AF_ARENA_QB_SLIM) != 0;
+    const bool     seq_slim = mode != 0 && af(AF_ARENA_SEQ_SLIM) != 0 && af_opt("AF_TP2_SEQ_TRUNK", 0) != 0 && af(AF_QP_SMQA) != 0;
     set_fitq_moe_inter_slim(slim);
     const bool     vision = af(AF_VISION_ARENA_ALIAS) != 0 && af_vision_work_bytes() != 0;
     // Poison without the arena: the phases of every feature, but no buffer that exists only inside the arena
     // [AF:AF_KV_ATTIC] When attic maps kv_pool via VMM, kvs gather scratch stays at the pool tail (KVS_SCRATCH_OWN), not in the cudaMalloc arena.
     const int      kvs_ar = (mode == 0 || af(AF_KV_ATTIC) != 0) ? 0 : af_opt("AF_KV_SPLIT", 0);
     const uint32_t feat   = af_arena_features(mode == 0 ? 2 : mode, kvs_ar, af_opt("AF_MOE_EARLY", 0) != 0,
-                                              af_opt("AF_TP2_SEQ_TRUNK", 0) != 0, af_opt("AF_PREFILL_YIELD", 0) != 0, mode != 0 && vision, slim);
+                                              af_opt("AF_TP2_SEQ_TRUNK", 0) != 0, af_opt("AF_PREFILL_YIELD", 0) != 0, mode != 0 && vision, slim, seq_slim);
     af_sa_.configure(weights_.rt.max_batch_tokens, feat, (af_dbg_ & DBG_CANARY) ? AF_ARENA_GUARD : 0);
     return af_sa_on_;
 }
@@ -247,11 +261,12 @@ void NemoChonkEngine::af_phase_attention(int rows) {
     else if (at == AfPhase::QSA || at == AfPhase::QSH) af_phase_enter(AfPhase::QSB, rows);
 }
 
-void NemoChonkEngine::af_phase_seq(int block, bool mixer_launched, int rows, bool hist_early) {
+void NemoChonkEngine::af_phase_seq(int block, int step, int rows, bool hist_early) {
     if (af_dbg_ == 0) return;
     const auto& s = weights_.blocks[static_cast<size_t>(block)].spec;
     const AfBlockFfn ffn = s.ffn == FfnType::MOE ? AfBlockFfn::MOE : s.ffn == FfnType::DENSE ? AfBlockFfn::DENSE : AfBlockFfn::NONE;
-    af_phase_enter(af_arena_seq_phase(s.mixer == MixerType::GDP, ffn, static_cast<size_t>(block) + 1 == weights_.blocks.size(), mixer_launched, hist_early), rows);
+    const bool seq_slim = (af_sa_.features() & (AF_AR_SEQ | AF_AR_SEQSLIM)) == (AF_AR_SEQ | AF_AR_SEQSLIM);
+    af_phase_enter(af_arena_seq_phase(s.mixer == MixerType::GDP, ffn, block == 0, static_cast<size_t>(block) + 1 == weights_.blocks.size(), step, hist_early, seq_slim), rows);
 }
 
 std::string NemoChonkEngine::af_phase_counts() const {

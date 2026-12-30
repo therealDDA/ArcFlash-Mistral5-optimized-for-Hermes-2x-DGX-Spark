@@ -23,6 +23,38 @@ void launch_embed_wide_init(
     int T, int D, int num_streams,
     cudaStream_t stream);
 
+// [AF:AF_ARENA_SEQ_SLIM] Owned-only TP=2 wide stream init + bit-exact block-0 read+RMSNorm without full [T, 3, D] wide buffer.
+void launch_embed_wide_init_owned(
+    const int* token_ids,
+    const __nv_bfloat16* tok_embeddings,
+    __nv_bfloat16* wide_owned, // [n_owned, 3, D]
+    int T, int D, int num_streams, int rank,
+    cudaStream_t stream);
+
+void launch_embed_wide_read_rmsnorm(
+    const int* token_ids,
+    const __nv_bfloat16* tok_embeddings,
+    const __nv_bfloat16* read_logit,   // [3]
+    const __nv_bfloat16* norm_weight,  // [D]
+    __nv_bfloat16* out_normed,         // [T, D]
+    int T, int D, int num_streams, float eps,
+    cudaStream_t stream);
+
+void launch_single_to_owned_wide(
+    const __nv_bfloat16* single_in, // [T, D]
+    __nv_bfloat16* wide_owned,      // [n_owned, 3, D]
+    int T, int D, int num_streams, int rank,
+    cudaStream_t stream);
+
+void launch_wide_read_rmsnorm_from_single(
+    const __nv_bfloat16* single_in,    // [T, D] (may alias out_normed for in-place)
+    const __nv_bfloat16* read_logit,   // [3]
+    const __nv_bfloat16* norm_weight,  // [D]
+    __nv_bfloat16* out_normed,         // [T, D]
+    int T, int D, int num_streams, float eps,
+    cudaStream_t stream);
+// [/AF]
+
 // Fused wide-residual read + RMSNorm (for block 0 start or standalone read)
 void launch_wide_read_rmsnorm(
     const __nv_bfloat16* wide_streams, // [T, 3, D]
