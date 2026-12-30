@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified for ArcFlash (2026), see NOTICE.
 """Tekken v15 multimodal tokenizer & Mistral 5 reasoning/tool parser.
 
 Supports:
@@ -487,7 +488,8 @@ class TekkenTokenizer:
 
     def split_reply(self, ids: list[int]) -> tuple[str | None, str, list[dict[str, Any]]]:
         """`split_reasoning_and_tools` on token ids: only the control tokens mark reasoning and calls, so a reply
-        that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside reasoning stays reasoning."""
+        that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside reasoning stays reasoning.
+        Without any call, the text after the call tokens is content."""
         think, end, calls, args, call_id = (
             self.special_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
         )
@@ -519,13 +521,12 @@ class TekkenTokenizer:
 
         reasoning = text(reasoning_ids) if reasoning_ids is not None else None
         tool_calls: list[dict[str, Any]] = []
-        if segs and not any(seg["has_args"] for seg in segs):
-            # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
-            _, _, tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + text(segs[0]["name"]))
-            return reasoning, text(content_ids), tool_calls
         decoder = json.JSONDecoder()
         for ci, seg in enumerate(segs):
             name, args_str = text(seg["name"]), text(seg["args"])
+            if not seg["has_args"] and not tool_calls:
+                # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
+                tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + name)[2]
             if not name or not seg["has_args"]:
                 continue
             try:
@@ -539,6 +540,9 @@ class TekkenTokenizer:
                     "function": {"name": name, "arguments": args_out},
                 }
             )
+        if not tool_calls:  # the call tokens started no call: what follows them is part of the answer
+            content_ids += [t for seg in segs for t in seg["name"] + seg["id"] + seg["args"]
+                            if t not in (think, end, args, call_id)]
         return reasoning, text(content_ids), tool_calls
 
     def encode_text(self, text: str) -> list[int]:
@@ -699,8 +703,9 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                     parsed = [parsed]
                 if isinstance(parsed, list):
                     for ci, call in enumerate(parsed):
-                        if not isinstance(call, dict):
-                            continue
+                        name = call.get("name") if isinstance(call, dict) else None
+                        if not isinstance(name, str) or not name.strip():
+                            continue  # JSON without a name is no call
                         args = call.get("arguments", {})
                         if not isinstance(args, str):
                             args = json.dumps(args)
@@ -709,7 +714,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                                 "id": call.get("id") or new_call_id(),
                                 "type": "function",
                                 "function": {
-                                    "name": call.get("name", ""),
+                                    "name": name,
                                     "arguments": args,
                                 },
                             }

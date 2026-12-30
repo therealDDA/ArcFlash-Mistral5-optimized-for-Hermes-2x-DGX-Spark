@@ -865,6 +865,10 @@ af_cmd_start() {
     af_as_pair af_stop_pair drain || die_with 5 "the old pair did not stop completely"
     [[ "$af_interrupted" != 1 ]] || die_with 130 "interrupted. The old pair is down and nothing was started"
   fi
+  if [[ "$AF_DROP_CACHES" == 1 && "$af_offline" != 1 ]]; then
+    af_call 0 af_drop_caches
+    af_call 1 af_drop_caches
+  fi
   if ! af_wait_memory; then
     [[ "$AF_MEM_CHECK" != 1 ]] || die_with 5 "not enough free memory. Nothing was started"
     warn "starting anyway, AF_MEM_CHECK=0"

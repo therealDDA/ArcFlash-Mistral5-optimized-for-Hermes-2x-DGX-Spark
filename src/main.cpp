@@ -71,6 +71,30 @@ std::string extract_json_str(const std::string& line, const std::string& key) {
     return line.substr(p + 1, e - p - 1);
 }
 
+// Parse a JSON string value with full escape decoding (e.g. embedded JSON schema).
+bool extract_json_escaped_str(const std::string& line, const std::string& key, std::string& out) {
+    std::string pat = "\"" + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return false;
+    p = line.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    p = line.find('"', p + 1);
+    if (p == std::string::npos) return false;
+    size_t e = p + 1;
+    while (e < line.size()) {
+        if (line[e] == '\\') { e += 2; continue; }
+        if (line[e] == '"') break;
+        ++e;
+    }
+    if (e >= line.size()) return false;
+    nc::JVal v;
+    if (!nc::JParser::parse(std::string_view(line.data() + p, e - p + 1), v) || v.kind != nc::JVal::JStr) {
+        return false;
+    }
+    out = std::move(v.s);
+    return true;
+}
+
 double extract_json_num(const std::string& line, const std::string& key, double def) {
     std::string pat = "\"" + key + "\"";
     auto p = line.find(pat);
@@ -162,6 +186,18 @@ bool send_all(int fd, const std::string& s) {
     return true;
 }
 
+// Nonblocking full-close poll for the legacy writer. As with epoll, HUP/ERR
+// distinguishes a gone peer from RDHUP-style UNIX write-half-close, which must
+// remain eligible to receive the response.
+bool socket_closed(int fd) {
+    pollfd pfd{fd, 0, 0};
+    int rc = 0;
+    do {
+        rc = poll(&pfd, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL));
+}
+
 // Round 7 Frontier 6: Nonblocking epoll Async IPC Writer!
 // Decouples GPU continuous-batching scheduler from client socket backpressure/stalls:
 //   - on_token() appends into bounded per-connection buffer (<0.5 us, zero blocking send()!)
@@ -178,6 +214,7 @@ public:
         size_t off = 0;
         bool eof_after_flush = false;
         bool epollout_armed  = false;
+        bool peer_write_closed = false;
         bool registered      = false;
         std::atomic<bool> dead{false};
     };
@@ -210,6 +247,10 @@ public:
     }
 
     bool ok() const { return ep_fd_ >= 0 && wake_fd_ >= 0; }
+    uint64_t hup_events() const { return hup_events_.load(std::memory_order_relaxed); }
+    uint64_t err_events() const { return err_events_.load(std::memory_order_relaxed); }
+    uint64_t rdhup_events() const { return rdhup_events_.load(std::memory_order_relaxed); }
+    uint64_t dead_marked() const { return dead_marked_.load(std::memory_order_relaxed); }
 
     std::shared_ptr<Conn> register_conn(int fd) {
         int flags = fcntl(fd, F_GETFL, 0);
@@ -324,7 +365,9 @@ private:
         }
         if (c) {
             std::lock_guard<std::mutex> lk(c->mu); // [AF:AF_PEER_WATCH] fail_all() sends from another thread
-            c->dead.store(true, std::memory_order_release);
+            if (!c->dead.exchange(true, std::memory_order_release)) {
+                dead_marked_.fetch_add(1, std::memory_order_relaxed);
+            }
             if (c->registered) {
                 epoll_ctl(ep_fd_, EPOLL_CTL_DEL, fd, nullptr);
                 c->registered = false;
@@ -354,7 +397,8 @@ private:
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 if (!c->epollout_armed && c->registered) {
                     epoll_event ev{};
-                    ev.events  = EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
+                    ev.events  = EPOLLOUT | EPOLLERR | EPOLLHUP;
+                    if (!c->peer_write_closed) ev.events |= EPOLLRDHUP;
                     ev.data.fd = fd;
                     epoll_ctl(ep_fd_, EPOLL_CTL_MOD, fd, &ev);
                     c->epollout_armed = true;
@@ -376,7 +420,8 @@ private:
         }
         if (c->epollout_armed && c->registered) {
             epoll_event ev{};
-            ev.events  = EPOLLERR | EPOLLHUP | EPOLLRDHUP;
+            ev.events  = EPOLLERR | EPOLLHUP;
+            if (!c->peer_write_closed) ev.events |= EPOLLRDHUP;
             ev.data.fd = fd;
             epoll_ctl(ep_fd_, EPOLL_CTL_MOD, fd, &ev);
             c->epollout_armed = false;
@@ -433,11 +478,33 @@ private:
                 }
                 // An unregistered entry is a new connection on a reused fd number, and the event is the closed one's
                 if (!c || !c->registered) continue;
-                if (evf & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+                // RDHUP is a normal UNIX write-half-close: the peer finished
+                // sending but may still be reading our response. Only HUP/ERR
+                // proves the whole connection is gone; output errors still
+                // close through flush_conn().
+                if (evf & EPOLLHUP) hup_events_.fetch_add(1, std::memory_order_relaxed);
+                if (evf & EPOLLERR) err_events_.fetch_add(1, std::memory_order_relaxed);
+                if (evf & (EPOLLERR | EPOLLHUP)) {
+                    if ((evf & EPOLLRDHUP) && !c->peer_write_closed)
+                        rdhup_events_.fetch_add(1, std::memory_order_relaxed);
                     close_conn(fd, c);
-                } else if (evf & EPOLLOUT) {
-                    flush_conn(fd, c);
+                    continue;
                 }
+                if ((evf & EPOLLRDHUP) && !c->peer_write_closed) {
+                    rdhup_events_.fetch_add(1, std::memory_order_relaxed);
+                    c->peer_write_closed = true;
+                    // RDHUP stays asserted after half-close. Drop only that
+                    // interest; preserve further full HUP, ERR, and writes.
+                    epoll_event interest{};
+                    interest.events = EPOLLERR | EPOLLHUP;
+                    if (c->epollout_armed) interest.events |= EPOLLOUT;
+                    interest.data.fd = fd;
+                    if (epoll_ctl(ep_fd_, EPOLL_CTL_MOD, fd, &interest) != 0) {
+                        close_conn(fd, c);
+                        continue;
+                    }
+                }
+                if (evf & EPOLLOUT) flush_conn(fd, c);
             }
         }
     }
@@ -450,6 +517,10 @@ private:
     std::unordered_map<int, std::shared_ptr<Conn>> conns_;
     std::vector<std::shared_ptr<Conn>> pending_add_;
     std::vector<int> dirty_fds_;
+    std::atomic<uint64_t> hup_events_{0};
+    std::atomic<uint64_t> err_events_{0};
+    std::atomic<uint64_t> rdhup_events_{0};
+    std::atomic<uint64_t> dead_marked_{0};
 };
 
 // [AF:ADMIT] last line of a request that ended without a full reply. The engine's messages need no escaping.
@@ -622,7 +693,22 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"prefix_cache_queries\":" << m.prefix_cache_queries
                        << ",\"mtp_drafted_total\":" << m.mtp_drafted_total
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
-                       << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted;
+                       << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
+                       << ",\"gpu_prefill_us_total\":" << m.gpu_prefill_us_total
+                       << ",\"gpu_decode_us_by_b\":[";
+                    for (int i = 0; i < nc::GPU_DECODE_BUCKETS; ++i) {
+                        if (i != 0) os << ',';
+                        os << m.gpu_decode_us_by_b[i];
+                    }
+                    os << "]"
+                       << ",\"gpu_idle_us_total\":" << m.gpu_idle_us_total
+                       << ",\"gpu_overhead_us_total\":" << m.gpu_overhead_us_total
+                       << ",\"graph_capture_us_total\":" << m.graph_capture_us_total
+                       << ",\"graph_capture_count_total\":" << m.graph_capture_count_total
+                       << ",\"ipc_hup_events\":" << async_writer.hup_events()
+                       << ",\"ipc_err_events\":" << async_writer.err_events()
+                       << ",\"ipc_rdhup_events\":" << async_writer.rdhup_events()
+                       << ",\"ipc_dead_marked\":" << async_writer.dead_marked();
                     // [AF:AF_KV_SPLIT]
                     if (m.kv_split) {
                         os << ",\"kv_split\":" << m.kv_split << ",\"kv_page_tokens\":" << m.kv_page_tokens
@@ -675,9 +761,20 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 creq.params.greedy      = (creq.params.temperature <= 1e-6f);
                 creq.params.stop_token_ids = extract_json_int_array(req, "stop_ids");
                 const std::vector<int> think_ids = extract_json_int_array(req, "think_ids");
+                const bool in_think_req = extract_json_num(req, "in_think", 0) != 0;
                 if (think_ids.size() == 2) {
                     creq.think_budget.init(static_cast<int>(extract_json_num(req, "thinking_budget", 0)),
-                                           think_ids[0], think_ids[1], extract_json_num(req, "in_think", 0) != 0);
+                                           think_ids[0], think_ids[1], in_think_req);
+                }
+                if (req.find("\"json_schema\"") != std::string::npos) {
+                    std::string schema_str;
+                    const int think_close_id = (think_ids.size() == 2) ? think_ids[1] : -1;
+                    if (!extract_json_escaped_str(req, "json_schema", schema_str) ||
+                        !creq.json_constraint.init(schema_str, in_think_req && think_close_id >= 0, think_close_id, 2)) {
+                        send_all(cli, "{\"error\":\"invalid or unsupported json_schema\"}\n");
+                        close(cli);
+                        return;
+                    }
                 }
 
                 if (use_async) {
@@ -717,9 +814,15 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         async_writer.enqueue(conn, s.data(), s.size(), true);
                     };
                 } else {
-                    creq.on_token = [cli](int tok) -> bool {
+                    auto legacy_dead = std::make_shared<std::atomic<bool>>(false);
+                    creq.cancelled = [cli, legacy_dead]() {
+                        return legacy_dead->load(std::memory_order_acquire) || socket_closed(cli);
+                    };
+                    creq.on_token = [cli, legacy_dead](int tok) -> bool {
                         std::string msg = "{\"token\":" + std::to_string(tok) + "}\n";
-                        return send_all(cli, msg);
+                        bool ok = send_all(cli, msg);
+                        if (!ok) legacy_dead->store(true, std::memory_order_release);
+                        return ok;
                     };
                     // [AF:CANCEL_PROBE]
                     creq.cancelled = [cli] { pollfd p{cli, 0, 0}; return poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)) != 0; };

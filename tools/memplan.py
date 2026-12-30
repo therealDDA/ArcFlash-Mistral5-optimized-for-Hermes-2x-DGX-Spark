@@ -44,7 +44,7 @@ SWITCHES = ("NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_WIDE_FFN NC_GDP_WY_FUSE_CONV NC_P
             "NC_PREFILL_P2B_PIPE NC_FITQ2_MOE_OG10 NC_FITQ2_MOE_M64 NC_FITQ2_MOE_K128 NC_FITQ2_MOE_OGROUPED NC_MTP_CACHE_ONLY").split()
 DEFAULTS = {
     "AF_POOL_TOKENS": 1638400, "AF_KV_SPLIT": 0, "AF_KV_ATTIC": 0, "AF_SLOTS": 4, "AF_CTX": 1048576, "AF_CHUNK": 16384, "AF_PREFIX_ENTRIES": 16,
-    "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_MTP_MXFP4": 0, "AF_DECODE_FQ3P5_SHADOW": 0, "AF_HTTP_WORKERS": 2,
+    "AF_RESERVE_GIB": 5.0, "AF_MEMGUARD_GIB": 2.0, "AF_MTP": 3, "AF_MTP_MXFP4": 0, "AF_DECODE_FQ3P5_SHADOW": 0, "AF_FQ3P5_MIN": 0, "AF_FQ3P5_MAX": 0, "AF_HTTP_WORKERS": 2,
     "AF_SCRATCH_ARENA": 0, "AF_ARENA_QB_SLIM": 0, "AF_ARENA_SEQ_SLIM": 0, "AF_MOE_WAVE_ACCUM": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
@@ -406,6 +406,8 @@ def weights(T, rank, cfg):
         sh["fq3p5"] = ([pair(30720 // tp, 2560 // tp)] * count["gdp"] +
                        [pair(7168 // tp, 7168 // tp)] * count["moe"] +
                        [pair(22528 // tp, 22528 // tp)] * count["dense"])
+        if mode == 1 and cfg["AF_FQ3P5_MAX"] > 0:
+            sh["fq3p5"] = sh["fq3p5"][:cfg["AF_FQ3P5_MAX"] // 2]
         if mode == 2:
             full = sum(sh["fq3p5"]) + count["smqa"] * pair(8192 // tp + 512, 8192 // tp) + count["moe"] * pair(L, L)
             sh["fq3p5"] = [full]  # all or nothing
@@ -837,7 +839,7 @@ def image_embeddings(cfg):
     return rows * D * 2
 
 
-def admit(avail, shadows, cfg):
+def admit(avail, shadows, cfg, counts=None):
     """Original shadows in AF_SHADOW_ORDER, then the decode copies."""
     got = {}
     reserve = int(cfg["AF_RESERVE_GIB"] * GiB)
@@ -853,6 +855,8 @@ def admit(avail, shadows, cfg):
                 budget -= need
                 avail -= need
                 got[kind] = got.get(kind, 0) + need
+                if counts is not None:
+                    counts[kind] = counts.get(kind, 0) + 1
     return got
 
 
@@ -867,7 +871,8 @@ def plan_rank(T, cfg, rank, table, idle_gib, residual_gib, avail_cap=None):
         known = dict(late, http=int((HTTP_WORKER_MIB * 2 + IMAGE_RING_MIB) * MiB) if rank == 0 else 0, sessions=session_staging(cfg))
         debt = sum(known.values()) + sum(image.values()) + cfg["AF_MEM_DEBT_MIB"] * MiB
     budget = at_admission - debt if avail_cap is None else min(at_admission - debt, avail_cap)
-    got = admit(budget, shadows, cfg)
+    counts = {}
+    got = admit(budget, shadows, cfg, counts)
     base = sum(rows.values())
     for k, b in got.items():
         rows["shadow_" + k] = b
@@ -875,9 +880,10 @@ def plan_rank(T, cfg, rank, table, idle_gib, residual_gib, avail_cap=None):
     peak = sum(image.values())
     if cfg["PLAN_VISION"] and rank == 0:
         peak += image_embeddings(cfg)
+    fq3p5_mats = counts.get("fq3p5", 0) * 2 if cfg["AF_DECODE_FQ3P5_SHADOW"] == 1 else (160 if counts.get("fq3p5", 0) else 0)
     return {"rank": rank, "items": rows, "rows": {LABELS[k]: b for k, b in rows.items()}, "idle": idle, "steady": steady,
             "vision_peak": peak, "transient": steady - peak, "need": base + peak, "admission_budget": budget, "debt": debt,
-            "shadows": got, "shadows_wanted": sum(map(sum, shadows.values())),
+            "shadows": got, "shadows_wanted": sum(map(sum, shadows.values())), "fq3p5_matrices": fq3p5_mats,
             "arena": None if arena is None else {"total": arena.total, "floor": arena.floor, "floor_phase": arena.floor_phase,
                                                  "offsets": arena.off}}
 
@@ -941,6 +947,16 @@ def static_errors(cfg):
         e.append("AF_KV_ATTIC requires more than 2044 MiB of KV pages before scratch")
     if c["AF_DECODE_FQ3P5_SHADOW"] not in (0, 1, 2):
         e.append("AF_DECODE_FQ3P5_SHADOW must be 0, 1 or 2")
+    if not 0 <= c["AF_FQ3P5_MIN"] <= 160:
+        e.append("AF_FQ3P5_MIN must be 0 to 160")
+    elif c["AF_FQ3P5_MIN"] and not c["AF_DECODE_FQ3P5_SHADOW"]:
+        e.append("AF_FQ3P5_MIN needs AF_DECODE_FQ3P5_SHADOW!=0")
+    if not 0 <= c["AF_FQ3P5_MAX"] <= 160:
+        e.append("AF_FQ3P5_MAX must be 0 to 160")
+    elif c["AF_FQ3P5_MAX"] and not c["AF_DECODE_FQ3P5_SHADOW"]:
+        e.append("AF_FQ3P5_MAX needs AF_DECODE_FQ3P5_SHADOW!=0")
+    if c["AF_FQ3P5_MAX"] and c["AF_FQ3P5_MIN"] > c["AF_FQ3P5_MAX"]:
+        e.append("AF_FQ3P5_MIN exceeds AF_FQ3P5_MAX")
     if c["AF_MTP_MXFP4"] not in (0, 1):
         e.append("AF_MTP_MXFP4 must be 0 or 1")
     if c["AF_QP_SMQA"] not in (0, 1):
@@ -975,6 +991,8 @@ def memory_errors(p, cfg, notes):
     e, g, reserve = [], GiB, cfg["AF_RESERVE_GIB"]
     if cfg["AF_DECODE_FQ3P5_SHADOW"] == 2 and not p["shadows"].get("fq3p5"):
         e.append(f"rank {p['rank']}: AF_DECODE_FQ3P5_SHADOW=2 requires room for all decode copies")
+    if cfg["AF_FQ3P5_MIN"] > 0 and p.get("fq3p5_matrices", 0) < cfg["AF_FQ3P5_MIN"]:
+        e.append(f"rank {p['rank']}: AF_FQ3P5_MIN={cfg['AF_FQ3P5_MIN']} requires more room; only {p.get('fq3p5_matrices', 0)} matrices fit")
     without = p["steady"] + sum(p["shadows"].values())
     if without < reserve * g:
         e.append(f"rank {p['rank']}: {without / g:.2f} GiB stay free without any optional shadow, AF_RESERVE_GIB is {reserve:g}")

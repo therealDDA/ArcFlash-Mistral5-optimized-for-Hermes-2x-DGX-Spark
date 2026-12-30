@@ -900,6 +900,11 @@ void NemoChonkEngine::allocate_scratchpads() {
 }
 
 void NemoChonkEngine::free_scratchpads() {
+    if (d_json_mask_) {
+        cudaFree(d_json_mask_);
+        d_json_mask_ = nullptr;
+        d_json_mask_words_ = 0;
+    }
     for (void* p : scratch_.allocs) {
         if (p) cudaFree(p);
     }
@@ -912,6 +917,7 @@ void NemoChonkEngine::free_scratchpads() {
 }
 
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
+    model_dir_ = rt.model_dir;
     af_mem_mark("start"); // [AF:AF_MEM_REPORT] [/AF]
     device_ = detect_device(0);
     NC_CUDA_CHECK(cudaSetDevice(device_.device_id));
@@ -7624,6 +7630,7 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = mtp_draft_graphs_.find(mkey);
         if (it == mtp_draft_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             emit_body();
@@ -7843,6 +7850,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = mtp_draft_graphs_.find(mkey);
         if (it == mtp_draft_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             emit_chain();
@@ -8088,6 +8096,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = trunk_graphs_.find(gkey);
         if (it == trunk_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             emit_tv();
@@ -8582,6 +8591,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
 
     auto it = fused_spec_graphs_.find(fkey);
     if (it == fused_spec_graphs_.end()) {
+        ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
         const LinearWeight& head = weights_.lm_head;
         const int cols_local = head.N;
         const int global_col_off = tp_.rank() * cols_local;
@@ -9687,6 +9697,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     // [/AF]
     auto it = fused_spec_graphs_.find(fkey);
     if (it == fused_spec_graphs_.end()) {
+        ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
         const int dim = cfg.dim;
 
         auto capture_mtp_wave = [&](int d_abs, int m_act, bool scatter_after) -> cudaGraph_t {
@@ -10291,6 +10302,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                             (long_ctx ? 1ULL : 0ULL);
             auto it = trunk_graphs_.find(gkey);
             if (it == trunk_graphs_.end()) {
+                ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                 emit_trunk_dev_kernels(num_lanes, max_rows, total_rows, long_ctx,
@@ -10395,6 +10407,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                             (long_ctx ? 0x81ULL : 0x80ULL);
             auto it = trunk_graphs_.find(gkey);
             if (it == trunk_graphs_.end()) {
+                ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                 emit_trunk_dev_kernels_flash_tp(num_lanes, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
@@ -11210,6 +11223,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
                         static_cast<uint64_t>(total_rows);
         auto cit = mtp_cache_only_graphs_.find(ckey);
         if (cit == mtp_cache_only_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             emit_mtp_cache_only_dev_kernels(num_lanes, max_rows, total_rows, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_CATCHUP_SLOT);
@@ -12567,6 +12581,14 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.mtp_drafted_total       = mtp_drafted_total_.load(std::memory_order_relaxed);
     m.mtp_accepted_total      = mtp_accepted_total_.load(std::memory_order_relaxed);
     m.copy_draft_accepted     = copy_draft_accepted_total_.load(std::memory_order_relaxed);
+    m.gpu_prefill_us_total    = gpu_prefill_us_total_.load(std::memory_order_relaxed);
+    for (int i = 0; i < GPU_DECODE_BUCKETS; ++i) {
+        m.gpu_decode_us_by_b[i] = gpu_decode_us_by_b_[i].load(std::memory_order_relaxed);
+    }
+    m.gpu_idle_us_total       = gpu_idle_us_total_.load(std::memory_order_relaxed);
+    m.gpu_overhead_us_total   = gpu_overhead_us_total_.load(std::memory_order_relaxed);
+    m.graph_capture_us_total  = graph_capture_us_total_.load(std::memory_order_relaxed);
+    m.graph_capture_count_total = graph_capture_count_total_.load(std::memory_order_relaxed);
     m.af_session_disk         = af_disk_metrics(); // [AF:SESSION_DISK] [/AF]
     return m;
 }
@@ -12640,6 +12662,43 @@ static void constrain_header(const ToolHeader& header, float* row, int vocab, cu
     NC_CUDA_CHECK(cudaGetLastError());
 }
 
+static __global__ void mask_allowed_bitset_cutlass(float* logits, int vocab, const uint32_t* __restrict__ bits) {
+    int token = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token >= vocab) return;
+    if (((bits[token >> 5] >> (token & 31)) & 1u) == 0u) {
+        logits[token] = -CUDART_INF_F;
+    }
+}
+
+bool NemoChonkEngine::ensure_json_vocab() {
+    if (json_vocab_.loaded) return true;
+    if (model_dir_.empty()) return false;
+    const std::string tpath = model_dir_ + "/tekken.json";
+    if (!json_vocab_.load_tekken_json(tpath, weights_.cfg.vocab_size)) {
+        std::fprintf(stderr, "[json] Failed to load Tekken vocab from %s\n", tpath.c_str());
+        return false;
+    }
+    const size_t words = (static_cast<size_t>(json_vocab_.vocab_size) + 31) / 32;
+    if (!d_json_mask_ || d_json_mask_words_ < words) {
+        if (d_json_mask_) cudaFree(d_json_mask_);
+        NC_CUDA_CHECK(cudaMalloc(&d_json_mask_, words * sizeof(uint32_t)));
+        d_json_mask_words_ = words;
+    }
+    std::printf("[json] Loaded Tekken vocab for response_format constraints (%d tokens, %zu B bitmask).\n",
+                json_vocab_.vocab_size, words * sizeof(uint32_t));
+    return true;
+}
+
+void NemoChonkEngine::constrain_json_row(const JsonConstraint& jc, float* row, int vocab) {
+    if (!jc.constraining()) return;
+    if (!ensure_json_vocab()) return;
+    jc.fill_allowed_bitset(json_vocab_, h_json_mask_);
+    const size_t bytes = std::min(h_json_mask_.size(), d_json_mask_words_) * sizeof(uint32_t);
+    af_upload(d_json_mask_, h_json_mask_.data(), bytes);
+    mask_allowed_bitset_cutlass<<<(vocab + 255) / 256, 256, 0, main_stream_>>>(row, vocab, d_json_mask_);
+    NC_CUDA_CHECK(cudaGetLastError());
+}
+
 // [AF:PARK] what a reply needs to go on after it gave its slot back
 struct AfParkedReply {
     GenerationStats stats;
@@ -12652,6 +12711,7 @@ struct AfParkedReply {
 // [/AF]
 
 void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
+    auto t_chain = std::chrono::steady_clock::now();
     struct ActiveSession {
         int slot_id = -1;
         ConcurrentRequest req;
@@ -12708,6 +12768,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int vision_cached_boundary      = 0;
         bool vision_pending             = false;
         AfImgWindow af_win;             // [AF:AF_IMG_EMBED_WINDOW] [/AF]
+        const JsonVocab* json_vocab     = nullptr;
 
         ~ActiveSession() {
             if (owns_img_embeds && d_all_img_embeds) cudaFree(d_all_img_embeds);
@@ -12717,6 +12778,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         // Callers count tok in stats.generated_tokens first.
         bool emit(int tok) {
             if (!req.tool_header.advance(tok)) return false;
+            if (req.json_constraint.enabled() && json_vocab != nullptr) {
+                if (!req.json_constraint.advance(*json_vocab, tok)) return false;
+            }
             if (req.think_budget.reached(tok, stats.generated_tokens, req.params.max_tokens)) close_think_next = true;
             return !req.on_token || req.on_token(tok);
         }
@@ -12724,6 +12788,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool is_stop(int tok) const {
             // The opening marker is also the stop token for a second call.
             if (req.tool_header.active()) return false;
+            if (req.json_constraint.constraining()) return tok == 2;
             if (tok == 2) return true;
             for (int s : req.params.stop_token_ids) {
                 if (tok == s) return true;
@@ -13115,7 +13180,24 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     };
     // [/AF]
 
+    auto mark_overhead = [&](std::chrono::steady_clock::time_point t) {
+        add_us(gpu_overhead_us_total_, elapsed_us(t_chain, t));
+        t_chain = t;
+    };
+    auto mark_prefill = [&](std::chrono::steady_clock::time_point t0) {
+        const auto t1 = std::chrono::steady_clock::now();
+        add_us(gpu_prefill_us_total_, elapsed_us(t0, t1));
+        t_chain = t1;
+        return t1;
+    };
+    auto mark_idle = [&](std::chrono::steady_clock::time_point t0) {
+        const auto t1 = std::chrono::steady_clock::now();
+        add_us(gpu_idle_us_total_, elapsed_us(t0, t1));
+        t_chain = t1;
+    };
+
     while (!stop_flag.load(std::memory_order_relaxed)) {
+        mark_overhead(std::chrono::steady_clock::now());
         // [AF:AF_CYCLE_TRACE]
         if (af_cycle_.pending() && std::none_of(active.begin(), active.end(), [](const auto& a) { return a != nullptr; }))
             af_cycle_flush();
@@ -13146,9 +13228,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             // [/AF]
             if (n_active == 0 && pending_queue_.empty()) {
                 af_burst.empty(); // [AF:PF_BURST_HOLD] [/AF]
+                const auto t_idle0 = std::chrono::steady_clock::now();
+                mark_overhead(t_idle0);
                 queue_cv_.wait(lk, [&]() {
                     return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty() || af_admin_.pending() || af_disk_woken(); // [AF:ADMIN] [AF:SESSION_DISK] [/AF]
                 });
+                mark_idle(t_idle0);
                 if (stop_flag.load(std::memory_order_relaxed)) break;
                 if (af_admin_.pending()) continue; // [AF:ADMIN] [/AF]
 
@@ -13176,20 +13261,26 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     auto t_first = std::chrono::steady_clock::now();
                     if (pending_queue_.size() == 1) {
                         auto dl1 = t_first + std::chrono::milliseconds(env_pf_coalesce_ms);
+                        const auto t_idle0 = std::chrono::steady_clock::now();
+                        mark_overhead(t_idle0);
                         queue_cv_.wait_until(lk, dl1, [&]() {
                             return stop_flag.load(std::memory_order_relaxed) ||
                                    static_cast<int>(pending_queue_.size()) >= 2;
                         });
+                        mark_idle(t_idle0);
                     }
                     if (!stop_flag.load(std::memory_order_relaxed) &&
                         pending_queue_.size() >= 2 &&
                         static_cast<int>(pending_queue_.size()) < num_slots)
                     {
                         auto dl2 = t_first + std::chrono::milliseconds(std::min(14, env_pf_coalesce_ms * 6));
+                        const auto t_idle0 = std::chrono::steady_clock::now();
+                        mark_overhead(t_idle0);
                         queue_cv_.wait_until(lk, dl2, [&]() {
                             return stop_flag.load(std::memory_order_relaxed) ||
                                    static_cast<int>(pending_queue_.size()) >= num_slots;
                         });
+                        mark_idle(t_idle0);
                     }
                     if (stop_flag.load(std::memory_order_relaxed)) break;
                 }
@@ -13817,6 +13908,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 auto& sess = *active[vis_cursor.slot_id];
                 const auto& vc = vision_cfg_;
                 auto t_vq0 = std::chrono::steady_clock::now();
+                mark_overhead(t_vq0);
                 const bool drain_vision = (cnt_decoding == 0) || !env_vision_cursor || remote_vision_;
                 while (vis_cursor.active) {
                     size_t img_idx = sess.uncached_img_indices[vis_cursor.img_list_pos];
@@ -13884,7 +13976,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (cnt_decoding > 0) {
                     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                    double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vq0).count();
+                }
+                const auto t_vq1 = mark_prefill(t_vq0);
+                if (cnt_decoding > 0) {
+                    double q_ms = std::chrono::duration<double, std::milli>(t_vq1 - t_vq0).count();
                     q_ms = af_strict_ms(q_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
                     adm_credit_ms -= q_ms;
                 }
@@ -14013,12 +14108,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 af_row_guard(last_h, 1, scratch_.h_pin_first_bad); // [AF:NAN_GUARD] [/AF]
                 const bool pf_greedy = sess.req.params.greedy || (sess.req.params.temperature <= 1e-6f);
-                if (pf_greedy && !sess.req.tool_header.active() &&
+                if (sess.req.json_constraint.enabled()) {
+                    if (!ensure_json_vocab()) {
+                        sess.stats.error = "failed to load tekken.json for json constraint";
+                        finish_session(pf_slot);
+                        return;
+                    }
+                    sess.json_vocab = &json_vocab_;
+                }
+                if (pf_greedy && !sess.req.tool_header.active() && !sess.req.json_constraint.constraining() &&
                     run_lm_head_argmax(last_h, 1, false, 2, 0, scratch_.d_sampled_tok)) {
                     sess.rng_step++;
                 } else {
                     run_lm_head_logits(last_h, 1, false, 2, 0);
                     constrain_header(sess.req.tool_header, scratch_.logits_f32, weights_.cfg.vocab_size, main_stream_);
+                    constrain_json_row(sess.req.json_constraint, scratch_.logits_f32, weights_.cfg.vocab_size);
                     launch_parallel_sample_one(
                         scratch_.logits_f32, weights_.cfg.vocab_size,
                         sess.req.params.temperature, sess.req.params.min_p, sess.req.params.greedy,
@@ -14149,6 +14253,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             set_moe_prefill_allow_persist_l2((cnt_decoding == 0) && (!tp_.active() || ((prefill_numeric_mode_tag_ & 0x100u) != 0)));
             const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pf_cursor.pos) : nullptr;
             auto t_pq0 = std::chrono::steady_clock::now();
+            mark_overhead(t_pq0);
             forward_trunk_range(
                 scratch_.cursor_d_tokens, pf_cursor.cur_len,
                 pf_cursor.next_block, pf_cursor.next_block + step_blocks,
@@ -14167,7 +14272,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             if (cnt_decoding > 0) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pq0).count();
+            }
+            const auto t_pq1 = mark_prefill(t_pq0);
+            if (cnt_decoding > 0) {
+                double q_ms = std::chrono::duration<double, std::milli>(t_pq1 - t_pq0).count();
                 q_ms = af_strict_ms(q_ms, use_pf_cur_v2 ? v2_pred_ms : step_blocks * pf_cursor.ema_block_ms); // [AF:AF_STRICT_SUMS] as predicted [/AF]
                 adm_credit_ms -= q_ms;
                 if (use_pf_cur_v2) {
@@ -14338,6 +14446,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 ran_packed_prefill = true;
                 ran_adm_quantum = true;
                 auto t_pk0 = std::chrono::steady_clock::now();
+                mark_overhead(t_pk0);
                 prefill_rr = (packed_slots.back() + 1) % num_slots;
                 const int B_pf = static_cast<int>(packed_slots.size());
                 const int D = weights_.cfg.dim;
@@ -14486,8 +14595,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 run_lm_head_logits(scratch_.mtp_hidden, B_pf, false, 2, 0);
                 for (int l = 0; l < B_pf; ++l) {
                     auto& sess = *active[packed_slots[l]];
+                    if (sess.req.json_constraint.enabled() && ensure_json_vocab()) {
+                        sess.json_vocab = &json_vocab_;
+                    }
                     constrain_header(sess.req.tool_header, scratch_.logits_f32 + static_cast<size_t>(l) * V_pf,
                                      V_pf, main_stream_);
+                    constrain_json_row(sess.req.json_constraint, scratch_.logits_f32 + static_cast<size_t>(l) * V_pf,
+                                       V_pf);
                     launch_parallel_sample_one(
                         scratch_.logits_f32 + static_cast<size_t>(l) * V_pf, V_pf,
                         sess.req.params.temperature, sess.req.params.min_p, sess.req.params.greedy,
@@ -14501,6 +14615,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
 
                 auto t1 = std::chrono::steady_clock::now();
+                add_us(gpu_prefill_us_total_, elapsed_us(t_pk0, t1));
+                t_chain = t1;
                 if (cnt_decoding > 0) {
                     adm_credit_ms -= af_strict_ms(std::chrono::duration<double, std::milli>(t1 - t_pk0).count(), 40.0); // [AF:AF_STRICT_SUMS] [/AF]
                 }
@@ -14887,6 +15003,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
                 auto t_pq0 = std::chrono::steady_clock::now();
+                mark_overhead(t_pq0);
                 forward_trunk_range(
                     scratch_.cursor_d_tokens, cur_len, 0, step_blocks,
                     scratch_.cursor_wide_streams, false, scratch_.final_hidden,
@@ -14905,7 +15022,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     pf_cursor.ema_block_ms       = init_blk_ms;
                 }
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pq0).count();
+                const auto t_pq1 = mark_prefill(t_pq0);
+                double q_ms = std::chrono::duration<double, std::milli>(t_pq1 - t_pq0).count();
                 q_ms = af_strict_ms(q_ms, use_pf_cur_v2 ? v2_pred_ms : step_blocks * init_blk_ms); // [AF:AF_STRICT_SUMS] as predicted [/AF]
                 adm_credit_ms -= q_ms;
                 if (use_pf_cur_v2) {
@@ -14951,6 +15069,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (cnt_decoding > 0) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
             // [/AF]
             } else if (cur_len > 0) {
+                const auto t_pf0 = std::chrono::steady_clock::now();
+                mark_overhead(t_pf0);
                 af_wide_guard(cur_len); // [AF:PREFILL_YIELD] [/AF]
                 // [AF:ORDERED_UPLOAD]
                 af_upload(scratch_.d_tokens, sess.req.prompt_ids.data() + pos, cur_len * sizeof(int), /*upstream_async=*/false);
@@ -14968,6 +15088,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                               chunk_img_idx, sess.d_all_img_embeds, pf_slot);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, cur_len, next_chunk_is_last);
+                mark_prefill(t_pf0);
                 af_pace(); // [AF:CANCEL_PROBE] [/AF]
                 // [AF:PF_BURST_HOLD]
                 if (af_timed) {
@@ -14985,7 +15106,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 // [/AF]
             } else {
+                const auto t_pf0 = std::chrono::steady_clock::now();
+                mark_overhead(t_pf0);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, 0, false);
+                mark_prefill(t_pf0);
             }
         }
 
@@ -15367,7 +15491,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::vector<int>  lane_k_sparse(B, 0);
         std::vector<bool> used_hybrid_copy(B, false);
         for (int b = 0; b < B; ++b) {
-            const bool th_active = active[dec_slots[b]]->req.tool_header.active();
+            const bool th_active = active[dec_slots[b]]->req.tool_header.active() ||
+                                   active[dec_slots[b]]->req.json_constraint.enabled();
             if (th_active) any_tool_header_step = true;
             if (th_active || active[dec_slots[b]]->close_think_next) {
                 used_k[b] = 0;
@@ -15399,6 +15524,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             return e ? (std::atoi(e) != 0) : false;
         }();
         auto t_prof_0 = std::chrono::steady_clock::now();
+        mark_overhead(t_prof_0);
 
         // Landmine #4 guard: for B=1 adaptive speculation or Round 6 conditional super-graph, pre-reserve KV pages!
         static const bool env_v6_cond_graph = []() {
@@ -16220,6 +16346,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                     (long_ctx_mtp ? 1ULL : 0ULL);
                     auto mit = mtp_draft_graphs_.find(mkey);
                     if (mit == mtp_draft_graphs_.end()) {
+                        ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                         cudaGraph_t graph = nullptr;
                         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                         launch_gather_draft_tokens(scratch_.d_verify_window, d_map_d, scratch_.d_tokens, B_d, main_stream_);
@@ -16511,6 +16638,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             (env_block_verify ? 1ULL : 0ULL);
             auto eit = ext_trunk_graphs_.find(ekey);
             if (eit == ext_trunk_graphs_.end()) {
+                ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                 launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, total_rows, main_stream_);
@@ -16580,7 +16708,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             bool any_tool_header = false;
             for (int l = 0; l < B; ++l) {
-                if (active[dec_slots[l]]->req.tool_header.active()) {
+                if (active[dec_slots[l]]->req.tool_header.active() ||
+                    active[dec_slots[l]]->req.json_constraint.constraining()) {
                     any_tool_header = true;
                     break;
                 }
@@ -16610,6 +16739,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         for (int l = 0; l < B; ++l) {
                             float* row = scratch_.logits_f32 + static_cast<size_t>(verify_lanes[l].row0) * V;
                             constrain_header(active[dec_slots[l]]->req.tool_header, row, V, main_stream_);
+                            constrain_json_row(active[dec_slots[l]]->req.json_constraint, row, V);
                         }
                     }
 
@@ -17202,6 +17332,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
         }
         auto t_prof_end = std::chrono::steady_clock::now();
+        add_us(gpu_decode_us_by_b_[decode_batch_bucket(B)], elapsed_us(t_prof_0, t_prof_end));
+        t_chain = t_prof_end;
         {
             double dec_ms = std::chrono::duration<double, std::milli>(t_prof_end - t_prof_0).count();
             dec_ms = af_strict_ms(dec_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
@@ -17262,6 +17394,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     for (auto& r : af_ended) if (r.on_done) r.on_done(r.af_q.stats);
     // [/AF]
     for (int s = 0; s < num_slots; ++s) finish_session(s);
+    add_us(gpu_overhead_us_total_, elapsed_us(t_chain, std::chrono::steady_clock::now()));
     af_disk_flush(lru_clock); // [AF:SESSION_DISK] [/AF]
 }
 

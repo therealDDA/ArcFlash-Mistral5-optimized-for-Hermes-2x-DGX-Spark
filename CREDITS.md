@@ -44,6 +44,14 @@ Ported from upstream PRs and issues (December 28-29, 2026).
 | [#67](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/67) | hackenschere | exact 16-warp FQ5 A8 sum reduction order (`AF_AR_A8_EXACT=1`), plus `cf68085` `nullptr` `out1_normed` at AR#1 A8-fused call sites to avoid dead BF16 writes |
 | [#68](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/68) | hackenschere | opt-in no-atomic decode MoE W2 slot partials and deterministic ordered reduction (`AF_MOE_W2_NOATOMIC=1`; ordered reduction also reused by `AF_MOE_THIN`) |
 | [#71](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/71) | Nipale-ai | draft finalize WAR race `__syncthreads()` fixes (`ba675a1`): adds `arena_counts` clamping barriers in `dense_draft_finalize_kernel` and `dist_draft_finalize_kernel` alongside `AF_DRAFT_SYNC_FIX` |
+| [#79](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/79) | hackenschere | lock-free scheduler host wall-time accounting and graph-capture counters in `/health` and `/metrics` |
+| [#82](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/82) | goinghaywire | recover valid tool calls emitted inside unclosed `[THINK]` blocks |
+| [#83](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/83) | JimHouston | `AsyncIpcWriter` UNIX write-half-close (`EPOLLRDHUP`) spin fix, legacy `socket_closed()` poll, IPC event telemetry, and streaming `_chat_client_gone` cancellation alongside `AF_CANCEL_PROBE` |
+| [#84](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/84) | JimHouston | opt-in lease-protected noswap tmpfs vision spool (`NC_PRIVATE_VISION_SPOOL=1`, `server/vision_spool.py`) |
+| [#86](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/86) | hackenschere | hybrid M8/M16 decode MoE chunking for `T=9..16` reusing `d_chunks128`, gated behind `AF_MOE_HYBRID_M16` |
+| [#90](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/90) / [#98](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/98) | florissmit10 | keep text after `[TOOL_CALLS]` that starts no call, preserve legacy JSON calls before later calls, and ignore unnamed JSON objects |
+| [#99](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/99) | csillag | accept `x-api-key` auth header alongside `Authorization: Bearer` (and CORS preflight allow-list) |
+| `7d65671` | MiaAI-Lab | structured output enforcement for `response_format` `json_object` and `json_schema` (`include/nc_json_constraint.h`) |
 
 `AF_MULTI_K4_ROWFIX`, `AF_STOP_CATCHUP` and `AF_ORDERED_UPLOAD` were written here before we saw the pull requests that correct the same faults: #46, #47 and #43.
 

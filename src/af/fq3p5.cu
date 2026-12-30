@@ -70,6 +70,11 @@ void NemoChonkEngine::af_prepare_fq3p5() {
     const int mode = af(AF_DECODE_FQ3P5_SHADOW);
     if (!mode || !tp_.active() || tp_.world() != 2 || !weights_.cfg.is_flash() ||
         weights_.lm_head.mode != WeightQuantMode::FITQ2) return;
+    const int min_mats = static_cast<int>(af(AF_FQ3P5_MIN));
+    const int max_mats = static_cast<int>(af(AF_FQ3P5_MAX));
+    if (max_mats > 0 && min_mats > max_mats) {
+        throw std::runtime_error("AF_FQ3P5_MIN exceeds AF_FQ3P5_MAX");
+    }
 
     // Last optional copy, after all three AF_SHADOW_ORDER steps. Exchange
     // post-debt, post-reserve room so even different reserves cannot diverge.
@@ -99,6 +104,7 @@ void NemoChonkEngine::af_prepare_fq3p5() {
     };
     bool valid = true;
     const auto pair = [&](int family, LinearWeight& a, LinearWeight& b) {
+        if (mode == 1 && max_mats > 0 && static_cast<int>(selected.size()) + 2 > max_mats) return;
         const uint64_t x = need(a), y = need(b);
         if (!x || !y || bytes + x + y > uint64_t(room.shared)) {
             if (mode == 2) valid = false;
@@ -116,16 +122,26 @@ void NemoChonkEngine::af_prepare_fq3p5() {
         for (auto& b : blocks) if (b.spec.mixer == MixerType::SPARSE_MQA) pair(3, b.smqa.wqkv, b.smqa.wo);
         for (auto& b : blocks) if (b.spec.ffn == FfnType::MOE) pair(4, b.moe.routed_down_proj, b.moe.routed_up_proj);
     }
+    if (min_mats > 0 && static_cast<int>(selected.size()) < min_mats) {
+        std::fprintf(stderr,
+            "[af-mem] rank %d FQ3P5 requires at least %d matrices (AF_FQ3P5_MIN), only %zu fit "
+            "(%llu bytes used of %lld bytes available after reserve %.2f GiB and debt %llu bytes)\n",
+            tp_.rank(), min_mats, selected.size(), (unsigned long long)bytes, (long long)room.shared,
+            reserve, (unsigned long long)af_optc_budget_.debt);
+        valid = false;
+    }
 
     int64_t peer = 0;
     if (!af_mem_exchange(valid ? int64_t(counts) : -1, peer) || !valid || peer != int64_t(counts))
-        throw std::runtime_error("FQ3P5 copies do not fit or eligible pairs differ across ranks");
+        throw std::runtime_error(min_mats > 0
+            ? "FQ3P5 admitted fewer matrices than AF_FQ3P5_MIN or eligible pairs differ across ranks"
+            : "FQ3P5 copies do not fit or eligible pairs differ across ranks");
     void* slab = nullptr;
     if (bytes && cudaMalloc(&slab, bytes) != cudaSuccess) cudaGetLastError();
     const bool exchanged = af_mem_exchange(slab ? int64_t(bytes) : 0, peer);
     if (!exchanged || peer != int64_t(bytes) || (bytes && !slab)) {
         if (slab) NC_CUDA_CHECK(cudaFree(slab));
-        if (!exchanged || mode == 2 || (peer && peer != int64_t(bytes)))
+        if (!exchanged || mode == 2 || min_mats > 0 || (peer && peer != int64_t(bytes)))
             throw std::runtime_error("FQ3P5 allocation or budget agreement failed");
         std::printf("[af-mem] FQ3P5 allocation failed on a rank, both ranks keep FQ5.\n");
         return;

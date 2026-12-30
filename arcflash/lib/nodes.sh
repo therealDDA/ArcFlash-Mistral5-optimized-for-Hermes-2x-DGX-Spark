@@ -244,6 +244,15 @@ af_recv_engine() {
 # af_free_gib   "<available> <parked>" in GiB
 af_free_gib() { mem_counting | awk '{print $1, $2}'; }
 
+# af_drop_caches   best-effort page cache reclaim before boot so FQ3P5 headroom stays deterministic (never prompts or fails)
+af_drop_caches() {
+  if [ -w /proc/sys/vm/drop_caches ]; then
+    sync && echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -n sh -c 'sync && echo 3 > /proc/sys/vm/drop_caches' >/dev/null 2>&1 || true
+  fi
+}
+
 # af_drop_container NAME SECONDS [AGO]   stops and removes our own container, refuses one without our label (writes). The last line of the
 # output is the result. Before it: "ended CODE after N s" and what the engine said about its stop since AGO seconds.
 af_drop_container() {

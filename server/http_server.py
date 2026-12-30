@@ -409,6 +409,19 @@ def _thinking_disabled(body: dict[str, Any], effort: Any) -> tuple[bool, str]:
     return False, ""
 
 
+def _extract_response_format_schema(body: dict[str, Any]) -> str | None:
+    """Return canonical JSON schema string for json_object / json_schema, or None for text/omitted."""
+    rf = body.get("response_format")
+    if rf is None or (isinstance(rf, dict) and rf.get("type") == "text"):
+        return None
+    if rf.get("type") == "json_object":
+        return '{"type":"object"}'
+    if rf.get("type") == "json_schema":
+        js = rf["json_schema"]
+        return json.dumps(js["schema"], separators=(",", ":"))
+    return None
+
+
 def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
     """Validate chat options before encoding the tool constraints."""
     kwargs = body.get("chat_template_kwargs")
@@ -422,17 +435,78 @@ def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
         if not isinstance(rf, dict):
             return (
                 "response_format",
-                f"Invalid response_format={rf!r}: expected an object with type='text' or omitted.",
+                f"Invalid response_format={rf!r}: expected an object with type='text', 'json_object', or 'json_schema'.",
             )
         rf_type = rf.get("type")
-        if rf_type != "text":
+        if rf_type in ("text", "json_object"):
+            pass
+        elif rf_type == "json_schema":
+            js = rf.get("json_schema")
+            if not isinstance(js, dict) or not isinstance(js.get("schema"), dict):
+                return (
+                    "response_format",
+                    "Invalid response_format.json_schema: expected an object containing a dict 'schema'.",
+                )
+            schema_obj = js["schema"]
+            try:
+                import jsonschema  # type: ignore
+                jsonschema.Draft202012Validator.check_schema(schema_obj)
+            except ImportError:
+                pass
+            except Exception as exc:
+                return "response_format", f"Invalid JSON Schema: {exc}"
+        else:
             return (
                 "response_format",
-                f"Unsupported response_format type={rf_type!r}: this server does not enforce "
-                "structured output or JSON constraints (only omitted or {'type': 'text'} is supported).",
+                f"Unsupported response_format type={rf_type!r}: expected 'text', 'json_object', or 'json_schema'.",
             )
 
     return None
+
+
+def _recover_reasoning_calls(tokenizer: Any, gen_ids: list[int], tools: Any, in_think: bool) -> list[dict[str, Any]]:
+    """Calls the model made without closing [THINK] first, which would otherwise end the turn as reasoning.
+
+    Only for a reply that is still thinking when it ends. The call must start with the real [TOOL_CALLS]
+    token (not the same characters typed out), run to the very end of the reply, name an offered tool and
+    carry a complete JSON object. Anything else stays reasoning.
+    """
+    think_open = tokenizer.special_id("[THINK]")
+    think_close = tokenizer.special_id("[/THINK]")
+    call_id = tokenizer.special_id("[TOOL_CALLS]")
+    starts: list[int] = []
+    for i, tok in enumerate(gen_ids):
+        if tok == think_open:
+            in_think, starts = True, []
+        elif tok == think_close:
+            in_think, starts = False, []
+        elif tok == call_id and in_think:
+            starts.append(i)
+    if not in_think or not starts:
+        return []
+    names = {t.get("function", {}).get("name") for t in tools or [] if isinstance(t, dict)}
+    decoder = json.JSONDecoder()
+    for start in starts:
+        text = tokenizer.decode_ids(gen_ids[start:], skip_special=False).replace("</s>", "").rstrip()
+        calls: list[dict[str, Any]] = []
+        while text.startswith("[TOOL_CALLS]"):
+            head, sep, rest = text[len("[TOOL_CALLS]"):].partition("[ARGS]")
+            name, _, given_id = head.partition("[CALL_ID]")
+            name, rest = name.strip(), rest.lstrip()
+            if not sep or name not in names:
+                break
+            try:
+                args, end = decoder.raw_decode(rest)
+            except (ValueError, RecursionError):
+                break
+            if not isinstance(args, dict):
+                break
+            calls.append({"id": given_id.strip() or new_call_id(), "type": "function",
+                          "function": {"name": name, "arguments": rest[:end]}})
+            text = rest[end:].lstrip()
+        if calls and not text:
+            return calls
+    return []
 
 
 class _ToolCallStreamer:
@@ -441,27 +515,41 @@ class _ToolCallStreamer:
     Streams:
       [TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json>([TOOL_CALLS]...)*
     emitting header and argument chunks immediately so clients never hit
-    idle stream timeouts while generating large multi-file tool calls. Falls back
-    to legacy JSON parsing via `split_reasoning_and_tools` if `[ARGS]` never appears.
+    idle stream timeouts while generating large multi-file tool calls. Text
+    without `[ARGS]` is parsed as legacy JSON via `split_reasoning_and_tools` at the next call token or the end.
+    If that finds no call either, `finish` returns the text as content.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, one_call: bool = False) -> None:
+        self.max_calls = 1 if one_call else None
         self.active = False
         self.mode = "header"  # "header" | "args"
         self.header_buf = ""
+        self.legacy_buf = ""  # the header without reasoning and call ID
+        self.in_call_id = False
+        self.uncalled_text = ""  # the reply after the first call token, in case no call follows
         self.args_pending = ""
         self.index = -1
         self.emitted_any = False
+
+    def _legacy_calls(self) -> list[dict[str, Any]]:
+        """The calls, if the text since the last call token is legacy JSON."""
+        calls = split_reasoning_and_tools("[TOOL_CALLS]" + self.legacy_buf)[2][:self.max_calls]
+        self.emitted_any = bool(calls)
+        self.index = len(calls) - 1
+        return [{"index": ti, **tc} for ti, tc in enumerate(calls)]
 
     def start_call(self) -> list[dict[str, Any]]:
         deltas: list[dict[str, Any]] = []
         if self.active and self.mode == "args":
             deltas.extend(self._flush_args(final=True))
+        elif not self.emitted_any:
+            deltas = self._legacy_calls()
         self.active = True
         self.mode = "header"
-        self.header_buf = ""
+        self.header_buf = self.legacy_buf = ""
+        self.in_call_id = False
         self.args_pending = ""
-        self.index += 1
         return deltas
 
     def _emit_header_and_tail(self, head: str, tail: str) -> list[dict[str, Any]]:
@@ -476,6 +564,7 @@ class _ToolCallStreamer:
         deltas: list[dict[str, Any]] = []
         if name:
             self.emitted_any = True
+            self.index += 1
             deltas.append(
                 {
                     "index": self.index,
@@ -522,11 +611,16 @@ class _ToolCallStreamer:
             return []
         return [{"index": self.index, "function": {"arguments": emit}}]
 
-    def feed(self, piece: str) -> list[dict[str, Any]]:
+    def feed(self, piece: str, in_think: bool = False) -> list[dict[str, Any]]:
         if not self.active or not piece:
             return []
         if self.mode == "header":
             self.header_buf += piece
+            self.in_call_id |= piece == "[CALL_ID]"
+            if not in_think and not self.in_call_id:
+                self.legacy_buf += piece
+            if piece not in ("[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"):
+                self.uncalled_text += piece
             if "[ARGS]" in self.header_buf:
                 head, tail = self.header_buf.split("[ARGS]", 1)
                 self.header_buf = ""
@@ -540,14 +634,12 @@ class _ToolCallStreamer:
             return [], ""
         if self.mode == "args":
             return self._flush_args(final=True), ""
+        if self.emitted_any:
+            return [], ""
         # Never saw [ARGS]: fall back to legacy JSON tool-call parsing
-        if not self.emitted_any and self.header_buf:
-            _, leftover, parsed = split_reasoning_and_tools("[TOOL_CALLS]" + self.header_buf)
-            if parsed:
-                self.emitted_any = True
-                return [{"index": ti, **tc} for ti, tc in enumerate(parsed)], ""
-            return [], leftover
-        return [], ""
+        deltas = self._legacy_calls()
+        # No call at all: the text after the token is part of the answer
+        return deltas, "" if deltas else self.uncalled_text
 
 
 class EngineClient:
@@ -619,6 +711,15 @@ class EngineClient:
                     yield ev
 
 
+def _as_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     max_slots = max(1, int(h.get("max_slots", 1)))
     max_seq = max(1, int(h.get("max_seq_len", 1048576)))
@@ -635,6 +736,17 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     mtp_d = int(h.get("mtp_drafted_total", 0))
     mtp_a = int(h.get("mtp_accepted_total", 0))
     copy_a = int(h.get("copy_draft_accepted_total", 0))
+    prefill_us = _as_nonneg_int(h.get("gpu_prefill_us_total", 0))
+    raw_decode_us = h.get("gpu_decode_us_by_b")
+    if isinstance(raw_decode_us, (list, tuple)):
+        decode_us = [_as_nonneg_int(x) for x in raw_decode_us[:16]]
+        decode_us.extend([0] * (16 - len(decode_us)))
+    else:
+        decode_us = [0] * 16
+    idle_us = _as_nonneg_int(h.get("gpu_idle_us_total", 0))
+    overhead_us = _as_nonneg_int(h.get("gpu_overhead_us_total", 0))
+    graph_capture_us = _as_nonneg_int(h.get("graph_capture_us_total", 0))
+    graph_capture_count = _as_nonneg_int(h.get("graph_capture_count_total", 0))
     lbl = f'model_name="{model_name}"'
     lines = [
         "# HELP nemochonk_up Engine health status (1=up).",
@@ -680,6 +792,30 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "# TYPE nemochonk_max_slots gauge",
         f"nemochonk_max_slots{{{lbl}}} {max_slots}",
     ]
+    lines.extend([
+        "# HELP nemochonk_gpu_prefill_seconds_total Cumulative host wall time enclosing scheduler prefill phases (not CUDA-event kernel time).",
+        "# TYPE nemochonk_gpu_prefill_seconds_total counter",
+        f"nemochonk_gpu_prefill_seconds_total{{{lbl}}} {prefill_us / 1e6}",
+        "# HELP nemochonk_gpu_decode_seconds_total Cumulative host wall time enclosing scheduler decode phases by batch size (not CUDA-event kernel time).",
+        "# TYPE nemochonk_gpu_decode_seconds_total counter",
+    ])
+    for i, us in enumerate(decode_us):
+        batch = str(i + 1) if i < 15 else "16+"
+        lines.append(f'nemochonk_gpu_decode_seconds_total{{{lbl},batch="{batch}"}} {us / 1e6}')
+    lines.extend([
+        "# HELP nemochonk_gpu_idle_seconds_total Cumulative host wall time spent idle in the scheduler loop.",
+        "# TYPE nemochonk_gpu_idle_seconds_total counter",
+        f"nemochonk_gpu_idle_seconds_total{{{lbl}}} {idle_us / 1e6}",
+        "# HELP nemochonk_gpu_overhead_seconds_total Cumulative host wall time spent on scheduler overhead between phases.",
+        "# TYPE nemochonk_gpu_overhead_seconds_total counter",
+        f"nemochonk_gpu_overhead_seconds_total{{{lbl}}} {overhead_us / 1e6}",
+        "# HELP nemochonk_graph_capture_seconds_total Cumulative host wall time spent capturing CUDA graphs (non-additive subset of decode/prefill wall time).",
+        "# TYPE nemochonk_graph_capture_seconds_total counter",
+        f"nemochonk_graph_capture_seconds_total{{{lbl}}} {graph_capture_us / 1e6}",
+        "# HELP nemochonk_graph_capture_total Cumulative graph capture count.",
+        "# TYPE nemochonk_graph_capture_total counter",
+        f"nemochonk_graph_capture_total{{{lbl}}} {graph_capture_count}",
+    ])
     return "\n".join(lines) + "\n"
 
 
@@ -722,6 +858,9 @@ def _generate(
     think_open, think_close = think_ids
     req = dict(req, think_ids=[think_open, think_close], thinking_budget=max(0, int(budget)), in_think=int(in_think))
     reasoning = 0
+    if gone is not None and gone():
+        yield {"gone": True}
+        return
     asked = time.monotonic()
     events = client.stream_tokens(req, keepalive_s=5.0)
     try:
@@ -729,6 +868,7 @@ def _generate(
             if gone is not None and (ev.get("keepalive") or time.monotonic() - asked >= 1.0):
                 asked = time.monotonic()
                 if gone():
+                    events.close()
                     yield {"gone": True}
                     return
             if ev.get("keepalive"):
@@ -793,13 +933,25 @@ def make_handler(
         def _cors_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key")
 
         def _client_gone(self) -> bool:
             """Whether the client closed its connection: readable with nothing to read."""
             try:
                 readable, _, _ = select.select([self.connection], [], [], 0)
                 return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
+
+        def _chat_client_gone(self) -> bool:
+            # The authenticated loopback proxy owns this hop and never
+            # write-half-closes it while expecting a response.
+            if (self.client_address[0] == "127.0.0.1"
+                    and self.headers.get("X-Nemo-Proxy-No-Half-Close") == "1"):
+                return self._client_gone()
+            try:
+                err = self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                return isinstance(err, int) and err != 0
             except OSError:
                 return True
 
@@ -834,12 +986,15 @@ def make_handler(
             self.end_headers()
 
         def _check_auth(self) -> bool:
-            # Keyless 0.0.0.0:8888 by default; set API_KEY or NC_API_KEY to opt in to Bearer auth.
+            # Keyless 0.0.0.0:8888 by default; set API_KEY or NC_API_KEY to opt in to Bearer or x-api-key auth.
             expected = os.environ.get("API_KEY") or os.environ.get("NC_API_KEY") or ""
             if not expected:
                 return True
             hdr = self.headers.get("Authorization", "")
             if hdr.startswith("Bearer ") and hmac.compare_digest(hdr[7:], expected):
+                return True
+            # Anthropic's clients; as bytes, because compare_digest refuses text that is not ASCII
+            if hmac.compare_digest(self.headers.get("x-api-key", "").encode(), expected.encode()):
                 return True
             self._discard_body()
             self._send_json(401, {"error": "unauthorized"})
@@ -1092,6 +1247,7 @@ def make_handler(
                 tools = [tool for tool in tools if tool["function"]["name"] == selected]
 
             tmp_img_paths: list[str] = []
+            leases: list[Any] = []
             sse_open = False
             shm_slots: list[int] = []
             shm_gens: list[int] = []
@@ -1101,7 +1257,12 @@ def make_handler(
                 if suffix:
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
-                if images:
+                if images and os.environ.get("NC_PRIVATE_VISION_SPOOL") == "1":
+                    import vision_spool
+                    for h, w, raw in images:
+                        path = vision_spool.stage(raw, leases)
+                        img_descs.append({"height": h, "width": w, "path": path})
+                elif images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
                     if shm_pub is not None:
                         img_descs, shm_slots, shm_gens = shm_pub
@@ -1158,6 +1319,9 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
+                rf_schema = _extract_response_format_schema(body)
+                if rf_schema is not None:
+                    req["json_schema"] = rf_schema
                 # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
                 # prompt and dropping them would re-prefill the whole history, and a call ends the reply. The engine
                 # stops on the token inside the reasoning too, so such a reply keeps only its reasoning
@@ -1188,7 +1352,7 @@ def make_handler(
 
                     in_think = open_think
                     dropping = False
-                    tc_streamer = _ToolCallStreamer()
+                    tc_streamer = _ToolCallStreamer(one_call)
                     utf8_pending: list[int] = []
                     sse_buf = bytearray()
                     pending_stop_buf = ""
@@ -1239,7 +1403,11 @@ def make_handler(
                     stream_closed = False
                     finished = False
                     saw_eos = False
-                    for ev in _generate(client, req, think_ids, budget, in_think=open_think):
+                    seen_ids: list[int] = []
+                    for ev in _generate(client, req, think_ids, budget, gone=self._chat_client_gone, in_think=open_think):
+                        if ev.get("gone"):
+                            self.close_connection = True
+                            return
                         if ev.get("keepalive"):
                             if sse_buf:
                                 if not _write_sse(sse_buf):
@@ -1256,13 +1424,14 @@ def make_handler(
                                 saw_eos = True
                                 continue
                             stream_gen_toks += 1
+                            seen_ids.append(tok)
                             if utf8_pending and tok < tokenizer.num_special:
                                 n_left = len(utf8_pending)
                                 leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
                                 utf8_pending.clear()
                                 if leftover and not dropping:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
                                     elif in_think:
                                         stream_reasoning_toks += n_left
                                         _append_delta({reasoning_field: leftover})
@@ -1291,11 +1460,6 @@ def make_handler(
                                 continue
                             if dropping:
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think and one_call and tc_streamer.index >= 0:
-                                # parallel_tool_calls false: the reply keeps its first call. The model still
-                                # finishes the rest, which is dropped, so the engine ends the request as usual
-                                dropping = True
-                                continue
                             if piece == "[TOOL_CALLS]" and not in_think:
                                 if pending_stop_buf:
                                     truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
@@ -1315,6 +1479,9 @@ def make_handler(
                                         break
                                     sse_buf.clear()
                                 _emit_tc_deltas(tc_streamer.start_call())
+                                # parallel_tool_calls false: the reply keeps its first call. The model still
+                                # finishes the rest, which is dropped, so the engine ends the request as usual
+                                dropping = one_call and tc_streamer.emitted_any
                                 if sse_buf:
                                     if not _write_sse(sse_buf):
                                         stream_closed = True
@@ -1322,7 +1489,7 @@ def make_handler(
                                     sse_buf.clear()
                                 continue
                             if tc_streamer.active:
-                                _emit_tc_deltas(tc_streamer.feed(piece))
+                                _emit_tc_deltas(tc_streamer.feed(piece, in_think))
                                 if ev.get("_flush") and sse_buf:
                                     if not _write_sse(sse_buf):
                                         stream_closed = True
@@ -1365,7 +1532,7 @@ def make_handler(
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
                                     elif in_think:
                                         stream_reasoning_toks += n_left
                                         _append_delta({reasoning_field: leftover})
@@ -1380,8 +1547,18 @@ def make_handler(
                                 if tc_streamer.emitted_any:
                                     # a call cut off by max_tokens or the window has partial arguments: say length
                                     finish_reason = "tool_calls" if saw_eos else "length"
+                                elif stop_seqs:
+                                    pending_stop_buf = leftover_content
                                 elif leftover_content:
                                     _append_delta({"content": leftover_content})
+                            elif saw_eos and no_call is None:
+                                calls = _recover_reasoning_calls(tokenizer, seen_ids, body.get("tools"), open_think)
+                                if calls:
+                                    if one_call:
+                                        calls = calls[:1]
+                                    _emit_tc_deltas([{"index": i, **c} for i, c in enumerate(calls)])
+                                    finish_reason = "tool_calls"
+                                    print(f"[http] recovered {len(calls)} tool call(s) from reasoning", flush=True)
                             if pending_stop_buf:
                                 truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
                                 pending_stop_buf = ""
@@ -1414,7 +1591,7 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
                 saw_eos = False
-                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone, in_think=open_think):
+                for ev in _generate(client, req, think_ids, budget, gone=self._chat_client_gone, in_think=open_think):
                     if "token" in ev:
                         tok = int(ev["token"])
                         if tok == no_call:
@@ -1427,6 +1604,7 @@ def make_handler(
                     elif ev.get("done"):
                         stats = ev
                     elif ev.get("gone"):
+                        self.close_connection = True
                         return  # the client left; closing the engine's socket ended its request
                 if not stats and not forced:  # a forced call without the engine's confirmation is answered 502 below
                     self._send_json(500, {"error": {"message": "the engine closed the request before it finished",
@@ -1452,6 +1630,8 @@ def make_handler(
                 else:
                     reasoning, content, tool_calls = tokenizer.split_reply(
                         [think_ids[0], *gen_ids] if open_think else gen_ids)
+                    if saw_eos and no_call is None and not tool_calls:
+                        tool_calls = _recover_reasoning_calls(tokenizer, gen_ids, body.get("tools"), open_think)
                     if stop_seqs and content:
                         content, matched_stop = _find_stop_sequence(content, stop_seqs)
                         if matched_stop is not None:
@@ -1548,6 +1728,8 @@ def make_handler(
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
+                if leases:
+                    vision_spool.release(leases)
                 for p in tmp_img_paths:
                     try:
                         os.unlink(p)
@@ -1593,6 +1775,7 @@ def make_handler(
                     return
 
             tmp_img_paths: list[str] = []
+            leases: list[Any] = []
             sse_open = False
             shm_slots: list[int] = []
             shm_gens: list[int] = []
@@ -1601,7 +1784,12 @@ def make_handler(
                 if suffix:
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
-                if images:
+                if images and os.environ.get("NC_PRIVATE_VISION_SPOOL") == "1":
+                    import vision_spool
+                    for h, w, raw in images:
+                        path = vision_spool.stage(raw, leases)
+                        img_descs.append({"height": h, "width": w, "path": path})
+                elif images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
                     if shm_pub is not None:
                         img_descs, shm_slots, shm_gens = shm_pub
@@ -1650,6 +1838,9 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
+                rf_schema = _extract_response_format_schema(body)
+                if rf_schema is not None:
+                    req["json_schema"] = rf_schema
                 no_call = tokenizer.special_id("[TOOL_CALLS]") if oai.get("tool_choice") == "none" else None
                 one_call = oai.get("parallel_tool_calls") is False
                 if no_call is not None:
@@ -1700,7 +1891,7 @@ def make_handler(
                     block_kind: str | None = None
                     in_think = False
                     dropping = False
-                    tc_streamer = _ToolCallStreamer()
+                    tc_streamer = _ToolCallStreamer(one_call)
                     seen_tool_ids: set[int] = set()
                     utf8_pending: list[int] = []
                     pending_stop_buf = ""
@@ -1828,9 +2019,6 @@ def make_handler(
                                 continue
                             if dropping:
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think and one_call and tc_streamer.index >= 0:
-                                dropping = True
-                                continue
                             if piece == "[TOOL_CALLS]" and not in_think:
                                 if pending_stop_buf:
                                     trunc, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
@@ -1844,9 +2032,10 @@ def make_handler(
                                 if not _emit_tc_deltas(tc_streamer.start_call()):
                                     stream_closed = True
                                     break
+                                dropping = one_call and tc_streamer.emitted_any
                                 continue
                             if tc_streamer.active:
-                                if not _emit_tc_deltas(tc_streamer.feed(piece)):
+                                if not _emit_tc_deltas(tc_streamer.feed(piece, in_think)):
                                     stream_closed = True
                                     break
                                 continue
@@ -1882,7 +2071,7 @@ def make_handler(
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
                                     elif in_think:
                                         _emit_thinking(leftover)
                                     elif stop_seqs:
@@ -1892,7 +2081,9 @@ def make_handler(
                             if tc_streamer.active:
                                 final_tc_deltas, leftover_content = tc_streamer.finish()
                                 _emit_tc_deltas(final_tc_deltas)
-                                if not tc_streamer.emitted_any and leftover_content:
+                                if stop_seqs:
+                                    pending_stop_buf = leftover_content
+                                else:
                                     _emit_text(leftover_content)
                             if pending_stop_buf:
                                 trunc, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
@@ -2086,6 +2277,8 @@ def make_handler(
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
+                if leases:
+                    vision_spool.release(leases)
                 for p in tmp_img_paths:
                     try:
                         os.unlink(p)

@@ -67,7 +67,8 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_weight_overlay
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
+IPC_HOST_TESTS := $(BUILD_DIR)/test_async_ipc_cancel
 # ArcFlash host tests: tests/test_af_*.cpp, linked with the host-only sources in src/af/*.cpp
 AF_HOST_TESTS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%,$(sort $(wildcard tests/test_af_*.cpp)))
 
@@ -120,6 +121,9 @@ $(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(R
 $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
+$(IPC_HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp src/main.cpp $(patsubst src/af/%.cpp,$(BUILD_DIR)/af_%.cpp.o,$(AF_CPP_SRCS)) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -O0 -ffunction-sections -fdata-sections -MT $@ -MF $@.d $< $(filter %.o,$^) -Wl,--gc-sections -o $@
+
 $(AF_HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp $(patsubst src/af/%.cpp,$(BUILD_DIR)/af_%.cpp.o,$(AF_CPP_SRCS)) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $(filter %.cpp,$^) $(filter %.o,$^) -o $@
 
@@ -130,7 +134,7 @@ $(BUILD_DIR)/af/%: tests/af/%.cu $(KERNEL_OBJS) $(AF_OBJS) $(LOADER_OBJ) $(TP_OB
 	$(NVCC) $(NVCCFLAGS) -Itools/gpuemu -MF $@.d -c $< -o $@.o
 	$(NVCC) $(GENCODE) $@.o $(filter %.o,$^) -o $@ $(LDFLAGS)
 
-test-host: $(HOST_TESTS) $(AF_HOST_TESTS)
+test-host: $(HOST_TESTS) $(IPC_HOST_TESTS) $(AF_HOST_TESTS)
 	@set -e; for t in $^; do echo "$$t"; ./$$t; done
 
 test: test-host $(BUILD_DIR)/test_kernels

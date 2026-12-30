@@ -274,6 +274,10 @@ AF_RULE("AF_QP_DSA_BATCH!=0 AF_QP_SMQA=0", "AF_QP_DSA_BATCH=1 needs AF_QP_SMQA=1
 AF_KNOB(AF_MOE_PF_TURBO, RUNTIME, SAME_BITS, 0, 0, 0, 15, "prefill MoE (T>=256): SAME_BITS bitmask. 1 = M128N128 K-loop (W2 magic i2f, issue-before-decode, overlapped decode in nm=0, full-128 fast path, vec4 scales), 2 = dual-row interleaved W1/W2 epilogue, 4 = pipelined 2-way WHT reduce_og10, 8 = shared-mem hist, LPT chunk order, warp-agg scatter and fast rot_quant")
 
 AF_KNOB(AF_DECODE_FQ3P5_SHADOW, BOOT, DECODE_NUM, 0, 0, 0, 2, "Flash TP2 decode graphs up to 32 rows: 1 admits GDP, shared and dense pairs within the shared budget, 2 requires all pairs including SMQA and latent. Lossy, keeps FQ5 for prompts")
+AF_KNOB(AF_FQ3P5_MIN, BOOT, SAME_BITS, 0, 0, 0, 160, "minimum number of FQ3P5 decode-shadow matrices required on boot (0 = best effort, e.g. 160 fails fast if fewer than all 160 Tier-A pairs fit)")
+AF_KNOB(AF_FQ3P5_MAX, BOOT, SAME_BITS, 0, 0, 0, 160, "maximum number of FQ3P5 decode-shadow matrices admitted on boot (0 = unlimited, e.g. 160 or 152 pins exact count)")
+AF_RULE("AF_FQ3P5_MIN!=0 AF_DECODE_FQ3P5_SHADOW=0", "AF_FQ3P5_MIN needs AF_DECODE_FQ3P5_SHADOW!=0")
+AF_RULE("AF_FQ3P5_MAX!=0 AF_DECODE_FQ3P5_SHADOW=0", "AF_FQ3P5_MAX needs AF_DECODE_FQ3P5_SHADOW!=0")
 
 // --- MTP hidden adapter (include/af_mtp_adapter.h) and the records that train it (scripts/train_mtp_adapter.cu) ---
 AF_SKNOB(AF_MTP_ADAPTER, BOOT, "", "TP2, numerics DECODE_NUM: NCMTPA01 file, the same on both ranks, that corrects the drafter's hidden state in front of the draft LM head. Changes what is drafted, the verifier keeps the distribution of the replies. Empty = off")
@@ -304,6 +308,9 @@ AF_KNOB(AF_MOE_WAVE_ACCUM, BOOT, PREFILL_NUM, 0, 0, 0, 1, "with AF_ARENA_QB_SLIM
 AF_RULE("AF_MOE_WAVE_ACCUM!=0 AF_ARENA_QB_SLIM=0", "AF_MOE_WAVE_ACCUM=1 needs AF_ARENA_QB_SLIM=1")
 AF_RULE("AF_MOE_WAVE_ACCUM!=0 AF_STRICT_SUMS!=0", "AF_MOE_WAVE_ACCUM=1 uses atomic float sums and cannot combine with AF_STRICT_SUMS=1")
 AF_RULE("AF_MOE_WAVE_ACCUM!=0 AF_MOE_CHASE!=0", "AF_MOE_WAVE_ACCUM=1 replaces og10 output and cannot combine with AF_MOE_CHASE")
+
+// --- Hybrid M8/M16 decode MoE chunks (T=9..16, NemoChonk-Engine #86) ---
+AF_KNOB(AF_MOE_HYBRID_M16, GRAPH, SAME_BITS, 0, 0, 0, 1, "decode MoE (T=9..16): cold experts (<=8) use M8 chunks and hot experts (9..16) use one M16 chunk over existing d_chunks128 workspace")
 
 #undef AF_KNOB
 #undef AF_SKNOB

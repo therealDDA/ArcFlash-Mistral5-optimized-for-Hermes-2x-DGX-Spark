@@ -1,0 +1,33 @@
+{
+ "name": "v11",
+ "about": "Hardware ABBA gate for ArcFlash v1.1 candidates: PR #86 hybrid M8/M16 decode MoE (T=9..16) and deterministic 160/160 FQ3P5 decode shadows on attic hosts",
+ "profile": "max",
+ "env": {
+  "AF_MOE_HYBRID_M16": 0,
+  "AF_SHADOW_SYMMETRIC": 1,
+  "AF_SHADOW_RECHECK": 1
+ },
+ "suites": ["decode c1x2 c4x3 c8x2", "exact 2049", "agree 1@4096"],
+ "arms": {
+  "hybrid-m16": {
+   "env": {"AF_MOE_HYBRID_M16": 1},
+   "touches": ["decode/c4", "decode/c8", "exact/*", "agree/*"],
+   "about": "PR #86 hybrid M8/M16 decode MoE chunks for T=9..16 on top of max"
+  },
+  "fq3p5-160": {
+   "suites": ["prefill 32768x1 131072x1", "decode c1x2 c4x3 c8x2", "exact 2049", "agree 1@4096"],
+   "env": {
+    "AF_KV_ATTIC": 1,
+    "AF_OWNER_FFN": 1,
+    "AF_QP_LOCAL_FFN": 1,
+    "AF_CHUNK": 26624,
+    "AF_ALLOW_BIG_CHUNK": 1,
+    "AF_RESERVE_GIB": 3.5,
+    "AF_FQ3P5_MIN": 160,
+    "AF_FQ3P5_MAX": 160
+   },
+   "touches": ["*", "memory"],
+   "about": "Deterministic 160/160 Tier-A FQ3P5 + 26624-row owner prefill on attic hosts"
+  }
+ }
+}

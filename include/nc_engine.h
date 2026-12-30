@@ -24,8 +24,10 @@
 #include "af_mem.h"           // [AF:MEM]
 #include "af_scratch_arena.h" // [/AF]
 #include "nc_config.h"
+#include "nc_json_constraint.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
+#include "nc_time_accounting.h"
 #include "nc_tool_choice.h"
 #include "nc_tp.h"
 #include "nc_types.h"
@@ -90,6 +92,12 @@ struct EngineMetricsSnapshot {
     uint64_t mtp_drafted_total       = 0;
     uint64_t mtp_accepted_total      = 0;
     uint64_t copy_draft_accepted     = 0;
+    uint64_t gpu_prefill_us_total    = 0;
+    uint64_t gpu_decode_us_by_b[GPU_DECODE_BUCKETS] = {};
+    uint64_t gpu_idle_us_total       = 0;
+    uint64_t gpu_overhead_us_total   = 0;
+    uint64_t graph_capture_us_total  = 0;
+    uint64_t graph_capture_count_total = 0;
     std::string af_session_disk;          // [AF:SESSION_DISK] a JSON member, empty with session files off [/AF]
 };
 
@@ -114,6 +122,7 @@ struct ConcurrentRequest {
     std::shared_ptr<AfScoreSink> af_score;  // [AF:SCORE] set for a score request, filled in chunk by chunk [/AF]
     ToolHeader tool_header;
     ThinkBudget think_budget;
+    JsonConstraint json_constraint;
     std::vector<int> prompt_ids;
     std::vector<int> prediction_ids; // Optional OpenAI "prediction" tokens for instant copy-drafting!
     std::vector<ImageInput> images;
@@ -706,11 +715,24 @@ private:
     std::atomic<uint64_t> mtp_drafted_total_{0};
     std::atomic<uint64_t> mtp_accepted_total_{0};
     std::atomic<uint64_t> copy_draft_accepted_total_{0};
+    std::atomic<uint64_t> gpu_prefill_us_total_{0};
+    std::atomic<uint64_t> gpu_decode_us_by_b_[GPU_DECODE_BUCKETS] = {};
+    std::atomic<uint64_t> gpu_idle_us_total_{0};
+    std::atomic<uint64_t> gpu_overhead_us_total_{0};
+    std::atomic<uint64_t> graph_capture_us_total_{0};
+    std::atomic<uint64_t> graph_capture_count_total_{0};
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;
     cudaStream_t rdma_stream_ = nullptr;
     cudaStream_t proj_stream_ = nullptr; // [AF:AF_RDMA_PRIO] only with 2: projections of the next GDP mixer in the prefill trunk [/AF]
+    JsonVocab json_vocab_;
+    std::string model_dir_;
+    uint32_t* d_json_mask_ = nullptr;
+    size_t d_json_mask_words_ = 0;
+    std::vector<uint32_t> h_json_mask_;
+    bool ensure_json_vocab();
+    void constrain_json_row(const JsonConstraint& jc, float* row, int vocab);
     cudaEvent_t shortcut_ready_ev_    = nullptr;
     cudaEvent_t moe_done_ev_          = nullptr;
     cudaEvent_t ffn_local_ready_ev_   = nullptr;

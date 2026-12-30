@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import socket
@@ -16,7 +17,7 @@ from http_server import make_handler
 from tekken_tokenizer import TekkenTokenizer
 
 MODEL_DIR = Path(os.environ.get("MODEL_DIR") or Path.home() / "models/hf/NemoChonk-Nano-95B-A7B-Preview")
-SPECIALS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>")
+SPECIALS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]", "</s>")
 
 
 class FakeEngine:
@@ -201,6 +202,70 @@ class AnthropicMessagesTest(unittest.TestCase):
         self.assertEqual((d2["stop_reason"], d2["stop_sequence"]), ("stop_sequence", "DONE"))
         self.assertEqual(d2["content"], [{"type": "text", "text": "alpha "}])
 
+    def test_text_after_a_call_token_without_a_call_is_kept(self):
+        auto = {"type": "auto", "disable_parallel_tool_use": True}
+        for reply, body, want in (
+            ("one[TOOL_CALLS] two[TOOL_CALLS] three</s>", {}, ("one two three", "end_turn", None)),
+            ("one[TOOL_CALLS] two[TOOL_CALLS] three</s>", {"tool_choice": auto}, ("one two three", "end_turn", None)),
+            ("one[TOOL_CALLS] two", {}, ("one two", "max_tokens", None)),
+            ("one[TOOL_CALLS] two, three</s>", {"stop_sequences": [" three"]}, ("one two,", "stop_sequence", " three")),
+        ):
+            for stream in (False, True):
+                with self.subTest(reply=reply, stream=stream, **body):
+                    _, _, raw = self.post(self.ids(reply), messages=[{"role": "user", "content": "hi"}],
+                                          tools=[{"name": "calc", "input_schema": {"type": "object"}}],
+                                          stream=stream, **body)
+                    if stream:
+                        evs = parse_sse(raw)
+                        text = "".join(d["delta"]["text"] for n, d in evs if n == "content_block_delta")
+                        end = [d["delta"] for n, d in evs if n == "message_delta"][-1]
+                    else:
+                        end = json.loads(raw)
+                        text = "".join(b["text"] for b in end["content"])
+                    self.assertEqual((text, end["stop_reason"], end["stop_sequence"]), want)
+
+    def test_json_without_a_name_is_text(self):
+        for text, stream in itertools.product(('{"foo": "bar"}', '[{"name": ""}, {"name": 5}]'), (False, True)):
+            with self.subTest(text=text, stream=stream):
+                _, _, raw = self.post(self.ids(f"[TOOL_CALLS]{text}</s>"), messages=[{"role": "user", "content": "hi"}],
+                                      stream=stream)
+                if stream:
+                    evs = parse_sse(raw)
+                    got = "".join(d["delta"]["text"] for n, d in evs if n == "content_block_delta" and "text" in d["delta"])
+                    end = [d["delta"] for n, d in evs if n == "message_delta"][-1]
+                else:
+                    end = json.loads(raw)
+                    got = "".join(b["text"] for b in end["content"] if b["type"] == "text")
+                self.assertEqual((got, end["stop_reason"]), (text, "end_turn"))
+
+    def test_a_legacy_call_before_another_call_is_the_first_call(self):
+        athens, rome = ('{"name":"w","arguments":{"city":"%s"}}' % city for city in ("Athens", "Rome"))
+        for reply, one_call, stream in itertools.product((
+            f'[TOOL_CALLS][{athens}][TOOL_CALLS]w[ARGS]{{"city":"Rome"}}</s>',
+            f"[TOOL_CALLS][{athens},{rome}]</s>",
+            f"[TOOL_CALLS][TOOL_CALLS][{athens},{rome}]</s>",
+            f'[TOOL_CALLS]{{"foo":"bar"}}[TOOL_CALLS][{athens},{rome}]</s>',
+            f'[TOOL_CALLS][{athens}][THINK]hm[/THINK][TOOL_CALLS]w[ARGS]{{"city":"Rome"}}</s>',
+            f'[TOOL_CALLS][{athens}][CALL_ID]c1[TOOL_CALLS]w[ARGS]{{"city":"Rome"}}</s>',
+        ), (True, False), (False, True)):
+            want = ["Athens"] if one_call else ["Athens", "Rome"]
+            with self.subTest(reply=reply, one_call=one_call, stream=stream):
+                _, _, raw = self.post(self.ids(reply), messages=[{"role": "user", "content": "hi"}], stream=stream,
+                                      tools=[{"name": "w", "input_schema": {"type": "object"}}],
+                                      tool_choice={"type": "auto", "disable_parallel_tool_use": one_call})
+                if stream:
+                    evs = parse_sse(raw)
+                    parts: dict[int, str] = {}
+                    for n, d in evs:
+                        if n == "content_block_delta":
+                            parts[d["index"]] = parts.get(d["index"], "") + d["delta"]["partial_json"]
+                    inputs = [json.loads(p) for p in parts.values()]
+                    end = [d["delta"] for n, d in evs if n == "message_delta"][-1]
+                else:
+                    end = json.loads(raw)
+                    inputs = [b["input"] for b in end["content"]]
+                self.assertEqual(([i["city"] for i in inputs], end["stop_reason"]), (want, "tool_use"))
+
     def test_thinking_disabled_and_budget_and_errors(self):
         st, _, raw = self.post(
             self.ids("Direct!</s>"),
@@ -223,6 +288,44 @@ class AnthropicMessagesTest(unittest.TestCase):
         st3, _, raw3 = self.post([], messages=[])
         self.assertEqual(st3, 400)
         self.assertEqual(json.loads(raw3)["type"], "error")
+
+
+class AnthropicKeyTest(unittest.TestCase):
+    """API_KEY set: Anthropic's clients send it as x-api-key. Needs no tekken.json: `messages: []` is refused with
+    400 once the key has passed."""
+
+    def request(self, method, headers=b""):
+        body = b'{"model": "m", "max_tokens": 1, "messages": []}'
+        request = b"%s /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%sContent-Length: %d\r\n\r\n" % (
+            method, headers, len(body))
+        reply = io.BytesIO()
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(request + body)
+        sock.sendall.side_effect = reply.write
+        handler = make_handler(Mock(), Mock(), "test")
+        with patch.dict(os.environ, {"API_KEY": "right"}), patch.object(handler, "log_message"):
+            handler(sock, ("127.0.0.1", 1), None)
+        sock.makefile.return_value = io.BytesIO(reply.getvalue())
+        with HTTPResponse(sock) as resp:
+            resp.begin()
+            return resp
+
+    def test_x_api_key_is_accepted_beside_bearer(self):
+        for headers in (b"x-api-key: right\r\n", b"Authorization: Bearer right\r\n",
+                        b"x-api-key: right\r\nAuthorization: Bearer wrong\r\n",
+                        b"x-api-key: wrong\r\nAuthorization: Bearer right\r\n"):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(b"POST", headers).status, 400)
+
+    def test_without_the_key_it_is_401(self):
+        for headers in (b"", b"x-api-key: wrong\r\n", b"x-api-key: \xe9\r\n", b"Authorization: Bearer wrong\r\n",
+                        b"x-api-key: wrong\r\nAuthorization: Bearer wrong\r\n"):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(b"POST", headers).status, 401)
+
+    def test_browsers_may_send_x_api_key(self):
+        allowed = self.request(b"OPTIONS").getheader("Access-Control-Allow-Headers")
+        self.assertIn("x-api-key", allowed.split(", "))
 
 
 if __name__ == "__main__":

@@ -325,9 +325,28 @@ class ChatOptionsTest(unittest.TestCase):
             self.assert_rejected("tool_choice", choice)
 
     def test_unsupported_response_formats(self):
-        schema = {"name": "result", "strict": True, "schema": {"type": "object"}}
-        for fmt in ({"type": "json_schema", "json_schema": schema}, {"type": "json_object"}, {}, [], "text"):
+        for fmt in ({}, [], "text", {"type": "unknown"},
+                    {"type": "json_schema"},
+                    {"type": "json_schema", "json_schema": {"name": "x"}},
+                    {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "not_a_type"}}}):
             self.assert_rejected("response_format", fmt)
+
+    def test_json_object_and_json_schema_forwarded(self):
+        status, _, _ = self.post(['{"a":1}', EOS], response_format={"type": "json_object"})
+        self.assertEqual(status, 200)
+        req = self.engine.stream_tokens.call_args.args[0]
+        self.assertEqual(req["json_schema"], '{"type":"object"}')
+
+        schema = {"name": "result", "strict": True, "schema": {
+            "type": "object",
+            "properties": {"answer": {"type": "integer"}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        }}
+        status, _, _ = self.post(['{"answer":42}', EOS], response_format={"type": "json_schema", "json_schema": schema})
+        self.assertEqual(status, 200)
+        req = self.engine.stream_tokens.call_args.args[0]
+        self.assertEqual(json.loads(req["json_schema"]), schema["schema"])
 
     def test_default_and_plain_text(self):
         for options in ({}, {"tool_choice": None, "response_format": None},

@@ -23,7 +23,7 @@ from tekken_tokenizer import TekkenTokenizer
 
 
 MODEL_DIR = Path(os.environ.get("MODEL_DIR") or Path.home() / "models/hf/NemoChonk-Nano-95B-A7B-Preview")
-SPECIALS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>")
+SPECIALS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]", "</s>")
 WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "w", "parameters": {
     "type": "object", "properties": {"city": {"type": "string"}}}}}
 USER = {"role": "user", "content": "weather?"}
@@ -228,6 +228,91 @@ class ConversationsTest(unittest.TestCase):
         self.assertFalse(choice["message"].get("tool_calls"))
         self.assertEqual(choice["finish_reason"], "stop")
         self.assertEqual(self.streamed(self.post(out, messages=[USER], stream=True)[1])[0], text)
+
+    def assert_reply(self, out, want, **body):
+        """The reply to `out` is `want`, (content, call arguments, finish_reason), whole and streamed."""
+        for stream in (False, True):
+            with self.subTest(want=want, stream=stream, **body):
+                payload = self.post(out, messages=[USER], stream=stream, **body)[1]
+                if stream:
+                    content, _, args, finish = self.streamed(payload)
+                    calls = list(args.values())
+                    self.assertEqual(list(args), list(range(len(args))))
+                else:
+                    choice = json.loads(payload)["choices"][0]
+                    content, finish = choice["message"]["content"] or "", choice["finish_reason"]
+                    calls = [c["function"]["arguments"] for c in choice["message"].get("tool_calls") or []]
+                self.assertEqual((content, calls, finish), want)
+
+    def test_text_after_a_call_token_without_a_call_is_kept(self):
+        self.assert_reply(self.ids("Here is a story.[TOOL_CALLS] story}\nOnce there stood an orchard.</s>"),
+                          ("Here is a story. story}\nOnce there stood an orchard.", [], "stop"))
+        # cut off by max_tokens: a call without its [ARGS] can't be told from text
+        self.assert_reply(self.ids("Here is a story.[TOOL_CALLS] Once there"),
+                          ("Here is a story. Once there", [], "length"))
+
+    def test_several_call_tokens_without_a_call_lose_no_text(self):
+        for body in ({}, {"parallel_tool_calls": False}):
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[TOOL_CALLS][TOOL_CALLS] three</s>"),
+                              ("one two three", [], "stop"), **body)
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[THINK] three[/THINK] four</s>"),
+                              ("one two three four", [], "stop"), **body)
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[THINK] three[TOOL_CALLS] four</s>"),
+                              ("one two three four", [], "stop"), **body)
+            self.assert_reply(self.ids('one[TOOL_CALLS][ARGS] two</s>'), ("one two", [], "stop"), **body)
+
+    def test_a_call_after_a_call_token_without_a_call_is_still_a_call(self):
+        legacy = '[TOOL_CALLS][{"name": "f", "arguments": {"a": 1}}]'
+        for body in ({}, {"parallel_tool_calls": False}):
+            for reply in ('[TOOL_CALLS][TOOL_CALLS]f[ARGS]{"a": 1}</s>', legacy + "</s>",
+                          "[TOOL_CALLS]" + legacy + "</s>", legacy + "[TOOL_CALLS]</s>"):
+                self.assert_reply(self.ids(reply), ("", ['{"a": 1}'], "tool_calls"), **body)
+
+    def test_a_legacy_call_before_another_call_is_the_first_call(self):
+        athens, rome = '{"city": "Athens"}', '{"city": "Rome"}'
+        legacy = '[TOOL_CALLS][{"name": "w", "arguments": ' + athens + "}]"
+        modern = "[TOOL_CALLS]w[ARGS]" + rome
+        for reply in (legacy + modern, "[TOOL_CALLS]" + legacy + modern, legacy + "[TOOL_CALLS]" + modern):
+            self.assert_reply(self.ids(reply + "</s>"), ("", [athens], "tool_calls"), parallel_tool_calls=False)
+            self.assert_reply(self.ids(reply + "</s>"), ("", [athens, rome], "tool_calls"))
+        two = '[TOOL_CALLS][{"name": "w", "arguments": %s}, {"name": "w", "arguments": {}}]' % athens
+        for reply in (two, "[TOOL_CALLS]" + two, two + modern):
+            self.assert_reply(self.ids(reply + "</s>"), ("", [athens], "tool_calls"), parallel_tool_calls=False)
+        self.assert_reply(self.ids(two + "</s>"), ("", [athens, "{}"], "tool_calls"))
+        # JSON without a name is no call, so it does not displace the one that follows
+        for body in ({}, {"parallel_tool_calls": False}):
+            self.assert_reply(self.ids('[TOOL_CALLS]{"foo": "bar"}' + modern + "</s>"), ("", [rome], "tool_calls"), **body)
+            for reply in ('[TOOL_CALLS]{"foo": "bar"}' + legacy, '[TOOL_CALLS]{"foo": "bar"}' + legacy + "[TOOL_CALLS]"):
+                self.assert_reply(self.ids(reply + "</s>"), ("", [athens], "tool_calls"), **body)
+            mixed = '[TOOL_CALLS][{"foo": "bar"}, {"name": "w", "arguments": %s}]' % athens
+            self.assert_reply(self.ids(mixed + modern + "</s>"), ("", [athens] if body else [athens, rome], "tool_calls"), **body)
+
+    def test_json_without_a_name_is_text(self):
+        for body in ({}, {"parallel_tool_calls": False}, {"response_format": {"type": "json_object"}}):
+            for text in ('{"foo": "bar"}', '[{"foo": "bar"}, {"arguments": {"a": 1}}]', '{"name": "", "arguments": {"a": 1}}',
+                         '{"name": " "}', '{"name": 5}', '{"name": null}', '[{"name": {"a": 1}}]'):
+                self.assert_reply(self.ids("[TOOL_CALLS]" + text + "</s>"), (text, [], "stop"), **body)
+                self.assert_reply(self.ids("one[TOOL_CALLS]" + text + "[TOOL_CALLS] two</s>"),
+                                  ("one" + text + " two", [], "stop"), **body)
+        # a list keeps the entries that have a name
+        self.assert_reply(self.ids('[TOOL_CALLS][{"foo": "bar"}, {"name": 5}, {"name": "w", "arguments": {"a": 1}}]</s>'),
+                          ("", ['{"a": 1}'], "tool_calls"))
+
+    def test_reasoning_or_a_call_id_after_a_legacy_call_does_not_hide_it(self):
+        athens, rome = '{"city": "Athens"}', '{"city": "Rome"}'
+        for legacy in ('{"name": "w", "arguments": %s}' % athens, '[{"name": "w", "arguments": %s}]' % athens):
+            for extra in ("[THINK]hm[/THINK]", "[CALL_ID]c1"):
+                reply = "[TOOL_CALLS]" + legacy + extra
+                self.assert_reply(self.ids(reply + "</s>"), ("", [athens], "tool_calls"))
+                reply += "[TOOL_CALLS]w[ARGS]" + rome + "</s>"
+                self.assert_reply(self.ids(reply), ("", [athens, rome], "tool_calls"))
+                self.assert_reply(self.ids(reply), ("", [athens], "tool_calls"), parallel_tool_calls=False)
+        # reasoning is not a call, and without one no text is lost
+        self.assert_reply(self.ids('one[TOOL_CALLS] two[THINK] {"name": "w"}[/THINK]</s>'), ('one two {"name": "w"}', [], "stop"))
+
+    def test_stop_sequence_in_the_text_after_a_call_token(self):
+        for end in ("</s>", ""):
+            self.assert_reply(self.ids("one[TOOL_CALLS] two, three" + end), ("one two,", [], "stop"), stop=[" three"])
 
     def test_failed_stream_ends_with_an_error_event_and_done(self):
         for end in ("reset", "eof"):

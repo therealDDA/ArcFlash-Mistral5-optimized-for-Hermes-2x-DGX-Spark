@@ -4335,6 +4335,161 @@ __global__ void fitq_moe_group_decode_fused_kernel(
     }
 }
 
+// Hybrid decode grouping (T=9..16, NemoChonk-Engine #86): cold experts use M8 and hot experts use one M16 chunk.
+// Both lists address the same global expert-grouped slots; metadata is emitted before scatter atomics advance s_off.
+template <class Destination>
+__global__ void fitq_moe_group_decode_hybrid_fused_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    int32_t* __restrict__ gather_tok,
+    float* __restrict__ gather_wt,
+    FitqChunkMeta* __restrict__ chunks8,
+    int32_t* __restrict__ num_chunks8,
+    FitqChunkMeta* __restrict__ chunks16,
+    int32_t* __restrict__ num_chunks16,
+    Destination* __restrict__ out_or_slot,
+    int total_slots, int top_k, int num_experts, int total_out_f32)
+{
+    __shared__ int32_t s_cnt[512];
+    __shared__ int32_t s_off[512];
+    __shared__ int32_t s_warp_tot[8];
+    __shared__ int32_t s_warp_ch8[8];
+    __shared__ int32_t s_warp_ch16[8];
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    s_cnt[tid] = 0;
+    s_cnt[tid + 256] = 0;
+    constexpr bool save_slots = std::is_same_v<Destination, int32_t>;
+    if constexpr (!save_slots) {
+        int n_f4 = total_out_f32 >> 2;
+        float4* out4 = reinterpret_cast<float4*>(out_or_slot);
+        for (int i = tid; i < n_f4; i += 256) {
+            out4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    __syncthreads();
+
+    if (tid < total_slots) {
+        int e = topk_ids[tid];
+        if (e >= 0 && e < num_experts) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+
+    const int e0 = (wid << 6) + (lane << 1);
+    const int c0 = (e0 < num_experts) ? s_cnt[e0] : 0;
+    const int c1 = (e0 + 1 < num_experts) ? s_cnt[e0 + 1] : 0;
+    const int ch8_0 = (c0 > 0 && c0 <= 8) ? 1 : ((c0 > 16) ? ((c0 + 7) >> 3) : 0);
+    const int ch8_1 = (c1 > 0 && c1 <= 8) ? 1 : ((c1 > 16) ? ((c1 + 7) >> 3) : 0);
+    const int ch16_0 = (c0 >= 9 && c0 <= 16) ? 1 : 0;
+    const int ch16_1 = (c1 >= 9 && c1 <= 16) ? 1 : 0;
+
+    const int pair_c = c0 + c1;
+    const int pair_ch8 = ch8_0 + ch8_1;
+    const int pair_ch16 = ch16_0 + ch16_1;
+    int scan_c = pair_c;
+    int scan_ch8 = pair_ch8;
+    int scan_ch16 = pair_ch16;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int uc = __shfl_up_sync(0xffffffffu, scan_c, off);
+        int uch8 = __shfl_up_sync(0xffffffffu, scan_ch8, off);
+        int uch16 = __shfl_up_sync(0xffffffffu, scan_ch16, off);
+        if (lane >= off) {
+            scan_c += uc;
+            scan_ch8 += uch8;
+            scan_ch16 += uch16;
+        }
+    }
+    if (lane == 31) {
+        s_warp_tot[wid] = scan_c;
+        s_warp_ch8[wid] = scan_ch8;
+        s_warp_ch16[wid] = scan_ch16;
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < 8) {
+        int wc = s_warp_tot[lane];
+        int wch8 = s_warp_ch8[lane];
+        int wch16 = s_warp_ch16[lane];
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            int uc = __shfl_up_sync(0xFFu, wc, off);
+            int uch8 = __shfl_up_sync(0xFFu, wch8, off);
+            int uch16 = __shfl_up_sync(0xFFu, wch16, off);
+            if (lane >= off) {
+                wc += uc;
+                wch8 += uch8;
+                wch16 += uch16;
+            }
+        }
+        s_warp_tot[lane] = wc;
+        s_warp_ch8[lane] = wch8;
+        s_warp_ch16[lane] = wch16;
+    }
+    __syncthreads();
+
+    const int wbase_c = (wid > 0) ? s_warp_tot[wid - 1] : 0;
+    const int wbase_ch8 = (wid > 0) ? s_warp_ch8[wid - 1] : 0;
+    const int wbase_ch16 = (wid > 0) ? s_warp_ch16[wid - 1] : 0;
+    const int off0 = wbase_c + (scan_c - pair_c);
+    const int off1 = off0 + c0;
+    const int ch8_off0 = wbase_ch8 + (scan_ch8 - pair_ch8);
+    const int ch8_off1 = ch8_off0 + ch8_0;
+    const int ch16_off0 = wbase_ch16 + (scan_ch16 - pair_ch16);
+    const int ch16_off1 = ch16_off0 + ch16_0;
+
+    s_off[e0] = off0;
+    s_off[e0 + 1] = off1;
+
+    if (tid == 255) {
+        *num_chunks8 = min(s_warp_ch8[7], FITQ_MOE_MAX_CHUNKS);
+        *num_chunks16 = min(s_warp_ch16[7], FITQ_MOE_MAX_CHUNKS);
+    }
+
+    if (ch8_0 > 0) {
+        for (int k = 0; k < ch8_0; ++k) {
+            const int idx = ch8_off0 + k;
+            if (idx < FITQ_MOE_MAX_CHUNKS) {
+                const int s = k << 3;
+                const int cnt = (c0 - s < 8) ? (c0 - s) : 8;
+                chunks8[idx] = FitqChunkMeta{e0, off0 + s, cnt, 0};
+            }
+        }
+    }
+    if (ch16_0 > 0 && ch16_off0 < FITQ_MOE_MAX_CHUNKS) {
+        chunks16[ch16_off0] = FitqChunkMeta{e0, off0, c0, 0};
+    }
+    if (ch8_1 > 0) {
+        for (int k = 0; k < ch8_1; ++k) {
+            const int idx = ch8_off1 + k;
+            if (idx < FITQ_MOE_MAX_CHUNKS) {
+                const int s = k << 3;
+                const int cnt = (c1 - s < 8) ? (c1 - s) : 8;
+                chunks8[idx] = FitqChunkMeta{e0 + 1, off1 + s, cnt, 0};
+            }
+        }
+    }
+    if (ch16_1 > 0 && ch16_off1 < FITQ_MOE_MAX_CHUNKS) {
+        chunks16[ch16_off1] = FitqChunkMeta{e0 + 1, off1, c1, 0};
+    }
+    __syncthreads();
+
+    if (tid < total_slots) {
+        int e = topk_ids[tid];
+        if (e >= 0 && e < num_experts) {
+            int dst = atomicAdd(&s_off[e], 1);
+            gather_tok[dst] = tid / top_k;
+            gather_wt[dst] = topk_weights[tid];
+            if constexpr (save_slots) out_or_slot[tid] = dst;
+        } else if constexpr (save_slots) {
+            out_or_slot[tid] = -1;
+        }
+    }
+}
+
 __global__ void fitq_moe_hist_kernel(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ exp_counts,
@@ -9624,6 +9779,66 @@ void launch_moe_fitq2_latent(
             experts.num_experts <= 512 &&
             experts.num_experts > 0 && H > 0 && L > 0 && !((H | L) & 127) &&
             static_cast<size_t>(splits) * total_slots * L * sizeof(float) <= (1U << 20);
+        // [AF:AF_MOE_HYBRID_M16] Hybrid M8/M16 decode chunks for T=9..16 (NemoChonk-Engine #86).
+        const bool use_hybrid = !af_combine && !af_strict() && af(AF_MOE_HYBRID_M16) &&
+            T >= 9 && T <= 16 && experts.num_experts <= 512 &&
+            ((H & 127) == 0) && ((L & 127) == 0) && H > 0 && L > 0;
+        if (use_hybrid) {
+            if (slots_on) {
+                fitq_moe_group_decode_hybrid_fused_kernel<<<1, 256, 0, stream>>>(
+                    topk_ids, topk_weights, gather_idx_scratch, gather_wt_scratch,
+                    ws.d_chunks, ws.d_num_chunks, ws.d_chunks128, ws.d_num_chunks128,
+                    ws.d_exp_cursor, total_slots, TOP_K, experts.num_experts, T * L);
+            } else {
+                fitq_moe_group_decode_hybrid_fused_kernel<<<1, 256, 0, stream>>>(
+                    topk_ids, topk_weights, gather_idx_scratch, gather_wt_scratch,
+                    ws.d_chunks, ws.d_num_chunks, ws.d_chunks128, ws.d_num_chunks128,
+                    out_accum_f32, total_slots, TOP_K, experts.num_experts, T * L);
+            }
+            const int max_c8  = std::min(FITQ_MOE_MAX_CHUNKS, total_slots);
+            const int max_c16 = std::min(FITQ_MOE_MAX_CHUNKS, total_slots / 9);
+            fitq_moe_w1_a8_imma_kernel<1><<<dim3(H >> 7, max_c8), 256, 0, stream>>>(
+                ws.a8_q, ws.a8_scale, gather_idx_scratch, ws.d_chunks, ws.d_num_chunks,
+                experts.fitq_w1_streams, experts.fitq_w1_srow,
+                experts.fitq_w1_sign_out, experts.fitq_w2_sign_in,
+                inter_i8, ws.d_inter_scale, H, L, clamp_scale);
+            if (max_c16 > 0) {
+                fitq_moe_w1_a8_imma_kernel<2><<<dim3(H >> 7, max_c16), 256, 0, stream>>>(
+                    ws.a8_q, ws.a8_scale, gather_idx_scratch, ws.d_chunks128, ws.d_num_chunks128,
+                    experts.fitq_w1_streams, experts.fitq_w1_srow,
+                    experts.fitq_w1_sign_out, experts.fitq_w2_sign_in,
+                    inter_i8, ws.d_inter_scale, H, L, clamp_scale);
+            }
+            if (slots_on) {
+                float* partial = reinterpret_cast<float*>(ws.xrot_bf16);
+                fitq_moe_w2_a8_imma_kernel<1, true><<<dim3(L >> 7, max_c8, 1), 256, 0, stream>>>(
+                    inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks,
+                    gather_idx_scratch, gather_wt_scratch,
+                    experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                    partial, H, L);
+                if (max_c16 > 0) {
+                    fitq_moe_w2_a8_imma_kernel<2, true><<<dim3(L >> 7, max_c16, 1), 256, 0, stream>>>(
+                        inter_i8, ws.d_inter_scale, ws.d_chunks128, ws.d_num_chunks128,
+                        gather_idx_scratch, gather_wt_scratch,
+                        experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                        partial, H, L);
+                }
+                af_moe_w2_reduce(partial, ws.d_exp_cursor, out_accum_f32, T, L, 1, stream);
+            } else {
+                fitq_moe_w2_a8_imma_kernel<1, false><<<dim3(L >> 7, max_c8, 1), 256, 0, stream>>>(
+                    inter_i8, ws.d_inter_scale, ws.d_chunks, ws.d_num_chunks,
+                    gather_idx_scratch, gather_wt_scratch,
+                    experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                    out_accum_f32, H, L);
+                if (max_c16 > 0) {
+                    fitq_moe_w2_a8_imma_kernel<2, false><<<dim3(L >> 7, max_c16, 1), 256, 0, stream>>>(
+                        inter_i8, ws.d_inter_scale, ws.d_chunks128, ws.d_num_chunks128,
+                        gather_idx_scratch, gather_wt_scratch,
+                        experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
+                        out_accum_f32, H, L);
+                }
+            }
+        } else {
         if (af_combine) {
             // [AF:AF_MOE_COMBINE] grouped by af_moe_prep_combine_kernel [/AF]
         } else if (slots_on) {
@@ -9676,6 +9891,7 @@ void launch_moe_fitq2_latent(
             gather_idx_scratch, gather_wt_scratch,
             experts.fitq_w2_streams, experts.fitq_w2_srow, experts.fitq_w2_sign_out,
             out_accum_f32, H, L);
+        } // !use_hybrid
     } else {
         static const bool env_moe_k128 = []() {
             const char* e = std::getenv("NC_FITQ2_MOE_K128");

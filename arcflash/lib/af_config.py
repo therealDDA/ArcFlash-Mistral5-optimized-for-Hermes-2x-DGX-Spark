@@ -123,6 +123,7 @@ LAUNCH: dict[str, Setting] = dict([
     _s("AF_SMOKE", "enum", "warn", "after a failed smoke test: warn keeps the pair up, stop stops it, off skips it",
        choices=("warn", "stop", "off")),
     _s("AF_WATCHDOG", "bool", 1, "watch the pair after a start"),
+    _s("AF_DROP_CACHES", "bool", 1, "drop Linux page cache on both nodes before boot when passwordless sudo allows it"),
     _s("AF_DRY_RUN", "bool", 0, "print the plan and the commands, change nothing"),
     # the other model that takes turns with this one on AF_PORT, only read by arcflash/swap.sh
     _s("AF_OTHER_NAME", "str", "", "short name of the other model, as in arcflash/swap.sh NAME"),
