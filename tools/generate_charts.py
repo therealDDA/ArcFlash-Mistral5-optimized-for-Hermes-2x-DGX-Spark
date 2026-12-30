@@ -817,7 +817,6 @@ def make_headroom():
 
 
 if __name__ == "__main__":
-    make_release_card()
     make_scorecard()
     make_cold_prefill()
     make_group_delivery()
@@ -826,4 +825,4 @@ if __name__ == "__main__":
     make_quality()
     make_competition_comparison()
     make_headroom()
-    print("Generated 9 visual assets in", OUT)
+    print("Generated 8 charts in", OUT)

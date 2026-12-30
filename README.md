@@ -13,7 +13,7 @@
 
 **High-throughput, bare-metal Blackwell (`sm_121a`) serving engine for Mistral 5 Flash (`NemoChonk-Flash-422B-A24B`, FITQ2 3.5 bpw) on 2x NVIDIA DGX Spark (TP=2 RoCE v2): `3,986–4,097 tok/s` 32K cold prefill, `3,843–4,003 tok/s` 128K cold prefill, `46.6–52.2 tok/s` single-user decode (peak `58.0`), `97.9–110.8 tok/s` 4-client serving (`7.3 ms` lockstep start), `136.3–170.6 tok/s` 8-client serving, `4,194,304`-token shared FP8 KV pool, `8` concurrent slots, `1M` native context, native Pixtral vision, one-command `--derisk` download/boot, and zero-copy `--weight-overlay` support.**
 
-![ArcFlash Mistral 5 Flash v0.9.0-beta Release Card](images/release_card_v090.png)
+![ArcFlash v0.9.0-beta Scorecard](images/scorecard.png)
 
 ---
 
@@ -32,8 +32,6 @@ Every number below was measured directly on 2x NVIDIA DGX Spark (`GB10`, 128 GB 
 | **Shared FP8 KV Pool** | **`4,194,304` tokens** (`8` slots) | **`4,194,304` tokens** (`8` slots) | Verified `600K` prompt / `2.41M` active KV |
 | **Lowest Free RAM (R0 / R1)** | **`3.93 / 4.71 GiB`** (`h2h`, `AF_RESERVE_GIB=5`) | **`3.93 / 4.32 GiB`** (`FQ3P5`) / **`4.01 / 4.76 GiB`** (`26K`) | Safe headroom above `3.0 GiB` floor |
 | **Full Quality Gate (`checks`)** | **`PASSED`** (`dafb8c31d291`) | — | **`236/236` crosstalk**, `8/8` needles, `0` OOMs |
-
-![ArcFlash v0.9.0-beta Scorecard](images/scorecard.png)
 
 ---
 

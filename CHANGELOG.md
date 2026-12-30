@@ -26,7 +26,7 @@ Major Blackwell (`sm_121a`) prefill, decode, memory-arena, and launcher release 
 - **Decode & Memory:** `AF_ARENA_QB_SLIM=1` (4,096-row MoE chunk-wave slimmed QB arena), `AF_DECODE_FQ3P5_SHADOW=1` (budgeted 3.5-bit WHT dense decode-only shadows), `AF_FITQ_SK2=1`, `AF_MULTI_COPY6=1`, `AF_KV_ATTIC=1` (`spark-attic` v0.1.9 VMM loan), `AF_SHADOW_RECHECK=1`, `AF_RESERVE_GIB=5` in `max.conf`, and streamed-vision memory layout shared across `turbo`/`agents`/`quality`.
 - **Upstream Dec 29 Sync & Model Support:** Ported upstream PR/issue fixes `#39` (malformed forced tool-call HTTP 200), `#48` (`/health` vision), `#52` (zero-copy `--weight-overlay` safetensors loader), `#53` (quiet peer-reset close), `#61`–`#64`, `#67`–`#68`, `#71` (MTP draft-finalize WAR race barriers), and `cf68085` `#62`/`#67` fixups.
 - **Launcher & Profiles:** Added one-command `arcflash/download.sh [--derisk] [--sync-worker]` (auto-builds missing `nc_pca256.bin` with `tools/af_pca.py`), `./start-arcflash.sh --derisk [--download]` (`AF_DERISK=1`), `--weight-overlay` (`AF_WEIGHT_OVERLAY`), and cleaned user profiles to the 5 ArcFlash profiles (`max`, `turbo`, `agents`, `quality`, `sprint`).
-- **Release Visuals & Docs:** Standalone `README.md` with dedicated comparison section, 8 publication charts (`smoothness_stability.png`, `competition_comparison.png`), and `release_card_v090.png`.
+- **Release Visuals & Docs:** Standalone `README.md` with dedicated comparison section and 8 publication charts (`smoothness_stability.png`, `competition_comparison.png`).
 
 ---
 
