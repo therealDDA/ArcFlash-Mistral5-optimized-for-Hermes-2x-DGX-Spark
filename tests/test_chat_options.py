@@ -120,7 +120,7 @@ class ChatOptionsTest(unittest.TestCase):
             self.assertNotIn("cache_before_suffix", self.engine.stream_tokens.call_args.args[0])
             self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs["reasoning_effort"],
                              options.get("reasoning_effort") or "high")
-            self.assertEqual(json.loads(data)["choices"][0]["message"]["reasoning"], "work")
+            self.assertEqual(json.loads(data)["choices"][0]["message"]["reasoning_content"], "work")
         for choice in (NAMED, "required"):
             pieces = (START, *b"lookup", ARGS, "{}", EOS)
             status, _, _ = self.post(pieces, tools=TOOLS, tool_choice=choice, reasoning_effort="none")
@@ -170,12 +170,12 @@ class ChatOptionsTest(unittest.TestCase):
                           if line.startswith(b"data: {")]
                 reply = chunks[-1]
                 parts = [c["choices"][0]["delta"] for c in chunks]
-                self.assertEqual("".join(x.get("reasoning", "") for x in parts), "work")
+                self.assertEqual("".join(x.get("reasoning_content", "") for x in parts), "work")
                 self.assertEqual("".join(x.get("content", "") for x in parts), "answer")
             else:
                 reply = json.loads(payload)
                 message = reply["choices"][0]["message"]
-                self.assertEqual((message["reasoning"], message["content"]), ("work", "answer"))
+                self.assertEqual((message["reasoning_content"], message["content"]), ("work", "answer"))
             self.assertEqual(reply["usage"]["prompt_tokens"], 3)
             self.assertEqual(reply["usage"]["completion_tokens"], 4)
 

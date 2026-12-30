@@ -123,7 +123,7 @@ class ConversationsTest(unittest.TestCase):
                 continue
             delta = chunk["choices"][0]["delta"]
             content += delta.get("content") or ""
-            reasoning += delta.get("reasoning") or ""
+            reasoning += delta.get("reasoning_content") or delta.get("reasoning") or ""
             for tc in delta.get("tool_calls") or []:
                 args[tc["index"]] = args.get(tc["index"], "") + tc["function"].get("arguments", "")
             finish = chunk["choices"][0].get("finish_reason") or finish
@@ -323,7 +323,7 @@ class ConversationsTest(unittest.TestCase):
                     content, reasoning, _, finish = self.streamed(payload)
                 else:
                     msg = json.loads(payload)["choices"][0]["message"]
-                    content, reasoning, finish = msg["content"], msg.get("reasoning") or "", "stop"
+                    content, reasoning, finish = msg["content"], msg.get("reasoning_content") or msg.get("reasoning") or "", "stop"
                 self.assertEqual((content, reasoning, finish), ("Sunny.", "", "stop"), f"{flag} stream={stream}")
 
     def test_continue_a_reply_inside_its_reasoning(self):
@@ -339,7 +339,7 @@ class ConversationsTest(unittest.TestCase):
                 usage = json.loads([e for e in self.events(payload) if e != "[DONE]"][-1])["usage"]
             else:
                 d = json.loads(payload)
-                content, reasoning, usage = d["choices"][0]["message"]["content"], d["choices"][0]["message"]["reasoning"], d["usage"]
+                content, reasoning, usage = d["choices"][0]["message"]["content"], d["choices"][0]["message"]["reasoning_content"], d["usage"]
             self.assertEqual((content, reasoning.strip()), ("Sunny.", "the sky."), f"stream={stream}")
             self.assertGreater(usage["completion_tokens_details"]["reasoning_tokens"], 0)
 
