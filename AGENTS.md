@@ -25,7 +25,7 @@ For a review, code change, or documentation task, skip installation. Keep checks
 | Shared long prefixes across agents | `agents` | `4.19M` / `8` | Extra prefix checkpoints in memory. |
 | Strict token parity on 4M pool | `quality` | `4.19M` / `8` | Refuses speed knobs that can change tokens beyond split KV. |
 | Replicated KV (no split exchange) | `sprint` | `1.64M` / `4` | Replicated KV baseline; used for `AF_STRICT_SUMS=1` proofs. |
-| Mia upstream baseline | `upstream` | `1.64M` / `4` | Upstream settings for paired A/B runs (`--neutral` disables all `AF_*` knobs). |
+| Bit-exact 1.64M baseline | `sprint` | `1.64M` / `8` | Replicated KV (no cross-rank KV exchange), exact reference arithmetic. |
 
 ## 3. Configure and build
 
