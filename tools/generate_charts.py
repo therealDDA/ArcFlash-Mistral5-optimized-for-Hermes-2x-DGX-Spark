@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Generate 2x-retina publication charts for ArcFlash-Mistral5-4M-2x-Spark v0.9.0-beta.
+"""Generate 2x-retina publication charts for ArcFlash-Mistral5-4M-2x-Spark v0.9.0.
 
 Run with:
     uv run --with matplotlib --with numpy python3 tools/generate_charts.py
 
 All paired numbers come directly from archived hardware runs on 2x NVIDIA DGX Spark (GB10, TP=2):
-- h2h-v2     (h2h-20261229-231549): ArcFlash v0.9.0-beta max (dafb8c31d291) vs Mia 0febf4b (0a1db92b7709)
-- h2h8-v2    (h2h8-20261229-211650): ArcFlash v0.9.0-beta max (5dc57182b22c) vs Mia upstream (8 slots)
-- checks-v2  (checks-20261229-222628): ArcFlash v0.9.0-beta max (dafb8c31d291) vs sprint (PASSED)
+- h2h-v2     (h2h-20261229-231549): ArcFlash v0.9.0 max (dafb8c31d291) vs Mia 0febf4b (0a1db92b7709)
+- h2h8-v2    (h2h8-20261229-211650): ArcFlash v0.9.0 max (5dc57182b22c) vs Mia upstream (8 slots)
+- checks-v2  (checks-20261229-222628): ArcFlash v0.9.0 max (dafb8c31d291) vs sprint (PASSED)
 - pf4k-owner (pf4k-owner-20261229-195629): Opt-in AF_KV_ATTIC=1 + AF_OWNER_FFN=1 + AF_CHUNK=26624 (4a390f7844a8)
 - v2-wave2   (v2-wave2-20261229-201742): Opt-in AF_KV_ATTIC=1 FQ3P5 decode (4a390f7844a8)
+- Final v0.9.0 locked engine (0f0e2fd008c2, commit ce29ec0): SparkModelBench Protocol 6 (6/6 capabilities, 12/12 quality,
+  24/24 needles, 58.9 C1 stream) and ReceiptBench 0.4.1 (58.05 C1 draftable, 52.91 adversarial, 98/92 Tool-Eval, 99.2% parity).
 - Published self-reported 2x Spark community numbers explicitly hatched and cited with source/date/quant.
 """
 
@@ -70,7 +72,7 @@ def style_ax(ax, grid_axis="y"):
 def make_scorecard():
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2))
     fig.suptitle(
-        "ArcFlash Mistral 5 Flash v0.9.0-beta: 2x DGX Spark (GB10 TP=2) Scorecard",
+        "ArcFlash Mistral 5 Flash v0.9.0: 2x DGX Spark (GB10 TP=2) Scorecard",
         fontsize=15.5, fontweight="bold", y=0.975, color=TXT_DARK,
     )
     fig.text(
@@ -150,16 +152,16 @@ def make_scorecard():
         s.set_visible(False)
     ax.set_xticks([])
     ax.set_yticks([])
-    ax.set_title("D. Quality Gates & Engineering Scale (v0.9.0-beta)", fontsize=11.1, fontweight="bold", pad=10)
+    ax.set_title("D. Independent Benchmarks, Quality Gates & Scale (v0.9.0)", fontsize=11.1, fontweight="bold", pad=10)
     gates = [
-        ("[PASS] Quality Suite:",    "Full hardware verification gate PASSED (0 OOMs)"),
-        ("[PASS] Crosstalk:",        "236 / 236 isolated (incl. 24/24 8-client + vision)"),
-        ("[PASS] Needles & Paused:", "8/8 needles (32K/128K), interleaved prefill exact"),
-        ("[PASS] NLL & Agreement:",  "64K NLL +0.00026, 16K -0.00163, 97.7% / 96.7% agree"),
-        ("[PASS] Sampled Tokens:",   "0/1024 (C1), 0/4096 (C4), 1/6144 (C8) within 3 sigma"),
-        ("[PASS] Free Memory:",      "3.93 / 4.71 GiB free on Rank 0 / Rank 1 (default max)"),
-        ("[PASS] 600K Context:",     "4/4 hidden codes found, 2.41M active KV, 3.59 GiB free"),
-        ("[INFO] Engineering:",      "710 commits, 72 CUDA files, 185 knobs, 123 test suites"),
+        ("[PASS] SparkModelBench:",  "Protocol 6: 6/6 caps (1M ctx), 12/12 Quality, 24/24 needles"),
+        ("[PASS] ReceiptBench:",     "0.4.1: 58.1/52.9 C1, 98/92 Tool-Eval, 99.2% parity, 0 errs"),
+        ("[PASS] Crosstalk:",        "236/236 isolated (incl. 24/24 8-client + vision, 0 OOMs)"),
+        ("[PASS] Prompt NLL:",       "0.9174 nats overall (ppl 2.50), 32K doc 0.5886 nats"),
+        ("[PASS] Arena Compact:",    "1,659 MiB 16K arena (-673 MiB/rank), FP32 MoE wave accum"),
+        ("[PASS] Free Memory:",      "3.93 / 4.71 GiB free (default max), 3.07 / 3.79 GiB SMB"),
+        ("[PASS] 1M Native Ctx:",    "1,048,532 tok accepted HTTP 200, over-limit rejected 400"),
+        ("[INFO] Engineering:",      "736 commits, 72 CUDA files, 187 knobs, 123 test suites"),
     ]
     y0 = 0.90
     for tag, desc in gates:
@@ -180,7 +182,7 @@ def make_scorecard():
 def make_cold_prefill():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.4))
     fig.suptitle(
-        "Cold Prefill Performance: Stock Mia (Dec 29) vs ArcFlash v0.9.0-beta (2x DGX Spark)",
+        "Cold Prefill Performance: Stock Mia (Dec 29) vs ArcFlash v0.9.0 (2x DGX Spark)",
         fontsize=13.8, fontweight="bold", y=0.975,
     )
     fig.text(
@@ -252,7 +254,7 @@ def make_cold_prefill():
 def make_group_delivery():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.4))
     fig.suptitle(
-        "Multi-Client Serving: Group Delivery & Tail Wait (Stock Mia vs ArcFlash v0.9.0-beta)",
+        "Multi-Client Serving: Group Delivery & Tail Wait (Stock Mia vs ArcFlash v0.9.0)",
         fontsize=14, fontweight="bold", y=0.975,
     )
     fig.text(
@@ -323,7 +325,7 @@ def make_smoothness_stability():
     fig = plt.figure(figsize=(13.5, 7.8))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.15, 1.0], hspace=0.42, wspace=0.28)
     fig.suptitle(
-        "Smoothness, Lockstep Startup & Production Stability (Measured v0.9.0-beta)",
+        "Smoothness, Lockstep Startup & Production Stability (Measured v0.9.0)",
         fontsize=14.5, fontweight="bold", y=0.975,
     )
     fig.text(
@@ -433,7 +435,7 @@ def make_kv_memory():
 
     # Left: KV Pool tokens
     style_ax(ax1, "y")
-    modes = ["Stock Mia\n(replicated, 4 slots)", "ArcFlash v0.9.0-beta\n(split KV, 8 slots)"]
+    modes = ["Stock Mia\n(replicated, 4 slots)", "ArcFlash v0.9.0\n(split KV, 8 slots)"]
     pools = [1.6384, 4.194304]
     ax1.bar(modes, pools, width=0.48, color=[C_MIA, C_AF])
     ax1.set_title("Shared FP8 KV + Indexer Pool", fontsize=11, fontweight="bold", pad=8)
@@ -442,7 +444,7 @@ def make_kv_memory():
     ax1.text(0, pools[0] + 0.12, "1.64M tok\n(13.09 GiB/rank)", ha="center", va="bottom", fontsize=9.3, color=TXT_MID, fontweight="bold")
     ax1.text(1, pools[1] + 0.12, "4.19M tok (2.56x)\n(16.76 GiB/rank)", ha="center", va="bottom", fontsize=9.3, color=C_AF, fontweight="bold")
 
-    # Right: Lowest observed free RAM across measured v0.9.0-beta runs
+    # Right: Lowest observed free RAM across measured v0.9.0 runs
     style_ax(ax2, "y")
     runs = ["Stock Mia\n(Dec 29)", "Default max\n(128K + C4)", "+ spark-attic\n(Prefill)", "+ spark-attic\n(Decode)", "600K Context\nStress"]
     r0   = [7.81, 3.93, 4.01, 3.93, 3.59]
@@ -453,7 +455,7 @@ def make_kv_memory():
     b1 = ax2.bar(x + w/2, r1, w, color=C_TEAL, label="Rank 1 (worker)")
     b0[0].set_color(C_MIA); b1[0].set_color("#cbd5e1")
     ax2.axhline(3.0, color=C_RED, linestyle="--", linewidth=1.3, label="3.0 GiB serving floor")
-    ax2.set_title("Lowest Observed Free RAM Across v0.9.0-beta Runs (GiB)", fontsize=11, fontweight="bold", pad=8)
+    ax2.set_title("Lowest Observed Free RAM Across v0.9.0 Runs (GiB)", fontsize=11, fontweight="bold", pad=8)
     ax2.set_ylabel("Minimum MemAvailable (GiB)", fontsize=9.5)
     ax2.set_xticks(x)
     ax2.set_xticklabels(runs, fontsize=8.9, fontweight="bold")
@@ -485,7 +487,7 @@ def make_kv_memory():
 def make_quality():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 4.9), gridspec_kw={"width_ratios": [1.15, 1.0]})
     fig.suptitle(
-        "Quality Verification: NLL Drift & Prefill-Decode Agreement (ArcFlash v0.9.0-beta)",
+        "Quality Verification: NLL Drift & Prefill-Decode Agreement (ArcFlash v0.9.0)",
         fontsize=14, fontweight="bold", y=0.975,
     )
     fig.text(
@@ -645,7 +647,7 @@ def make_headroom():
     fig, ax = plt.subplots(figsize=(12.8, 5.4))
     style_ax(ax, "x")
     fig.suptitle(
-        "ArcFlash v0.9.0-beta: Measured Throughput vs Physical GB10 Hardware Roofline",
+        "ArcFlash v0.9.0: Measured Throughput vs Physical GB10 Hardware Roofline",
         fontsize=14, fontweight="bold", y=0.97,
     )
     fig.text(

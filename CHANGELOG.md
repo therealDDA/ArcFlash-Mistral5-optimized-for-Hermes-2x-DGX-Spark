@@ -2,11 +2,31 @@
 
 All notable changes to **`ArcFlash-Mistral5-4M-2x-Spark`** (and upstream **NemoChonk-Engine**) are documented in this file.
 
-## 2026-12-29 (`ArcFlash v0.9.0-beta`)
+## 2026-12-30 (`ArcFlash v0.9.0`)
 
-Major Blackwell (`sm_121a`) prefill, decode, memory-arena, and launcher release for **`NemoChonk-Flash-422B-A24B` (FITQ2 3.5 bpw)** on **2x NVIDIA DGX Spark (TP=2 RoCE v2)** (`710` commits, `+97,177 / -1,997` lines across `503` files, `72` custom `src/af/` CUDA/C++ modules, `185` registered `AF_*` knobs, `123` automated test suites, `40` benchmark matrices).
+Major Blackwell (`sm_121a`) prefill, decode, memory-arena, API-compatibility, and launcher release for **`NemoChonk-Flash-422B-A24B` (FITQ2 3.5 bpw)** on **2x NVIDIA DGX Spark (TP=2 RoCE v2)** (`736` commits, `72` custom `src/af/` CUDA/C++ modules, `187` registered `AF_*` knobs, `123` automated test suites, `40` benchmark matrices).
 
-### Verified Hardware Results (`dafb8c31d291`, `5dc57182b22c`, `4a390f7844a8`)
+### Final Locked `v0.9.0` Independent Benchmarks (`0f0e2fd008c2`, commit `ce29ec0`, `max` + `AF_KV_ATTIC=1` + `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1`, `152/160` `FQ3P5` + `47/47` Option-C, `4.19M` KV)
+- **SparkModelBench Protocol 6 (`SHA256SUMS` 100% OK, `3.07 / 3.79 GiB` free after 7 lanes + live 1M probe):**
+  - **Capabilities:** **`6 / 6` PASS** (`text`, `chat`, `tools`, `reasoning`, **`context` 1M native**, `vision`).
+  - **RigMark Quality:** **`12 / 12` (`100%`)** PASSED & FINISHED.
+  - **Enntity 2-Hop Needles:** **`24 / 24` (`100.0%`)** across 16K/32K/64K/128K (`165.92 s`).
+  - **Enntity Prompt NLL:** **`0.91741` nats** (`52,384` tokens, ppl `2.50`, `0` non-finite; 32K doc `0.58858` nats).
+  - **RigMark Cold Prefill (`0` cached):** 8K `3,787.5`, 32K **`3,954.4`** (raw `/v1/completions` `4,013.0`), 64K `3,911.4`, 128K `3,852.9`, **256K `3,760.6 tok/s`**; warm replay **`1.41M` to `7.38M tok/s`** (`0.01-0.04 s`).
+  - **RigMark Decode (median):** Code `54.89`, Prose `49.90`, Structured `57.12 tok/s`.
+  - **RigMark Concurrency (median of 3):** C1 **`55.73`** agg (**`58.88`/stream**, `0.26 s` TTFT), C2 `77.60`, C4 **`112.35`** (`31.21`/stream), C8 **`148.73`** (`20.20`/stream, round 1 `161.2`).
+  - **SparkGLM Staggered C4:** `50.62 s` median wall, `0.08 s` max gap, `100%` full streams.
+- **ReceiptBench `0.4.1` (local certified bundle, `44/45` validate pass, `0` errors, `0` truncated streams, `60-65 C`, no throttling, `<= 2.34%` spread):**
+  - **SparkLab:** C1 draftable **`58.05 tok/s`**, C1 adversarial **`52.91 tok/s`**, C4 agg **`112.12 tok/s`**, C8 agg **`157.04 tok/s`**, TTFT p50 `243.0 ms` / p95 `633.8 ms`, ITL p99 C1 `53.4 ms`, staggered 4x16K max gap `84.2 ms`.
+  - **Tool-Eval Hard Mode (`0` ungraded):** **`98.0`** (thinking ON) / **`92.0`** (thinking OFF).
+  - **Fidelity NLL:** **`1.554273` nats** (`252` tokens via `/v1/completions` GPU `af_score`).
+  - **32K Prefix Replay:** `3,815.5 tok/s` cold -> `141.0 ms` warm (`52.29x`, `99.94%` reuse, parity `true`).
+  - **C8-vs-C1 Batch Parity:** **`PASSED`** (`253/255 = 99.22%` top-1).
+  - **1M Native Context Boundary:** **`PASSED`** (`1,048,532` tokens HTTP 200, over-limit HTTP 400).
+  - **Vision Sanity:** **`3/3` PASSED**.
+  - **C8 Simultaneous Crosstalk:** **`24/24` PASSED**.
+
+### Verified Paired Hardware Comparisons (`dafb8c31d291`, `5dc57182b22c`, `4a390f7844a8`)
 - **Paired `h2h` vs Stock Latest `MiaAI-Lab/NemoChonk-Engine@0febf4b` (Dec 29, 2026, `h2h-20261229-231549`, 0.0% prefill control spread, 47/47 copies both sides):**
   - **32K cold prefill:** `3,263.0 -> 3,985.6 tok/s` (**`+22.1% WIN`**, peak `3,998.6`).
   - **128K cold prefill:** `3,137.6 -> 3,842.6 tok/s` (**`+22.5% WIN`**, peak `3,858.3`).
@@ -24,7 +44,8 @@ Major Blackwell (`sm_121a`) prefill, decode, memory-arena, and launcher release 
 - **Bit-Exact `SAME_BITS` Verification:** `15/15` `SAME_BITS` prefill/trunk arms proven bit-exact (`0` diffs) under `AF_STRICT_SUMS=1`.
 
 ### Added & Changed
-- **4.19M Split FP8 KV Pool & Memory Architecture:** `AF_KV_SPLIT=2` (`4,194,304` tokens, `2.56x` upstream's `1.64M`, `8` slots), `AF_SCRATCH_ARENA=1`, `AF_ARENA_QB_SLIM=1` (4,096-row MoE chunk-wave slimmed QB arena), `AF_VISION_ARENA_ALIAS=1`, `AF_VISION_RESIDENCY=stream` (shared across `max`/`turbo`/`agents`/`quality`), `AF_MEM_DEBT=1`, `AF_SHADOW_RECHECK=1`, `AF_RESERVE_GIB=5` in `max.conf`, opt-in `AF_KV_ATTIC=1` (`spark-attic` VMM loan), and `tools/memplan.py`.
+- **4.19M Split FP8 KV Pool & Compacted Scratch Arena:** `AF_KV_SPLIT=2` (`4,194,304` tokens, `2.56x` upstream's `1.64M`, `8` slots), `AF_SCRATCH_ARENA=1`, `AF_ARENA_QB_SLIM=1` (4,096-row MoE chunk-wave slimmed QB arena), `AF_ARENA_SEQ_SLIM=1` (`SAME_BITS` sequence-trunk arena compaction: exact INT8 `normed_a`, owned-only `wide_streams`, 2-slot `shared_out` ring, split `QB`/`QD` phases and exact block-0 `QE` phase), `AF_MOE_WAVE_ACCUM=1` (`FP32` wave-accumulated MoE W2 epilogue replacing `moe_o_grouped` with `100-800x` lower rounding error; together shrinking the 16K arena to `1,659 MiB` and 26.6K arena to `2,608 MiB`), `AF_VISION_ARENA_ALIAS=1`, `AF_VISION_RESIDENCY=stream` (shared across `max`/`turbo`/`agents`/`quality`), `AF_MEM_DEBT=1`, `AF_SHADOW_RECHECK=1`, `AF_RESERVE_GIB=5` in `max.conf`, opt-in `AF_KV_ATTIC=1` (`spark-attic` VMM loan), and `tools/memplan.py`.
+- **OpenAI/vLLM Serving & Exact 1M Native Context:** Added `POST /tokenize` (`/v1/tokenize`), streaming & `list[int]` `/v1/completions`, GPU prompt NLL/logprobs (`echo`+`logprobs` and `prompt_logprobs` via `af_score` with `AF_SCORE=1` in `SUPPORT_KNOBS`), OpenAI/vLLM-standard `reasoning_content` on chat completions, and exact `1,048,575 + 1 = 1,048,576` native 1M context admission & KV page clamping.
 - **Prefill Kernels & Collectives:** 2-rank sequence-parallel trunk (`AF_TP2_SEQ_TRUNK=1`), `AF_QP_SMQA=1`, `AF_QP_DSA_BATCH=1`, `AF_QP_SMQA_TURBO=1` (L2-segmented 32-head flash prefill, `0 B` spills), `AF_MOE_PF_TURBO=15`, `AF_GDP_WY3=3 AF_GDP_WY3_RING=4` + `AF_WY3_PF_TURBO=1` (spill-free 40L GDP WY3 scan), `AF_OPTC_TILE=8`, `AF_SMQA_V3=2 AF_SMQA_SEG=16`, `AF_DSA_KHOIST=1`, `AF_DSA_LDSM=1`, `AF_DSA_PIPE=3`, `AF_A8_SUM16=1`, and opt-in `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1`.
 - **Decode & Multi-Client Scheduler:** `AF_DECODE_FQ3P5_SHADOW=1` (budgeted 3.5-bit WHT dense decode-only shadows), `AF_FITQ_SK2=1`, `AF_MULTI_COPY6=1`, `AF_NODE_PRIO_TP2=2`, `AF_PCA_B8_ONEPASS=1`, `AF_DSA_WIDE8=1`, `AF_DSA_SHARED8=1`, `AF_MULTI_*` depth allocator, `AF_PF_BURST_HOLD_MS=4000`, `AF_PF_SHORT_SHARE=80`, `AF_PF_PACK=4096`, `AF_PREFILL_ORDER=1`, and `AF_TURN_CKPT_MIN=257`.
 - **Upstream Dec 29 Sync & Model Support:** Ported upstream PR/issue fixes `#39` (malformed forced tool-call HTTP 200), `#48` (`/health` vision), `#52` (zero-copy `--weight-overlay` safetensors loader), `#53` (quiet peer-reset close), `#61`–`#64`, `#67`–`#68`, `#71` (MTP draft-finalize WAR race barriers), and `cf68085` `#62`/`#67` fixups.
