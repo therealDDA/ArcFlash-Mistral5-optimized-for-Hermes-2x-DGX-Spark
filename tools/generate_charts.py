@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate 2x-retina publication charts for ArcFlash-Mistral5-4M-2x-Spark v1.1.
+"""Generate 2x-retina publication charts for ArcFlash-Mistral5-4M-2x-Spark v1.2.
 
 Run with:
     uv run --with matplotlib --with numpy python3 tools/generate_charts.py
@@ -10,10 +10,18 @@ Visual honesty convention (matching ArcFlash-DSV41-1214-4M-2x-Spark):
   (prefill and prompt NLL stay exact 5-bit) or self-reported reduced-quant external runs.
 
 All measurements come directly from archived hardware runs on 2x NVIDIA DGX Spark (GB10, TP=2):
-- SMB P6 v1.1 (bench-v11/smb, engine ea850116ab53, commit 783df658): Protocol 6 (8e71d0ed66f4), 160/160 FQ3P5,
-  6/6 caps (1M ctx), 12/12 Quality, 24/24 needles, 8/8+8/8 unified generation, 15/15 decode gates, 0.91720 NLL
+- SMB P6 v1.2 (bench-v12/smb, engine 1167122463d1, commit 57447dd8): Protocol 6 (bee2ebe57a43 / c0c4fed),
+  SparkIndex 2.3 = 95.5 (all 4 speed pillars maxed 20/15/12/8), SI 2.4 = 78.0 (speed 27.97), 160/160 FQ3P5,
+  6/6 caps (1M ctx), 12/12 Quality, 24/24 needles (106.53 s), 41.27 s staggered C4 (4.03 s 1st TTFT),
+  8/8+8/8 unified generation, 15/15 decode gates (55.87 / 50.75 / 64.70 tok/s), 0.91688 NLL, 1.63M-7.48M warm replay
+- SMB P6 Mia v1.1 (bench-mia-v11/smb, stock MiaAI-Lab/NemoChonk-Engine@7d65671): Protocol 6 on same 2x Sparks,
+  SparkIndex 2.3 = 78.3, SI 2.4 = 68.9, 5/6 caps, 12/12 Quality, 24/24 needles (130.60 s), 44.88 s staggered C4
+  (21.29 s 1st TTFT), 50.47 / 43.30 / 49.58 decode, C1 44.88 / C2 70.41 / C4 112.88 / C8 106.98 (4.03 s TTFT)
+- RB 0.4.1 v1.2 (bench-v12/rb, engine 1167122463d1, commit 57447dd8): 46/46 PASS (level: valid),
+  58.83 C1d, 52.88 C1a, 113.82 C4, 159.72 C8 (r1 162.88), 240/583 ms TTFT, 52.2/114.7 ms ITL,
+  99/91 Tool-Eval Hard, 1.5531 NLL, 3,817.4 cold -> 140.0 ms warm (52.63x), 97.68% C8-vs-C1 parity (7/8 100%)
 - RB 0.4.1 v1.1 (bench-v11/rb, engine ea850116ab53, commit 783df658): 46/46 PASS (level: valid),
-  60.35 C1d, 52.64 C1a, 115.62 C4, 157.68 C8, 81.4 ms stagger, 98/89 Tool-Eval, 97.33% C8-vs-C1 parity (7/8 100%)
+  60.35 C1d, 52.64 C1a, 115.62 C4, 157.68 C8, 81.4 ms stagger, 98/89 Tool-Eval, 97.33% C8-vs-C1 parity
 - ABBA #86 v1.1 (v11-pkg/gate_*): AF_MOE_HYBRID_M16=1 C4 115.43 -> 120.70 (+4.6%), C8 158.90 -> 167.67 (+5.5%)
 - h2h-v2     (h2h-20261229-231549): ArcFlash max (dafb8c31d291) vs Stock Mia 0febf4b (0a1db92b7709)
 - h2h8-v2    (h2h8-20261229-211650): ArcFlash max (5dc57182b22c) vs Stock Mia upstream (8 slots)
@@ -79,13 +87,13 @@ def style_ax(ax, grid_axis="y"):
 def make_scorecard():
     fig, axes = plt.subplots(2, 2, figsize=(13.8, 9.4))
     fig.suptitle(
-        "ArcFlash Mistral 5 Flash v1.1 on 2x DGX Spark (GB10 TP=2 RoCE v2)",
+        "ArcFlash Mistral 5 Flash v1.2 on 2x DGX Spark (GB10 TP=2 RoCE v2)",
         fontsize=15.5, fontweight="bold", y=0.975, color=TXT_DARK,
     )
     fig.text(
         0.5, 0.938,
-        "4.19M Pure FP8 KV | 160/160 Deterministic FQ3P5 | JSON Schema | Hybrid M16 MoE | SMB P6 (6/6, 12/12, 8/8+8/8) + RB 0.4.1 (46/46 PASS)",
-        ha="center", fontsize=9.3, color=TXT_MID,
+        "SMB P6: 95.5 SI 2.3 (All 4 Speed Pillars Maxed) | 106.5 s Needles | 41.3 s Stag C4 | 64.7 Struct | RB 0.4.1: 46/46 PASS, 99/91 Tool-Eval, 159.7 C8",
+        ha="center", fontsize=9.1, color=TXT_MID,
     )
 
     # Panel A: Cold Prefill (32K & 128K) - Exact 5-bit prefill (SOLID bars)
@@ -93,13 +101,13 @@ def make_scorecard():
     style_ax(ax, "y")
     labels = ["32K Cold Prefill", "128K Cold Prefill"]
     mia_v   = [3263.0, 3137.6]
-    port_v  = [3985.6, 3842.6]
+    v12_v   = [3964.7, 3853.3]
     attic_v = [4096.6, 4002.5]
     x = np.arange(len(labels))
     w = 0.25
     b0 = ax.bar(x - w, mia_v,   w, color=C_MIA,   label="Stock Mia (Dec 29, 1.64M KV)")
-    b1 = ax.bar(x,     port_v,  w, color=C_SOLID, label="ArcFlash v1.1 Default max (exact 5-bit PF)")
-    b2 = ax.bar(x + w, attic_v, w, color=C_ATTIC, label="ArcFlash v1.1 + spark-attic (exact 5-bit PF)")
+    b1 = ax.bar(x,     v12_v,   w, color=C_SOLID, label="ArcFlash v1.2 SMB P6 (16K, exact 5-bit)")
+    b2 = ax.bar(x + w, attic_v, w, color=C_ATTIC, label="ArcFlash + 26K chunks (exact 5-bit PF)")
     ax.axhline(4000, color=C_GREEN, linestyle="--", linewidth=1.1, alpha=0.8)
     ax.set_title("A. Cold Prefill Throughput (Exact 5-Bit Prefill, Solid)", fontsize=11.0, fontweight="bold", pad=10)
     ax.set_ylabel("Throughput (tok/s, higher is better)", fontsize=9.4)
@@ -108,7 +116,7 @@ def make_scorecard():
     ax.set_ylim(2800, 4480)
     for rect, v in zip(b0, mia_v):
         ax.text(rect.get_x() + rect.get_width()/2, v + 28, f"{v:,.0f}", ha="center", va="bottom", fontsize=8.5, color=TXT_MID, fontweight="bold")
-    for rect, v in zip(b1, port_v):
+    for rect, v in zip(b1, v12_v):
         ax.text(rect.get_x() + rect.get_width()/2, v + 28, f"{v:,.0f}", ha="center", va="bottom", fontsize=8.8, color=C_SOLID, fontweight="bold")
     for rect, v in zip(b2, attic_v):
         ax.text(rect.get_x() + rect.get_width()/2, v + 28, f"{v:,.1f}", ha="center", va="bottom", fontsize=8.8, color=C_ATTIC, fontweight="bold")
@@ -117,12 +125,12 @@ def make_scorecard():
     # Panel B: Independent & Paired Decode Throughput (hatched = 3.5-bit decode shadows in max)
     ax = axes[0, 1]
     style_ax(ax, "y")
-    labels_b = ["RB C1\nAdversarial", "RB C1\nDraftable", "SMB\nStruct.", "RB C4\nAgg", "RB C8\nAgg", "ABBA #86\nC8 Agg"]
-    vals_b   = [52.6, 60.4, 58.0, 115.6, 157.7, 167.7]
-    cols_b   = [C_BLUE, C_BLUE, C_SKY, C_BLUE, C_SKY, C_ATTIC]
+    labels_b = ["SMB\nCode", "RB C1\nDraftable", "SMB\nStruct.", "RB C4\nAgg", "RB C8\nAgg", "ABBA #86\nC8 Agg"]
+    vals_b   = [55.9, 58.8, 64.7, 113.8, 159.7, 167.7]
+    cols_b   = [C_SKY, C_BLUE, C_SKY, C_BLUE, C_BLUE, C_ATTIC]
     x = np.arange(len(labels_b))
     bars_b = ax.bar(x, vals_b, width=0.58, color=cols_b, hatch="///", edgecolor="#ffffff", linewidth=0.9)
-    ax.set_title("B. Verified Decode Throughput (v1.1 max 160/160, Hatched = 3.5b)", fontsize=10.5, fontweight="bold", pad=10)
+    ax.set_title("B. Verified Decode Throughput (v1.2 max 160/160, Hatched = 3.5b)", fontsize=10.5, fontweight="bold", pad=10)
     ax.set_ylabel("Tokens / sec (higher is better)", fontsize=9.4)
     ax.set_xticks(x)
     ax.set_xticklabels(labels_b, fontsize=8.6, fontweight="bold")
@@ -130,57 +138,59 @@ def make_scorecard():
     for rect, v, c in zip(bars_b, vals_b, cols_b):
         ax.text(rect.get_x() + rect.get_width()/2, v + 3.2, f"{v:.1f}", ha="center", va="bottom", fontsize=9.0, color=c, fontweight="bold")
     ax.legend(handles=[
-        mpatches.Patch(facecolor=C_BLUE,  hatch="///", edgecolor="#ffffff", label="ReceiptBench 0.4.1 / SMB Protocol 6 (locked v1.1)"),
+        mpatches.Patch(facecolor=C_BLUE,  hatch="///", edgecolor="#ffffff", label="ReceiptBench 0.4.1 / SMB Protocol 6 (locked v1.2)"),
         mpatches.Patch(facecolor=C_ATTIC, hatch="///", edgecolor="#ffffff", label="Paired ABBA C8 (+5.5% with AF_MOE_HYBRID_M16=1)"),
     ], loc="upper left", fontsize=7.8, framealpha=0.94, edgecolor=SPINE_C)
 
-    # Panel C: Concurrent Client Startup Latency (TTFT, lower is better)
+    # Panel C: Same-Hardware SMB P6 Wall-Time Wins (Stock Mia v1.1 vs ArcFlash v1.1 vs v1.2)
     ax = axes[1, 0]
     style_ax(ax, "y")
-    labels_c = ["1 Client", "4 Clients", "8 Clients", "8 + System"]
-    med_c  = [0.53, 1.53, 1.76, 3.03]
-    last_c = [0.53, 1.53, 2.77, 6.06]
+    labels_c = ["2-Hop Needles\n(24/24, s)", "Staggered C4\nWall (s)", "Staggered C4\n1st TTFT (s)"]
+    mia_c = [130.60, 44.88, 21.29]
+    v11_c = [165.18, 49.50,  4.03]
+    v12_c = [106.53, 41.27,  4.03]
     x = np.arange(len(labels_c))
-    w2 = 0.34
-    b1 = ax.bar(x - w2/2, med_c,  w2, color=C_TEAL,  label="Median client TTFT")
-    b2 = ax.bar(x + w2/2, last_c, w2, color=C_SOLID, label="Last client TTFT")
-    ax.set_title("C. Concurrent Client Startup Latency (TTFT, lower is better)", fontsize=11.0, fontweight="bold", pad=10)
-    ax.set_ylabel("Seconds to First Token", fontsize=9.4)
+    w2 = 0.25
+    b0 = ax.bar(x - w2, mia_c, w2, color=C_MIA,   label="Stock Mia v1.1 (7d65671)")
+    b1 = ax.bar(x,      v11_c, w2, color=C_TEAL,  label="ArcFlash v1.1.0 (max)")
+    b2 = ax.bar(x + w2, v12_c, w2, color=C_SOLID, label="ArcFlash v1.2 (max)")
+    ax.set_title("C. SMB P6 Long-Context & Stagger Latency (lower is better)", fontsize=10.8, fontweight="bold", pad=10)
+    ax.set_ylabel("Seconds (lower is better)", fontsize=9.4)
     ax.set_xticks(x)
-    ax.set_xticklabels(labels_c, fontsize=9.3, fontweight="bold")
-    ax.set_ylim(0, 7.6)
-    for rect, v in zip(b1, med_c):
-        ax.text(rect.get_x() + rect.get_width()/2, v + 0.14, f"{v:.2f}s", ha="center", va="bottom", fontsize=8.8, color=C_TEAL, fontweight="bold")
-    for rect, v in zip(b2, last_c):
-        ax.text(rect.get_x() + rect.get_width()/2, v + 0.14, f"{v:.2f}s", ha="center", va="bottom", fontsize=8.8, color=C_SOLID, fontweight="bold")
-    ax.text(1.0, 2.35, "7.3 ms 4-client\nlockstep!", ha="center", fontsize=8.4, fontweight="bold", color=C_GREEN,
-            bbox=dict(boxstyle="round,pad=0.25", facecolor="#ecfdf5", edgecolor="#a7f3d0"))
-    ax.legend(loc="upper left", fontsize=8.3, framealpha=0.92, edgecolor=SPINE_C)
+    ax.set_xticklabels(labels_c, fontsize=9.2, fontweight="bold")
+    ax.set_ylim(0, 198)
+    for rect, v in zip(b0, mia_c):
+        ax.text(rect.get_x() + rect.get_width()/2, v + 3.0, f"{v:.1f}s", ha="center", va="bottom", fontsize=8.0, color=TXT_MID, fontweight="bold")
+    for rect, v in zip(b1, v11_c):
+        ax.text(rect.get_x() + rect.get_width()/2, v + 3.0, f"{v:.1f}s", ha="center", va="bottom", fontsize=8.0, color=C_TEAL, fontweight="bold")
+    for rect, v in zip(b2, v12_c):
+        ax.text(rect.get_x() + rect.get_width()/2, v + 3.0, f"{v:.1f}s", ha="center", va="bottom", fontsize=8.3, color=C_SOLID, fontweight="bold")
+    ax.legend(loc="upper right", fontsize=8.0, framealpha=0.92, edgecolor=SPINE_C)
 
-    # Panel D: v1.1 Verification & Feature Gates
+    # Panel D: v1.2 Verification & Feature Gates
     ax = axes[1, 1]
     ax.set_facecolor(BG_FIG)
     for s in ax.spines.values():
         s.set_visible(False)
     ax.set_xticks([])
     ax.set_yticks([])
-    ax.set_title("D. v1.1 Verification & Feature Gates (ea850116ab53)", fontsize=11.0, fontweight="bold", pad=10)
+    ax.set_title("D. v1.2 Verification & Feature Gates (1167122463d1)", fontsize=11.0, fontweight="bold", pad=10)
     gates = [
-        ("[PASS] SparkModelBench:", "P6 (8e71d0ed): 6/6 caps (1M), 12/12 Qual, 24/24, 8/8+8/8"),
-        ("[PASS] ReceiptBench:",    "0.4.1: 46/46 valid, 60.4 C1d, 115.6 C4, 157.7 C8, 98/89"),
-        ("[PASS] Prompt NLL:",      "0.9172 nats overall (ppl 2.50), 32K doc 0.5885 nats"),
-        ("[PASS] Deterministic:",   "5/5 exact 160/160 FQ3P5 boots (AF_FQ3P5_MIN/MAX=160)"),
-        ("[PASS] Hybrid M16 MoE:",  "PR #86 ABBA: +4.6% C4 / +5.5% C8, 0 B spills, 0 VRAM"),
-        ("[PASS] Upstream 7d656:",  "JSON schema/object, #79 wall-time, #83/#84/#98/#99"),
+        ("[PASS] SparkModelBench:", "P6 (c0c4fed): 95.5 SI 2.3 (ALL 4 speed pillars MAX), 78.0 SI 2.4"),
+        ("[PASS] ReceiptBench:",    "0.4.1: 46/46 valid, 99/91 Tool-Eval, 159.7 C8, 114.7ms C8 ITL"),
+        ("[PASS] Needles & Stag:",  "24/24 in 106.5 s (-58.7 s vs v1.1); Stag C4 41.3 s (-8.2 s)"),
+        ("[PASS] Prompt NLL:",      "0.9169 nats overall (ppl 2.50), 32K doc 0.5881 nats, 0 NF"),
+        ("[PASS] Blackwell Dec:",   "0-byte SAME_BITS stack + NM>=3 3-CTA/SM -> 64.7 struct (+11.5%)"),
+        ("[PASS] PR #109 Tools:",   "Token-ID tool parser + #98 -> Tool-Eval 98/89 to 99/91"),
         ("[PASS] Exact Profiles:",  "Exact 5-bit weights preserved in turbo, agents, quality, sprint"),
-        ("[INFO] Scale:",           "740 commits, 72 CUDA files, 190 knobs, 41 matrices"),
+        ("[INFO] Scale:",           "742 commits, 72 CUDA files, 191 knobs, 41 matrices"),
     ]
     y0 = 0.91
     for tag, desc in gates:
         is_info = tag.startswith("[INFO]")
-        ax.text(0.01, y0, tag, fontsize=8.7, fontweight="bold", fontfamily="DejaVu Sans Mono",
+        ax.text(0.01, y0, tag, fontsize=8.6, fontweight="bold", fontfamily="DejaVu Sans Mono",
                 color=C_BLUE if is_info else C_SOLID, va="top", transform=ax.transAxes)
-        ax.text(0.39, y0, desc, fontsize=8.5, color=TXT_DARK, va="top", transform=ax.transAxes)
+        ax.text(0.39, y0, desc, fontsize=8.3, color=TXT_DARK, va="top", transform=ax.transAxes)
         y0 -= 0.115
 
     plt.tight_layout(rect=[0, 0, 1, 0.92])
@@ -207,8 +217,8 @@ def make_cold_prefill():
     depths = [0, 1, 2, 3, 4]
     labels = ["8K", "32K", "64K", "128K", "256K"]
 
-    # Measured SMB Protocol 6 full curve (16K chunks, locked v1.1)
-    smb_v11 = [3743.2, 3904.8, 3860.2, 3844.7, 3758.4]
+    # Measured SMB Protocol 6 full curve (16K chunks, locked v1.2)
+    smb_v12 = [3795.3, 3964.7, 3907.8, 3853.3, 3759.9]
     # Paired ABBA points at 32K & 128K
     attic_pts_x = [1, 3]
     attic_pts_y = [4096.6, 4002.5]
@@ -218,8 +228,8 @@ def make_cold_prefill():
     mia_pts_y   = [3263.0, 3137.6]
 
     ax.axhline(4000, color=C_GREEN, linestyle="--", linewidth=1.1, alpha=0.75, zorder=1)
-    ax.plot(depths, smb_v11, marker="o", markersize=8, linewidth=2.8, color=C_SOLID,
-            label="ArcFlash v1.1 (SparkModelBench Protocol 6, 4.19M KV, 16K chunks)", zorder=4)
+    ax.plot(depths, smb_v12, marker="o", markersize=8, linewidth=2.8, color=C_SOLID,
+            label="ArcFlash v1.2 (SparkModelBench Protocol 6, 4.19M KV, 16K greedy chunks)", zorder=4)
     ax.plot(attic_pts_x, attic_pts_y, marker="D", markersize=8, linewidth=2.4, color=C_ATTIC,
             label="ArcFlash + spark-attic (26,624-row chunks + owner-local FFN, paired)", zorder=5)
     ax.plot(def_pts_x, def_pts_y, marker="s", markersize=7, linewidth=2.0, linestyle=":", color=C_BLUE,
@@ -228,7 +238,7 @@ def make_cold_prefill():
             label="Stock Mia (Dec 29, 1.64M replicated KV, paired)", zorder=3)
 
     # Clean annotations
-    for xi, yi in zip(depths, smb_v11):
+    for xi, yi in zip(depths, smb_v12):
         dy = -125 if xi in (1, 2, 3) else 65
         ax.text(xi, yi + dy, f"{yi:,.0f}", ha="center", va="center", fontsize=9.2, fontweight="bold", color=C_SOLID,
                 bbox=dict(facecolor=BG_AX, edgecolor="none", pad=0.8))
@@ -257,19 +267,19 @@ def make_cold_prefill():
 def make_warm_prefix_replay():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2))
     fig.suptitle(
-        "Warm Prefix Cache Replay (8K to 256K) on 2x DGX Spark (ArcFlash v1.1)",
+        "Warm Prefix Cache Replay (8K to 256K) on 2x DGX Spark (ArcFlash v1.2)",
         fontsize=14.0, fontweight="bold", y=0.975,
     )
     fig.text(
         0.5, 0.922,
-        "Measured SparkModelBench Protocol 6 immediate replay (4.19M split FP8 KV pool, AF_SESSION_DISK=0) | Up to 5.52M tok/s (47.5 ms at 256K)",
+        "Measured SparkModelBench Protocol 6 immediate replay (4.19M split FP8 KV pool, AF_SESSION_DISK=0) | Up to 7.48M tok/s (35.1 ms at 256K)",
         ha="center", fontsize=9.4, color=TXT_MID,
     )
 
     labels = ["8K", "32K", "64K", "128K", "256K"]
     x = np.arange(len(labels))
-    ttft_ms = [5.9, 11.4, 13.6, 30.1, 47.5]
-    speed_m = [1.38, 2.88, 4.82, 4.36, 5.52]
+    ttft_ms = [5.0, 8.0, 13.3, 19.9, 35.1]
+    speed_m = [1.63, 4.12, 4.94, 6.59, 7.48]
 
     # Left: Warm TTFT (ms, lower is better)
     style_ax(ax1, "y")
@@ -278,9 +288,9 @@ def make_warm_prefix_replay():
     ax1.set_ylabel("Time to First Token (ms)", fontsize=9.5)
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, fontsize=10, fontweight="bold")
-    ax1.set_ylim(0, 58)
+    ax1.set_ylim(0, 46)
     for r, v in zip(b1, ttft_ms):
-        ax1.text(r.get_x() + r.get_width()/2, v + 1.2, f"{v:.1f} ms", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=C_SOLID)
+        ax1.text(r.get_x() + r.get_width()/2, v + 0.9, f"{v:.1f} ms", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=C_SOLID)
 
     # Right: Effective Warm Replay Rate (M tok/s)
     style_ax(ax2, "y")
@@ -289,13 +299,13 @@ def make_warm_prefix_replay():
     ax2.set_ylabel("Effective Throughput (Million tok/s)", fontsize=9.5)
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, fontsize=10, fontweight="bold")
-    ax2.set_ylim(0, 6.8)
+    ax2.set_ylim(0, 8.9)
     for r, v in zip(b2, speed_m):
-        ax2.text(r.get_x() + r.get_width()/2, v + 0.14, f"{v:.2f}M\ntok/s", ha="center", va="bottom", fontsize=8.9, fontweight="bold", color=C_BLUE)
+        ax2.text(r.get_x() + r.get_width()/2, v + 0.16, f"{v:.2f}M\ntok/s", ha="center", va="bottom", fontsize=8.9, fontweight="bold", color=C_BLUE)
 
     fig.text(
         0.5, 0.015,
-        "ReceiptBench 0.4.1 32K prefix replay independently verified 49.01x speedup (7,373.6 ms cold -> 150.5 ms warm, 99.94% reuse, replay parity match: true).",
+        "ReceiptBench 0.4.1 32K prefix replay independently verified 52.63x speedup (7,369.5 ms cold -> 140.0 ms warm, 99.94% reuse, replay parity match: true).",
         ha="center", fontsize=8.3, color=TXT_MID,
     )
     plt.tight_layout(rect=[0, 0.04, 1, 0.89])
@@ -314,42 +324,43 @@ def make_concurrency_scaling():
     )
     fig.text(
         0.5, 0.922,
-        "SparkModelBench Protocol 6 + ReceiptBench 0.4.1 SparkLab vs Stock Mia (Dec 29) | Hatched = v1.1 max (160/160 FQ3P5 + Hybrid M16 MoE)",
-        ha="center", fontsize=9.3, color=TXT_MID,
+        "SparkModelBench Protocol 6 + ReceiptBench 0.4.1 SparkLab vs Stock Mia v1.1 (7d65671) | Hatched = v1.2 max (160/160 FQ3P5 + SAME_BITS Blackwell)",
+        ha="center", fontsize=9.1, color=TXT_MID,
     )
 
     # Left: Aggregate tok/s across C1, C2, C4, C8
     style_ax(ax1, "both")
     xs = [1, 2, 4, 8]
-    smb_agg = [49.11, 75.35, 111.87, 142.69]
+    smb_agg = [47.36, 73.94, 111.44, 142.01]
     rb_xs   = [1, 4, 8]
-    rb_agg  = [60.35, 115.62, 157.68]
-    mia_xs  = [1, 4, 8]
-    mia_agg = [42.7, 76.7, 94.6]
+    rb_agg  = [58.83, 113.82, 159.72]
+    mia_xs  = [1, 2, 4, 8]
+    mia_agg = [44.88, 70.41, 112.88, 106.98]
 
-    ax1.plot(rb_xs,  rb_agg,  marker="D", markersize=8, linewidth=2.6, linestyle="--", color=C_ATTIC, label="ArcFlash v1.1 (ReceiptBench 0.4.1 SparkLab, 46/46 PASS)")
-    ax1.plot(xs,     smb_agg, marker="o", markersize=8, linewidth=2.6, linestyle="--", color=C_BLUE,  label="ArcFlash v1.1 (SparkModelBench P6 median, r1 C8=157.0)")
-    ax1.plot(mia_xs, mia_agg, marker="X", markersize=8, linewidth=2.2, linestyle="-",  color=C_MIA,   label="Stock Mia (Dec 29, paired end-to-end)")
+    ax1.plot(rb_xs,  rb_agg,  marker="D", markersize=8, linewidth=2.6, linestyle="--", color=C_ATTIC, label="ArcFlash v1.2 (ReceiptBench 0.4.1 SparkLab, 46/46 PASS)")
+    ax1.plot(xs,     smb_agg, marker="o", markersize=8, linewidth=2.6, linestyle="--", color=C_BLUE,  label="ArcFlash v1.2 (SMB P6 median, C4 r3=120.0 / C8 r1=151.4)")
+    ax1.plot(mia_xs, mia_agg, marker="X", markersize=8, linewidth=2.2, linestyle="-",  color=C_MIA,   label="Stock Mia v1.1 (7d65671, same-hardware SMB P6)")
 
     for x, y in zip(rb_xs, rb_agg):
         ax1.text(x, y + 5.5, f"{y:.1f}", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color=C_ATTIC)
-    ax1.text(2, 75.4 + 5.5, "75.4", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color=C_BLUE)
-    ax1.text(8, 142.7 - 11.5, "142.7", ha="center", va="top", fontsize=8.8, fontweight="bold", color=C_BLUE)
+    ax1.text(2, 73.9 + 5.5, "73.9", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color=C_BLUE)
+    ax1.text(8, 142.0 - 11.5, "142.0", ha="center", va="top", fontsize=8.8, fontweight="bold", color=C_BLUE)
     for x, y in zip(mia_xs, mia_agg):
-        ax1.text(x, y - 9.5, f"{y:.1f}", ha="center", va="top", fontsize=8.6, fontweight="bold", color=TXT_MID)
+        dy = -9.5 if x != 4 else -13.0
+        ax1.text(x, y + dy, f"{y:.1f}", ha="center", va="top", fontsize=8.4, fontweight="bold", color=TXT_MID)
 
     ax1.set_xticks(xs)
     ax1.set_xticklabels(["C=1", "C=2", "C=4", "C=8"], fontsize=10, fontweight="bold")
     ax1.set_ylabel("Aggregate Throughput (tok/s, higher is better)", fontsize=9.5)
     ax1.set_title("A. Aggregate Serving Throughput (C=1 to C=8)", fontsize=10.8, fontweight="bold", pad=8)
-    ax1.set_ylim(20, 188)
-    ax1.legend(loc="upper left", fontsize=8.0, framealpha=0.95, edgecolor=SPINE_C)
+    ax1.set_ylim(20, 192)
+    ax1.legend(loc="upper left", fontsize=7.9, framealpha=0.95, edgecolor=SPINE_C)
 
     # Right: Per-stream speed & TTFT (SMB Protocol 6)
     style_ax(ax2, "y")
     x = np.arange(4)
-    per_stream = [51.50, 39.86, 30.57, 19.25]
-    ttfts      = [0.26, 0.33, 0.59, 0.76]
+    per_stream = [49.55, 38.71, 30.49, 19.16]
+    ttfts      = [0.26, 0.33, 0.42, 0.82]
     bars = ax2.bar(x, per_stream, width=0.52, color=C_BLUE, hatch="///", edgecolor="#ffffff", linewidth=0.9)
     ax2.set_title("B. Per-Stream Decode Speed & TTFT (SMB Protocol 6)", fontsize=10.8, fontweight="bold", pad=8)
     ax2.set_ylabel("Per-Stream Decode Speed (tok/s)", fontsize=9.5)
@@ -382,10 +393,10 @@ def make_kv_capacity():
     )
 
     labels = [
-        "Stock Mia (Dec 29, 4 slots, replicated)",
-        "ArcFlash v1.1 sprint (8 slots, replicated)",
-        "ArcFlash v1.1 max (8 slots, split FP8 KV)",
-        "ArcFlash v1.1 turbo / quality / agents (8 slots, split FP8 KV)",
+        "Stock Mia v1.1 (7d65671, 4 slots, replicated)",
+        "ArcFlash v1.2 sprint (8 slots, replicated)",
+        "ArcFlash v1.2 max (8 slots, split FP8 KV)",
+        "ArcFlash v1.2 turbo / quality / agents (8 slots, split FP8 KV)",
     ]
     vals = [1.6384, 1.6384, 4.194304, 4.194304]
     cols = [C_MIA, C_TEAL, C_BLUE, C_SOLID]
@@ -421,7 +432,7 @@ def make_kv_capacity():
 def make_group_delivery():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.4))
     fig.suptitle(
-        "Multi-Client Serving: Group Delivery & Tail Wait (Stock Mia vs ArcFlash v1.1)",
+        "Multi-Client Serving: Group Delivery & Tail Wait (Stock Mia vs ArcFlash v1.2)",
         fontsize=14, fontweight="bold", y=0.975,
     )
     fig.text(
@@ -470,8 +481,8 @@ def make_group_delivery():
 
     fig.text(
         0.5, 0.015,
-        "v1.1 adds AF_MOE_HYBRID_M16=1 (PR #86): paired GB10 ABBA lifts C4 +4.6% (115.4 -> 120.7 tok/s) and C8 +5.5% (158.9 -> 167.7 tok/s) at 0 extra VRAM.",
-        ha="center", fontsize=8.2, color=TXT_MID,
+        "v1.2 adds 0-byte SAME_BITS Blackwell decode + AF_ADM_CREDIT_PCT=70: SMB Staggered C4 drops 49.50 -> 41.27 s (-16.6%), RB C8 hits 159.72 tok/s with -22.7% p95 ITL.",
+        ha="center", fontsize=8.1, color=TXT_MID,
     )
     plt.tight_layout(rect=[0, 0.04, 1, 0.89])
     fig.savefig(OUT / "group_delivery_ttft.png")
@@ -485,7 +496,7 @@ def make_smoothness_stability():
     fig = plt.figure(figsize=(13.5, 7.8))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.15, 1.0], hspace=0.42, wspace=0.28)
     fig.suptitle(
-        "Smoothness, Lockstep Startup & Production Stability (Measured v1.1)",
+        "Smoothness, Lockstep Startup & Production Stability (Measured v1.2)",
         fontsize=14.5, fontweight="bold", y=0.975,
     )
     fig.text(
@@ -565,10 +576,10 @@ def make_smoothness_stability():
         ax_br.text(r.get_x() + r.get_width()/2, v + 2.5, f"{v:.1f} ms", ha="center", va="bottom", fontsize=8.8, color=TXT_MID, fontweight="bold")
     for r, v, d in zip(b2, [51.1, 97.0], ["-8.4%", "-8.9%"]):
         ax_br.text(r.get_x() + r.get_width()/2, v + 2.5, f"{v:.1f} ms\n({d})", ha="center", va="bottom", fontsize=8.8, color=C_SOLID, fontweight="bold")
-    ax_br.text(0.51, 0.95, "v1.1 Staggered 4x16K max gap: 81.4 ms (RB) / 0.08 s (SMB) | 49.50 s wall",
-               transform=ax_br.transAxes, ha="center", va="top", fontsize=7.5, fontweight="bold", color=C_GREEN,
+    ax_br.text(0.50, 0.96, "v1.2 Stag C4: 41.3 s (4.0 s 1st TTFT, 0.16 s gap)\nRB C8 p95 ITL: 114.7 ms (-22.7% vs v1.1)",
+               transform=ax_br.transAxes, ha="center", va="top", fontsize=7.6, fontweight="bold", color=C_GREEN,
                bbox=dict(boxstyle="round,pad=0.25", facecolor="#ecfdf5", edgecolor="#a7f3d0"))
-    ax_br.legend(loc="upper left", bbox_to_anchor=(0.01, 0.85), fontsize=8.2, framealpha=0.92, edgecolor=SPINE_C)
+    ax_br.legend(loc="upper left", bbox_to_anchor=(0.01, 0.78), fontsize=8.2, framealpha=0.92, edgecolor=SPINE_C)
 
     fig.subplots_adjust(left=0.19, right=0.97, top=0.86, bottom=0.08)
     fig.savefig(OUT / "smoothness_stability.png")
@@ -582,25 +593,25 @@ def make_kv_memory():
     fig, ax = plt.subplots(figsize=(12.8, 5.3))
     style_ax(ax, "y")
     fig.suptitle(
-        "Unified RAM Headroom Across Measured v1.1 Runs (2x DGX Spark)",
+        "Unified RAM Headroom Across Measured v1.2 Runs (2x DGX Spark)",
         fontsize=14, fontweight="bold", y=0.97,
     )
     fig.text(
         0.5, 0.915,
-        "Measured Linux MemAvailable on 2x 128 GB UMA Sparks | 4.19M split FP8 KV + 1,659 MiB compacted 16K arena + streamed vision",
-        ha="center", fontsize=9.4, color=TXT_MID,
+        "Measured Linux MemAvailable on 2x 128 GB UMA Sparks | 4.19M split FP8 KV + 1,659 MiB compacted 16K arena (1024-row ffn_inter, 0 extra MiB) + streamed vision",
+        ha="center", fontsize=9.1, color=TXT_MID,
     )
 
     runs = [
         "Stock Mia\n(Dec 29, 1.64M KV)",
         "Portable max\n(Reserve 5 GiB)",
         "v1.1 160/160\nReady (Booted)",
-        "v1.1 160/160\nPost-C8 Load",
+        "v1.2 160/160\nPost-256K PF",
         "600K Context\nStress (2.41M KV)",
-        "v1.1 160/160\nPost-SMB+1M+Docker",
+        "v1.2 160/160\nPost-SMB+1M+C8",
     ]
-    r0 = [7.81, 3.93, 5.20, 3.58, 3.59, 2.46]
-    r1 = [5.42, 4.71, 5.40, 4.30, 4.64, 3.21]
+    r0 = [7.81, 3.93, 5.20, 3.60, 3.59, 2.60]
+    r1 = [5.42, 4.71, 5.40, 4.30, 4.64, 3.30]
     x = np.arange(len(runs))
     w = 0.35
     b0 = ax.bar(x - w/2, r0, w, color=C_BLUE, label="ArcFlash Rank 0 (primary, API head)")
@@ -617,8 +628,8 @@ def make_kv_memory():
     for r, v in zip(b1, r1):
         ax.text(r.get_x() + r.get_width()/2, v + 0.14, f"{v:.2f}", ha="center", va="bottom", fontsize=8.7, color=TXT_MID, fontweight="bold")
     ax.legend(handles=[
-        mpatches.Patch(color=C_BLUE, label="ArcFlash v1.1 Rank 0 (measured)"),
-        mpatches.Patch(color=C_TEAL, label="ArcFlash v1.1 Rank 1 (measured)"),
+        mpatches.Patch(color=C_BLUE, label="ArcFlash v1.2 Rank 0 (measured)"),
+        mpatches.Patch(color=C_TEAL, label="ArcFlash v1.2 Rank 1 (measured)"),
         mpatches.Patch(color=C_MIA,  label="Stock Mia (Dec 29, R0 / R1)"),
         plt.Line2D([0], [0], color=C_AMBER, linestyle="--", linewidth=1.2, label="3.0 GiB steady target"),
         plt.Line2D([0], [0], color=C_RED,   linestyle=":",  linewidth=1.3, label="2.0 GiB memguard floor"),
@@ -626,7 +637,7 @@ def make_kv_memory():
 
     fig.text(
         0.5, 0.014,
-        "Note: 160/160 FQ3P5 with AF_RESERVE_GIB=3.5 holds 3.58/4.30 GiB post-C8 and 2.46/3.21 GiB after full SMB P6 + live 1M probe + local Docker quality (0 OOMs). Use AF_RESERVE_GIB=4-5 if co-hosting heavy clients on rank 0.",
+        "Note: v1.2 160/160 FQ3P5 with AF_RESERVE_GIB=3.5 holds 3.6 GiB through 256K prefill and 2.6/3.3 GiB after full SMB P6 + live 1M probe + C8 (0 OOMs). Use AF_RESERVE_GIB=4-5 if co-hosting heavy clients on rank 0.",
         ha="center", fontsize=7.9, color=TXT_MID,
     )
     plt.tight_layout(rect=[0, 0.04, 1, 0.88])
@@ -640,13 +651,13 @@ def make_kv_memory():
 def make_quality():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.0), gridspec_kw={"width_ratios": [1.15, 1.0]})
     fig.suptitle(
-        "Quality Verification: NLL Drift, Batch Parity & Agreement (ArcFlash v1.1)",
+        "Quality Verification: NLL Drift, Batch Parity & Agreement (ArcFlash v1.2)",
         fontsize=14, fontweight="bold", y=0.975,
     )
     fig.text(
         0.5, 0.92,
-        "SMB P6: 12/12 Quality, 24/24 needles, 0.91720 NLL, 8/8+8/8 gen | RB 0.4.1: 46/46 PASS (level: valid), 98/89 Tool-Eval, 236/236 crosstalk",
-        ha="center", fontsize=9.1, color=TXT_MID,
+        "SMB P6: 12/12 Quality, 24/24 needles (106.5 s), 0.9169 NLL, 8/8+8/8 gen | RB 0.4.1: 46/46 PASS (level: valid), 99/91 Tool-Eval, 236/236 crosstalk",
+        ha="center", fontsize=9.0, color=TXT_MID,
     )
 
     style_ax(ax1, "x")
@@ -668,8 +679,8 @@ def make_quality():
         ax1.text(val + pad, r.get_y() + r.get_height()/2, f"{d:+.6f}", va="center", ha=ha, fontsize=9.0, fontweight="bold", color=TXT_DARK)
 
     style_ax(ax2, "y")
-    modes = ["1-Client\nPF vs Dec", "8-Client\nPF vs Dec", "v1.1 RB\nC8 vs C1", "v1.0.0 RB\nC8 vs C1"]
-    vals  = [97.66, 96.73, 97.33, 99.22]
+    modes = ["1-Client\nPF vs Dec", "8-Client\nPF vs Dec", "v1.2 RB\nC8 vs C1", "v1.0.0 RB\nC8 vs C1"]
+    vals  = [97.66, 96.73, 97.68, 99.22]
     cols  = [C_BLUE, C_SKY, C_AMBER, C_SOLID]
     x = np.arange(len(modes))
     bars2 = ax2.bar(x, vals, width=0.54, color=cols)
@@ -685,7 +696,7 @@ def make_quality():
 
     fig.text(
         0.5, 0.014,
-        "v1.1 RB C8-vs-C1 greedy parity: 255/262 (97.33%; 7/8 prompts matched 100.0%, prompt #2 29/36; bundle passed 46/46 valid). Use turbo/quality for exact 5-bit decode.",
+        "v1.2 RB C8-vs-C1 greedy parity: 253/259 (97.68%; 7/8 prompts matched 100.0%, prompt #2 29/35; bundle passed 46/46 valid). Use turbo/quality for exact 5-bit decode.",
         ha="center", fontsize=8.0, color=TXT_MID,
     )
     plt.tight_layout(rect=[0, 0.04, 1, 0.89])
@@ -704,7 +715,7 @@ def make_competition_comparison():
     )
     fig.text(
         0.5, 0.922,
-        "Solid = Paired exact-5b prefill / Stock Mia | Colored Hatched = ArcFlash v1.1 decode (3.5b shadows) | Grey Hatched = Self-reported external runs",
+        "Solid = Paired exact-5b prefill / Stock Mia | Colored Hatched = ArcFlash v1.2 decode (3.5b shadows) | Grey Hatched = Self-reported external runs",
         ha="center", fontsize=9.1, color=TXT_MID,
     )
 
@@ -712,18 +723,18 @@ def make_competition_comparison():
     style_ax(ax1, "x")
     pf_labels = [
         "Warpgrid*\n(EXL3 3.0b, 16.5K)",
-        "PlusTen-AI v1.0.16*\n(EXL3 3.5b, 32K)",
-        "PlusTen-AI v1.0.16*\n(EXL3 3.5b, 128K)",
         "Stock Mia (Dec 29)\n(128K)",
         "Stock Mia (Dec 29)\n(32K)",
-        "ArcFlash v1.1 max\n(Default, 128K)",
-        "ArcFlash v1.1 max\n(Default, 32K)",
-        "ArcFlash v1.1\n(+ spark-attic, 128K)",
-        "ArcFlash v1.1\n(+ spark-attic, 32K)",
+        "PlusTen-AI v1.0.23*\n(FITQ2 3.5b, 128K)",
+        "PlusTen-AI v1.0.23*\n(FITQ2 3.5b, 32K)",
+        "ArcFlash v1.2 SMB P6\n(16K chunks, 128K)",
+        "ArcFlash v1.2 SMB P6\n(16K chunks, 32K)",
+        "ArcFlash + 26K chunks\n(+ spark-attic, 128K)",
+        "ArcFlash + 26K chunks\n(+ spark-attic, 32K)",
     ]
-    pf_vals = [2534.0, 2826.0, 2837.0, 3137.6, 3263.0, 3842.6, 3985.6, 4002.5, 4096.6]
-    pf_cols = [C_COMP, C_COMP, C_COMP, C_MIA, C_MIA, C_TEAL, C_SOLID, "#fb923c", C_ATTIC]
-    pf_hatch = ["///", "///", "///", "", "", "", "", "", ""]
+    pf_vals = [2534.0, 3137.6, 3263.0, 3544.0, 3618.0, 3853.3, 3964.7, 4002.5, 4096.6]
+    pf_cols = [C_COMP, C_MIA, C_MIA, C_COMP, C_COMP, C_TEAL, C_SOLID, "#fb923c", C_ATTIC]
+    pf_hatch = ["///", "", "", "///", "///", "", "", "", ""]
     y = np.arange(len(pf_labels))
     bars = ax1.barh(y, pf_vals, height=0.64, color=pf_cols)
     for b, ht in zip(bars, pf_hatch):
@@ -733,7 +744,7 @@ def make_competition_comparison():
             b.set_linewidth(0.7)
     ax1.axvline(4000, color=C_GREEN, linestyle="--", linewidth=1.1, alpha=0.75, zorder=1)
     ax1.set_yticks(y)
-    ax1.set_yticklabels(pf_labels, fontsize=8.4, fontweight="bold")
+    ax1.set_yticklabels(pf_labels, fontsize=8.3, fontweight="bold")
     ax1.set_xlim(0, 4880)
     ax1.set_xlabel("Cold Prefill Throughput (tok/s, higher is better)", fontsize=9.3)
     ax1.set_title("A. Cold Prefill (Exact 5-Bit Prefill, Solid)", fontsize=11, fontweight="bold", pad=8)
@@ -748,21 +759,21 @@ def make_competition_comparison():
     dec_labels = [
         "Aktor Lab* (Dec 20, 3b)\n1-Client decode",
         "Warpgrid* (EXL3 3.0b)\n1-Client QA (MTP-3)",
-        "PlusTen-AI* (EXL3)\n1-Client prose / code",
-        "Stock Mia (Dec 29)\n1-Client (paired)",
-        "ArcFlash v1.1 max\n1-Client RB / SMB",
+        "Stock Mia v1.1 (7d65671)\n1-Client SMB (code/prose)",
+        "PlusTen-AI v1.0.23*\n1-Client code / prose",
+        "ArcFlash v1.2 max\n1-Client SMB / RB",
         "Warpgrid* (EXL3 3.0b)\n4-Client aggregate",
-        "PlusTen-AI* (EXL3)\n4-Client prose / JSON",
-        "Stock Mia (Dec 29)\n4-Client active (paired)",
-        "ArcFlash v1.1 max\n4-Client RB / SMB",
-        "Stock Mia (Dec 29)\n8-Client whole (paired)",
-        "ArcFlash v1.1 max\n8-Client RB / ABBA",
+        "Stock Mia v1.1 (7d65671)\n4-Client SMB P6",
+        "PlusTen-AI v1.0.23*\n4-Client code / prose",
+        "ArcFlash v1.2 max\n4-Client RB / SMB r3",
+        "Stock Mia v1.1 (7d65671)\n8-Client SMB P6",
+        "ArcFlash v1.2 max\n8-Client RB / ABBA",
     ]
-    dec_vals  = [27.6, 44.8, 47.7, 44.6, 60.4, 69.9, 99.6, 102.2, 115.6, 94.6, 157.7]
-    dec_notes = ["27.6 (40.2 burst)", "44.8", "36.9-47.7", "44.6", "60.4 RB / 58.0 SMB",
-                 "69.9", "89.3-99.6", "102.2 (76.7 whole)", "115.6 RB / 111.9 SMB", "94.6 (0 all-8 ovlp)", "157.7 RB / 167.7 ABBA"]
-    dec_cols  = [C_COMP, C_COMP, C_COMP, C_MIA, C_ATTIC, C_COMP, C_COMP, C_MIA, C_ATTIC, C_MIA, C_BLUE]
-    dec_hatch = ["///", "///", "///", "", "///", "///", "///", "", "///", "", "///"]
+    dec_vals  = [27.6, 44.8, 50.5, 57.4, 64.7, 69.9, 112.9, 114.6, 113.8, 107.0, 159.7]
+    dec_notes = ["27.6 (40.2 burst)", "44.8", "50.5 code / 43.3 prose", "57.4 code / 43.9 prose", "64.7 struct / 58.8 RB / 55.9 code",
+                 "69.9", "112.9 (0.43 s TTFT)", "114.6 code / 110.7 prose", "113.8 RB (120.0 SMB r3)", "107.0 (4.03 s TTFT)", "159.7 RB / 167.7 ABBA"]
+    dec_cols  = [C_COMP, C_COMP, C_MIA, C_COMP, C_ATTIC, C_COMP, C_MIA, C_COMP, C_ATTIC, C_MIA, C_BLUE]
+    dec_hatch = ["///", "///", "", "///", "///", "///", "", "///", "///", "", "///"]
     y2 = np.arange(len(dec_labels))
     bars2 = ax2.barh(y2, dec_vals, height=0.64, color=dec_cols)
     for b, ht, col in zip(bars2, dec_hatch, dec_cols):
@@ -773,21 +784,22 @@ def make_competition_comparison():
     ax2.axhline(4.5, color=SPINE_C, linewidth=1.2)
     ax2.axhline(8.5, color=SPINE_C, linewidth=1.2)
     ax2.set_yticks(y2)
-    ax2.set_yticklabels(dec_labels, fontsize=8.0, fontweight="bold")
-    ax2.set_xlim(0, 244)
+    ax2.set_yticklabels(dec_labels, fontsize=7.8, fontweight="bold")
+    ax2.set_xlim(0, 260)
     ax2.set_xlabel("Decode Throughput (tok/s, higher is better)", fontsize=9.3)
     ax2.set_title("B. Single-User (C=1), 4-Client (C=4) & 8-Client (C=8) Decode", fontsize=10.6, fontweight="bold", pad=8)
     for b, v, note, col in zip(bars2, dec_vals, dec_notes, dec_cols):
         tcol = TXT_MID if col == C_COMP else (C_ATTIC if col == C_ATTIC else (C_BLUE if col == C_BLUE else TXT_DARK))
         ax2.text(v + 2.4, b.get_y() + b.get_height()/2, note, va="center", ha="left",
-                 fontsize=8.1, fontweight="bold", color=tcol)
+                 fontsize=7.7, fontweight="bold", color=tcol)
 
     fig.text(
-        0.5, 0.012,
-        "*Self-reported published numbers (different harnesses/quants): PlusTen-AI/Mistral-5-Flash-TP2 v1.0.16 (Dec 28), Warpgrid (EXL3 3.0b), Aktor Lab @lasse_ai (Dec 20, 3b). Stock Mia & ArcFlash measured on our 2x Sparks.",
-        ha="center", fontsize=7.9, color=TXT_MID,
+        0.5, 0.010,
+        "*Self-reported published numbers (different harnesses/quants): PlusTen-AI/Mistral-5-Flash-TP2 v1.0.23 (Dec 31, bench_lite, FITQ2 3.5b + NVFP4 drafter),\n"
+        "Warpgrid (EXL3 3.0b), Aktor Lab @lasse_ai (Dec 20, 3b). Stock Mia v1.1 & ArcFlash v1.2 measured on our 2x DGX Sparks.",
+        ha="center", fontsize=7.6, color=TXT_MID,
     )
-    plt.tight_layout(rect=[0, 0.04, 1, 0.89])
+    plt.tight_layout(rect=[0, 0.055, 1, 0.89])
     fig.savefig(OUT / "competition_comparison.png")
     plt.close(fig)
 
@@ -803,4 +815,4 @@ if __name__ == "__main__":
     make_kv_memory()
     make_quality()
     make_competition_comparison()
-    print("Generated 10 v1.1 charts in", OUT)
+    print("Generated 10 v1.2 charts in", OUT)

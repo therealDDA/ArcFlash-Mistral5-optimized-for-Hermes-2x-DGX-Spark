@@ -2,6 +2,44 @@
 
 All notable changes to **`ArcFlash-Mistral5-4M-2x-Spark`** (and upstream **NemoChonk-Engine**) are documented in this file.
 
+## 2026-12-31 (`ArcFlash v1.2`)
+
+Performance, scheduling, and tool-calling release (`742` commits, `72` custom `src/af/` CUDA/C++ modules, `191` registered `AF_*` knobs, `41` benchmark matrices). Cuts SparkModelBench 2-hop needles by **`-58.65 s`** (`165.18 -> 106.53 s`, beating Stock Mia `v1.1` `130.60 s` by **`-24.07 s`**), cuts Staggered C4 median wall by **`-8.23 s`** (`49.50 -> 41.27 s`, beating Stock Mia `44.88 s` by **`-3.61 s`** while holding `4.03 s` 1st TTFT vs Mia `21.29 s`), maxes out all four SparkIndex 2.3 speed pillars (**`95.5` SI 2.3**, `20.0 / 15.0 / 12.0 / 8.0`; **`78.0` SI 2.4** awaiting reference), lifts Tool-Eval Hard Mode to **`99.0` / `91.0`** (`+1.0` / `+2.0` vs `v1.1.0`), pushes ReceiptBench C8 to **`159.72 tok/s`** (`-22.7%` lower C8 p95 ITL, `-74.6 ms` lower p95 TTFT), and preserves exact 5-bit weights untouched in `turbo`, `agents`, `quality`, and `sprint`.
+
+### Final Locked `v1.2` Independent Benchmarks (`1167122463d1`, commit `57447dd8d511`, `max` + `AF_KV_ATTIC=1` + `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1` + `AF_MOE_HYBRID_M16=1` + `AF_BALANCED_CHUNKS=0` + `AF_ADM_CREDIT_PCT=70` + `AF_PF_QUANTUM_FRAC=150` + 0-byte `SAME_BITS` Blackwell decode stack, `160/160` `FQ3P5` + `47/47` Option-C, `4.19M` KV)
+- **SparkModelBench Protocol 6 (`bee2ebe57a43` / `c0c4fed`, `29/29 SHA256SUMS OK`, `46/46 test_protocol.py PASS`, unified single `160/160` boot):**
+  - **SparkIndex:** **`95.5`** (`95.5244`) SI 2.3 (`+2.95` vs `v1.1.0` `92.6`, `+17.24` vs Stock Mia `v1.1` `78.3`), maxing all four speed pillars (`c4=20.0`, `prefill=15.0`, `decode=12.0`, `concurrency=8.0`); **`78.0`** (`77.9744`) SI 2.4 (`27.97` speed pillar vs `v1.1.0` `26.96` and Stock Mia `v1.1` `18.86`).
+  - **Capabilities:** **`6 / 6` PASS** (`text`, `chat`, `tools`, `reasoning`, **`context` `1,048,576` native 1M**, `vision`).
+  - **Decode Fidelity (`generation.json`):** **`8/8` serial + `8/8` four-client** usable pairs captured natively on the unified `160/160` boot.
+  - **RigMark Quality:** **`12 / 12` (`100%`)** PASSED & FINISHED (`478.3 s` total; `go-transfer-ledger` `128.7 s` vs Stock Mia `172.9 s`).
+  - **Enntity 2-Hop Needles:** **`24 / 24` (`100.0%`)** in **`106.53 s`** (`14.13 / 16.56 / 28.48 / 47.36 s` at 16K/32K/64K/128K; **`-58.65 s` vs `v1.1.0`**, **`-24.07 s` faster than Stock Mia `v1.1` `130.60 s`**).
+  - **SparkGLM Staggered C4:** **`41.27 s`** median wall (`41.10 s` best, **`4.03 s`** 1st TTFT = `5.3x` faster than Stock Mia `v1.1` `21.29 s`, `0.16 s` max gap, `100%` full streams; **`-8.23 s` vs `v1.1.0`**, **`-3.61 s` faster than Stock Mia `44.88 s`**).
+  - **Enntity Prompt NLL:** **`0.91688` nats** (`52,384` tokens, ppl `2.5015`, `0` non-finite, `32.38 s`; Short mix `1.34643`, Long 32K doc `0.58810` nats).
+  - **RigMark Cold Prefill (`0` cached):** 8K **`3,795.3`**, 32K **`3,964.7`**, 64K **`3,907.8`**, 128K **`3,853.3`**, 256K **`3,759.9 tok/s`** (`+52` to `+60 tok/s` over `v1.1.0`); warm replay **`1.63M` to `7.48M tok/s`** (`5.0` to `35.1 ms`).
+  - **RigMark Decode (median, `15/15` gates):** Code **`55.87` (`5/5`)**, Prose **`50.75` (`5/5`)**, Structured **`64.70 tok/s` (`5/5`)** (`+0.85` / `+0.49` / **`+6.68 tok/s`** vs `v1.1.0`; **`+10.7%` / `+17.2%` / `+30.5%`** vs Stock Mia `v1.1`).
+  - **RigMark Concurrency (median of 3):** C1 `47.36` agg (`49.55`/s, `0.26 s` TTFT), C2 `73.94` (`38.71`/s, `0.33 s`), C4 `111.44` median (round 3 **`120.04`**, `30.49`/s, **`0.42 s` TTFT** vs Stock Mia `30.10`/s & `0.43 s`), C8 **`142.01`** (round 1 **`151.39`**, `0.82 s` TTFT vs Stock Mia `106.98` / `4.03 s`).
+- **ReceiptBench `0.4.1` (`46/46 PASS`, `level: valid`, `tokenizers==0.23.3`, `0` errors, `0` truncated streams, `0` malformed SSE, `65 C` peak, `<= 4.17%` worst spread, no throttling):**
+  - **Tool-Eval Hard Mode (`0` ungraded):** **`99.0`** (thinking ON, `+1.0`) / **`91.0`** (thinking OFF, `+2.0`) with PR `#109` token-ID tool parsing.
+  - **SparkLab:** C1 draftable `58.83 tok/s` (r1 `59.09`), C1 adversarial **`52.88 tok/s`** (`+0.24`), C4 agg `113.82 tok/s` (r2 `115.90`), C8 agg **`159.72 tok/s`** (`+2.04`, r1 **`162.88`**), TTFT p50 **`240.0 ms`** / p95 **`583.4 ms`** (**`-74.6 ms` / `-11.3%`**), ITL p99 C1 **`52.18 ms`**, ITL p95 C8 **`114.67 ms`** (**`-33.6 ms` / `-22.7%` smoother under C8!**), staggered 4x16K wall `35.96 s` / max gap `165.1 ms`.
+  - **Fidelity NLL:** `1.553126` nats (`252` tokens via `/v1/completions` GPU `af_score`).
+  - **32K Prefix Replay:** **`3,817.4 tok/s`** cold (`7,369.5 ms`) -> **`140.0 ms`** warm (**`52.63x`**, `99.94%` reuse, `replay_parity_match: true`).
+  - **Client Retokenization:** **`4/4` matched** (`diff <= 2` vs `tolerance: 4`).
+  - **Vision & Context:** **`3/3` Pixtral vision PASS**, `131,052`-token context boundary measured (`declared_ctx: 1,048,576`).
+  - **C8-vs-C1 Batch Parity (transparent disclosure):** **`97.68%` top-1 (`253/259`: `7/8` prompts `100.0%`, prompt `#2` `29/35`)**, up from `97.33%` in `v1.1.0`, passing RB's bundle validity gate (`46/46 PASS`, `level: valid`) while sitting slightly under the `98%` strict bar under `160/160` `FQ3P5` decode shadows (choose `turbo` or `quality` for exact 5-bit decode).
+- **Same-Hardware Reference (`MiaAI-Lab/NemoChonk-Engine@7d65671`, Stock Mia `v1.1` on the exact same 2x Sparks):**
+  - Ran unmodified stock Mia `v1.1` on SMB Protocol 6 (`Enntity/sparkmodelbench#307`, merged on `main @ c0c4fed`): `78.3` SI 2.3 / `68.9` SI 2.4, `5/6` caps, `12/12` Quality (`516.8 s`), `24/24` needles (`130.60 s`), `44.88 s` staggered C4 (`21.29 s` 1st TTFT), `50.47 / 43.30 / 49.58` decode, `44.88 / 70.41 / 112.88 / 106.98` C1/C2/C4/C8.
+  - Opened 3 clean upstream API-compatibility PRs against `MiaAI-Lab/NemoChonk-Engine` (`#112` `reasoning_content` default, `#113` `/tokenize` + `/v1/completions` compat, `#114` `prompt_logprobs`/`echo`).
+
+### Added & Changed (`v1.2`)
+- **Deepest-Intermediate Prefix Retention (`src/af/af_session.cu`):** Preserves the deepest shared intermediate checkpoint across multi-depth prefix chains (16K/32K/64K/128K) rather than evicting it on needle re-entry; paired with `AF_BALANCED_CHUNKS=0` (greedy 16K chunking aligned to intermediate checkpoints) cuts 2-hop needles from `165.18 s` to **`106.53 s` (`-35.5%`)**.
+- **Staggered Prefill Overlap Tuning (`include/af_knobs.def`, `src/engine.cu`, `arcflash/presets/max.conf`):** Added `AF_ADM_CREDIT_PCT` (lifted credit cap, set to `70` in `max`) and `AF_PF_QUANTUM_FRAC=150` in `max.conf`, cutting Staggered C4 median wall from `49.50 s` to **`41.27 s` (`-16.6%`)** while keeping `4.03 s` 1st TTFT and `0.16 s` max visible gap.
+- **0-Byte `SAME_BITS` Blackwell Decode Stack + Round 36 0-ULP Kernels (`arcflash/presets/max.conf`, `src/engine.cu`, `src/af/`):**
+  - Promoted `AF_DENSE_PDL=1`, `AF_GDP_DECODE_FUSE=1`, `AF_GDP_WO_PDL=1`, `AF_SPLIT_AR1_FUSED=1`, `AF_KVS_DECODE_32H=7`, `AF_CATCHUP_GRAPH=1`, `AF_KV_OWNER_WRITES=1`, `AF_KV_MTP_WRITES=1`, `AF_KV_BULK_PREFIX=1` in `max.conf`.
+  - Integrated Mia Round 36 0-ULP decode repairs (`NM>=3` `#pragma unroll 1` 3-CTA/SM occupancy at `56-71` regs, 2D M-split `gemv_bf16_tc_smalln<1>` at `44` regs, `T<=16` fused `launch_linear_bf16_dual_kcoop`, BF16 band-interleaved RDMA L2 prefetch) and doubled `ffn_inter` scratch from `512` to `1024` rows at **`0.0 MiB`** extra arena VRAM (`22/22 test_af_memplan.py` PASS).
+- **Upstream PR `#109` Token-ID Tool Parsing (`@mrexodia`):** Merged cleanly with `#98` legacy call recovery and fixed an early-`gone()` race in `_generate`, lifting ReceiptBench Tool-Eval Hard Mode to **`99.0` (think) / `91.0` (no-think)**.
+
+---
+
 ## 2026-12-30 (`ArcFlash v1.1`)
 
 Feature, performance, and upstream-sync release (`740` commits, `72` custom `src/af/` CUDA/C++ modules, `190` registered `AF_*` knobs, `41` benchmark matrices). Syncs upstream **`MiaAI-Lab/NemoChonk-Engine@7d65671`** (`response_format` `json_object`/`json_schema`, `#79` lock-free wall-time accounting, `#82`, `#84`, `#90`), integrates audited community PRs (`#83`, `#86`, `#98`, `#99`), adds deterministic **`160/160` `FQ3P5`** admission controls, and achieves **`46/46 PASS` (`level: valid`)** on ReceiptBench `0.4.1` plus a unified single-boot `160/160` SparkModelBench Protocol 6 suite (`8e71d0ed66f4`). Exact 5-bit weights remain untouched in `turbo`, `agents`, `quality`, and `sprint`.
