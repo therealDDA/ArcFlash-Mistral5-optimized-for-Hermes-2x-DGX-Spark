@@ -192,7 +192,7 @@ static void test_plan() {
 static void test_slow_prefill() {
     RuntimeConfig rt;
     rt.max_batch_tokens = 16384;
-    const uint64_t rows = 16384 - 1024, ffn = 16384 - 512;
+    const uint64_t rows = 16384 - 1024, ffn = 16384 - 1024;
     const auto scratch = [&] {
         std::string err;
         uint64_t n = 0;

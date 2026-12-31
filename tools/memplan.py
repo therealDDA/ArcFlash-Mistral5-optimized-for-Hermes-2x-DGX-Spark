@@ -508,7 +508,7 @@ def scratch_upstream(B, cfg):
             "moe_accum_f32": min(B, 2048) * L * 4, "moe_latent_o": B * L * 2, "moe_latent_n": B * L * 2,
             "moe_x_grouped": max(B * TOPK_MOE * 4, 32 * TOPK_MOE * L * 2),
             "moe_o_grouped": max(B * TOPK_MOE * og10, 32 * TOPK_MOE * L * 2), "moe_gather": B * TOPK_MOE * 8,
-            "ffn_inter": ffn(512) * 22528, "mtp_embed": min(B, 2048) * D * 2, "mtp_concat": min(B, 2048) * 4 * D,
+            "ffn_inter": ffn(1024) * 22528, "mtp_embed": min(B, 2048) * D * 2, "mtp_concat": min(B, 2048) * 4 * D,
             "mtp_res": min(B, 2048) * D * 2}
 
 

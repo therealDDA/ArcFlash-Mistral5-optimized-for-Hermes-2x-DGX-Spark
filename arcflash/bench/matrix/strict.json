@@ -90,7 +90,8 @@
   "qb-slim": {"env": {"AF_SCRATCH_ARENA": 1, "AF_ARENA_QB_SLIM": 1}, "group": "seq", "about": "cap MoE intermediate waves at 4096 rows to cut peak scratch arena memory"},
   "seq-slim": {"env": {"AF_SCRATCH_ARENA": 1, "AF_ARENA_QB_SLIM": 1, "AF_ARENA_SEQ_SLIM": 1}, "group": "seq", "about": "compact sequence-trunk arena buffers (A8 normed_a, owned wide_streams, 2-slot shared_out ring, split QB/QD phases)"},
   "qp-turbo": {"env": {"AF_QP_SMQA_TURBO": 1}, "group": "qp", "about": "switch from whole rows to segmented attention as the history grows"},
-  "shared16": {"env": {"AF_SHARED16_COMBINE": 1}, "group": "qp", "about": "combine the shared and routed projections while keeping the rounded shared result"}
+  "shared16": {"env": {"AF_SHARED16_COMBINE": 1}, "group": "qp", "about": "combine the shared and routed projections while keeping the rounded shared result"},
+  "adm-credit": {"env": {"AF_ADM_CREDIT_PCT": 70}, "about": "raise prefill admission credit share while replies decode"}
  },
  "leaves_out": {
   "AF_KV_ATTIC": "requires an authenticated memory loan on each rank, checked separately by the attic matrix",

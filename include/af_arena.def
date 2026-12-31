@@ -90,7 +90,7 @@ AF_ABUF(moe_x_grouped,       40,    0,  983040, BASE, PLAIN,   "token to slot ma
 AF_ABUF(moe_o_grouped,    19840,    0,  983040, BASE, WACC32,  "grouped expert output, 1984 B per slot (32-row decode floor with AF_MOE_WAVE_ACCUM)")
 AF_ABUF(moe_gather_idx,      40,    0,       0, BASE, PLAIN,   "token grouping")
 AF_ABUF(moe_gather_wt,       40,    0,       0, BASE, PLAIN,   "token grouping")
-AF_ABUF(ffn_inter,        22528,  512,       0, BASE, PLAIN,   "FFN hidden on paths without the fused FFN pair")
+AF_ABUF(ffn_inter,        22528, 1024,       0, BASE, PLAIN,   "FFN hidden on paths without the fused FFN pair")
 AF_ABUF(mtp_embed,        11264, 2048,       0, BASE, PLAIN,   "MTP token embeddings, slices of 2048 rows")
 AF_ABUF(mtp_concat,       22528, 2048,       0, BASE, PLAIN,   "MTP input pair")
 AF_ABUF(mtp_res,          11264, 2048,       0, BASE, PLAIN,   "MTP residual")

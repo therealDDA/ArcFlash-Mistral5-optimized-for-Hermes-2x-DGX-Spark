@@ -1,5 +1,6 @@
 {
   "AF_A8_SUM16": "Reading: computes the sixteen scaling sums of each exchange row in parallel instead of one after another.",
+  "AF_ADM_CREDIT_PCT": "Reading while others write: share of GPU time given to prefill admission credit (0 uses upstream's 50%).",
   "AF_ADMIT_BYPASS": "Small requests may start while a big one waits for room.",
   "AF_ADMIT_OUT": "How much room is kept free for the reply of each request.",
   "AF_ALLOC_RETRY": "Writing for 5 or more clients: a reply that stopped guessing ahead tries one guess again now and then.",

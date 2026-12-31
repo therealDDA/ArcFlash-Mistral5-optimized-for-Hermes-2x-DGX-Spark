@@ -202,6 +202,33 @@ class AnthropicMessagesTest(unittest.TestCase):
         self.assertEqual((d2["stop_reason"], d2["stop_sequence"]), ("stop_sequence", "DONE"))
         self.assertEqual(d2["content"], [{"type": "text", "text": "alpha "}])
 
+    def test_streaming_flushes_incomplete_utf8_before_control_tokens(self):
+        # Single leading byte of a multi-byte UTF-8 char (0xE2) followed immediately by [/THINK]
+        # must flush as U+FFFD inside thinking instead of swallowing [/THINK] into utf8_pending.
+        lead_tok = self.tok.encode_text("\u2014")[0]
+        if "\ufffd" not in self.tok.decode_ids([lead_tok], skip_special=True):
+            # Find any single non-special token that decodes to a lone replacement character
+            lead_tok = next(
+                tid for tid in range(self.tok.num_special, self.tok.num_special + 256)
+                if "\ufffd" in self.tok.decode_ids([tid], skip_special=True)
+            )
+        out_ids = [
+            *self.ids("[THINK]hi"),
+            lead_tok,
+            *self.ids("[/THINK]ok</s>"),
+        ]
+        st, _, raw = self.post(
+            out_ids,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+        )
+        self.assertEqual(st, 200)
+        evs = parse_sse(raw)
+        thinking = "".join(d["delta"]["thinking"] for n, d in evs if n == "content_block_delta" and d["delta"]["type"] == "thinking_delta")
+        text = "".join(d["delta"]["text"] for n, d in evs if n == "content_block_delta" and d["delta"]["type"] == "text_delta")
+        self.assertIn("hi", thinking)
+        self.assertEqual(text, "ok")
+
     def test_text_after_a_call_token_without_a_call_is_kept(self):
         auto = {"type": "auto", "disable_parallel_tool_use": True}
         for reply, body, want in (

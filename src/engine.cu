@@ -712,7 +712,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::moe_o_grouped, moe_og_bytes));
     scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc_ab(AfBuf::moe_gather_idx, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
     scratch_.moe_gather_wt     = static_cast<float*>(alloc_ab(AfBuf::moe_gather_wt, static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
-    scratch_.ffn_inter_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : (tp2_wide_cap ? std::min(B, 512) : B);
+    scratch_.ffn_inter_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : (tp2_wide_cap ? std::min(B, 1024) : B);
     scratch_.ffn_inter         = static_cast<__nv_bfloat16*>(alloc_ab(AfBuf::ffn_inter, static_cast<size_t>(scratch_.ffn_inter_rows) * max_ffn_d * 2));
 
     scratch_.w_dequant_bytes   = 128ULL * 1024 * 1024;
@@ -2693,9 +2693,9 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
     } else {
         const __nv_bfloat16* down_ptr = static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data) +
                                         static_cast<size_t>(rank) * static_cast<size_t>(L_local) * D;
-        if (env_v5_fuse_moe_pre && D == 5632 && T >= 1 && T <= 8 &&
+        if (env_v5_fuse_moe_pre && D == 5632 && T >= 1 && T <= 16 &&
             moe.routed_down_proj.mode == WeightQuantMode::BF16) {
-            // Round 5 Decode Roofline: Single 512-CTA fused dual K-cooperative GEMV (eliminates 36 launches & wave tails!)
+            // Round 5 + Wave 0 D5: Fused dual K-cooperative GEMV through T<=16 (0-ULP exact, eliminates 36 launches & wave tails!)
             launch_linear_bf16_dual_kcoop(
                 shortcut_normed, gate_ptr, scratch_.moe_router_logits, E_local,
                 down_ptr, scratch_.moe_latent_in, L_local, T, D, stream);
@@ -6800,7 +6800,9 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         RdmaPfSegment& sg = pl.seg[pl.n_seg];
         sg.ptr = static_cast<const uint8_t*>(W.data);
         const size_t bytes = W.data_bytes();
-        const int bands = (W.mode == WeightQuantMode::FITQ2) ? (W.N >> 4) : 1;
+        const int bands = (W.mode == WeightQuantMode::FITQ2)
+            ? (W.N >> 4)
+            : ((W.mode == WeightQuantMode::BF16) ? W.N : 1);
         if (bands <= 0 || (bytes / bands) % 128 != 0 || (reinterpret_cast<uintptr_t>(sg.ptr) & 127u) != 0) {
             sg.bands = 1; sg.band_lines = static_cast<uint32_t>(bytes >> 7);
         } else {
@@ -6809,8 +6811,17 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         ++pl.n_seg;
     };
     auto pf_add_shard = [&](RdmaPfPlan& pl, const LinearWeight& W, bool sharded) {
-        if (sharded && W.mode == WeightQuantMode::FITQ2) pf_add(pl, slice_fitq_linear_rows(W, tp_.rank() * (W.N / tp), W.N / tp));
-        else pf_add(pl, W);
+        if (sharded && W.mode == WeightQuantMode::FITQ2) {
+            pf_add(pl, slice_fitq_linear_rows(W, tp_.rank() * (W.N / tp), W.N / tp));
+        } else if (sharded && W.mode == WeightQuantMode::BF16 && W.data != nullptr) {
+            LinearWeight sub = W;
+            sub.N = W.N / tp;
+            sub.data = static_cast<__nv_bfloat16*>(W.data) +
+                       static_cast<size_t>(tp_.rank()) * static_cast<size_t>(sub.N) * static_cast<size_t>(W.K);
+            pf_add(pl, sub);
+        } else {
+            pf_add(pl, W);
+        }
     };
     auto pf_new = [&]() { RdmaPfPlan pl{}; pl.ctas = pf_ctas; pl.max_lines = pf_plan_kib_ << 3; return pl; };
 
@@ -17339,12 +17350,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             dec_ms = af_strict_ms(dec_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
             af_dec_ema_ms = af_pf_step_ema(af_dec_ema_ms, dec_ms); // [AF:AF_PF_CURSOR_TP2]
             af_burst.decoded(dec_ms); // [AF:PF_BURST_HOLD] [/AF]
-            const int af_pct = std::max(env_adm_credit_pct, af_share); // [AF:PF_SHORT_SHARE] [/AF]
+            const int af_adm_pct = af(AF_ADM_CREDIT_PCT) > 0 ? static_cast<int>(af(AF_ADM_CREDIT_PCT)) : env_adm_credit_pct;
+            const int af_pct = std::max(af_adm_pct, af_share); // [AF:PF_SHORT_SHARE] [/AF]
             if (af_pct >= 100) {
                 adm_credit_ms = std::max(adm_credit_ms, 1.0);
             } else {
                 double earn = dec_ms * (static_cast<double>(af_pct) / static_cast<double>(100 - af_pct));
-                adm_credit_ms = std::min(40.0, adm_credit_ms + earn);
+                const double credit_cap = std::max(40.0, eff_cap);
+                adm_credit_ms = std::min(credit_cap, adm_credit_ms + earn);
             }
         }
         // [AF:AF_CYCLE_TRACE]

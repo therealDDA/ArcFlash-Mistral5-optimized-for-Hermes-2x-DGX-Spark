@@ -27,8 +27,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from tekken_tokenizer import (IMAGE_FORMATS, TekkenTokenizer, new_call_id, split_reasoning_and_tools,
-                              split_think_prefix)
+from tekken_tokenizer import IMAGE_FORMATS, TekkenTokenizer, legacy_tool_calls, new_call_id, split_think_prefix
 
 NO_TOKENIZER = 78       # [AF:TOKENIZER_CHECK] exit code of a worker that refuses to start (EX_CONFIG) [/AF]
 
@@ -467,9 +466,10 @@ def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
 def _recover_reasoning_calls(tokenizer: Any, gen_ids: list[int], tools: Any, in_think: bool) -> list[dict[str, Any]]:
     """Calls the model made without closing [THINK] first, which would otherwise end the turn as reasoning.
 
-    Only for a reply that is still thinking when it ends. The call must start with the real [TOOL_CALLS]
-    token (not the same characters typed out), run to the very end of the reply, name an offered tool and
-    carry a complete JSON object. Anything else stays reasoning.
+    Only for a reply that is still thinking when it ends. Every call must start with the real [TOOL_CALLS]
+    token and reach its arguments at the real [ARGS] token (not the same characters typed out), name an
+    offered tool and carry a complete JSON object, and the calls must run to the very end of the reply.
+    Anything else stays reasoning.
     """
     think_open = tokenizer.special_id("[THINK]")
     think_close = tokenizer.special_id("[/THINK]")
@@ -486,25 +486,31 @@ def _recover_reasoning_calls(tokenizer: Any, gen_ids: list[int], tools: Any, in_
         return []
     names = {t.get("function", {}).get("name") for t in tools or [] if isinstance(t, dict)}
     decoder = json.JSONDecoder()
-    for start in starts:
-        text = tokenizer.decode_ids(gen_ids[start:], skip_special=False).replace("</s>", "").rstrip()
+    args_tok, id_tok = tokenizer.special_id("[ARGS]"), tokenizer.special_id("[CALL_ID]")
+
+    def text(ids: list[int]) -> str:
+        return tokenizer.decode_ids(ids, skip_special=True).strip()
+
+    for si in range(len(starts)):
         calls: list[dict[str, Any]] = []
-        while text.startswith("[TOOL_CALLS]"):
-            head, sep, rest = text[len("[TOOL_CALLS]"):].partition("[ARGS]")
-            name, _, given_id = head.partition("[CALL_ID]")
-            name, rest = name.strip(), rest.lstrip()
-            if not sep or name not in names:
+        # each call from this one on: the tokens up to the next call token, or to the end of the reply
+        for a, b in zip(starts[si:], [*starts[si + 1:], len(gen_ids)]):
+            seg = gen_ids[a + 1:b]
+            if args_tok not in seg:
                 break
+            sep = seg.index(args_tok)
+            head, rest = seg[:sep], text(seg[sep + 1:])
+            cut = head.index(id_tok) if id_tok in head else len(head)
+            name = text(head[:cut])
             try:
                 args, end = decoder.raw_decode(rest)
             except (ValueError, RecursionError):
                 break
-            if not isinstance(args, dict):
+            if name not in names or not isinstance(args, dict) or rest[end:]:
                 break
-            calls.append({"id": given_id.strip() or new_call_id(), "type": "function",
-                          "function": {"name": name, "arguments": rest[:end]}})
-            text = rest[end:].lstrip()
-        if calls and not text:
+            calls.append({"id": text(head[cut + 1:]) or new_call_id(), "type": "function",
+                          "function": {"name": name, "arguments": rest}})
+        else:
             return calls
     return []
 
@@ -515,131 +521,84 @@ class _ToolCallStreamer:
     Streams:
       [TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json>([TOOL_CALLS]...)*
     emitting header and argument chunks immediately so clients never hit
-    idle stream timeouts while generating large multi-file tool calls. Text
-    without `[ARGS]` is parsed as legacy JSON via `split_reasoning_and_tools` at the next call token or the end.
+    idle stream timeouts while generating large multi-file tool calls. As in `TekkenTokenizer.split_reply`,
+    only the `[ARGS]` and `[CALL_ID]` tokens split a call: the same characters typed out are text. Falls back
+    to legacy JSON parsing via `legacy_tool_calls` at the next call token or the end if `[ARGS]` never appears.
     If that finds no call either, `finish` returns the text as content.
     """
 
-    def __init__(self, one_call: bool = False) -> None:
+    def __init__(self, tokenizer: Any, one_call: bool = False) -> None:
+        self.args_tok = tokenizer.special_id("[ARGS]")
+        self.id_tok = tokenizer.special_id("[CALL_ID]")
         self.max_calls = 1 if one_call else None
         self.active = False
-        self.mode = "header"  # "header" | "args"
-        self.header_buf = ""
-        self.legacy_buf = ""  # the header without reasoning and call ID
-        self.in_call_id = False
+        self.part = "name"  # "name" | "id" | "args" of a call, or "text" after an [ARGS] with no name before it
+        self.name = ""
+        self.call_id = ""
+        self.earlier_names: list[str] = []
         self.uncalled_text = ""  # the reply after the first call token, in case no call follows
-        self.args_pending = ""
+        self.saw_args = False
         self.index = -1
         self.emitted_any = False
 
-    def _legacy_calls(self) -> list[dict[str, Any]]:
-        """The calls, if the text since the last call token is legacy JSON."""
-        calls = split_reasoning_and_tools("[TOOL_CALLS]" + self.legacy_buf)[2][:self.max_calls]
-        self.emitted_any = bool(calls)
+    def _legacy_calls(self, text: str) -> list[dict[str, Any]]:
+        """The calls, if `text` is legacy JSON."""
+        calls = legacy_tool_calls(text)[:self.max_calls]
+        if not calls:
+            return []
+        self.emitted_any = True
         self.index = len(calls) - 1
         return [{"index": ti, **tc} for ti, tc in enumerate(calls)]
 
     def start_call(self) -> list[dict[str, Any]]:
         deltas: list[dict[str, Any]] = []
-        if self.active and self.mode == "args":
-            deltas.extend(self._flush_args(final=True))
-        elif not self.emitted_any:
-            deltas = self._legacy_calls()
-        self.active = True
-        self.mode = "header"
-        self.header_buf = self.legacy_buf = ""
-        self.in_call_id = False
-        self.args_pending = ""
-        return deltas
-
-    def _emit_header_and_tail(self, head: str, tail: str) -> list[dict[str, Any]]:
-        call_id = new_call_id()
-        if "[CALL_ID]" in head:
-            name_part, id_part = head.split("[CALL_ID]", 1)
-            name = name_part.strip()
-            if id_part.strip():
-                call_id = id_part.strip()
-        else:
-            name = head.strip()
-        deltas: list[dict[str, Any]] = []
-        if name:
-            self.emitted_any = True
+        if self.active and not self.emitted_any and not self.saw_args:
+            deltas = self._legacy_calls(self.name)
+        if self.index < 0 or self.part == "args" or deltas:  # a token that started no call takes no index
             self.index += 1
-            deltas.append(
-                {
-                    "index": self.index,
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": ""},
-                }
-            )
-            self.mode = "args"
-            if tail:
-                deltas.extend(self._push_args(tail))
-        else:
-            # Degenerate empty name; fall back to buffering until done
-            self.header_buf = head + "[ARGS]" + tail
+        self.active = True
+        if not deltas:
+            self.earlier_names.append(self.name)
+        self.part, self.name, self.call_id = "name", "", ""
         return deltas
 
-    def _push_args(self, text: str) -> list[dict[str, Any]]:
-        if not text:
+    def feed(self, piece: str, tok: int | None = None, in_think: bool = False) -> list[dict[str, Any]]:
+        """`piece` is the text of one or more tokens, `tok` the token when it is a single one."""
+        if not self.active:
             return []
-        self.args_pending += text
-        # Strip complete EOS markers and hold back only a short possible prefix of "</s>".
-        self.args_pending = self.args_pending.replace("</s>", "")
-        hold = 0
-        for k in (3, 2, 1):
-            if self.args_pending.endswith("</s>"[:k]):
-                hold = k
-                break
-        if hold:
-            emit = self.args_pending[:-hold]
-            self.args_pending = self.args_pending[-hold:]
-        else:
-            emit = self.args_pending
-            self.args_pending = ""
-        if not emit:
-            return []
-        return [{"index": self.index, "function": {"arguments": emit}}]
-
-    def _flush_args(self, final: bool = False) -> list[dict[str, Any]]:
-        if not self.args_pending:
-            return []
-        emit = self.args_pending.replace("</s>", "") if final else self.args_pending
-        self.args_pending = ""
-        if not emit:
-            return []
-        return [{"index": self.index, "function": {"arguments": emit}}]
-
-    def feed(self, piece: str, in_think: bool = False) -> list[dict[str, Any]]:
-        if not self.active or not piece:
-            return []
-        if self.mode == "header":
-            self.header_buf += piece
-            self.in_call_id |= piece == "[CALL_ID]"
-            if not in_think and not self.in_call_id:
-                self.legacy_buf += piece
-            if piece not in ("[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"):
-                self.uncalled_text += piece
-            if "[ARGS]" in self.header_buf:
-                head, tail = self.header_buf.split("[ARGS]", 1)
-                self.header_buf = ""
-                return self._emit_header_and_tail(head, tail)
-            return []
-        return self._push_args(piece)
+        if self.part == "args":
+            return [{"index": self.index, "function": {"arguments": piece}}] if piece else []
+        if tok == self.args_tok and self.part != "text":
+            self.saw_args = True
+            name = self.name.strip()
+            if not name:
+                self.part = "text"
+                return []
+            self.part = "args"
+            self.emitted_any = True
+            return [{"index": self.index, "id": self.call_id.strip() or new_call_id(), "type": "function",
+                     "function": {"name": name, "arguments": ""}}]
+        if tok == self.id_tok and self.part == "name":
+            self.part = "id"
+        elif self.part == "name":
+            if not in_think:
+                self.name += piece
+        elif self.part == "id":
+            self.call_id += piece
+        self.uncalled_text += piece
+        return []
 
     def finish(self) -> tuple[list[dict[str, Any]], str]:
         """Returns (final_tool_call_deltas, leftover_content_if_unparsed)."""
-        if not self.active:
+        if not self.active or self.emitted_any:
             return [], ""
-        if self.mode == "args":
-            return self._flush_args(final=True), ""
-        if self.emitted_any:
-            return [], ""
-        # Never saw [ARGS]: fall back to legacy JSON tool-call parsing
-        deltas = self._legacy_calls()
+        if not self.saw_args:  # fall back to legacy JSON tool-call parsing
+            for name in (*self.earlier_names, self.name):
+                deltas = self._legacy_calls(name)
+                if deltas:
+                    return deltas, ""
         # No call at all: the text after the token is part of the answer
-        return deltas, "" if deltas else self.uncalled_text
+        return [], self.uncalled_text
 
 
 class EngineClient:
@@ -858,9 +817,6 @@ def _generate(
     think_open, think_close = think_ids
     req = dict(req, think_ids=[think_open, think_close], thinking_budget=max(0, int(budget)), in_think=int(in_think))
     reasoning = 0
-    if gone is not None and gone():
-        yield {"gone": True}
-        return
     asked = time.monotonic()
     events = client.stream_tokens(req, keepalive_s=5.0)
     try:
@@ -1325,7 +1281,8 @@ def make_handler(
                 # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
                 # prompt and dropping them would re-prefill the whole history, and a call ends the reply. The engine
                 # stops on the token inside the reasoning too, so such a reply keeps only its reasoning
-                no_call = tokenizer.special_id("[TOOL_CALLS]") if body.get("tool_choice") == "none" else None
+                call_tok = tokenizer.special_id("[TOOL_CALLS]")
+                no_call = call_tok if body.get("tool_choice") == "none" else None
                 one_call = body.get("parallel_tool_calls") is False
                 if no_call is not None:
                     req["stop_ids"].append(no_call)
@@ -1352,7 +1309,7 @@ def make_handler(
 
                     in_think = open_think
                     dropping = False
-                    tc_streamer = _ToolCallStreamer(one_call)
+                    tc_streamer = _ToolCallStreamer(tokenizer, one_call)
                     utf8_pending: list[int] = []
                     sse_buf = bytearray()
                     pending_stop_buf = ""
@@ -1427,11 +1384,11 @@ def make_handler(
                             seen_ids.append(tok)
                             if utf8_pending and tok < tokenizer.num_special:
                                 n_left = len(utf8_pending)
-                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 utf8_pending.clear()
                                 if leftover and not dropping:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, None, in_think))
                                     elif in_think:
                                         stream_reasoning_toks += n_left
                                         _append_delta({reasoning_field: leftover})
@@ -1441,26 +1398,31 @@ def make_handler(
                                         _append_delta({"content": leftover})
                             if utf8_pending:
                                 utf8_pending.append(tok)
-                                piece = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                piece = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 if "\ufffd" in piece and len(utf8_pending) < 4:
                                     continue
                                 n_emitted = len(utf8_pending)
                                 utf8_pending.clear()
                             else:
-                                piece = tokenizer.decode_ids([tok], skip_special=False)
+                                piece = tokenizer.decode_ids([tok], skip_special=True)
                                 if "\ufffd" in piece:
                                     utf8_pending.append(tok)
                                     continue
                                 n_emitted = 1
-                            if piece == "[THINK]":
+                            if tok == think_ids[0]:
                                 in_think = True
                                 continue
-                            if piece == "[/THINK]":
+                            if tok == think_ids[1]:
                                 in_think = False
                                 continue
                             if dropping:
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think:
+                            if tok == call_tok and not in_think and one_call and tc_streamer.emitted_any:
+                                # parallel_tool_calls false: the reply keeps its first call. The model still
+                                # finishes the rest, which is dropped, so the engine ends the request as usual
+                                dropping = True
+                                continue
+                            if tok == call_tok and not in_think:
                                 if pending_stop_buf:
                                     truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
                                     pending_stop_buf = ""
@@ -1479,8 +1441,6 @@ def make_handler(
                                         break
                                     sse_buf.clear()
                                 _emit_tc_deltas(tc_streamer.start_call())
-                                # parallel_tool_calls false: the reply keeps its first call. The model still
-                                # finishes the rest, which is dropped, so the engine ends the request as usual
                                 dropping = one_call and tc_streamer.emitted_any
                                 if sse_buf:
                                     if not _write_sse(sse_buf):
@@ -1489,12 +1449,14 @@ def make_handler(
                                     sse_buf.clear()
                                 continue
                             if tc_streamer.active:
-                                _emit_tc_deltas(tc_streamer.feed(piece, in_think))
+                                _emit_tc_deltas(tc_streamer.feed(piece, tok, in_think))
                                 if ev.get("_flush") and sse_buf:
                                     if not _write_sse(sse_buf):
                                         stream_closed = True
                                         break
                                     sse_buf.clear()
+                                continue
+                            if not piece:  # a control token that marks nothing here
                                 continue
                             if in_think:
                                 stream_reasoning_toks += n_emitted
@@ -1528,11 +1490,11 @@ def make_handler(
                             finished = True
                             if utf8_pending:
                                 n_left = len(utf8_pending)
-                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, None, in_think))
                                     elif in_think:
                                         stream_reasoning_toks += n_left
                                         _append_delta({reasoning_field: leftover})
@@ -1841,7 +1803,8 @@ def make_handler(
                 rf_schema = _extract_response_format_schema(body)
                 if rf_schema is not None:
                     req["json_schema"] = rf_schema
-                no_call = tokenizer.special_id("[TOOL_CALLS]") if oai.get("tool_choice") == "none" else None
+                call_tok = tokenizer.special_id("[TOOL_CALLS]")
+                no_call = call_tok if oai.get("tool_choice") == "none" else None
                 one_call = oai.get("parallel_tool_calls") is False
                 if no_call is not None:
                     req["stop_ids"].append(no_call)
@@ -1891,7 +1854,7 @@ def make_handler(
                     block_kind: str | None = None
                     in_think = False
                     dropping = False
-                    tc_streamer = _ToolCallStreamer(one_call)
+                    tc_streamer = _ToolCallStreamer(tokenizer, one_call)
                     seen_tool_ids: set[int] = set()
                     utf8_pending: list[int] = []
                     pending_stop_buf = ""
@@ -1997,21 +1960,39 @@ def make_handler(
                                 saw_eos = True
                                 continue
                             out_toks += 1
+                            if utf8_pending and tok < tokenizer.num_special:
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
+                                utf8_pending.clear()
+                                if leftover and not dropping:
+                                    if tc_streamer.active:
+                                        if not _emit_tc_deltas(tc_streamer.feed(leftover)):
+                                            stream_closed = True
+                                            break
+                                    elif in_think:
+                                        if not _emit_thinking(leftover):
+                                            stream_closed = True
+                                            break
+                                    elif stop_seqs:
+                                        pending_stop_buf += leftover
+                                    else:
+                                        if not _emit_text(leftover):
+                                            stream_closed = True
+                                            break
                             if utf8_pending:
                                 utf8_pending.append(tok)
-                                piece = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                piece = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 if "\ufffd" in piece and len(utf8_pending) < 4:
                                     continue
                                 utf8_pending.clear()
                             else:
-                                piece = tokenizer.decode_ids([tok], skip_special=False)
+                                piece = tokenizer.decode_ids([tok], skip_special=True)
                                 if "\ufffd" in piece:
                                     utf8_pending.append(tok)
                                     continue
-                            if piece == "[THINK]":
+                            if tok == think_ids[0]:
                                 in_think = True
                                 continue
-                            if piece == "[/THINK]":
+                            if tok == think_ids[1]:
                                 in_think = False
                                 if block_kind == "thinking" and not _close_block():
                                     stream_closed = True
@@ -2019,7 +2000,10 @@ def make_handler(
                                 continue
                             if dropping:
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think:
+                            if tok == call_tok and not in_think and one_call and tc_streamer.emitted_any:
+                                dropping = True
+                                continue
+                            if tok == call_tok and not in_think:
                                 if pending_stop_buf:
                                     trunc, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
                                     pending_stop_buf = ""
@@ -2035,9 +2019,11 @@ def make_handler(
                                 dropping = one_call and tc_streamer.emitted_any
                                 continue
                             if tc_streamer.active:
-                                if not _emit_tc_deltas(tc_streamer.feed(piece, in_think)):
+                                if not _emit_tc_deltas(tc_streamer.feed(piece, tok, in_think)):
                                     stream_closed = True
                                     break
+                                continue
+                            if not piece:  # a control token that marks nothing here
                                 continue
                             if in_think:
                                 if not _emit_thinking(piece):
@@ -2067,11 +2053,11 @@ def make_handler(
                         elif ev.get("done"):
                             finished = True
                             if utf8_pending:
-                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, None, in_think))
                                     elif in_think:
                                         _emit_thinking(leftover)
                                     elif stop_seqs:

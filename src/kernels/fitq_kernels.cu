@@ -1511,8 +1511,7 @@ __global__ void fitq_a8_imma_splitk_kernel(
             #pragma unroll
             for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
 
-            #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
+            auto do_kk_step = [&](int kk) {
                 uint32_t a0, a1, a2, a3;
                 fitq_decode_optc_s8<CODE>(&smem.tiles[warp_id][st][kk * (2 * W_WORDS)],           g, c, a0, a1);
                 fitq_decode_optc_s8<CODE>(&smem.tiles[warp_id][st][kk * (2 * W_WORDS) + W_WORDS], g, c, a2, a3);
@@ -1529,6 +1528,13 @@ __global__ void fitq_a8_imma_splitk_kernel(
                     }
                     mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], a0, a1, a2, a3, b0, b1);
                 }
+            };
+            if constexpr (NM <= 2) {
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) do_kk_step(kk);
+            } else {
+                #pragma unroll 1
+                for (int kk = 0; kk < 4; ++kk) do_kk_step(kk);
             }
 
             #pragma unroll
@@ -1718,8 +1724,7 @@ __global__ void fitq_a8_imma_decode_n128_kernel(
             #pragma unroll
             for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
 
-            #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
+            auto do_kk_step = [&](int kk) {
                 uint32_t a0, a1, a2, a3;
                 fitq_decode_optc_s8<CODE>(&smem.tiles[warp_id][st][kk * (2 * W_WORDS)],           g, c, a0, a1);
                 fitq_decode_optc_s8<CODE>(&smem.tiles[warp_id][st][kk * (2 * W_WORDS) + W_WORDS], g, c, a2, a3);
@@ -1736,6 +1741,13 @@ __global__ void fitq_a8_imma_decode_n128_kernel(
                     }
                     mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], a0, a1, a2, a3, b0, b1);
                 }
+            };
+            if constexpr (NM <= 2) {
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) do_kk_step(kk);
+            } else {
+                #pragma unroll 1
+                for (int kk = 0; kk < 4; ++kk) do_kk_step(kk);
             }
 
             #pragma unroll
@@ -1933,8 +1945,7 @@ __global__ void fitq_a8_imma_decode_n128_relu2_a8_kernel(
             #pragma unroll
             for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
 
-            #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
+            auto do_kk_step = [&](int kk) {
                 uint32_t a0, a1, a2, a3;
                 fitq_decode_optc_s8<CODE>(&smem.tiles[warp_id][st][kk * (2 * W_WORDS)],           g, c, a0, a1);
                 fitq_decode_optc_s8<CODE>(&smem.tiles[warp_id][st][kk * (2 * W_WORDS) + W_WORDS], g, c, a2, a3);
@@ -1951,6 +1962,13 @@ __global__ void fitq_a8_imma_decode_n128_relu2_a8_kernel(
                     }
                     mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], a0, a1, a2, a3, b0, b1);
                 }
+            };
+            if constexpr (NM <= 2) {
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) do_kk_step(kk);
+            } else {
+                #pragma unroll 1
+                for (int kk = 0; kk < 4; ++kk) do_kk_step(kk);
             }
 
             #pragma unroll
@@ -2198,8 +2216,7 @@ __global__ void fitq_dual_gate_down_kernel(
             #pragma unroll
             for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
 
-            #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
+            auto do_kk_step = [&](int kk) {
                 uint32_t a0, a1, a2, a3;
                 fitq_decode_optc_s8<CODE>(&smem.tiles[warp_id][st][kk * (2 * W_WORDS)],           g, c, a0, a1);
                 fitq_decode_optc_s8<CODE>(&smem.tiles[warp_id][st][kk * (2 * W_WORDS) + W_WORDS], g, c, a2, a3);
@@ -2216,6 +2233,13 @@ __global__ void fitq_dual_gate_down_kernel(
                     }
                     mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], a0, a1, a2, a3, b0, b1);
                 }
+            };
+            if constexpr (NM <= 2) {
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) do_kk_step(kk);
+            } else {
+                #pragma unroll 1
+                for (int kk = 0; kk < 4; ++kk) do_kk_step(kk);
             }
 
             #pragma unroll

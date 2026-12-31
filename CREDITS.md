@@ -52,6 +52,8 @@ Ported from upstream PRs and issues (December 28-29, 2026).
 | [#90](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/90) / [#98](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/98) | florissmit10 | keep text after `[TOOL_CALLS]` that starts no call, preserve legacy JSON calls before later calls, and ignore unnamed JSON objects |
 | [#99](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/99) | csillag | accept `x-api-key` auth header alongside `Authorization: Bearer` (and CORS preflight allow-list) |
 | `7d65671` | MiaAI-Lab | structured output enforcement for `response_format` `json_object` and `json_schema` (`include/nc_json_constraint.h`) |
+| [#109](https://github.com/MiaAI-Lab/NemoChonk-Engine/pull/109) | mrexodia | token-ID `[ARGS]` / `[CALL_ID]` splitting across `split_reply`, `_ToolCallStreamer`, and `_recover_reasoning_calls`; preserve literal `</s>` in streamed args; `legacy_tool_calls` JSON parser |
+| `093a3cc` / `22ec509` | MiaAI-Lab | 0-ULP decode repairs: `NM>=3` `#pragma unroll 1` 3-CTA/SM occupancy in `fitq_a8_imma_decode_n128*`, 2D M-split in `gemv_bf16_tc_smalln_kernel`, `T<=16` fused `launch_linear_bf16_dual_kcoop`, and BF16 band-interleaved RDMA L2 prefetch |
 
 `AF_MULTI_K4_ROWFIX`, `AF_STOP_CATCHUP` and `AF_ORDERED_UPLOAD` were written here before we saw the pull requests that correct the same faults: #46, #47 and #43.
 

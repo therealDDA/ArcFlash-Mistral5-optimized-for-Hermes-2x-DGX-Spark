@@ -1531,7 +1531,8 @@ __global__ void gemv_bf16_tc_smalln_kernel(
     const int g      = lane >> 2;
     const int t      = lane & 3;
     const int n_base = blockIdx.x * 8;
-    if (n_base >= N) return;
+    const int m_off  = static_cast<int>(blockIdx.y) * 16; // Round 36 D3: 2D grid M-split for M=17..32 (0-ULP exact!)
+    if (n_base >= N || m_off >= M) return;
 
     __shared__ __nv_bfloat16 s_A[M_MAX][264];       // 8,448 B (M=16) or 16,896 B (M=32)
     __shared__ __nv_bfloat16 s_W[WARPS][8][72];     // 4,608 B (each warp loads 8 rows x 128B coalesced!)
@@ -1552,8 +1553,9 @@ __global__ void gemv_bf16_tc_smalln_kernel(
         for (int idx = tid; idx < TOTAL_A_U4; idx += THREADS) {
             int am    = idx >> 5;
             int col32 = idx & 31;
-            uint4 v = (am < M && (k0 + col32 * 8) < K)
-                ? ld_ca_u4(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(am) * K + k0) + col32)
+            int am_g  = m_off + am;
+            uint4 v = (am_g < M && (k0 + col32 * 8) < K)
+                ? ld_ca_u4(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(am_g) * K + k0) + col32)
                 : make_uint4(0u, 0u, 0u, 0u);
             *reinterpret_cast<uint4*>(&s_A[am][col32 * 8]) = v;
         }
@@ -1606,7 +1608,7 @@ __global__ void gemv_bf16_tc_smalln_kernel(
             float s1 = s_red[0][lane][mt * 4 + 1] + s_red[1][lane][mt * 4 + 1] + s_red[2][lane][mt * 4 + 1] + s_red[3][lane][mt * 4 + 1];
             float s2 = s_red[0][lane][mt * 4 + 2] + s_red[1][lane][mt * 4 + 2] + s_red[2][lane][mt * 4 + 2] + s_red[3][lane][mt * 4 + 2];
             float s3 = s_red[0][lane][mt * 4 + 3] + s_red[1][lane][mt * 4 + 3] + s_red[2][lane][mt * 4 + 3] + s_red[3][lane][mt * 4 + 3];
-            const int r0 = mt * 16 + g;
+            const int r0 = m_off + mt * 16 + g;
             const int r1 = r0 + 8;
             if constexpr (!ACCUM) {
                 if constexpr (F32_OUT) {
@@ -2668,7 +2670,8 @@ void dispatch_bf16_tc(
         }
     } else {
         if (N <= 768) {
-            gemv_bf16_tc_smalln_kernel<2, ACCUM, F32_OUT><<<(N + 7) / 8, 128, 0, stream>>>(X, W, Y, M, N, K);
+            dim3 grid((N + 7) / 8, (M + 15) / 16);
+            gemv_bf16_tc_smalln_kernel<1, ACCUM, F32_OUT><<<grid, 128, 0, stream>>>(X, W, Y, M, N, K);
         } else {
             gemv_bf16_tc_kernel<2, 32, ACCUM, F32_OUT><<<(N + 31) / 32, 128, 0, stream>>>(X, W, Y, M, N, K);
         }

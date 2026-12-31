@@ -41,7 +41,12 @@ std::vector<PrefixView> NemoChonkEngine::af_prefix_views(bool find_superseded) c
         v[i].n_pages = static_cast<int>(e.pages.size());
         if (find_superseded && e.af_kind == static_cast<uint8_t>(PrefixKind::INTERMEDIATE)) {
             for (const auto& longer : global_prefixes_) {
-                if (extends(longer, e)) { v[i].superseded = true; break; }
+                if ((longer.af_kind == static_cast<uint8_t>(PrefixKind::INTERMEDIATE) ||
+                     longer.af_kind == static_cast<uint8_t>(PrefixKind::FORCED)) &&
+                    extends(longer, e)) {
+                    v[i].superseded = true;
+                    break;
+                }
             }
         }
     }

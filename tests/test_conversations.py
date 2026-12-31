@@ -244,6 +244,29 @@ class ConversationsTest(unittest.TestCase):
                     calls = [c["function"]["arguments"] for c in choice["message"].get("tool_calls") or []]
                 self.assertEqual((content, calls, finish), want)
 
+    def test_markers_spelled_in_the_arguments_stay_in_them(self):
+        args = '{"body": "<s>old</s> [TOOL_CALLS] [ARGS] [THINK]"}'
+        legacy = '[{"name": "write", "arguments": %s}]' % args
+        for call in (self.ids("[TOOL_CALLS]write[ARGS]") + self.tok.encode_text(args),
+                     self.ids("[TOOL_CALLS]") + self.tok.encode_text(legacy)):
+            self.assert_reply(call + self.ids("</s>"), ("", [args], "tool_calls"))
+
+    def test_args_spelled_after_a_call_token_start_no_call(self):
+        text = 'get_weather[ARGS]{"city": "Paris"}'
+        self.assert_reply(self.ids("[TOOL_CALLS]") + self.tok.encode_text(text) + self.ids("</s>"), (text, [], "stop"))
+
+    def test_json_without_name_after_call_token_stays_content(self):
+        for text in ('{"a": 1}', '[{"x": "y"}]', '[{"name": ""}]'):
+            self.assert_reply(self.ids("[TOOL_CALLS]") + self.tok.encode_text(text) + self.ids("</s>"),
+                              (text, [], "stop"))
+
+    def test_control_tokens_that_mark_nothing_are_not_written_out(self):
+        inst, call_id = (self.tok.special_id(s) for s in ("[INST]", "[CALL_ID]"))
+        self.assert_reply([*self.ids("a"), inst, *self.ids(" b"), call_id, *self.ids("[ARGS] c[/THINK]</s>")],
+                          ("a b c", [], "stop"))
+        self.assert_reply([*self.ids('[TOOL_CALLS]f[ARGS]{"a": "x'), inst, *self.ids('[/THINK]"}</s>')],
+                          ("", ['{"a": "x"}'], "tool_calls"))
+
     def test_text_after_a_call_token_without_a_call_is_kept(self):
         self.assert_reply(self.ids("Here is a story.[TOOL_CALLS] story}\nOnce there stood an orchard.</s>"),
                           ("Here is a story. story}\nOnce there stood an orchard.", [], "stop"))

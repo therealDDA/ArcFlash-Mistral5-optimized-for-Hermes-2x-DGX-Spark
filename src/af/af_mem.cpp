@@ -39,7 +39,7 @@ uint64_t scratch_upstream(const AfMemSetup& s) {
     t += B * static_cast<uint64_t>(c.moe_num_experts) * 4 + B * K * 8 + 3 * B * L * 2;                           // router, top-k, latents
     t += std::max({B * K * H, 32 * K * H * 2, off_fh + ro, off_iqf + B * static_cast<uint64_t>(c.dsa_q_dim())});                                 // moe_inter and its aliases
     t += std::min<uint64_t>(B, 2048) * L * 4 + std::max(B * K * 4, 32 * K * L * 2) + std::max(B * K * og10, 32 * K * L * 2) + B * K * 8;
-    t += (s.ffn_full ? B : std::min<uint64_t>(B, 512)) * ffn + std::min<uint64_t>(B, 2048) * 4 * D2;             // ffn_inter, MTP
+    t += (s.ffn_full ? B : std::min<uint64_t>(B, 1024)) * ffn + std::min<uint64_t>(B, 2048) * 4 * D2;             // ffn_inter, MTP
     return t;
 }
 
