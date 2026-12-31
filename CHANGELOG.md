@@ -2,6 +2,42 @@
 
 All notable changes to **`ArcFlash-Mistral5-4M-2x-Spark`** (and upstream **NemoChonk-Engine**) are documented in this file.
 
+## 2026-12-30 (`ArcFlash v1.1`)
+
+Feature, performance, and upstream-sync release (`740` commits, `72` custom `src/af/` CUDA/C++ modules, `190` registered `AF_*` knobs, `41` benchmark matrices). Syncs upstream **`MiaAI-Lab/NemoChonk-Engine@7d65671`** (`response_format` `json_object`/`json_schema`, `#79` lock-free wall-time accounting, `#82`, `#84`, `#90`), integrates audited community PRs (`#83`, `#86`, `#98`, `#99`), adds deterministic **`160/160` `FQ3P5`** admission controls, and achieves **`46/46 PASS` (`level: valid`)** on ReceiptBench `0.4.1` plus a unified single-boot `160/160` SparkModelBench Protocol 6 suite (`8e71d0ed66f4`). Exact 5-bit weights remain untouched in `turbo`, `agents`, `quality`, and `sprint`.
+
+### Final Locked `v1.1` Independent Benchmarks (`ea850116ab53`, commit `783df658af72`, `max` + `AF_KV_ATTIC=1` + `AF_OWNER_FFN=1` + `AF_QP_LOCAL_FFN=1` + `AF_MOE_HYBRID_M16=1`, `160/160` `FQ3P5` + `47/47` Option-C, `4.19M` KV)
+- **ReceiptBench `0.4.1` (`46/46 PASS`, `level: valid`, `tokenizers==0.23.3`, `0` errors, `0` truncated streams, `0` malformed SSE, `65 C` peak, `<= 2.93%` worst spread, no throttling):**
+  - **SparkLab:** C1 draftable **`60.35 tok/s`** (`+4.0%` vs `v1.0.0` `58.05`), C1 adversarial **`52.64 tok/s`**, C4 agg **`115.62 tok/s`** (`+3.1%` vs `112.12`), C8 agg **`157.68 tok/s`**, TTFT p50 `242.0 ms` / p95 `658.0 ms`, ITL p99 C1 `52.9 ms`, ITL p95 C8 `148.3 ms`, staggered 4x16K max gap **`81.4 ms`** (`-3.4%` vs `84.2 ms`).
+  - **Tool-Eval Hard Mode (`0` ungraded):** **`98.0`** (thinking ON) / **`89.0`** (thinking OFF).
+  - **Fidelity NLL:** **`1.551557` nats** (`252` tokens via `/v1/completions` GPU `af_score`).
+  - **32K Prefix Replay:** `3,815.4 tok/s` cold (`7,373.6 ms`) -> `150.5 ms` warm (`49.01x`, `99.94%` reuse, `replay_parity_match: true`).
+  - **Client Retokenization:** **`4/4` matched** (`diff <= 2` vs `tolerance: 4`).
+  - **Vision & Context:** **`3/3` Pixtral vision PASS**, `131,053`-token context boundary measured (`declared_ctx: 1,048,576`).
+  - **C8-vs-C1 Batch Parity (transparent disclosure):** **`97.33%` top-1 (`255/262`: `7/8` prompts `100.0%`, prompt `#2` `29/36`)**, passing RB's bundle validity gate (`46/46 PASS`, `level: valid`) while sitting slightly below the `98%` strict bar under `160/160` `FQ3P5` decode shadows + non-strict atomic MoE (choose `turbo` or `quality` for exact 5-bit decode).
+- **SparkModelBench Protocol 6 (`8e71d0ed66f4`, `29/29 SHA256SUMS OK`, unified single `160/160` boot):**
+  - **Capabilities:** **`6 / 6` PASS** (`text`, `chat`, `tools`, `reasoning`, **`context` `1,048,576` native 1M**, `vision`).
+  - **Decode Fidelity (`generation.json`):** **`8/8` serial + `8/8` four-client** usable pairs captured natively on the unified `160/160` boot (zero supplement needed).
+  - **RigMark Quality:** **`12 / 12` (`100%`)** PASSED & FINISHED.
+  - **Enntity 2-Hop Needles:** **`24 / 24` (`100.0%`)** across 16K/32K/64K/128K (`165.18 s`).
+  - **Enntity Prompt NLL:** **`0.91720` nats** (`52,384` tokens, ppl `2.50`, `0` non-finite, `32.26 s`; Short mix `1.34670`, Long 32K doc `0.58847` nats).
+  - **RigMark Cold Prefill (`0` cached):** 8K `3,743.2`, 32K `3,904.8`, 64K `3,860.2`, 128K `3,844.7`, 256K `3,758.4 tok/s`; warm replay **`1.38M` to `5.52M tok/s`** (`5.9` to `47.5 ms`).
+  - **RigMark Decode (median, `15/15` gates):** Code **`55.02` (`5/5`)**, Prose **`50.26` (`5/5`)**, Structured **`58.02 tok/s` (`5/5`)**.
+  - **RigMark Concurrency (median of 3):** C1 `49.11` agg (`51.50`/stream, `0.26 s` TTFT), C2 `75.35` (`39.86`/s, `0.33 s`), C4 `111.87` (`30.57`/s, `0.59 s`), C8 `142.69` (`19.25`/s, `0.76 s`, round 1 peak `157.0`).
+  - **SparkGLM Staggered C4:** **`49.50 s`** median wall (`49.37 s` r3, `-1.12 s` vs `v1.0.0`), **`0.08 s`** max gap, `100%` full streams.
+  - **Observed RAM (`AF_RESERVE_GIB=3.5` at `160/160`):** `5.20 / 5.40 GiB` ready, `3.58 / 4.30 GiB` post-C8, `2.46 / 3.21 GiB` lowest after full SMB P6 + live 1M probe + local Docker quality (`0` OOMs). Recommend `AF_RESERVE_GIB=4-5` when co-hosting heavy clients on rank 0.
+
+### Added & Changed (`v1.1`)
+- **Hybrid M8/M16 Decode MoE (`AF_MOE_HYBRID_M16=1`, upstream PR `#86` by `@hackenschere`):** Adds `fitq_moe_group_decode_hybrid_fused_kernel` (`40` regs, `0 B` spills, `0` extra VRAM, `SAME_BITS`) reusing `ws.d_chunks128` for `T=9..16` decode MoE chunks. Paired GB10 ABBA won **C4 `+4.6%` (`115.43 -> 120.70 tok/s`)** and **C8 `+5.5%` (`158.90 -> 167.67 tok/s`)** with exact 2,338-token SHA match (`eabf75cb209cfa5c`); promoted into `arcflash/presets/max.conf`.
+- **Deterministic `160/160` `FQ3P5` Admission & Cache Hygiene:** Added `AF_FQ3P5_MIN` (`0..160` fail-fast floor) and `AF_FQ3P5_MAX` (`0..160` exact cap) in `include/af_knobs.def`, `src/af/fq3p5.cu`, and `tools/memplan.py`, plus `AF_DROP_CACHES=1` pre-boot page-cache hygiene in `arcflash/lib/{af_config.py,nodes.sh,boot.sh}` and `arcflash/bench/matrix/v11.json`. Verified **`5/5` consecutive exact `160/160` `FQ3P5` + `47/47` Option-C boots**.
+- **Upstream `MiaAI-Lab/NemoChonk-Engine@7d65671` Sync:**
+  - **`response_format` (`json_object` and strict `json_schema`):** Ported `include/nc_json_constraint.h` + `af_upload` pinned staging + `mask_allowed_bitset_cutlass` (`10` regs, `0 B` spills) + host tests (`test_json_constraint` verified on real 261,144-token Tekken vocab) and live non-stream + streaming (with thinking) smoke verification.
+  - **Wall-time & Graph-Capture Accounting (`#79`):** Ported `include/nc_time_accounting.h` lock-free counters exposed on `/health` and `/metrics` with `test_time_accounting`.
+  - **Vision, Tool-Call & Auth Hardening:** Ported `#84` (`server/vision_spool.py` private-IPC noswap tmpfs vision spool), `#82` (recover tool calls inside unclosed `[THINK]`), `#90` + `#98` (`@florissmit10`, keep text after `[TOOL_CALLS]` and recover legacy tool calls before another call), `#99` (`@csillag`, `x-api-key` auth + CORS preflight), and `#83` (`@JimHouston`, `AsyncIpcWriter` `EPOLLRDHUP` half-close spin fix, IPC disconnect counters, and streaming disconnect cancellation). Deduplicated our 6 merged upstream stability PRs (`#91`-`#96`).
+- **Audited & Dropped Upstream PRs:** Audited `#80` (superseded by `AF_DSA_WIDE8`/`AF_DSA_SHARED8`), `#85` (superseded by `AF_LMHEAD_M32`), `#87` (superseded by `AF_PCA_B8_ONEPASS`), and `#88` (replicated-KV only, incompatible with `AF_KV_SPLIT=2` split-KV mode).
+
+---
+
 ## 2026-12-30 (`ArcFlash v1.0.0`)
 
 First full `v1.0.0` Blackwell (`sm_121a`) serving release for **`NemoChonk-Flash-422B-A24B` (FITQ2 3.5 bpw)** on **2x NVIDIA DGX Spark (TP=2 RoCE v2)** (`737` commits, `72` custom `src/af/` CUDA/C++ modules, `187` registered `AF_*` knobs, `123` automated test suites, `40` benchmark matrices).

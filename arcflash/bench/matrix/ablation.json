@@ -27,6 +27,7 @@
   "no-canon": {"env": {"AF_GRAPH_CANON": 0}, "touches": ["decode/c4", "decode/c8"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
   "no-prewarm": {"env": {"AF_GRAPH_PREWARM": 0}, "touches": ["decode/c4", "decode/c8"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
   "no-epi": {"env": {"AF_MOE_EPI_FAST": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-moe-hybrid-m16": {"env": {"AF_MOE_HYBRID_M16": 0}, "touches": ["decode/c4", "decode/c8"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
   "no-order": {"env": {"AF_PREFILL_ORDER": 0}, "touches": ["fanout/*", "late/*", "burst/*"], "suites": ["fanout 4 8", "late 131072", "burst", "decode c1x1"]},
   "no-hold": {"env": {"AF_PF_BURST_HOLD_MS": 0}, "touches": ["decode/* whole_tok_s", "mixed/*", "burst/*"], "suites": ["decode c4x2 c8x2 c8+short c8+system", "burst", "mixed 65536x1"]},
   "no-share": {"env": {"AF_PF_SHORT_SHARE": 0}, "touches": ["decode/* whole_tok_s", "mixed/*", "burst/*"], "suites": ["decode c4x2 c8x2 c8+short", "burst", "mixed 65536x2"]},
