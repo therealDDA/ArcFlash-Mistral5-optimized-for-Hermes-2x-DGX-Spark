@@ -8,8 +8,13 @@ Modifications in this derivative repository:
 - Added arcflash/local.sh.hermes.example for Derisked FITQ2 3.5 bpw multi-profile Hermes fleets (with optional spark-attic support).
 - Patched server/http_server.py so vllm:prefix_cache_hits_total and vllm:prefix_cache_queries_total report cached/queried prompt
   token counts (vLLM Prometheus spec for SparkDash compatibility) instead of request hit/query counts.
-- Added Hermes configuration guide, SOUL.md tool-discipline recommendations (hermes/SOUL_TOOL_DISCIPLINE.md), and preserved the
-  upstream ArcFlash v1.2 README at docs/UPSTREAM_ARCFLASH_README.md.
+- Added Hermes configuration guide, SOUL.md tool-discipline recommendations (hermes/SOUL_TOOL_DISCIPLINE.md), expanded upstream
+  credits across README.md and CREDITS.md (including bertholomus/spark-attic and Mia-AiLab Derisked FITQ2 weights), and preserved
+  the upstream ArcFlash v1.2 README at docs/UPSTREAM_ARCFLASH_README.md.
+
+External weights and tools referenced by the Hermes template (not included here):
+- https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw (Mistral 5 Ecosystem Open-Weight License)
+- https://github.com/bertholomus/spark-attic (optional host VMM memory-loan daemon, installed separately under its own license)
 
 Upstream NOTICE follows verbatim:
 

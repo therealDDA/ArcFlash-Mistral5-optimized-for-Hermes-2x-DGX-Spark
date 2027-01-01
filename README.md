@@ -205,9 +205,28 @@ python3 -m unittest discover -s arcflash/tests -p 'test_guide.py' -v
 
 ---
 
-## License & Attribution
+## Credits, Attribution & License
+
+This repository builds directly on an extraordinary amount of open-source Blackwell and DGX Spark engineering. Full credit belongs to the upstream authors:
+
+| Contributor / Project | Contribution |
+|---|---|
+| **Robert Wojciechowski ([@wojo](https://github.com/wojo) / [@rwojo on X](https://x.com/rwojo))** | Upstream [`wojo/ArcFlash-Mistral5-4M-2x-Spark`](https://github.com/wojo/ArcFlash-Mistral5-4M-2x-Spark) (`v1.2`, commit `8ecebae4447c`) and [`wojo/ArcFlash-DSV41-1214-4M-2x-Spark`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark): the `4.19M` FP8 split-KV engine, Blackwell `sm_121a` CUDA kernels and switches, launcher/preset/watchdog framework, and official SparkModelBench & ReceiptBench verification |
+| **[MiaAI-Lab](https://github.com/MiaAI-Lab)** | [`MiaAI-Lab/NemoChonk-Engine`](https://github.com/MiaAI-Lab/NemoChonk-Engine) (base engine, CUDA kernels, RDMA collectives, HTTP server, launchers), [`NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw`](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw) & Preview FITQ2 checkpoints, and [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`memguard`, `memavail`, `fleet-doctor`, with locale fix by `krunkosaurus`) |
+| **[Morrowmake](https://github.com/Morrowmake/fitq)** | FITQ 3.5-bit trellis quantization format, codebooks, and encoder/decoder design |
+| **[bertholomus](https://github.com/bertholomus/spark-attic)** | [`spark-attic`](https://github.com/bertholomus/spark-attic) GB10 display-carveout VMM memory loan (`+2,044 MiB/rank` with `AF_KV_ATTIC=1`) |
+| **[Mistral AI](https://mistral.ai/)** | Mistral 5 Flash (`NemoChonk-Flash-422B-A24B`), Tekken v15 tokenizer, and `mistral-common` |
+| **Ash Hart & [TensorFold](https://github.com/ashhart/TensorFold) contributors** | Roofline multi-stream draft-depth allocator design |
+| **[PlusTen-AI](https://github.com/PlusTen-AI/Mistral-5-Flash-TP2)** | Rank-split KV ownership by position bit (`AF_KV_SPLIT=2`), knob digest, and stall watch concepts |
+| **Andy Shu ([Picom-code](https://github.com/Picom-code/pico-dgx-ds4)) & `@njs-io`** | `hang-capture.sh` (MIT License, see [licenses/LICENSE.pico-dgx-ds4](licenses/LICENSE.pico-dgx-ds4)) |
+| **`NemoChonk-Engine` community contributors** | PRs, fixes, and GB10 research from `DevRico003`, `MiaDash Agent`, `ai-ag2026`, `Alexbob0`, `patrykorwat`, `rami-dabain`, `csillag`, `rolliejg`, `KaguyaGames`, `hackenschere`, `Nipale-ai`, `goinghaywire`, `JimHouston`, `florissmit10`, `mrexodia`, `ericlewis` (`spark-nemochonk`), and `palmsnipe` (full per-PR attribution in [CREDITS.md](CREDITS.md)) |
+| **Nous Research (`Hermes Agent`)** | Multi-profile Hermes agent framework targeted by this derivative |
+| **[therealDDA](https://github.com/therealDDA)** | Multi-profile Hermes presets (`hermes`, `hermes_exact`), [`arcflash/local.sh.hermes.example`](arcflash/local.sh.hermes.example), SparkDash token-count `/metrics` patch, Hermes `config.yaml` & `SOUL.md` tool-discipline guide, and live 2x DGX Spark Derisked validation |
+
+If you find ArcFlash useful, please star the upstream repositories too: [wojo/ArcFlash-Mistral5-4M-2x-Spark](https://github.com/wojo/ArcFlash-Mistral5-4M-2x-Spark) and [MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine).
+
+### License
 
 - **Engine, launcher, presets, and documentation:** Apache License 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE), [CREDITS.md](CREDITS.md), and [licenses/](licenses)).
-- **Upstream ArcFlash (`v1.2`):** [wojo/ArcFlash-Mistral5-4M-2x-Spark](https://github.com/wojo/ArcFlash-Mistral5-4M-2x-Spark) by Robert Wojciechowski (`@wojo`).
-- **Base engine & FITQ2 checkpoint:** [MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) and [Morrowmake/fitq](https://github.com/Morrowmake/fitq).
 - **Model weights:** Not included; downloaded separately under the Mistral 5 Ecosystem Open-Weight License.
+- **Third-party runtime tools (`spark-attic`, NVIDIA CUDA base images):** Installed separately under their own licenses.

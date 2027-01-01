@@ -65,6 +65,7 @@ Ported from upstream PRs and issues (December 28-29, 2026).
 | [DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) by MiaAI-Lab, with a fix by krunkosaurus | memory guard and free memory count |
 | [pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4), hang capture by @njs-io | `arcflash/hang-capture.sh` |
 | [ArcFlash-DSV41-1214-4M-2x-Spark](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark) | presets, preset switch, systemd supervisor, fleet doctor table, `spark-attic` VMM memory-loan integration (`AF_KV_ATTIC=1`), and sibling Blackwell algorithmic transfers (PDL, thin-group MoE, compact split-KV ordinal lists) |
+| [bertholomus/spark-attic](https://github.com/bertholomus/spark-attic) | optional host daemon providing the `+2,044 MiB/rank` GB10 display-carveout VMM loan consumed by `AF_KV_ATTIC=1` |
 
 ## Negative results that saved work
 
@@ -79,9 +80,10 @@ Published by others, so ArcFlash does not try them again without a new reason. N
 
 ## ArcFlash
 
-Robert Wojciechowski ([@wojo](https://github.com/wojo)): the 4,194,304 token configuration, the `AF_` switches with their kernels and
+Robert Wojciechowski ([@wojo](https://github.com/wojo) / [@rwojo on X](https://x.com/rwojo)): [ArcFlash-Mistral5-4M-2x-Spark](https://github.com/wojo/ArcFlash-Mistral5-4M-2x-Spark), the 4,194,304 token configuration, the `AF_` switches with their kernels and
 fixes, the launcher in `arcflash/`, and the tests.
 
 ## Hermes Derivative (`ArcFlash-Mistral5-optimized-for-Hermes-2x-DGX-Spark`)
 
-[therealDDA](https://github.com/therealDDA): multi-profile Hermes presets (`hermes`, `hermes_exact` with `AF_PREFIX_ENTRIES=24` and RAM-only `AF_SESSION_DISK=0`), `arcflash/local.sh.hermes.example`, SparkDash vLLM token-count Prometheus metrics patch in `server/http_server.py`, Hermes `config.yaml` and `SOUL.md` tool-discipline guide, and live 2x DGX Spark Derisked validation.
+- **[therealDDA](https://github.com/therealDDA):** multi-profile Hermes presets (`hermes`, `hermes_exact` with `AF_PREFIX_ENTRIES=24` and RAM-only `AF_SESSION_DISK=0`), `arcflash/local.sh.hermes.example`, SparkDash vLLM token-count Prometheus metrics patch in `server/http_server.py`, Hermes `config.yaml` and `SOUL.md` tool-discipline guide, and live 2x DGX Spark validation on [`Mia-AiLab/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw`](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw).
+- **Nous Research (`Hermes Agent`):** multi-profile agent framework targeted by the Hermes presets and documentation.
