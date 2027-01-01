@@ -21,18 +21,19 @@ An unknown `AF_` name stops the start, with a suggestion, because a typing error
 
 ## Presets
 
-| | upstream | sprint | turbo | agents | quality | max |
-|---|---|---|---|---|---|---|
-| `AF_POOL_TOKENS` | 1,638,400 | 1,638,400 | 4,194,304 | 4,194,304 | 4,194,304 | 4,194,304 |
-| `AF_KV_SPLIT` | 0 | 0 | 2 | 2 | 2 | 2 |
-| `AF_SLOTS` | 4 | 8 | 8 | 8 | 8 | 8 |
-| `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 16 |
-| `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 4 |
-| `AF_VISION_RESIDENCY` | resident | resident | stream | stream | stream | stream |
-| Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB |
-| ArcFlash fixes | off, except `AF_MULTI_K4_ROWFIX` | on | on | on | on | on |
-| `AF_TURN_CKPT_MIN=257`, `AF_TURN_TAIL=1` | off | off | on | on | on | on |
-| ArcFlash speed switches | off | off | off | off | refused if they can change a token | on, all that stayed after the measurements |
+| | upstream | sprint | turbo | agents | quality | max | hermes | hermes_exact |
+|---|---|---|---|---|---|---|---|---|
+| `AF_POOL_TOKENS` | 1,638,400 | 1,638,400 | 4,194,304 | 4,194,304 | 4,194,304 | 4,194,304 | 4,194,304 | 4,194,304 |
+| `AF_KV_SPLIT` | 0 | 0 | 2 | 2 | 2 | 2 | 2 | 2 |
+| `AF_SLOTS` | 4 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `AF_PREFIX_ENTRIES` | 16 | 16 | 16 | 24 | 16 | 16 | 24 | 24 |
+| `AF_RESERVE_GIB` | 5 | 5 | 4 | 4 | 4 | 5 | 5 | 4 |
+| `AF_SESSION_DISK` | 0 | 0 | 0 | 0 | 0 | 0 | 0 (forced RAM-only) | 0 (forced RAM-only) |
+| `AF_VISION_RESIDENCY` | resident | resident | stream | stream | stream | stream | stream | stream |
+| Change of pool, slots and entries against upstream, per rank | 0 | +0.28 GiB | +3.95 GiB | +4.17 GiB | +3.95 GiB | +3.95 GiB | +4.17 GiB | +4.17 GiB |
+| ArcFlash fixes | off, except `AF_MULTI_K4_ROWFIX` | on | on | on | on | on | on | on |
+| `AF_TURN_CKPT_MIN=257`, `AF_TURN_TAIL=1` | off | off | on | on | on | on | on | on |
+| ArcFlash speed switches | off | off | off | off | refused if they can change a token | on, all that stayed after the measurements | same as `max` | off (exact 5-bit) |
 
 All presets use a context of 1,048,576 tokens and prefill chunks of 16,384 rows. All four split presets read the vision layers from disk for every
 picture. This frees memory on rank 1 at the cost of a slower first token for images (see [Pictures](RESULTS.md#pictures)). The sizes are exact arithmetic from the allocation code. The memory
@@ -109,8 +110,8 @@ comes from. In the presets they are:
 | Preset | Switches that can change tokens |
 |---|---|
 | `upstream`, `sprint` | none |
-| `turbo`, `agents`, `quality` | while writing: `AF_KV_SPLIT`. While reading a prompt: `AF_TURN_CKPT_MIN` |
-| `max` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_BALANCED_CHUNKS`, `AF_PF_BURST_HOLD_MS`, `AF_PF_CURSOR_TP2`, `AF_PF_PACK`, `AF_PF_SHORT_SHARE`, `AF_TP2_SEQ_TRUNK`, `AF_TURN_CKPT_MIN` |
+| `turbo`, `agents`, `quality`, `hermes_exact` | while writing: `AF_KV_SPLIT`. While reading a prompt: `AF_TURN_CKPT_MIN` |
+| `max`, `hermes` | while writing: `AF_KV_SPLIT`, `AF_ALLOC_TP2_CAL`, `AF_DECODE_FQ3P5_SHADOW`, `AF_DRAFT_CAL_ALL`, `AF_DSA_WIDE8`, `AF_FITQ_SK2`, `AF_MOE_WAVE_ACCUM`, `AF_MULTI_B8_TP2`, `AF_MULTI_B8_CLIFF_US`, `AF_MULTI_CONF_CAP`, `AF_MULTI_COPY6`, `AF_MULTI_K0`, `AF_MULTI_MIXED`. While reading a prompt: `AF_PF_BURST_HOLD_MS`, `AF_PF_CURSOR_TP2`, `AF_PF_PACK`, `AF_PF_QUANTUM_FRAC`, `AF_PF_SHORT_SHARE`, `AF_QP_SMQA`, `AF_TP2_SEQ_TRUNK`, `AF_TURN_CKPT_MIN` |
 
 ## Try one switch
 

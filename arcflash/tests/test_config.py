@@ -166,7 +166,9 @@ class Presets(unittest.TestCase):
 
     def test_shipped_presets(self):
         want = {"sprint": ("6400", "8", "5", "16", "0"), "turbo": ("16384", "8", "4", "16", "2"),
-                "agents": ("16384", "8", "4", "24", "2"), "quality": ("16384", "8", "4", "16", "2"), "max": ("16384", "8", "5", "16", "2")}
+                "agents": ("16384", "8", "4", "24", "2"), "quality": ("16384", "8", "4", "16", "2"),
+                "max": ("16384", "8", "5", "16", "2"), "hermes": ("16384", "8", "5", "24", "2"),
+                "hermes_exact": ("16384", "8", "4", "24", "2")}
         self.assertEqual(set(C.preset_names(PRESETS)), set(want))
         all_check = {**want, "upstream": ("6400", "4", "5", "16", None)}
         for name, (pages, slots, reserve, entries, split) in all_check.items():
@@ -177,6 +179,18 @@ class Presets(unittest.TestCase):
                 self.assertEqual((env["NC_KV_POOL_PAGES"], self.args(p)["--slots"], env["NC_SPARK_MEM_RESERVE_GIB"], env["NC_PREFIX_GLOBAL_LRU"],
                                   env.get("AF_KV_SPLIT")), (pages, slots, reserve, entries, split))
                 self.assertEqual((self.args(p)["--max-seq-len"], self.args(p)["--max-batch"]), ("1048576", "16384"))
+
+    def test_hermes_presets(self):
+        reg = C.load_registry(os.path.join(ROOT, "..", "include", "af_knobs.def"))
+        h = plan(cli={"AF_PROFILE": "hermes"}, reg=reg)
+        he = plan(cli={"AF_PROFILE": "hermes_exact"}, reg=reg)
+        self.assertEqual(h["errors"], [])
+        self.assertEqual(he["errors"], [])
+        self.assertEqual(h["knobs"]["AF_SESSION_DISK"]["value"], "0")
+        self.assertEqual(he["knobs"]["AF_SESSION_DISK"]["value"], "0")
+        self.assertEqual(h["knobs"]["AF_DECODE_FQ3P5_SHADOW"]["value"], "1")
+        self.assertEqual(he["knobs"]["AF_DECODE_FQ3P5_SHADOW"]["value"], "0")
+        self.assertEqual(he["can_change"], ["AF_KV_SPLIT=2 (DECODE_NUM)", "AF_TURN_CKPT_MIN=257 (PREFILL_NUM)"])
 
     def test_capacity(self):
         got = {n: C.capacity(plan(cli={"AF_PROFILE": n}))["vs_upstream"] for n in ("upstream", "sprint", "turbo", "agents")}
@@ -357,7 +371,7 @@ class Shell(unittest.TestCase):
         self.assertEqual(lab.run("arcflash/config.sh", "sprint"), 0, "a failing last command in local.sh is the user's business")
 
     def test_example_files(self):
-        for name in ("local.sh.example", "local.sh.two-aliases.example"):
+        for name in ("local.sh.example", "local.sh.two-aliases.example", "local.sh.hermes.example"):
             path = os.path.join(ROOT, name)
             out = subprocess.run(["bash", "-c", f"set -a; source '{path}'; env -0"], env={"PATH": os.environ["PATH"], "HOME": "/home/u"},
                                  stdout=subprocess.PIPE, check=True).stdout

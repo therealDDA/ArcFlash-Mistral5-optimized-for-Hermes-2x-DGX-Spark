@@ -35,6 +35,7 @@ scripts/local.sh
 handoff*.md
 docs/*
 !docs/UPSTREAM_README.md
+!docs/UPSTREAM_ARCFLASH_README.md
 prompts/
 
 # OS / editor noise

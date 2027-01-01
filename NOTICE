@@ -1,3 +1,19 @@
+ArcFlash-Mistral5-optimized-for-Hermes-2x-DGX-Spark
+Hermes multi-profile presets, launcher template, Prometheus token-metrics fix, and documentation by therealDDA (2027)
+Derived from ArcFlash-Mistral5-4M-2x-Spark v1.2 (https://github.com/wojo/ArcFlash-Mistral5-4M-2x-Spark, commit 8ecebae4447c08f7681c0ba70a8e2b2335d33f43)
+
+Modifications in this derivative repository:
+- Added arcflash/presets/hermes.conf (max speed + 24 RAM-only prefix entries + 5 GiB reserve + AF_SESSION_DISK=0)
+  and arcflash/presets/hermes_exact.conf (agents exact 5-bit numerics + 24 RAM-only prefix entries + AF_SESSION_DISK=0).
+- Added arcflash/local.sh.hermes.example for Derisked FITQ2 3.5 bpw multi-profile Hermes fleets (with optional spark-attic support).
+- Patched server/http_server.py so vllm:prefix_cache_hits_total and vllm:prefix_cache_queries_total report cached/queried prompt
+  token counts (vLLM Prometheus spec for SparkDash compatibility) instead of request hit/query counts.
+- Added Hermes configuration guide, SOUL.md tool-discipline recommendations (hermes/SOUL_TOOL_DISCIPLINE.md), and preserved the
+  upstream ArcFlash v1.2 README at docs/UPSTREAM_ARCFLASH_README.md.
+
+Upstream NOTICE follows verbatim:
+
+---
 ArcFlash-Mistral5-4M-2x-Spark
 Modifications Copyright 2026 Robert Wojciechowski (@wojo)
 Derived from NemoChonk-Engine (Copyright 2026 MiaAI-Lab)

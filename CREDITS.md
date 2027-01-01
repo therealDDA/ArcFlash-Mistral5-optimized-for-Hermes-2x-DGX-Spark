@@ -81,3 +81,7 @@ Published by others, so ArcFlash does not try them again without a new reason. N
 
 Robert Wojciechowski ([@wojo](https://github.com/wojo)): the 4,194,304 token configuration, the `AF_` switches with their kernels and
 fixes, the launcher in `arcflash/`, and the tests.
+
+## Hermes Derivative (`ArcFlash-Mistral5-optimized-for-Hermes-2x-DGX-Spark`)
+
+[therealDDA](https://github.com/therealDDA): multi-profile Hermes presets (`hermes`, `hermes_exact` with `AF_PREFIX_ENTRIES=24` and RAM-only `AF_SESSION_DISK=0`), `arcflash/local.sh.hermes.example`, SparkDash vLLM token-count Prometheus metrics patch in `server/http_server.py`, Hermes `config.yaml` and `SOUL.md` tool-discipline guide, and live 2x DGX Spark Derisked validation.

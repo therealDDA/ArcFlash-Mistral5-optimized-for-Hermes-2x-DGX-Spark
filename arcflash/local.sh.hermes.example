@@ -1,0 +1,51 @@
+# Copy this file to arcflash/local.sh on rank 0 and set AF_WORKER (and AF_MODEL_DIR if not default).
+# Git ignores arcflash/local.sh. Inspect resolved settings anytime with: arcflash/config.sh
+
+# Rank 1 SSH target (passwordless SSH required: ssh user@spark-2 true)
+AF_WORKER="user@spark-2"
+
+# Hermes flagship preset: max speed + 4.19M FP8 KV + 8 slots + 24 RAM-only prefix caches + 5 GiB reserve.
+# Switch to strict exact 5-bit decode anytime (10s, no rebuild): arcflash/switch.sh hermes_exact
+AF_PROFILE="hermes"
+
+# Use the Derisked FITQ2 3.5 bpw checkpoint ($HOME/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw).
+# Download once + auto-generate nc_pca256.bin with: arcflash/download.sh --derisk
+AF_DERISK=1
+AF_MODEL_DIR="$HOME/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw"
+
+# Stable served model ID for Hermes configs (AF_MODEL_CHECK=0 also accepts alias requests without HTTP 404).
+AF_MODEL_NAME="NemoChonk-Flash-422B-Derisked-FITQ2-3.5bpw"
+AF_MODEL_CHECK=0
+
+# Weight sharing: "auto" uses local weights on rank 1 if present, else streams read-only over CX7 NFS (:2053).
+# Set AF_WORKER_WEIGHTS="nfs" to keep a single copy of the 170 GiB weights on rank 0 only.
+AF_WORKER_WEIGHTS="auto"
+AF_NFS_PORT=2053
+AF_NFS_EXPORT_ID=153
+
+# OpenAI-compatible HTTP server on rank 0
+AF_HOST="0.0.0.0"
+AF_PORT=8888
+AF_HTTP_WORKERS=2
+
+# Multi-profile Hermes prefix cache & memory posture (hermes / hermes_exact presets already set AF_SESSION_DISK=0 for RAM-only caching)
+AF_PREFIX_ENTRIES=24
+AF_RESERVE_GIB=5
+#AF_SESSION_DISK=0
+
+# Skip sudo page-cache drop by default (safe when sudo asks for a password; set 1 if passwordless sudo is configured)
+AF_DROP_CACHES=0
+
+# Optional: enable on hosts running spark-attic (https://github.com/bertholomus/spark-attic) on BOTH Sparks
+# to borrow +2044 MiB/rank of unused GB10 display carveout memory:
+#AF_KV_ATTIC=1
+
+# Optional: deterministic 160/160 Tier A FQ3P5 decode shadows on dedicated spark-attic pairs (requires AF_KV_ATTIC=1):
+#AF_OWNER_FFN=1
+#AF_QP_LOCAL_FFN=1
+#AF_FQ3P5_MIN=160
+#AF_FQ3P5_MAX=160
+#AF_RESERVE_GIB=3.5
+
+# Optional: reuse an existing Python venv containing numpy, pillow, and mistral-common
+#AF_PYTHON="$HOME/venv/bin/python"
